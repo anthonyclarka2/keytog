@@ -1,8 +1,11 @@
 //! Shamir secret sharing over GF(2^8) with integrity-checked shares.
 //!
-//! Shares are 37 bytes: a one-byte participant identifier, 32 secret bytes,
-//! and a four-byte CRC32 over the first 33 bytes. The CRC32 detects
-//! transcription errors; it is not an authenticator.
+//! A share is 44 bytes: format version (1), threshold k (1), share count n
+//! (1), set ID (4, random per split), participant ID (1), secret (32), and a
+//! CRC32 over the first 40 bytes (4). The CRC32 catches transcription and
+//! bitrot errors; it is not an authenticator. `combine` therefore checks the
+//! reconstructed seed against the expected recovery public key, so a forged or
+//! mis-transcribed share fails instead of yielding a wrong seed.
 
 use std::fmt;
 
@@ -10,7 +13,7 @@ use hpke::rand_core::{CryptoRng, UnwrapErr};
 use vsss_rs::{Gf256, IdentifierGf256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::keys::{RootSeed, XWingPrivateKey};
+use crate::keys::{RootSeed, XWingPrivateKey, XWingPublicKey};
 
 /// Default recovery threshold.
 pub const DEFAULT_THRESHOLD: u8 = 3;
@@ -21,8 +24,15 @@ pub const DEFAULT_SHARE_COUNT: u8 = 5;
 /// Maximum supported number of shares.
 pub const MAX_SHARE_COUNT: u8 = 10;
 
-/// Encoded share length: id (1) + secret (32) + checksum (4).
-pub const SHARE_ENCODED_LEN: usize = 37;
+/// Share format version written by [`Share::encode`].
+const FORMAT_VERSION: u8 = 1;
+
+/// Length of the random set identifier shared by every share of one split.
+const SET_ID_LEN: usize = 4;
+
+/// Encoded share length: version (1), threshold (1), count (1), set ID (4),
+/// participant ID (1), secret (32), and CRC32 (4).
+pub const SHARE_ENCODED_LEN: usize = 44;
 
 /// Errors from secret sharing and reconstruction.
 #[derive(Debug, thiserror::Error)]
@@ -33,18 +43,38 @@ pub enum ShamirError {
     /// The share count is outside `2..=10`.
     #[error("share count must be between 2 and 10")]
     InvalidShareCount,
-    /// A share identifier is zero or duplicated.
-    #[error("share identifier is zero or duplicated")]
+    /// A share header names an impossible threshold or count.
+    #[error("share header is invalid")]
+    InvalidShareHeader,
+    /// A participant identifier is zero, out of range, or duplicated.
+    #[error("share identifier is zero, out of range, or duplicated")]
     InvalidShareId,
+    /// The share format version is not supported.
+    #[error("unsupported share format version")]
+    UnsupportedVersion,
     /// The share checksum does not match its contents.
     #[error("share checksum mismatch")]
     CorruptShare,
     /// The encoded share has the wrong length.
     #[error("share encoding has the wrong length")]
     InvalidShareLength,
-    /// Fewer shares were supplied than the threshold requires.
-    #[error("not enough shares to meet the threshold")]
+    /// No shares were supplied.
+    #[error("no shares supplied")]
     NotEnoughShares,
+    /// `combine` needs exactly the threshold number of shares.
+    #[error("expected {required} shares, got {supplied}")]
+    WrongShareCount {
+        /// Threshold recorded in the shares.
+        required: u8,
+        /// Number of shares supplied.
+        supplied: usize,
+    },
+    /// The shares do not all come from one split.
+    #[error("shares come from different splits")]
+    ShareSetMismatch,
+    /// The reconstructed seed does not derive the expected recovery key.
+    #[error("reconstructed seed does not match the recovery public key")]
+    RecoveryKeyMismatch,
     /// The secret-sharing backend failed.
     #[error("secret sharing failed")]
     Split,
@@ -56,9 +86,11 @@ pub enum ShamirError {
 /// One recovery share. The secret bytes are redacted from `Debug`.
 #[derive(Clone)]
 pub struct Share {
+    threshold: u8,
+    count: u8,
+    set_id: [u8; SET_ID_LEN],
     id: u8,
     value: Zeroizing<[u8; 32]>,
-    checksum: u32,
 }
 
 impl Share {
@@ -68,13 +100,18 @@ impl Share {
         self.id
     }
 
-    /// Encodes the share as `id || secret || CRC32(id || secret)`.
+    /// Encodes the share as `version || k || n || set ID || id || secret || CRC32`.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut encoded = Vec::with_capacity(SHARE_ENCODED_LEN);
+        encoded.push(FORMAT_VERSION);
+        encoded.push(self.threshold);
+        encoded.push(self.count);
+        encoded.extend_from_slice(&self.set_id);
         encoded.push(self.id);
         encoded.extend_from_slice(&*self.value);
-        encoded.extend_from_slice(&self.checksum.to_be_bytes());
+        let checksum = crc32fast::hash(&encoded);
+        encoded.extend_from_slice(&checksum.to_be_bytes());
         encoded
     }
 
@@ -83,45 +120,50 @@ impl Share {
     /// # Errors
     ///
     /// Returns [`ShamirError::InvalidShareLength`] for a wrong-sized encoding,
-    /// [`ShamirError::InvalidShareId`] for a zero identifier, and
-    /// [`ShamirError::CorruptShare`] when the checksum does not match.
+    /// [`ShamirError::CorruptShare`] when the checksum does not match,
+    /// [`ShamirError::UnsupportedVersion`] for an unknown format version,
+    /// [`ShamirError::InvalidShareHeader`] for an impossible threshold or count,
+    /// and [`ShamirError::InvalidShareId`] for a participant identifier outside
+    /// `1..=count`.
     pub fn decode(encoded: &[u8]) -> Result<Self, ShamirError> {
         if encoded.len() != SHARE_ENCODED_LEN {
             return Err(ShamirError::InvalidShareLength);
         }
 
-        let id = encoded[0];
-        if id == 0 {
-            return Err(ShamirError::InvalidShareId);
-        }
-
-        let mut value = [0u8; 32];
-        value.copy_from_slice(&encoded[1..33]);
-        let checksum = u32::from_be_bytes(
-            encoded[33..37]
+        let (body, checksum) = encoded.split_at(SHARE_ENCODED_LEN - 4);
+        let expected = u32::from_be_bytes(
+            checksum
                 .try_into()
                 .map_err(|_| ShamirError::InvalidShareLength)?,
         );
-
-        let share = Self {
-            id,
-            value: Zeroizing::new(value),
-            checksum,
-        };
-        share.verify_checksum()?;
-        Ok(share)
-    }
-
-    fn verify_checksum(&self) -> Result<(), ShamirError> {
-        let mut encoded = self.to_vsss_share();
-        let expected = crc32fast::hash(&encoded);
-        encoded.zeroize();
-
-        if expected == self.checksum {
-            Ok(())
-        } else {
-            Err(ShamirError::CorruptShare)
+        if crc32fast::hash(body) != expected {
+            return Err(ShamirError::CorruptShare);
         }
+        if body[0] != FORMAT_VERSION {
+            return Err(ShamirError::UnsupportedVersion);
+        }
+
+        let threshold = body[1];
+        let count = body[2];
+        validate_parameters(threshold, count).map_err(|_| ShamirError::InvalidShareHeader)?;
+
+        let id = body[7];
+        if id == 0 || id > count {
+            return Err(ShamirError::InvalidShareId);
+        }
+
+        let mut set_id = [0u8; SET_ID_LEN];
+        set_id.copy_from_slice(&body[3..7]);
+        let mut value = Zeroizing::new([0u8; 32]);
+        value.copy_from_slice(&body[8..40]);
+
+        Ok(Self {
+            threshold,
+            count,
+            set_id,
+            id,
+            value,
+        })
     }
 
     fn to_vsss_share(&self) -> Vec<u8> {
@@ -149,7 +191,6 @@ impl fmt::Debug for Share {
 impl Zeroize for Share {
     fn zeroize(&mut self) {
         self.value.zeroize();
-        self.checksum = 0;
     }
 }
 
@@ -186,6 +227,9 @@ pub fn split_with_rng(
 ) -> Result<Vec<Share>, ShamirError> {
     validate_parameters(threshold, count)?;
 
+    let mut set_id = [0u8; SET_ID_LEN];
+    rng.fill_bytes(&mut set_id);
+
     let ids = (1..=count).map(|id| IdentifierGf256(Gf256(id)));
     let raw = Gf256::split_bytes_with_participant_ids_iter(
         usize::from(threshold),
@@ -204,69 +248,82 @@ pub fn split_with_rng(
         }
 
         let id = item[0];
-        let mut value = [0u8; 32];
+        let mut value = Zeroizing::new([0u8; 32]);
         value.copy_from_slice(&item[1..]);
-        let checksum = crc32fast::hash(&item);
         item.zeroize();
 
         shares.push(Share {
+            threshold,
+            count,
+            set_id,
             id,
-            value: Zeroizing::new(value),
-            checksum,
+            value,
         });
     }
 
     Ok(shares)
 }
 
-/// Reconstructs a root seed from at least `threshold` shares.
+/// Reconstructs a root seed from exactly the threshold number of shares of one
+/// split, then checks it against the expected recovery public key.
+///
+/// The threshold and share count come from the shares. A forged, corrupted, or
+/// mis-transcribed share fails with [`ShamirError::RecoveryKeyMismatch`]; the
+/// function never returns a seed that derives a different key.
 ///
 /// # Errors
 ///
-/// Returns [`ShamirError::InvalidThreshold`] for a threshold below 2,
-/// [`ShamirError::NotEnoughShares`] when fewer shares are supplied,
-/// [`ShamirError::InvalidShareId`] for a zero or duplicated identifier,
-/// [`ShamirError::CorruptShare`] for a bad checksum, or
-/// [`ShamirError::Combine`] when interpolation fails.
-pub fn combine(shares: &[Share], threshold: u8) -> Result<RootSeed, ShamirError> {
-    if threshold < 2 {
-        return Err(ShamirError::InvalidThreshold);
-    }
-    if shares.len() < usize::from(threshold) {
+/// Returns [`ShamirError::NotEnoughShares`] for an empty slice,
+/// [`ShamirError::WrongShareCount`] unless exactly the threshold number of
+/// shares is supplied, [`ShamirError::ShareSetMismatch`] when shares come from
+/// different splits, [`ShamirError::InvalidShareId`] for a duplicated
+/// identifier, [`ShamirError::Combine`] when interpolation fails, and
+/// [`ShamirError::RecoveryKeyMismatch`] when the seed derives another key.
+pub fn combine(shares: &[Share], expected: &XWingPublicKey) -> Result<RootSeed, ShamirError> {
+    let Some(first) = shares.first() else {
         return Err(ShamirError::NotEnoughShares);
+    };
+    let required = first.threshold;
+    if shares.len() != usize::from(required) {
+        return Err(ShamirError::WrongShareCount {
+            required,
+            supplied: shares.len(),
+        });
     }
 
     let mut seen = [false; 256];
-    let mut raw: Vec<Vec<u8>> = Vec::with_capacity(shares.len());
+    let mut raw = Zeroizing::new(Vec::with_capacity(shares.len()));
     for share in shares {
-        share.verify_checksum()?;
-        if share.id == 0 || seen[usize::from(share.id)] {
-            for item in &mut raw {
-                item.zeroize();
-            }
+        if share.threshold != first.threshold
+            || share.count != first.count
+            || share.set_id != first.set_id
+        {
+            return Err(ShamirError::ShareSetMismatch);
+        }
+        if seen[usize::from(share.id)] {
             return Err(ShamirError::InvalidShareId);
         }
         seen[usize::from(share.id)] = true;
         raw.push(share.to_vsss_share());
     }
 
-    let result = Gf256::combine_bytes(&raw);
-    for item in &mut raw {
-        item.zeroize();
-    }
-
-    let secret = Zeroizing::new(result.map_err(|_| ShamirError::Combine)?);
+    let secret =
+        Zeroizing::new(Gf256::combine_bytes(raw.as_slice()).map_err(|_| ShamirError::Combine)?);
     let bytes: [u8; 32] = secret
         .as_slice()
         .try_into()
         .map_err(|_| ShamirError::Combine)?;
+    let seed = RootSeed::from_bytes(bytes);
 
-    Ok(RootSeed::from_bytes(bytes))
+    if recovery_public_key(&seed) != *expected {
+        return Err(ShamirError::RecoveryKeyMismatch);
+    }
+    Ok(seed)
 }
 
-/// Derives the recovery public key for a reconstructed root seed.
+/// Derives the recovery public key for a root seed.
 #[must_use]
-pub fn recovery_public_key(seed: &RootSeed) -> crate::keys::XWingPublicKey {
+pub fn recovery_public_key(seed: &RootSeed) -> XWingPublicKey {
     XWingPrivateKey::from_seed(seed.expose_secret()).public_key()
 }
 
@@ -294,11 +351,20 @@ mod tests {
         RootSeed::from_bytes([0x5A; 32])
     }
 
+    /// Recomputes the trailing CRC32 so a tampered share still decodes.
+    fn with_valid_checksum(mut encoded: Vec<u8>) -> Vec<u8> {
+        let body_len = encoded.len() - 4;
+        let checksum = crc32fast::hash(&encoded[..body_len]);
+        encoded[body_len..].copy_from_slice(&checksum.to_be_bytes());
+        encoded
+    }
+
     #[test]
     fn any_three_of_five_reconstruct_the_seed() {
         let secret = seed();
         let shares = split_with_rng(&secret, 3, 5, &mut rng()).expect("split");
         assert_eq!(shares.len(), 5);
+        let public = recovery_public_key(&secret);
 
         for first in 0..shares.len() {
             for second in (first + 1)..shares.len() {
@@ -308,7 +374,7 @@ mod tests {
                         shares[second].clone(),
                         shares[third].clone(),
                     ];
-                    let recovered = combine(&subset, 3).expect("combine");
+                    let recovered = combine(&subset, &public).expect("combine");
                     assert_eq!(recovered.expose_secret(), secret.expose_secret());
                 }
             }
@@ -321,7 +387,7 @@ mod tests {
         let shares = split_with_rng(&secret, 3, 5, &mut rng()).expect("split");
         let original = XWingPrivateKey::from_seed(secret.expose_secret());
 
-        let recovered = combine(&shares[..3], 3).expect("combine");
+        let recovered = combine(&shares[..3], &recovery_public_key(&secret)).expect("combine");
         let rederived = XWingPrivateKey::from_seed(recovered.expose_secret());
 
         assert_eq!(
@@ -331,13 +397,71 @@ mod tests {
     }
 
     #[test]
+    fn combine_rejects_a_wrong_recovery_key() {
+        let shares = split_with_rng(&seed(), 3, 5, &mut rng()).expect("split");
+        let other = recovery_public_key(&RootSeed::from_bytes([0xA5; 32]));
+
+        assert!(matches!(
+            combine(&shares[..3], &other),
+            Err(ShamirError::RecoveryKeyMismatch)
+        ));
+    }
+
+    #[test]
+    fn combine_rejects_shares_from_different_splits() {
+        let secret = seed();
+        let first =
+            split_with_rng(&secret, 3, 5, &mut ChaCha20Rng::from_seed([0x01; 32])).expect("split");
+        let second =
+            split_with_rng(&secret, 3, 5, &mut ChaCha20Rng::from_seed([0x02; 32])).expect("split");
+        let mixed = [first[0].clone(), first[1].clone(), second[2].clone()];
+
+        assert!(matches!(
+            combine(&mixed, &recovery_public_key(&secret)),
+            Err(ShamirError::ShareSetMismatch)
+        ));
+    }
+
+    #[test]
+    fn combine_rejects_a_forged_share_with_a_valid_checksum() {
+        let secret = seed();
+        let shares = split_with_rng(&secret, 3, 5, &mut rng()).expect("split");
+        let mut encoded = shares[0].encode();
+        encoded[10] ^= 0x01; // inside the 32-byte secret value, bytes 8..40
+        let forged = Share::decode(&with_valid_checksum(encoded)).expect("checksum is valid");
+        let forged_set = [forged, shares[1].clone(), shares[2].clone()];
+
+        assert!(matches!(
+            combine(&forged_set, &recovery_public_key(&secret)),
+            Err(ShamirError::RecoveryKeyMismatch)
+        ));
+    }
+
+    #[test]
     fn too_few_shares_are_rejected() {
         let secret = seed();
         let shares = split_with_rng(&secret, 3, 5, &mut rng()).expect("split");
 
         assert!(matches!(
-            combine(&shares[..2], 3),
-            Err(ShamirError::NotEnoughShares)
+            combine(&shares[..2], &recovery_public_key(&secret)),
+            Err(ShamirError::WrongShareCount {
+                required: 3,
+                supplied: 2
+            })
+        ));
+    }
+
+    #[test]
+    fn combine_rejects_more_shares_than_the_threshold() {
+        let secret = seed();
+        let shares = split_with_rng(&secret, 3, 5, &mut rng()).expect("split");
+
+        assert!(matches!(
+            combine(&shares[..4], &recovery_public_key(&secret)),
+            Err(ShamirError::WrongShareCount {
+                required: 3,
+                supplied: 4
+            })
         ));
     }
 
@@ -379,6 +503,37 @@ mod tests {
     }
 
     #[test]
+    fn decode_rejects_an_unknown_format_version() {
+        let shares = split_with_rng(&seed(), 3, 5, &mut rng()).expect("split");
+        let mut encoded = shares[0].encode();
+        encoded[0] = 0x02;
+
+        assert!(matches!(
+            Share::decode(&with_valid_checksum(encoded)),
+            Err(ShamirError::UnsupportedVersion)
+        ));
+    }
+
+    #[test]
+    fn decode_rejects_an_invalid_header() {
+        let shares = split_with_rng(&seed(), 3, 5, &mut rng()).expect("split");
+
+        let mut threshold_above_count = shares[0].encode();
+        threshold_above_count[1] = 6;
+        assert!(matches!(
+            Share::decode(&with_valid_checksum(threshold_above_count)),
+            Err(ShamirError::InvalidShareHeader)
+        ));
+
+        let mut id_above_count = shares[0].encode();
+        id_above_count[7] = 6;
+        assert!(matches!(
+            Share::decode(&with_valid_checksum(id_above_count)),
+            Err(ShamirError::InvalidShareId)
+        ));
+    }
+
+    #[test]
     fn share_encoding_roundtrips() {
         let shares = split_with_rng(&seed(), 3, 5, &mut rng()).expect("split");
 
@@ -395,7 +550,7 @@ mod tests {
         let duplicate = [shares[0].clone(), shares[0].clone(), shares[1].clone()];
 
         assert!(matches!(
-            combine(&duplicate, 3),
+            combine(&duplicate, &recovery_public_key(&seed())),
             Err(ShamirError::InvalidShareId)
         ));
     }

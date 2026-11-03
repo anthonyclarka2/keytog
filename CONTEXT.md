@@ -95,6 +95,7 @@ chunked authenticated containers).
 | Attestation CID encoding | `atproto-dasl 0.14.5` (DRISL) | `atproto-attestation` computes `$sig` content CIDs with this encoder. `serde_ipld_dagcbor` is not byte-identical for every map, so it is not a safe substitute for badge.blue interop. |
 | Core dependency boundary | No `atproto-attestation` in `keytog-core` | It unconditionally pulls `atproto-client`/`identity`/`record`. Core uses `atproto-dasl` + `p256`; attestation interop belongs in `keytog-atproto` or dev-tests. |
 | Nonce and MIME sniffing | Uniform random 24-byte nonces; no first-byte sampler. Upload uses the `mimeType` that `uploadBlob` returns; a mismatch re-seals the chunk with a fresh nonce (Phase 2). | SPEC P4 requires ciphertext indistinguishable from random. A first-byte rule fingerprints every blob. `file-type` still matches MPEG-TS sync (offsets 4 and 196) about once per 65,536 random blobs, so only upload-time checks are sound. |
+| Recovery shares | Format v1, 44 bytes: version, k, n, random 4-byte set ID, participant ID, 32-byte secret, CRC32. `combine` takes exactly k shares from one set and errors unless the seed derives the expected `pk_recovery`. | CRC32 detects transcription errors only. Before this change, `combine` returned a wrong seed for a mixed set, a wrong threshold, or a forged share with a valid CRC (probe, 2026-11-03). |
 
 ## Principal decisions (confirmed 2026-11-03)
 
