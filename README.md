@@ -52,6 +52,28 @@ onboarding material added later.
   handling.
 - `crates/keytog-cli` — argument parsing, input/output, and exit codes.
 
+## Verification
+
+CI (`.github/workflows/ci.yml`) runs these on each push to `main` and each pull
+request. Every cargo command uses `--locked`.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo check --workspace --all-targets --locked
+cargo +1.90.0 check --workspace --all-targets --locked   # MSRV
+```
+
+## Open items
+
+- **Upstream defects: on hold.** Six defects in `atproto-attestation`,
+  `@atproto/lex-json`, and `hpke` are recorded in `plans/UPSTREAM-ISSUES.md`.
+  None is filed. Filing waits until the principal decides whether upstream
+  projects accept reports written with model help.
+- **Keep record keys: not decided.** Phase 4 decides them. Castle per-object
+  records use random keys (`CONTEXT.md`).
+
 ## Documentation
 
 - `CONTEXT.md` — scope, confirmed decisions, non-negotiables.

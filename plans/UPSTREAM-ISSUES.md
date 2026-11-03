@@ -5,6 +5,9 @@ component, the evidence, the impact, and a proposed fix. Every entry is
 `not filed`. The principal decides whether an upstream project accepts reports
 written with model help. Until that decision is made, nothing here is sent.
 
+**On hold.** On 2026-11-03 the principal asked to hold filing. `README.md` lists
+the hold under open items, so it is not forgotten.
+
 ## 1. `atproto-attestation` 0.14.5 hashes raw JSON, not the ATProto data model
 
 - **Component:** `atproto-attestation` 0.14.5 (`ngerakines.me/atproto-crates`).
