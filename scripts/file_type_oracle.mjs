@@ -15,7 +15,7 @@
 // The `file-type` package is deliberately not a dependency of this
 // repository. Resolve it through FILE_TYPE_MODULE, e.g.:
 //
-//   FILE_TYPE_MODULE=/tmp/keytog-file-type/node_modules/file-type/index.js \
+//   FILE_TYPE_MODULE=/tmp/keytog-file-type/node_modules/file-type/source/index.js \
 //     node scripts/file_type_oracle.mjs < /tmp/nonces.hex
 
 import { readFileSync } from 'node:fs';
