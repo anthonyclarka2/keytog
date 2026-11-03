@@ -63,7 +63,11 @@ review in `plans/RESEARCH-atproto-keybase.md` Revision 2.1 and from SPEC §9
   (CONTEXT.md, epoch row).
 - **Write cadence (SPEC §9):** a session writes a fixed number of chunks,
   including no-op rewrites under fresh nonces.
-- **Record keys (SPEC §9, open):** TID-based record keys leak write time. Decide
-  whether Castle keys become client-generated and non-time-ordered, or whether
-  the leak is accepted and documented. The principal must answer this before
-  Phase 3.
+- **Record keys (SPEC §9, decided 2026-11-03):** Castle per-object records use
+  random keys, not TIDs (CONTEXT.md). The generator takes 16 bytes from the OS
+  CSPRNG and encodes them as 26 lowercase base32 characters. Known-answer tests
+  fix the encoding (16 zero bytes give 26 lowercase `a` characters), and a
+  syntax test checks the ATProto record-key rule. Each Castle record lexicon
+  declares `key: "any"`. A test rejects any Castle write that leaves `rkey`
+  unset. No Castle record carries a plaintext `createdAt`. Commit `rev` and the
+  firehose `time` stay visible, so the write-cadence gate still applies.
