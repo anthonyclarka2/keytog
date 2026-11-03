@@ -1,13 +1,16 @@
 //! `badge.blue` content CIDs and strict low-S P-256 verification.
 //!
 //! The content CID covers the record without its `signatures` field plus a
-//! `$sig` metadata object with `repository` bound in. It uses `atproto-dasl`,
-//! the DRISL/DAG-CBOR encoder used by `atproto-attestation`, so CIDs match the
-//! ATProto attestation ecosystem byte for byte.
+//! `$sig` metadata object with `repository` bound in. The record is encoded
+//! under the ATProto data model (`datamodel`), so `$link` is CID tag 42 and
+//! floats are rejected. The reference `atproto-attestation` 0.14.5 encodes raw
+//! JSON, which agrees with us for records without `$link` and floats.
 
 use atproto_dasl::CidCore;
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use serde_json::{Map, Value};
+
+use crate::datamodel::{self, DataModelError};
 
 /// Errors from attestation CID construction and signature verification.
 #[derive(Debug, thiserror::Error)]
@@ -24,9 +27,9 @@ pub enum AttestError {
     /// The metadata has no non-empty `$type`.
     #[error("attestation metadata must have a non-empty $type")]
     MetadataMissingType,
-    /// DRISL encoding failed.
-    #[error("attestation CID encoding failed")]
-    Encoding,
+    /// The record cannot be encoded under the ATProto data model.
+    #[error(transparent)]
+    DataModel(#[from] DataModelError),
     /// The public key is not a valid SEC1 P-256 point.
     #[error("invalid attestation public key")]
     InvalidPublicKey,
@@ -51,7 +54,8 @@ pub enum AttestError {
 ///
 /// Returns [`AttestError::RecordMustBeObject`],
 /// [`AttestError::MetadataMustBeObject`], [`AttestError::RecordMissingType`],
-/// [`AttestError::MetadataMissingType`], or [`AttestError::Encoding`].
+/// [`AttestError::MetadataMissingType`], or [`AttestError::DataModel`] for
+/// floats, unsupported `$bytes`, and malformed `$link` values.
 pub fn content_cid(
     record: &Value,
     metadata: &Value,
@@ -82,7 +86,7 @@ pub fn content_cid(
     );
     record_object.insert("$sig".to_string(), Value::Object(metadata_object));
 
-    atproto_dasl::compute_cid_for(&record_object).map_err(|_| AttestError::Encoding)
+    datamodel::record_cid(&Value::Object(record_object)).map_err(AttestError::from)
 }
 
 /// Verifies a P-256 signature and rejects high-S encodings.
@@ -160,9 +164,11 @@ mod tests {
 
     #[test]
     fn content_cid_known_answer() {
-        // Cross-checked against an independent canonical DAG-CBOR encoder in
-        // Python (SHA-256 over the same map, CIDv1 dag-cbor). Keep this vector
-        // stable; it is the badge.blue interop anchor for Phase 2.
+        // Matches atproto-attestation 0.14.5 `create_attestation_cid` for this
+        // record (checked 2026-11-03 in a scratch crate). The record has no
+        // `$link`, `$bytes`, or floats, so the data-model rules leave it
+        // unchanged. Keep this vector stable: it is the badge.blue interop
+        // anchor for Phase 2.
         let cid = content_cid(&record(), &metadata(), REPOSITORY).expect("cid");
 
         assert_eq!(
@@ -220,6 +226,17 @@ mod tests {
         assert!(matches!(
             content_cid(&no_type, &metadata(), REPOSITORY),
             Err(AttestError::RecordMissingType)
+        ));
+    }
+
+    #[test]
+    fn floats_are_rejected_before_hashing() {
+        let mut record = record();
+        record["score"] = json!(1.5);
+
+        assert!(matches!(
+            content_cid(&record, &metadata(), REPOSITORY),
+            Err(AttestError::DataModel(DataModelError::FloatNotAllowed))
         ));
     }
 

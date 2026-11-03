@@ -24,7 +24,7 @@ Scaffold the Rust 2024 workspace (`crates/keytog-core`, `crates/keytog-atproto`,
    - **Implementation (Green):** Shamir split/combine over $GF(2^8)$ (`vsss-rs`). Share format v1 is 44 bytes: version, k, n, a random 4-byte set ID, participant ID, secret, and CRC32. `combine` takes exactly k shares, rejects mixed set IDs, and returns an error unless the seed derives the expected `pk_recovery`. (Post-review 2026-11-03: the earlier 37-byte format let `combine` return a wrong seed silently.)
 4. **Slice 0.4 — `badge.blue` Content CID & Low-S P-256 Signature Verification (`keytog-core::attest`):**
    - **Test (Red):** Compute `badge.blue` content CID over a canonical Town entry + `$sig(repository)` and verify P-256 low-S signature; assert high-S (`s > n/2`) signature is **rejected** (`atproto.com/specs/cryptography`), and changing `repository`, `rkey`, or `seq` invalidates verification.
-   - **Implementation (Green):** Content-CID calculation with `atproto-dasl` (DRISL, the encoder used by `atproto-attestation`) and strict low-S P-256 verification with `p256`. The low-S check is ours: `atproto_identity::key::validate` accepts high-S signatures, and `atproto-attestation` normalizes before signing. Keep `atproto-attestation` out of `keytog-core`; test interop from `keytog-atproto` or a dev-dependency in Phase 2.
+   - **Implementation (Green):** Content-CID calculation under the ATProto data model (`datamodel.rs`: `$link` becomes CID tag 42, floats are rejected, `$bytes` is rejected until base64 is approved), encoded with `atproto-dasl` DRISL. (Post-review 2026-11-03: the reference `atproto-attestation` encodes raw JSON, so its CIDs differ for `$link` records.) Strict low-S P-256 verification with `p256`. The low-S check is ours: `atproto_identity::key::validate` accepts high-S signatures, and `atproto-attestation` normalizes before signing. Keep `atproto-attestation` out of `keytog-core`; test interop from `keytog-atproto` or a dev-dependency in Phase 2.
 
 ## Completion Criterion
 
@@ -47,8 +47,17 @@ Known-answer sources:
 - `tests/kat_xchacha.rs`: `draft-irtf-cfrg-xchacha` Appendix A.1.
 - `attest` unit test: RFC 6979 A.2.5 P-256/SHA-256 vector; high-S rejected and
   the equivalent low-S encoding accepted.
-- `attest` unit test: `badge.blue` content CID cross-checked against an
-  independent canonical DAG-CBOR encoder in Python.
+- `attest` unit test: `badge.blue` content CID matches `atproto-attestation`
+  0.14.5 `create_attestation_cid` for the same record (scratch crate,
+  2026-11-03). The earlier Python cross-check was never committed; it is
+  withdrawn in favour of the sibling vector. For the KAT record with `payload = {"kind": "post", "ref": {"$link": cid}}`
+  with `cid = bafyreiezfiv2kquv52fyefq2eqg7fwbybo2dfkkjbrho72mwh5mm44u7zq`,
+  `create_attestation_cid` (reference) gives
+  `bafyreidmut4tg3dzrv3usvypa4abizq24d76cp7l5rvxh5w62aooj2ypkq` and keytog
+  gives `bafyreigxtbrxcv3ee4anj4esm7zspelt564my5wtgombdrawt7p23kctkm`.
+- `datamodel` unit tests: `$link` as CBOR tag 42 (hand-built bytes), raw-codec
+  links, length-first key order, floats, `$bytes`, mixed reserved keys, and
+  non-blessed CIDs.
 - `shamir` unit tests: any 3-of-5 reconstruction, checksum rejection, and the
   2-of-5 zero-bit bijection construction (exhaustive 1-byte candidates plus
   sampled 32-byte candidates).
