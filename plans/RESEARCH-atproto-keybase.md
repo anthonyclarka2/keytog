@@ -1,955 +1,473 @@
-# Assessment: ATProto “Town / Castle / Keep” and a Rust Path to Keybase-on-ATProto
+# Assessment & Architecture Review: ATProto “Town / Castle / Keep” (`keytog`)
 
-**Date:** 2026-11-03
-**Status:** Research and decision input. Not an implementation plan.
-**Input:** `plans/SPEC-atproto-town-castle-keep-v0.1.md` (v0.1, 2026-11-03; a copy of the attached `atproto-town-castle-keep.md`), referred to below as **the Spec**.
-**Purpose:** Test the Spec’s factual claims, find the documents it could not find, assess whether a Keybase server can be built from the open client plus API docs, and judge Rust viability for the end goal.
-
-This is an assessment, not a revision of the Spec. Appendix B lists the edits a revision should make. The Spec’s central intuition is good; several load-bearing details are wrong or under-specified. Those details change the architecture, so they must be settled before code.
+**Date:** 2026-11-03 · **Revision:** 2.0 (supersedes `bf7a323`)
+**Status:** Research, adversarial review of both the v0.1 Spec and the prior model’s plan (`bf7a323`), and revised reference architecture.
+**Inputs reviewed:**
+1. `plans/SPEC-atproto-town-castle-keep-v0.1.md` (the attached `atproto-town-castle-keep.md`, referred to as **the Spec**).
+2. Prior planning commit `bf7a323` (`plans/RESEARCH-atproto-keybase.md`, `plans/ROADMAP.md`, `CONTEXT.md`, referred to as **the Prior Plan**).
+3. Local sibling repositories: `../client`, `../saltpack`, `../kbpgp`, `../triplesec`, and `../book-content` (Keybase Book & crypto specs).
+4. Upstream ATProto sources (`bluesky-social/atproto` `main` and `permissioned-data` PR #5187, `bluesky-social/proposals` 0016) and Rust crate sources (`rozbb/rust-hpke`, `blacksky-algorithms/rsky`, `ngerakines.me/atproto-crates`, `mikelodder7/vsss-rs`).
 
 ---
 
-## 0. Verdicts at a glance
+## 0. Executive Summary & Verdicts
 
 | Question | Verdict | Confidence |
 |---|---|---|
-| Is the town/castle/keep tiering worth building? | **Yes.** The confidentiality tiers, per-object keys, and cheap forward revocation are sound. | High |
-| Is the Spec’s key hierarchy correct? | **No.** The castle-side wrap of the personal key either gives the keep to castle members or does nothing. It violates R2 as written. | High |
-| Does the town gate detect hostile-PDS tampering? | **Partly.** It detects forged entries, but not deletion or truncation, because the manifest does not commit to the entry set. | High |
-| Is the metadata-hygiene claim true? | **No, not in a public repo.** Record existence, collection names, counts, rkeys, and commit timing are public. Spaces can hide them from public scrapers, not from the PDS. | High |
-| Does ATProto Spaces exist? | **Yes, as an alpha.** Proposal 0016, live since 2026-08-20, reference implementation PR #5187, Rust implementations. Still absent from the official specs index and explicitly not production-ready. | High |
-| Does `com.atproto.repo.createSignedCommit` exist? | **No.** The closest paths are whole-repo `importRepo` and PDS-held signing keys via `reserveSigningKey`. | High |
-| Does account migration change the DID? | **No.** The DID is immutable; migration changes the PDS and the signing key. Re-registration creates a new DID. | High |
-| Can a full Keybase-compatible server be built from the client code and API docs? | **No, not realistically.** The public docs cover 13 v1.0 calls; the modern client references ~180 endpoint strings and ~505 Avro method declarations. The server source is closed. | High |
-| Can a KBFS-only server be built? | **Yes, for a lab or single-user deployment.** The remote block/metadata interfaces are defined by the client, and server addresses are overridable. It is still a substantial reverse-engineering project. | Medium |
-| Is Rust viable? | **Yes for an ATProto-native app.** Mature crypto crates and a growing Rust ATProto ecosystem. Two gaps: no maintained Saltpack crate, and the Rust ATProto/PDS crates are pre-1.0. | High |
-| What should we build? | **An ATProto-native `keytog` app and service, not a Keybase server replacement.** Use an existing Rust PDS/space host; build the encryption, grants, manifest/anchor, backup, and CLI layers. | High |
-
-**Bottom line:** build the app, not the Keybase server. Keep the Spec’s threat-model discipline and per-object-key design. Replace its keep/castle nesting, town manifest, metadata claims, nonce derivation, and DID binding. Treat Spaces as optional defence-in-depth, not as the confidentiality mechanism.
+| Is the Town / Castle (Ramparts) / Keep model sound on ATProto? | **Yes**, once key hierarchies and record schemas are corrected. | High |
+| Did the Prior Plan (`bf7a323`) catch real bugs in the Spec? | **Yes** — it rightly caught the broken `$K_me` wrap under `S_castle`, missing Town deletion detection, public-repo metadata leaks, deterministic nonces, chunk-size arithmetic, and `vaultId` vs. DID binding. | High |
+| Did the Prior Plan (`bf7a323`) introduce new flaws of its own? | **Yes — 14 material flaws** (detailed in §1), including a broken replacement Keep key hierarchy (`K_keep_epoch = HKDF(K_root, ...)`), an unscalable $O(M \times N \times D)$ Castle grant model, false “corrections” of Keybase’s device-key and server-half specs, a commitment leak that breaks Shamir’s information-theoretic guarantee, a `badge.blue` `rkey`-relocation bug, a missed PDS MIME-sniffing failure mode, and an unnecessary `keytog-server` that reintroduces vendor lock-in. | High |
+| Does ATProto Spaces exist, and how does it handle blobs? | **Yes (Alpha, 2026-08-20, Proposal 0016, PR #5187).** Verified directly from the `permissioned-data` branch of `bluesky-social/atproto`: public `sync.getBlob` and `sync.listBlobs` query `record_blob` only and **reject** space-only blobs (`space_record_blob`), which require `com.atproto.space.getBlob` with a space credential. Blobs are uploaded via `com.atproto.repo.uploadBlob` (default limit **5 MiB**). | High |
+| Does `com.atproto.repo.createSignedCommit` exist, or does `importRepo` work for client-signed commits? | **Neither works on a standard PDS.** `createSignedCommit` does not exist. In `importRepo.ts`, `verifyDiff` is called with `did = undefined, signingKey = undefined` (skipping signature verification), rewrites `diff.commit.rev`, emits no firehose `#commit` event, and relies on `activateAccount` calling `resignCommit` with the PDS’s held key. Both Option A and the CAR-import form of Option B in Spec §10.3 fail on a hosted PDS. | High |
+| Can we build a full Keybase server in Rust from `../client` and `../book-content`? | **No for a full Keybase server; Yes for a lab KBFS-only server; Unnecessary for `keytog`.** `../book-content` documents the crypto protocols (LKS, KBFS v2, PUK, PTK, CLKR, FTL, Box Auditor), and `../client` defines 155 `.avdl` files (~505 RPC methods) and ~180 HTTP endpoints, but server state machines and DB schemas for the ~180 HTTP endpoints are closed-source. | High |
+| Is Rust viable for `keytog`? | **Yes, stronger than the Prior Plan realized.** `hpke 0.15.1` already ships hybrid post-quantum `XWing` (`MLKEM768-X25519`) + `ChaCha20Poly1305` by default; `vsss-rs 6.0.1` provides verifiable secret sharing with `zeroize`; `atproto-client` / `atproto-repo` / `atproto-attestation` `0.14.5` (MIT) and `rsky-space` `0.4.1` (Apache-2.0) exist today. | High |
 
 ---
 
-## 1. What the Spec gets right
-
-These are real strengths and should survive the rewrite:
-
-1. **Threat-model first.** Naming A1–A4 and stating what each adversary must not learn is the right way to start.
-2. **The PDS is not the backup.** Blob GC, account deletion, and operator shutdown make this non-negotiable.
-3. **No key material on the PDS.** This is a defensible divergence from Keybase’s server-assisted key model, and it removes a class of server-coercion risk.
-4. **Per-object DEKs, wrapped to recipients.** This is the right primitive for cheap forward revocation. It is also the right shape for a PQ migration that rewraps rather than re-encrypts.
-5. **AEAD with context binding.** Binding zone, object, epoch, and chunk index is correct. The exact fields need fixing, but the principle is right.
-6. **Fixed-size chunks and padding.** Hiding exact plaintext length is worth doing; the arithmetic and bucket selection need correction.
-7. **“Detectable, not preventable” for the town.** Against a PDS that holds the repo signing key, this is the honest guarantee. The Spec says it plainly.
-8. **The vendor-death lesson.** KBFS public folders shutting down on 2026-12-01 is a concrete reminder that hosted designs die. Content-addressed, portable records are a better substrate.
-9. **R1 and R2 from Tognazzini.** The adjustable-porosity and one-leak-in-a-lifetime requirements are the right design constraints. The Spec quotes them accurately enough.
-10. **Phase 0 verification discipline.** Refusing to build on unverified protocol claims is correct. This document is largely Phase 0 output.
-
----
-
-## 2. Factual corrections
-
-All URLs were retrieved on **2026-11-03** unless noted.
-
-| # | Spec claim | What is actually true | Source | Impact |
-|---|---|---|---|---|
-| 1 | Spaces is “not listed in the specs index”; treat as proposal/experimental. | The official specs index still has no Spaces entry, but Spaces shipped as an **alpha on 2026-08-20**. There is a detailed proposal (0016), a reference implementation branch/PR #5187, an alpha PDS image, and Rust implementations (`rsky-space`, `atproto-crates` PDS). It is access control, **not** confidentiality. | `atproto.com/blog/atproto-spaces-alpha`; `github.com/bluesky-social/proposals/tree/main/0016-permissioned-data`; `github.com/bluesky-social/atproto/pull/5187` | The Spec’s “Spaces may be used as optional defence in depth” is still the right posture, but the status text is stale and the access model is more nuanced. |
-| 2 | A pre-signed commit path may exist (`createSignedCommit` or equivalent). | **No such method exists.** The `com.atproto.repo` lexicon set is `applyWrites`, `createRecord`, `deleteRecord`, `describeRepo`, `getRecord`, `importRepo`, `listMissingBlobs`, `listRecords`, `putRecord`, `strongRef`, `uploadBlob`. `importRepo` imports a whole CAR; `reserveSigningKey` reserves a PDS-held key for account creation/migration. | `github.com/bluesky-social/atproto/tree/main/lexicons/com/atproto/repo`; `com.atproto.server.reserveSigningKey` | The town gate’s Option A is unavailable. For a hosted PDS, Option C (detectable forgery) is the only standard path. Option B requires operating the PDS or a custom PDS. |
-| 3 | Account migration does not preserve the DID; a new DID is generated. | The DID is **unique and immutable**. Migration updates the DID document to a new PDS and a new `#atproto` signing key. A new account gets a new DID; migration does not. | `atproto.com/specs/account` (“unique and immutable DID”); `atproto.com/specs/did`; `atproto.com/guides/account-migration` | The AAD binding to `accountDID` survives migration. It does **not** survive re-registration. The Spec’s Q3 premise is backwards. |
-| 4 | The Keybase server source may be available. | `github.com/keybase/server` returns 404. Issue #24105, “Open source the server components of Keybase,” has been open since **2020-05-07**. Issue #6374 (“Server?”) has been open since 2017-03-27. Only the client, Saltpack, KBFS client, and auxiliary libraries are public. | GitHub API, 2026-11-03; `github.com/keybase/client/issues/24105`; `github.com/keybase/client/issues/6374` | Any Keybase-compatible server must be reverse-engineered from the client. The Spec’s §14 correction is right. |
-| 5 | Keybase secret keys never leave the device. | Keybase’s `key/add` API accepts a **P3SKB** (passphrase-encrypted secret-key blob), and the client can store an encrypted key backup on the server. The server cannot decrypt it without the passphrase, but it can mount an offline dictionary attack against a weak passphrase. “Never leave the device” is therefore false as a general statement. | `keybase.io/docs/api/1.0/call/key/add`; `keybase.io/docs/api/1.0/p3skb_format`; keybase/client `go/libkb/delegatekey.go` | The Spec’s claim is false. The new design’s “no key material on the PDS” is a real divergence, and it creates the recovery problem the Spec tries to solve with Shamir. |
-| 6 | The Keybase server holds half of every key; per device, a 32-byte half plus the client’s half. | Keybase splits the **per-TLF crypt key** into a server half (stored by the key server) and a client half (encrypted to each device in the metadata). The true TLF key is unmasked from both. It also stores server halves for block keys. It does not hold half of every key, and it does not hold a per-device secret half in the way described. | keybase/client `go/kbfs/libkbfs/key_manager.go` (`unmaskTLFCryptKey`); `go/kbfs/kbfscrypto/crypto_key_types.go` (`TLFCryptKeyServerHalf`); `protocol/avdl/keybase1/metadata.avdl` (`putKeys`, `getKey`) | The Spec’s critique of server-assisted keys is directionally right, but the factual description is wrong. Fix the inheritance table before using it to justify the new design. |
-| 7 | KBFS has no single shared group key. | KBFS has a per-TLF crypt key, split into server and client halves. Per-block keys are separate. The “folder secret” is not a plain shared key; it is a split key. | Same as #6 | The Spec’s “no single shared group key” is imprecise. Its own design also has a shared castle secret (`S_castle`), so the contrast is not clean. |
-| 8 | “The code was open the whole time.” | The **client** was open. The **server** was not. The public-folder design was documented; the server-side implementation was not. | Issue #24105; `keybase.io/docs/kbfs`; `book.keybase.io/docs/server` | The lesson (“open source is not the same as portable”) is right; the sentence is false. |
-| 9 | Tognazzini proposed three tiers: Castle Keep, Ramparts, Town. | The article is **“On Walls and Mouse Holes: Security and privacy,” Ask Tog, November 1999.** It describes four boundaries: **Castle Keep**, **Ramparts**, **Town Wall**, and **Beyond the Town Wall**. The Spec’s “Castle” corresponds to the Ramparts, and its “Town” corresponds to the outside world, not the original Town. | `asktog.com/columns/031WallsAndMouseholes.html` | The naming is semantically inverted. This matters for the product metaphor, not just citation hygiene. See §7.1. |
-| 10 | Blob backup is `listBlobs → listMissingBlobs → uploadBlob`. | `listMissingBlobs` is for import: the PDS tells the client which blobs are missing. Download is `com.atproto.sync.listBlobs` (paginated, max 1000) followed by `com.atproto.sync.getBlob`. Temporary, unreferenced blobs are excluded from `listBlobs`. | `com.atproto.sync.listBlobs`, `com.atproto.sync.getBlob`; `com.atproto.repo.listMissingBlobs`; `atproto.com/specs/blob` | The backup procedure as written is wrong. Fix it before Phase 5. |
-| 11 | Every chunk is exactly 1 MiB; the record `size` is always 1 MiB. | AEAD adds a 16-byte tag (and any header), so the blob is larger than 1 MiB. The blob `size` field is the **actual blob size**; lying about it is not portable. | `atproto.com/specs/blob`; `com.atproto.repo.uploadBlob` | The padding rule and the size field contradict each other. Define a constant **ciphertext** chunk size, not a constant plaintext size plus an inconsistent size field. |
-| 12 | A4 (quantum) must learn zero bits about the keep. | X25519/HPKE is not post-quantum. A harvest-now-decrypt-later adversary who captures wrapped DEKs can recover them with Shor’s algorithm. The Spec later admits this in §6.4, contradicting §2.3/§2.4. | `atproto.com/specs/cryptography` (curves); RFC 9180; NIST PQC | Either use a PQ/hybrid KEM for the keep from day one, or scope A4 out and say so in the manifest and docs. “Zero bits” is not achievable with X25519. |
-| 13 | ATProto offers end-to-end encryption. | False. The Cryptography spec says: **“Data encryption is not used directly in the protocol, though many components use secure network transport based on TLS.”** Spaces is access control, not confidentiality. | `atproto.com/specs/cryptography`; Spaces proposal/blog | All confidentiality is application-level. The Spec’s correction is right. |
-| 14 | ATProto requires low-S ECDSA for repo commits; Ed25519 is the default TAK. | ATProto supports **P-256 and K-256 only** for repo/commit/label signatures and requires low-S. Ed25519 is not an ATProto signing curve. It can be used for an application-level TAK, but then it is outside ATProto’s crypto profile and cannot be used in an `#atproto` verification method or a badge.blue-style attestation without a custom encoding. | `atproto.com/specs/cryptography`; `atproto.com/specs/did` | If the TAK is app-level, Ed25519 is acceptable. If the TAK should use ATProto attestations, use P-256/K-256. Do not cite low-S rules for Ed25519. |
-| 15 | The town manifest must not enumerate castle/keep objects, so their existence is hidden. | The manifest may not enumerate them, but the **repo does**: collection names, record counts, rkeys (often TIDs), commit `rev` values, and blob refs are public. A public scraper sees the castle/keep object graph even if the payload is encrypted. | `atproto.com/specs/repository`; `atproto.com/specs/sync` | The metadata-hygiene claim is false for a public repo. Use a space or a separate account, or document the leak. |
-| 16 | Space reads are all-or-nothing, so only encryption can subdivide a zone. | A **space credential** grants whole-space read/sync access. But multiple spaces (`skey`), space types, and `read_self` OAuth scopes create separate access boundaries. For a single space, read is all-or-nothing. For confidentiality against the PDS, encryption is still required. | Spaces proposal §“Read access”; §“OAuth scopes” | The Spec’s conclusion is too strong. Multiple spaces can subdivide access; encryption remains mandatory for confidentiality. |
-| 17 | Saltpack is a viable Rust framing choice (implied by D4). | There is **no maintained Saltpack crate on crates.io** (`saltpack` does not exist). GitHub has several unfinished Rust implementations. The Go implementation and spec exist, but porting it is a project. | crates.io API; GitHub search `saltpack language:rust` | Rust’s language choice changes the framing decision. Either implement Saltpack and pass its vectors, or choose a documented alternative. |
-| 18 | The PDS is a “dumb, public, content-addressed ciphertext bucket.” | For public repos, mostly. For space repos, the PDS enforces access control, issues credentials via the space authority, computes/verifies HMACs, and can read the data. It is not dumb. | Spaces proposal; `atproto.com/specs/blob` (quotas, MIME sniffing) | The model differs by zone. A single “dumb bucket” description will produce wrong security assumptions. |
-| 19 | `did:web` is a stable alternative to `did:plc`. | `did:web` is supported, but it has **no migration or recovery mechanism** if the domain is lost, and it is tied to DNS/TLS. `did:plc` is the migratable identity. | `atproto.com/specs/did` | `did:web` is a trade-off, not a strict upgrade. The principal must control the domain and understand the loss mode. |
-| 20 | Keybase public folders shut down on 2026-12-01. | Confirmed. `keybase.pub` shut down in March 2023. | Reddit r/Keybase announcement; search results | The vendor-death motivation is real. |
-
-### 2.1 Documents the Spec said were unavailable — what now exists
-
-| Document | Status on 2026-11-03 |
-|---|---|
-| Spaces specification | **Proposal 0016** at `github.com/bluesky-social/proposals/tree/main/0016-permissioned-data`; **alpha blog** at `atproto.com/blog/atproto-spaces-alpha`; **reference implementation** at `github.com/bluesky-social/atproto/pull/5187`; not in the official specs index; explicitly a proposal/alpha. |
-| Delegated signing authority spec | **Still does not exist.** No `createSignedCommit`; no signing-authority entry in the specs index. `reserveSigningKey` and `importRepo` are the nearest supported mechanisms. |
-| ATProto E2EE | **Still does not exist.** The Cryptography spec says data encryption is not used directly in the protocol. Spaces is access control, not confidentiality. |
-| Keybase server source | **Still not public.** `github.com/keybase/server` 404; issue #24105 open since 2020-05-07. |
-| Keybase API docs | **Exists but is v1.0-era and incomplete:** 13 documented calls at `keybase.io/docs/api/1.0`. The modern client references ~180 endpoint strings. |
-| Keybase Book server/security docs | **Exists:** `book.keybase.io/docs/server` explains sigchains, merkle roots, and the threat model. It explicitly says the reference client would need modifications to handle a read-only server. |
-| Tognazzini article | **Found:** `asktog.com/columns/031WallsAndMouseholes.html`, “On Walls and Mouse Holes: Security and privacy,” November 1999. Four boundaries, not three. |
-| Saltpack Rust implementation | **No maintained crate.** GitHub: `Phaiax/rsaltpack` (unfinished), `jacklund/saltpack-rs` (0 stars), `drbh/saltpack-rs` (WIP), `kcchu/rust-saltpack`. |
-| Rust ATProto PDS / Spaces | **Exists and is active:** `rsky` (Apache-2.0, `rsky-space`, `rsky-pds`, `rsky-space-host`, `rsky-daemon`), `atproto-crates` PDS (Tangled), `Tranquil PDS`, `adenosine-pds`; the atproto blog lists `rsky` and `atproto-crates` as spaces-capable. |
-
-### 2.2 What this assessment did not verify
-
-- **Operator-specific behavior:** whether the target PDS supports Spaces, its blob/record/account quotas, blob GC window, public `getBlob` behavior for space blobs, `importRepo` conditions, `createdAt`/TID rewriting, and PLC rotation-key policy. These are Phase 0 operator checks (Q5, Q7–Q15).
-- **`atproto-crates` licensing/version:** the project is hosted on Tangled; the atproto blog lists it as spaces-capable, but its license and release cadence were not audited here.
-- **badge.blue:** it is a community specification, not an official ATProto spec. The Rust crate exists; the spec should be pinned and tested before relying on it.
-- **Rust PDS production readiness:** `rsky` is pre-1.0 and `rsky-pds` is not published; `atproto-crates` and `Tranquil PDS` were not benchmarked or audited.
-- **Keybase server semantics:** this assessment reads the client and public docs; it did not attempt a full server implementation or a compatibility test against the client.
-- **Legal/trademark:** running a Keybase-compatible service may raise trademark/impersonation issues; not assessed.
-
----
-
-## 3. Critical design flaws and proposed fixes
-
-### 3.1 The keep/castle gate is cryptographically inverted (Critical)
-
-**The flaw.** The Spec says `$K_me` is wrapped “under `S_castle`” and stored in the castle, and also wrapped under the principal’s device keys and stored in the keep. It then claims a castle member with `S_castle` “recovers only the castle-side wrap of `$K_me`” and that the wrap is “unopenable” without a principal device key.
-
-That is false if the wrap is an encryption under `S_castle`. Anyone with `S_castle` can decrypt it and recover `$K_me`. The castle gate then hands the keep to every castle member, violating R2. If the castle-side wrap is instead under a key the castle does not have, then it is not a castle-side wrap at all, and the castle contributes nothing to the keep’s gate.
-
-There is also a category error: HPKE is public-key encryption, and `S_castle` is a symmetric secret. “HPKE under `S_castle`” is not a construction. If the intent is symmetric key wrapping, the conclusion is the same: whoever holds `S_castle` unwraps `$K_me`.
-
-**Why it matters.** This is the one flaw that can silently destroy the keep. It is also the flaw most likely to survive into code because the prose sounds plausible.
-
-**Fix.**
-
-- Make the keep hierarchy **independent** of the castle. `K_root` is random; `K_keep_epoch = HKDF(K_root, "keytog/keep/epoch/" || epoch)`; keep objects use random per-object DEKs, wrapped to principal devices and/or `K_keep_epoch`.
-- **Never** wrap `K_keep_epoch`, `K_root`, or a keep DEK under `S_castle`.
-- If family-assisted recovery is wanted, give one **Shamir share** of `K_root` to a family member, not the keep key. With a 3-of-5 threshold, that member alone cannot recover the keep; this is a deliberate, documented trust-set overlap, not a cryptographic gate.
-- Treat “first the town gate, then the castle gate” as **application authorization/UX**, not as a wrapping chain. A keep grant is authorized by a principal device signature; castle membership is irrelevant. If the product wants a “family admin approves keep access” flow, implement it as an explicit grant policy, not as key wrapping.
-- Update the Spec’s §5.2, §12.1, §12.2, §17.2, and D2 to match.
-
-### 3.2 The town manifest does not commit to the town entries (Critical)
-
-**The flaw.** The manifest contains `authorityKeyIds`, `lexicons`, `policy`, and `createdAt`. It does not contain a commitment to the set of town entries. A hostile PDS can delete an entry, truncate the log, or serve a repo with fewer records. The deleted entry’s TAK signature does not help because the verifier never sees it. The Spec’s Phase 1 acceptance tests cover a flipped payload, a re-signed entry, a swapped manifest, and a tampered blob — but **not deletion**.
-
-**Fix.** Make the town an append-only, hash-chained log with a signed head:
-
-```json
-{
-  "$type": "app.keytog.manifest",
-  "vaultId": "<random 128-bit>",
-  "version": 1,
-  "prev": "<previous manifest CID | null>",
-  "authorityKeyIds": ["town-authority-1"],
-  "town": {
-    "head": "<CID of latest entry>",
-    "entryCount": 42,
-    "logId": "keytog-town-v1"
-  },
-  "lexicons": { "entry": "app.keytog.entry" },
-  "policy": { "read": "public", "write": "authority-signature-required" },
-  "createdAt": "2026-11-03T12:00:00.000Z"
-}
-```
-
-Each entry:
-
-```json
-{
-  "$type": "app.keytog.entry",
-  "vaultId": "<same>",
-  "zone": "town",
-  "seq": 42,
-  "prev": "<CID of entry 41 | null>",
-  "payload": { "kind": "note", "text": "public town content" },
-  "createdAt": "2026-11-03T12:00:00.000Z",
-  "signatures": [ "..." ]
-}
-```
-
-The entry CID is the DRISL-CBOR CID of the signed entry. `manifest.town.head` commits to the latest entry; `entryCount` and `prev` make truncation detectable. The verifier walks the chain from `head` back to genesis, checks every attestation, `prev`, `seq`, and `vaultId`, then recomputes the head and compares it with the manifest.
-
-**Operation inversion does not close this gap.** It validates a stream of operations against the previous commit’s MST root, but the previous commit is self-signed by the PDS. It proves internal consistency, not authorship. The TAK attestations plus the signed head are the authorship layer.
-
-**Freshness is still a problem.** A hostile PDS can withhold the latest manifest/head. The verifier must obtain the head from at least one independent source (Rekor/RFC 3161 anchor, a mirror on a different operator, or a second DID’s repo). If the head is stale beyond a configured window, the verifier should warn; “stale” is not the same as “forged,” but both are failures for the user.
-
-**Operational consequence.** Updating the manifest on every entry requires the TAK or a delegated publisher key. If the TAK is offline, use a delegated online publisher key with a TAK-signed delegation certificate, or batch entries and sign a new head periodically. Do not pretend an offline key can sign every write without a workflow.
-
-### 3.3 Metadata: the public repo is the leak the Spec says it isn’t (High)
-
-**The flaw.** The Spec says the manifest must not enumerate the existence, count, or size of castle/keep objects. But if those objects are records in the same public repo, the repo itself enumerates them: collection NSIDs, record counts, rkeys (often TIDs), commit `rev` values, and blob refs are all public. Encryption hides the plaintext, not the object graph.
-
-**Fix options.**
-
-| Option | Hides existence/count from public scraper? | Hides from PDS? | Complexity | Notes |
-|---|---|---|---|---|
-| Public repo, encrypted records | No | No | Low | Simplest; document the metadata leak. |
-| Space repo for castle/keep | Yes, without a credential | No | Medium | Spaces alpha; separate sync/backup; authority key risk. |
-| Separate pseudonymous ATProto account | Partly | No | Medium | Correlation by timing/IP still possible; account migration/linkability issues. |
-| Single opaque bundle per zone + dummy records | Partly | No | High | Updates still reveal changes; padding/dummy policy needed; poor incremental sync. |
-
-**Recommendation.** Make content confidentiality mandatory and metadata minimization best-effort. If the principal cares about existence/count, use a space (or a separate account) for castle/keep. Do not claim the manifest hides what the repo exposes. Add the chosen leak profile to the manifest and docs.
-
-Two further leaks are easy to miss:
-
-- Non-TID rkeys do not hide timing. The commit `rev` and the firehose event `time` are still time-ordered; a scraper can correlate activity even with random rkeys.
-- Filler records cost quota and do not hide the record count. They can blur activity cadence, but an observer still sees the repository size and the number of commits.
-
-### 3.4 Nonce derivation contradicts the randomized-encryption rule (High)
-
-**The flaw.** The Spec’s §3.6 says “Randomised encryption. Identical plaintext MUST NOT produce identical ciphertext. A fresh nonce per write; no deterministic or content-derived nonces.” The Spec’s §6.2 then derives the nonce deterministically:
-
-```
-nonce_i = HKDF-SHA256(ikm = chunkKey_i, salt = "", info = "tck/v1/nonce|" || objectID || i, len = 24)
-```
-
-This is a deterministic, key-derived nonce. It is safe only if the chunk key is never reused; the Spec does not prove that across crashes, retries, restores, or rewrap migrations.
-
-**Fix.** Use a random 24-byte nonce per chunk, stored in the chunk header and authenticated as part of the AAD. The overhead is 24 bytes per 1 MiB chunk — negligible. If you prefer a counter construction, use a random per-object base nonce plus a counter, and forbid DEK reuse; but random per chunk is simpler and matches the stated rule.
-
-### 3.5 Chunk sizing and padding have arithmetic and bucket leaks (Medium-High)
-
-**The flaws.**
-
-- A 1 MiB plaintext chunk + 16-byte Poly1305 tag is 1 MiB + 16 bytes, not 1 MiB. The record `size` cannot be both the actual blob size and exactly 1 MiB.
-- “Next power of two” padding leaks the exact chunk count when the true count is already a power of two. A 4-chunk object stays 4 chunks; an observer learns the exact count, hence the size to within one chunk.
-- The overhead of power-of-two padding can be 2× for large objects.
-
-**Fix.**
-
-- Define a constant **ciphertext chunk size** (e.g., 1 MiB total including tag and chunk header). The plaintext payload is `chunk_size - tag_len - header_len`.
-- Pad the final plaintext chunk with random bytes to that constant; put the true plaintext length and true chunk count inside the encrypted header.
-- Store the actual constant blob size in the record; do not lie.
-- Use a strict bucket table, e.g. `1, 2, 4, 8, 16, 32, 64, 128, ...`, but pad to the **next bucket strictly greater** than the true count, or enforce a minimum of 2 chunks for any non-empty object. Document that bucket granularity leaks.
-- Choose the chunk size from the target PDS’s `describeServer.blobUploadLimit` and account quota, not a hardcoded 1 MiB.
-
-### 3.6 AAD binds DID/atURI, contradicting portability (High)
-
-**The flaw.** The Spec’s §13.4 says the keep’s ciphertext is “fully portable: no dependency on the account DID, handle, or PDS for decryption,” but the Spec’s §6.2 binds `accountDID`, `atURI`, and `rkey` into the AAD. If the DID changes, decryption fails. The Spec’s Q3 assumes migration changes the DID; it does not. Re-registration does.
-
-**Fix.**
-
-- Bind to a stable **`vaultId`** (random, created at genesis, stored in the manifest and in every object header/AAD). This survives DID changes, PDS migration, handle changes, and re-registration.
-- Separately bind the current `authorDID`/`spaceURI`/`collection`/`rkey` into the **grant record** or a signed **identity binding** record, not into the immutable payload AAD. The binding can be rotated without re-encrypting payloads.
-- If anti-transfer is required, include `vaultId + zone + objectId + epoch + chunkIndex` in the payload AAD; include the AT-URI in the grant/envelope signature and in the object header’s authenticated metadata. A moved record fails the grant/header check even if the payload AAD is stable.
-- For space records, remember the AT-URI authority is the **space DID**, not the account DID; the author DID is a separate segment. The current AAD format is public-repo-centric.
-
-### 3.7 Quantum threat model is inconsistent (High)
-
-**The flaw.** A4 (future quantum adversary) is in scope for the keep, with “zero bits” required. The design uses X25519/HPKE, which Shor breaks. The Spec’s §6.4 admits this, but the Spec’s §2.3/§2.4 still claim the stronger property. The overall system is computational, not information-theoretic.
-
-**Fix.**
-
-- Decide explicitly: is A4 in scope for the keep, or best-effort? If in scope, use a **hybrid PQ KEM** (X25519 + ML-KEM-768) for keep key wrapping from day one, with a versioned envelope and algorithm identifiers. Mark it experimental until the HPKE PQ construction is standardized and audited.
-- If A4 is out of scope, say so in the threat model, the manifest, and the user docs. Do not claim “zero bits.”
-- Keep the symmetric margin: ChaCha20-Poly1305 with 256-bit keys gives ~128-bit security under Grover. Good. But the Spec’s HPKE profile uses **AES-128-GCM**, which gives ~64-bit security under Grover. Use AES-256-GCM or ChaCha20-Poly1305 for the HPKE AEAD if the PQ margin matters.
-- Fix the threat-model wording. “Unlimited classical compute” also breaks 256-bit AEAD by exhaustive search. Say “computationally bounded” or “no known attack below 2^128,” and keep the Shamir zero-bit claim scoped to the share distribution.
-- For the TAK, if long-term verifiability matters, plan a hybrid P-256 + ML-DSA-65 signature or a PQ migration path. Do not claim ATProto compatibility for ML-DSA; it is app-level.
-
-### 3.8 Spaces changes the access/confidentiality model (High)
-
-**The status.** Spaces is an alpha extension for permissioned data. It is **access control, not confidentiality**. The PDS and authorized applications can read the data they handle. Space repos use a different repository format (LtHash set-hash, HMAC authenticity, STAR-lite serialization), a different sync protocol (no relay/firehose), and short-lived space credentials.
-
-**What it changes.**
-
-- **If castle/keep use spaces:** the records are not in the public repo, so a public scraper cannot list them without a credential. The PDS can still read the ciphertext (not plaintext if you encrypt). The space authority can issue credentials to apps; a malicious app with a credential can read the whole space. The PDS holds the `#atproto_kem` key and can forge space-repo MACs; AEAD tags are your only integrity/confidentiality against the PDS.
-- **“No key material on the PDS” needs a qualifier.** It means no **content** key material (root/zone/DEK/wrapped-unwrapped keys). The PDS necessarily holds its own repo signing key and, for spaces, the `#atproto_kem` private key. The design must not confuse the two.
-- **Space authority key control:** the authority’s `#atproto` key signs credentials. If the PDS holds it, the PDS can issue credentials and read the space. For a family space, use a dedicated authority DID whose keys you control; otherwise the PDS is the authority.
-- **Space deletion:** deleting the authority account deletes all spaces under it; members’ records remain but become unreadable. This is an availability risk. Plan authority DID recovery.
-- **Backup:** space repos are fetched via `com.atproto.space.getRepo` (STAR-lite), not the public CAR endpoint; blobs via `com.atproto.space.listBlobs/getBlob`. The public backup procedure does not cover them.
-- **Alpha caveats:** breaking changes, no backups, the alpha PDS is deleted at the end, not for production. Do not put real secrets in it.
-
-**Recommendation.** Use Spaces as optional defence-in-depth for castle/keep, not as the confidentiality guarantee. Encryption is mandatory regardless. If the target PDS does not support Spaces, use encrypted public records and document the metadata leak. Do not depend on alpha availability for the keep.
-
-### 3.9 The town gate’s Option A does not exist (High)
-
-**The finding.** There is no `com.atproto.repo.createSignedCommit` or equivalent. The `com.atproto.repo` lexicon set has no client-signed commit method. `importRepo` imports a whole CAR (used for account migration) and the reference PDS rewrites the commit `rev` and applies it; it is not an incremental client-signing API. `reserveSigningKey` reserves a PDS-held signing key for account creation/migration. The PDS holds the `#atproto` private key and signs normal commits.
-
-**Consequences.**
-
-- **Hosted PDS:** Option C is the only standard path. The town’s authorship guarantee is TAK attestations + a signed head/log + an external anchor. The PDS can forge repo commits, delete records, and rotate the DID if it holds the PLC rotation key. You can detect forgery/truncation only if you know the latest head; you cannot prevent it.
-- **Self-hosted or custom PDS:** Option B. The principal (or a process they control) holds the repo signing key; the PDS can be a dumb store plus the custom keytog service. This is the strongest option, but it is operationally heavier and not a hosted-PDS feature.
-- **Option A:** unavailable. Do not plan around it.
-
-**Additional mitigation.** The principal should hold a **PLC rotation key** (ideally offline), separate from the PDS’s key. A hostile PDS that holds the only rotation key can rewrite the DID document and the handle. Monitoring is detection, not prevention. This is more important than the Spec’s “monitor the PLC directory” bullet.
-
-**Recommendation.** For the MVP, use a **self-hosted Rust PDS** if the principal can operate it (Option B: strongest town integrity, control over Spaces), or a **trusted hosted PDS** with TAK + signed head + external anchor and a principal-held PLC rotation key (Option C). Do not wait for Option A.
-
-### 3.10 Revocation cost and per-object grant scaling (Medium)
-
-**The flaw.** The Spec says revocation costs “kilobytes of key rewrap.” That is true for the zone secret, but the design also uses per-object grants to each member device. For `M` objects, `N` members, and `D` devices per member, the number of grant records is `O(M × N × D)`. A 100k-object family archive with 6 members × 2 devices is 1.2M grant records. That is not kilobytes, and it is a lot of records for a PDS with quotas.
-
-**Fix.**
-
-- Clarify what revocation actually does: future objects are unreadable because you stop granting them; existing objects remain readable if the member already unwrapped the DEK (the Spec acknowledges this). No rewrap is needed for future objects.
-- Reject the Spec’s own alternative of deriving object DEKs as `HKDF(S_castle_epoch, ...)`. It contradicts the recommendation to use independent random DEKs and would make a zone-secret compromise catastrophic for every object in the epoch. Keep independent random DEKs.
-- For the castle, consider a per-member **grant key** (wrapped once per device) that wraps per-object DEKs for that member, plus per-object exceptions. This reduces records at the cost of coarser revocation (revoking the member invalidates the grant key; old objects still readable if already unwrapped).
-- For the keep, principal devices are equally trusted; use `K_keep_epoch` wrapped per device and per-object DEKs wrapped under `K_keep_epoch`. This is simpler and has fewer records, but a compromised keep device can read **all** keep objects. If that is unacceptable, wrap each keep DEK directly to each device instead (more records).
-- Add a scalability table and a quota budget to Phase 3.
-
-### 3.11 Shamir operational and integrity gaps (Medium-High)
-
-**The flaws.**
-
-- Shamir’s “zero bits with fewer than `k` shares” is true for the secret distribution, but shares need **integrity**: a malicious or corrupted share can produce a wrong secret without detection. Use a verifiable scheme or a MAC over shares, and validate the reconstructed key against a known public commitment.
-- The zero-bit claim is about the share distribution, not about the key in the presence of ciphertext. Given a ciphertext encrypted under a key derived from `K_root`, an adversary can test candidate keys; the guarantee becomes computational, not information-theoretic. State this precisely.
-- Shares need **refresh/re-sharing** after a holder leaves or a share is suspected compromised. The Spec does not address this.
-- The “or the shares must live on offline media held solely by the principal” clause weakens the disjointness rule. If all shares are offline with the principal, losing the devices and the offline media loses the keep; if the principal’s home is compromised, the shares are exposed. Define the threat model for the share set.
-- The Spec says “destroying `$K_root` renders the keep permanently unrecoverable, including from backups.” That is true only if every wrapped copy, share, and device key is destroyed. A backup containing a wrapped `K_keep_epoch` under a surviving device key can still recover it. Specify the full destruction procedure.
-
-**Fix.** Use a vetted Shamir implementation (`sharks`, `shamir`) with test vectors; add a public commitment to `K_root` (e.g., a hash in the manifest) to validate reconstruction; define share refresh; require a restore drill; document the residual risk.
-
-### 3.12 Keybase reference facts are imprecise (Medium)
-
-The Spec’s Keybase section is directionally useful but contains errors (see §2, rows 4–8). Fixing them matters because the Spec uses them to justify design choices:
-
-- Keybase’s API accepts **P3SKB encrypted secret-key backups** on the server (`key/add`); “secret keys never leave the device” is false as a general statement.
-- Keybase’s KBFS server holds **half of the per-TLF crypt key** and block-key server halves, not “half of every key.”
-- The per-block derivation is `HMAC-SHA512(TLF crypt key, block-key server half)`; the first 32 bytes are the key, the next 24 the nonce, then SecretBox. The Spec’s “folder secret, block key” is imprecise.
-- The public API docs cover 13 v1.0 calls, not the modern client’s surface. A server built from them will not satisfy the client.
-- The merkle root is verified against **pinned KIDs** in `constants.go`; a custom server needs the client to trust its KID (config `keys.merkle`) and serve `key/special`. This is possible but is a client configuration/trust change, not a drop-in replacement.
-
-### 3.13 Lexicon and record-shape issues (Medium)
-
-- `rkey` is not a field in an ATProto record. It is part of the AT-URI and the MST key. The example `app.tck.entry` includes `"rkey"` inside the record; remove it and use the actual rkey in the signing input.
-- `payload` needs a lexicon type. An arbitrary JSON object is not a valid Lexicon value unless declared as `unknown`/`json` or a union. Define a proper schema; otherwise the PDS may reject it or clients cannot validate it.
-- The signing input covers `payload`, `did`, `rkey`, `anchor`, and `zone`, but not `$type`, `authorityKeyId`, `createdAt`, or other record fields. A hostile PDS could change an uncovered field. Sign the **entire record minus the signature field** (canonicalized), or use an attestation scheme that covers the record CID.
-- The NSID `app.tck` is only valid if you control the `tck.app` domain. Choose a domain you control (e.g., `com.example.keytog.*`) and publish the lexicons as `com.atproto.lexicon.schema` records or bundle them in the client.
-- `crypto_box_seal` is not a drop-in alternative for DEK wrapping: it has no AAD and no sender authentication. It cannot satisfy the Spec’s own context-binding requirement. Use HPKE with AAD, or a documented sealed-box construction plus a signed grant record.
-- Reference PDS record writes have a JSON body limit (1,000,000 bytes in `createRecord`/`putRecord`/`applyWrites`); large payloads belong in blobs. Verify the target operator’s limit.
-
-### 3.14 Backup and migration gaps (Medium-High)
-
-- The public repo CAR export does **not** include blobs. `sync.listBlobs` + `sync.getBlob` is the download path; `listMissingBlobs` is for import. Handle pagination (max 1000).
-- A second PDS is not a hot replica of the same DID. ATProto account migration moves the DID to one active PDS; a second account has a different DID and different AT-URIs. Use object storage or a second account with an explicit mapping, and do not assume the same AT-URI/AAD. This is another reason to bind payloads to `vaultId`, not `accountDID`.
-- The town is plaintext. “All replicas hold ciphertext only” is true for castle/keep, not for town replicas.
-- Relays are not a backup. A public relay may mirror public records, but it can prune, backfill, or omit blobs; do not count it as R-2. For space data there is no relay at all.
-- Space repos use `com.atproto.space.getRepo` (STAR-lite) + `com.atproto.space.listBlobs/getBlob`; the public CAR procedure does not cover them. There is no relay for space data, so a PDS loss can lose a space repo unless you replicate it yourself.
-- Account migration preserves the DID but changes the PDS and signing key. `importRepo` is a whole-repo CAR import; blobs must be transferred separately. Verify the target PDS accepts imports and what it does with the commit/rev.
-- The signing key, PLC rotation key, space authority key, and `K_root` shares are not in the CAR. A backup that contains only records/blobs is not a full backup. Define key recovery separately and test it.
-- PDS death does not automatically preserve castle/keep. The Spec’s zone table says castle/keep “survive”; they survive only if a ciphertext replica and the keys/shares exist. The table should say “survive if R-2/R-3 and key recovery are intact.”
-- Restore drill: re-import records, re-upload blobs, re-derive CIDs, decrypt a random sample, compare plaintext hashes. Include a space-repo restore and a DID-migration restore.
-
-### 3.15 Threat-model gaps (Medium)
-
-Add these adversaries/actors:
-
-| Actor | Capability | Must not learn/do | Mitigation |
-|---|---|---|---|
-| Compromised family device | Has its device key and ramparts grants; may hold the ramparts epoch marker | Keep plaintext; future ramparts objects after revocation | Independent keep hierarchy; per-object grants; epoch rotation |
-| Malicious share holder | Holds <k Shamir shares | `K_root` | Threshold; share integrity; disjointness; audit |
-| Malicious app with space credential | Whole-space read/sync; may exfiltrate | Plaintext of encrypted records | Encryption; separate spaces; scope minimization; revoke credentials |
-| Malicious relay/AppView | Can omit/reorder public records | Undetected town forgery/truncation | TAK attestations; signed head; multiple anchors |
-| Principal device loss | Loss of device keys | Permanent keep loss | Shamir; device wraps; recovery drill |
-| Coercion/legal | Can compel PDS or principal | Plaintext | Out of scope; document |
-
----
-
-## 4. ATProto reality check
-
-### 4.1 Public repo vs space repo
-
-| Property | Public repo | Space repo |
-|---|---|---|
-| Visibility | Public, firehose/relay | Gated by space credential |
-| Commit authenticity | ECDSA signature by `#atproto` key | HMAC with ephemeral P-256 ECDH (`#atproto_kem`) |
-| Repository format | MST + DRISL-CBOR + CAR | LtHash set hash + STAR-lite |
-| Sync | Firehose, `com.atproto.sync.*` | Direct from repo hosts, `com.atproto.space.*`; no relay |
-| Blobs | `com.atproto.sync.getBlob` | `com.atproto.space.getBlob` |
-| Backup | `sync.getRepo` CAR + `sync.listBlobs/getBlob` | `space.getRepo` STAR + `space.listBlobs/getBlob` |
-| Access control | None (public) | Space authority + credentials |
-| Confidentiality | None | None by itself; application encryption required |
-| Hostile PDS can | Forge/delete/replay, sign its own commits | Forge MACs, issue credentials if it holds the authority key, delete space |
-
-### 4.2 Spaces alpha: the essentials
-
-- **Status:** alpha, announced 2026-08-20; proposal 0016; reference implementation PR #5187; alpha PDS image `ghcr.io/bluesky-social/atproto:pds-spaces-alpha`; not in the specs index; breaking changes expected; alpha PDS deleted at the end; no backups; not for production.
-- **Identity:** a space is `(authority DID, space type NSID, skey)`. The authority resolves like any ATProto account; its `#atproto_pds` service is the space host; its `#atproto` key signs credentials.
-- **Access control:** a space credential is a short-lived JWT (default 10 min, max 60) signed by the authority, bound to a P-256 `did:key` via `cnf.kid`, and presented with an HTTP Message Signature (`ecdsa-p256-sha256`) over `Authorization` + `Atproto-Space-Audience`. A delegation token (60s) proves user-to-app delegation; a client attestation proves app identity. The authority’s policy decides whether to issue a credential.
-- **Read granularity:** a space credential grants whole-space read/sync. OAuth `space:` scopes can restrict actions/collections for app sessions and include `read_self`, but read access to the space is all-or-nothing at the credential boundary. Multiple spaces (`skey`) and types create separate boundaries.
-- **Space repos:** one per (user, space); commit digest is LtHash (2048-byte state, 1024 little-endian u16 lanes, BLAKE3-XOF, SHA-256 digest); authenticity is HMAC via an ephemeral P-256 ECDH shared secret derived from the author’s `#atproto_kem` key; MACs are in HTTP headers, not serialized. STAR-lite is the full-state archive format.
-- **Sync:** `getLatestCommit`, `listRepoOps`, `getRepo`, `listRecords`, `getRecord`, `getBlob`, `listBlobs`; write notifications; no relay/firehose. The oplog is a transport optimization; full-state recovery is authoritative.
-- **Deletion:** a space can be deleted by its authority; syncers delete their copies; if the authority account is deleted, all its spaces are deleted. Members’ records remain but become unreadable.
-- **Implication:** Spaces can hide records from public scrapers, but not from the PDS or authorized apps. Encryption remains mandatory for confidentiality.
-
-### 4.3 Signing and identity
-
-- The account’s `#atproto` verification method is a `Multikey` (P-256 or K-256 compressed key, multibase `z...`), controller = DID. The first valid entry is used. Repo commits are DRISL-CBOR → SHA-256 → ECDSA low-S.
-- The PDS holds the `#atproto` private key. `reserveSigningKey` returns the public key for account creation/migration; `importRepo` imports a CAR. There is no standard client-held signing key for incremental writes.
-- The DID is immutable across PDS migration. A new account gets a new DID. `did:plc` supports migration via PLC rotation keys; `did:web` has no migration/recovery if the domain is lost.
-- The principal should hold a PLC rotation key, separate from the PDS. A hostile PDS with the only rotation key can rewrite the DID document and handle; monitoring is detection, not prevention.
-
-### 4.4 Blobs, records, and limits
-
-- Upload blobs before creating the referencing record; unreferenced blobs sit in temporary storage and are GC’d after “several hours” (spec recommends at least one hour as a firm lower bound). Deleting the referencing record deletes the blob if unreferenced; deleting the account deletes hosted blobs.
-- `sync.listBlobs` is paginated (limit 1–1000, default 500) and excludes temporary blobs; `sync.getBlob` returns the bytes. `sync.getRepo` returns a CAR with records, MST nodes, and the signed commit, but **no blobs**.
-- Blob size limits and account quotas are operator-set. `com.atproto.server.describeServer` exposes `blobUploadLimit`; the reference PDS uses `PDS_BLOB_UPLOAD_LIMIT`; account quotas are operator policy. Do not hardcode the Spec’s 100 MiB example.
-- Reference PDS record writes use `jsonLimit: 1_000_000` bytes for `createRecord`/`putRecord`/`applyWrites`; large payloads belong in blobs. Operator-specific.
-
-### 4.5 Encryption posture
-
-- ATProto does not encrypt data at the protocol level. TLS protects transport. Spaces is access control, not confidentiality.
-- Application-level encryption is the correct answer, but it owns key management, metadata hygiene, backup, and recovery.
-- ATProto **attestations** (badge.blue) are a community specification for signing records with ECDSA (inline or remote strongRef). They are a better fit for town authority signatures than a custom `sig` field, and there is a Rust crate (`atproto-attestation`). They are not an official ATProto spec; treat them as a documented community format and pin/test the implementation.
-- PQ: no ATProto PQ support today. Hybrid X25519+ML-KEM and ML-DSA are application-level experiments.
-
----
-
-## 5. Can we build a server component for the Keybase client?
-
-### 5.1 What the client actually talks to
-
-The open client is a Go CLI/daemon. If by “server component” you mean the **local `keybase service` daemon**, that is already in the client repository and is not the gap. The gap is the remote services the daemon calls; the client talks to at least six remote surfaces:
-
-| Surface | Protocol | Default endpoint | Spec source |
-|---|---|---|---|
-| Keybase API (identity, sigchain, merkle, users, teams, chat, wallet) | HTTPS JSON `/_/api/1.0/...` | `api-1.core.keybaseapi.com` | Client call sites; old docs cover 13 calls |
-| KBFS metadata (MD) server | TLS + framed msgpack-rpc, `keybase1.Metadata` | `mdserver-*.kbfs.keybaseapi.com:443` | `protocol/avdl/keybase1/metadata.avdl`; client interfaces |
-| KBFS block server | TLS + framed msgpack-rpc, `keybase1.Block` | `bserver-*.kbfs.keybaseapi.com:443` | `protocol/avdl/keybase1/block.avdl`; client interfaces |
-| Gregor push | TLS + framed msgpack-rpc, `gregor1` | `chat-1.core.keybaseapi.com:443` | `protocol/avdl/gregor1/*` |
-| Kex2 provisioning router | HTTPS JSON (`kex2/send`, `kex2/receive`) | API server | `go/kex2`, `go/libkb/kex2_router.go` |
-| Merkle root / key special | HTTPS JSON (`merkle/*`, `key/special`) | API server | `go/libkb/merkle_client.go`, `special_keys.go` |
-
-### 5.2 What the open client gives you
-
-- **Protocol definitions:** 155 `.avdl` files, 129 protocols, ~505 method declarations. Many are local UI RPCs, but the remote block/metadata/gregor interfaces are defined there.
-- **Client-side verification:** sigchain playback, merkle root/path verification, KBFS MD verification, block key unmasking. This is a de facto specification for what a server must produce.
-- **Reference server semantics for tests/offline:** `bserver_disk.go`, `mdserver_disk.go`, `bserver_memory.go`, `mdserver_memory.go` implement the `BlockServer`/`MDServer` interfaces locally. They are not remote multi-user servers, but they show the expected behavior.
-- **Overrides:** `KEYBASE_SERVER_URI` for the API; `-bserver`/`-mdserver` flags for KBFS; `KEYBASE_PUSH_SERVER_URI` for Gregor; `KEYBASE_TEST_ROOT_CERT_PEM` for a custom CA; `keys.merkle` in the config for additional merkle KIDs.
-- **Pinned trust:** `MerkleProdKIDs` contains two production KIDs. A custom server must be added to `keys.merkle` and serve its public key via `key/special`; otherwise the client rejects the merkle root. This is a trust configuration change, not a drop-in replacement.
-
-### 5.3 What is missing
-
-- **No server source.** The server is closed (issue #24105, open since 2020-05-07).
-- **No server specification.** The public API docs cover 13 v1.0 calls; the modern client references ~180 `Endpoint:` strings (including tests/external URLs; the real API is on the order of 150+ calls). The docs do not describe teams, chat, wallet, modern key types, or KBFS.
-- **Server-side semantics are implicit.** Permission enforcement, conflict detection, rekey scheduling, quota policy, lock expiry, and merkle tree shape are described only in interface comments, client tests, and reverse-engineering.
-- **Go-specific RPC.** The KBFS remote protocol uses `go-framed-msgpack-rpc` over TLS. Generic Rust `rmp-rpc`/`msgpack-rpc` crates do not match its framing/error conventions; you would implement the framing and method dispatch.
-- **PGP/merkle complications.** Production merkle roots are PGP-signed; the client’s `SpecialKeyRing` can also handle NaCl keys, but the exact signature encoding must be tested. A Rust server would need `sequoia-openpgp`/`pgp` or a carefully tested NaCl path.
-- **Identity/auth dependency.** KBFS auth tokens are signed by the device key and include KID/UID/username. A standalone KBFS server needs a way to resolve KIDs to public keys (the Keybase API, a local allowlist, or a custom identity service). A full replacement needs the API server too.
-
-### 5.4 Feasibility matrix
-
-| Goal | Feasibility | Effort (rough) | Recommendation |
-|---|---|---|---|
-| **Full Keybase-compatible server** (API + merkle + KBFS + Gregor + teams/chat/wallet) | Low | 12–24+ person-months for a minimal subset; ongoing reverse-engineering | **Do not build.** It does not advance the ATProto goal, and the server is closed-source. |
-| **KBFS-only server** (block + MD + key halves, single user/small team) | Medium | 3–6 person-months for a lab subset; 6–12 for multi-user | **Lab-only.** Useful for experiments, not a product foundation. |
-| **Keybase client ↔ ATProto bridge** | Low–Medium | Full Keybase server + ATProto client; additive complexity | **Do not build.** The KBFS mutable MD/locks/server halves do not map cleanly to ATProto records. |
-| **ATProto-native app server** (keytog service + existing PDS/space host) | High | 2–4 person-months for an MVP on top of existing crates | **Build this.** It is the end goal. |
-
-**Smallest useful Keybase-server experiment.** Implement `keybase1.Block` and `keybase1.Metadata` with in-memory storage and a fixed user/key, point a development client at it with `-bserver`/`-mdserver` and `KEYBASE_TEST_ROOT_CERT_PEM`, and see whether the client mounts a folder. This validates the framing, method dispatch, and auth-token verification. It does **not** validate identity, sigchain, merkle, teams, or production semantics. Treat it as a protocol spike, not a product.
-
-### 5.5 Rust angle for a Keybase server
-
-Rust is **not** the blocker; protocol fidelity is. The Keybase server would require:
-
-- A framed msgpack-rpc server matching `go-framed-msgpack-rpc` (length framing, method names, error encoding).
-- Hand-written or generated Rust types for the subset of `keybase1` block/metadata/gregor protocols (18 + 28 + gregor methods).
-- Ports of Keybase’s canonical JSON, KID, P3SKB, sigchain link types, merkle tree/path formats, and PGP or NaCl signature conventions.
-- KBFS semantics: metadata revisions, branch IDs, merged/unmerged, key bundles, server halves, block references, quotas, locks, rekey notifications, `FindNextMD`.
-- An identity/auth source (Keybase API or custom).
-
-That is a large reverse-engineering project with no formal server spec. Rust’s strong typing helps, but it does not reduce the missing-spec risk.
-
-### 5.6 Verdict
-
-**A full Keybase server cannot be built from the client code and public API docs alone in any reasonable timeframe.** The docs cover a small v1.0 subset; the client code is the only complete spec; the server source is closed; the project’s long-term server direction is uncertain. A KBFS-only server is technically feasible for a lab, but it is not the right foundation for “Keybase on ATProto.”
-
-Build the ATProto-native service instead.
-
----
-
-## 6. Rust viability
-
-### 6.1 Crates and maturity (as of 2026-11-03)
-
-| Area | Crate | Version | Maturity/notes |
-|---|---|---|---|
-| ATProto client | `atproto-client` | 0.14.5 | OAuth, identity, HTTP client; ~16.8k downloads; updated 2026-04 |
-| ATProto repo | `atproto-repo` | 0.14.5 | CAR v1, MST; ~3.9k downloads |
-| ATProto lexicon | `atproto-lexicon` | 0.14.5 | Resolution/validation; ~633 downloads |
-| ATProto attestation | `atproto-attestation` | 0.14.5 | badge.blue inline/remote attestations; ~152 downloads |
-| ATProto PLC | `atproto-plc` | 0.2.0 | did:plc operations; WASM support |
-| PDS / spaces | `rsky` workspace | Apache-2.0 | `rsky-space` 0.4.1, `rsky-oauth` 1.1.0, `rsky-repo` 0.1.4; `rsky-pds` not published; active (2026-10-30); pre-1.0 |
-| PDS / spaces | `atproto-crates` PDS | Tangled | Rust PDS with spaces support per atproto blog; license/version to verify |
-| PDS | `Tranquil PDS` | — | Rust PDS listed in atproto self-hosting guide |
-| HPKE | `hpke` | 0.15.1 | RFC 9180; ~15.1M downloads; DHKEM X25519, HKDF-SHA256, ChaCha20-Poly1305/AES-GCM |
-| AEAD | `chacha20poly1305` | 0.10.x | RustCrypto; mature |
-| Curves | `x25519-dalek`, `ed25519-dalek`, `p256` | current | Mature |
-| Shamir | `sharks` / `shamir` | 0.5.0 / 2.0.0 | `sharks` ~223k downloads but last updated 2021; `shamir` 2.0.0; evaluate/test vectors |
-| Secrets | `zeroize`, `secrecy`, `subtle` | current | Mature |
-| Container | `age` / `rage` | 0.12.1 | Documented STREAM format; ~7.4M / ~147k downloads; consider for payload framing |
-| RPC | `rmp-rpc` / `msgpack-rpc` | 0.3.0 / 0.4.2 | Generic; does not match Keybase framing |
-| PGP (Keybase only) | `sequoia-openpgp` / `pgp` | current | Heavy / pure Rust; avoid unless building a Keybase server |
-
-### 6.2 Gaps and risks
-
-1. **No maintained Saltpack crate.** If Saltpack interoperability is required, budget for a from-scratch Rust implementation and pass the official test vectors. Otherwise choose a documented container (age STREAM or a small `tck-frame/v1` with a spec and vectors).
-2. **Rust ATProto crates are pre-1.0.** Pin versions, vendor, and budget for upstream fixes. `rsky` and `atproto-crates` are active but WIP; `rsky-pds` is not published.
-3. **Spaces alpha.** The protocol and SDKs may break. Do not rely on Spaces for confidentiality or availability; encryption is the guarantee.
-4. **PQ HPKE.** RFC 9180 does not standardize hybrid PQ KEMs. A hybrid X25519+ML-KEM envelope is application-level and experimental; design algorithm IDs and test vectors, and do not claim standardization.
-5. **Shamir maintenance.** `sharks` is old; evaluate `shamir`/`shamir-zero` and write known-answer tests. A bug here loses the keep.
-6. **PGP if building a Keybase server.** Avoid; it is a large dependency and not needed for the ATProto app.
-7. **Licensing.** `rsky` is Apache-2.0. Verify `atproto-client`/`atproto-repo`/`atproto-crates`/`age`/`hpke` licenses before distribution. Choose a compatible project license.
-
-### 6.3 Proposed workspace
-
-```
-keytog/
-  Cargo.toml
-  crates/
-    keytog-core/        # pure crypto/format; no I/O, no terminal, no network
-    keytog-lexicon/     # lexicon JSON + generated Rust types
-    keytog-atproto/     # repo/blob/OAuth/identity adapters (atproto-client/repo)
-    keytog-server/      # XRPC service: manifest/head, grants, anchor, backup
-    keytog-cli/         # CLI: init, device, member, put/get, grant, revoke, verify
-    keytog-backup/      # CAR/STAR/blob backup and restore
-  tests/
-    vectors/            # RFC 9180, ChaCha20-Poly1305, Shamir, ATProto interop
-    adversary/          # simulation suite
-```
-
-Rules:
-
-- `keytog-core` maps bytes to bytes. It never touches the terminal, filesystem prompts, or network.
-- Secrets live in zeroizing types; never in `Debug`, logs, errors, argv, or shell history.
-- Every crypto primitive is a vetted crate. No custom KDFs or ad-hoc wire formats. If `tck-frame/v1` is used, it gets a written spec, test vectors, and independent review.
-- Known-answer tests before commands. ATProto interop tests (`atproto-interop-tests`) for repo/MST/CAR.
-- The server never holds plaintext keys. It can hold wrapped grants, manifests, anchors, and ciphertext.
-
-### 6.4 Testing strategy
-
-1. **Known-answer vectors:** RFC 9180 HPKE, RFC 8439 ChaCha20-Poly1305, Shamir, DRISL-CBOR/CID, ATProto repo/MST/CAR.
-2. **Interop:** run against a local Rust PDS (`rsky-pds` or `atproto-crates`) and the ATProto interop test suite.
-3. **Property tests:** chunk reorder/duplicate/truncation; AAD mismatch; nonce uniqueness; padding bucket boundaries; grant replay.
-4. **Adversary simulation:** full PDS export + firehose + blobs + DID + anchors; report plaintext bytes, exact sizes, equality classes, count buckets, timestamps, signature failures.
-5. **Restore drills:** public CAR + blobs; space STAR + blobs; DID migration; key recovery from 3-of-5 shares.
-6. **Negative tests:** 2-of-5 Shamir shares (zero information), non-low-S signatures, deleted town entry/truncated head, swapped manifest, corrupted blob CID, revoked member future access.
-
-### 6.5 Effort estimate (rough, not a commitment)
-
-| Phase | Scope | Estimate |
-|---|---|---|
-| 0 | Decisions + operator verification + Rust spike | 2–3 weeks |
-| 1 | Crypto core, container, vectors, padding | 4–6 weeks |
-| 2 | Town manifest/head/attestations/anchor/verifier | 4–6 weeks |
-| 3 | Ramparts: grants, member directory, revocation, spaces | 6–8 weeks |
-| 4 | Keep: independent hierarchy, device wraps, Shamir, recovery | 4–6 weeks |
-| 5 | Backup/restore: public CAR + blobs, space STAR + blobs, keys | 3–4 weeks |
-| 6 | Adversary simulation + audit fixes | 4–6 weeks |
-| 7 | Docs/UX/polish | 2–3 weeks |
-| **MVP** | 1–2 engineers | **~6–9 months** |
-
-Add 3–6 months for PQ hybrid, independent audit, and production hardening. A full Keybase server is a separate multi-year effort; do not include it.
-
----
-
-## 7. Revised reference architecture
-
-### 7.1 Zone naming and mapping
-
-The Spec’s names are semantically inverted relative to Tognazzini. Use this mapping in the product and docs:
-
-| Tognazzini (1999) | Spec name | Product name | Who reads | Contents |
-|---|---|---|---|---|
-| Castle Keep | Keep | **Keep** | Principal only | Personal private data |
-| Ramparts | Castle | **Ramparts** (or “Castle” with a mapping note) | Family/close friends | Family-shared data |
-| Town Wall | Town | **Town** | Public (deliberate divergence) | Public, agent-consumable data |
-| Beyond the Town Wall | Town | **Town** | Everyone | Same as above; the Spec collapses this into public Town |
-
-The Spec’s divergence — making the Town fully public and dropping the “trusted businesses” tier — is a legitimate product choice. It should be stated as: “We are collapsing the original Town and Outside World into one public zone; there is no restricted business tier.” If a restricted business tier is later needed, create a separate **Guild**/`Market` zone with its own space/encryption, not an ACL inside the Town.
-
-### 7.2 Key hierarchy
-
-```
+## 1. Audit of the Prior Plan (`bf7a323`) — 14 Flaws Fixed in This Revision
+
+### 1.1 Broken replacement Keep key hierarchy: `K_keep_epoch = HKDF(K_root, "keytog/keep/epoch/" || epoch)`
+The Prior Plan (§3.1, §7.2, §7.5) replaced the Spec’s broken castle-side wrap with:
+```text
 K_root (random 256-bit; never on PDS)
-  ├─ Shamir 3-of-5 shares (offline media / trusted holders; disjoint from Ramparts if R2 strict)
-  ├─ K_keep_epoch = HKDF(K_root, "keytog/keep/epoch/" || epoch)
-  │    ├─ K_index_epoch = HKDF(K_keep_epoch, "keytog/keep/index/" || epoch)
-  │    │    └─ encrypts the keep index (object list, metadata, epochs)
-  │    └─ per-object DEK_i (random) wrapped under K_keep_epoch (or K_index_epoch)
-  │         └─ optional direct device wraps for offline access
+  ├─ Shamir 3-of-5 shares
+  └─ K_keep_epoch = HKDF(K_root, "keytog/keep/epoch/" || epoch)
+```
+**Why this fails:**
+- **Case A — Principal devices store `K_root`:** Then a stolen or compromised device can compute `HKDF(K_root, "keytog/keep/epoch/" || next_epoch)` for **every future epoch forever**. Device revocation is impossible without replacing `K_root` and re-issuing all 5 Shamir shares.
+- **Case B — Principal devices store only `K_keep_epoch` (not `K_root`):** Then when the principal loses a phone and wants to rotate to `epoch + 1` from their laptop, **the laptop cannot compute `K_keep_{epoch+1}` without reconstructing `K_root` from 3-of-5 offline Shamir shares.** Every epoch rotation requires an offline Shamir ceremony, violating K4 (“airplane seat” / no external dependency).
 
-K_ramparts_epoch (random 256-bit; per epoch; NOT derived from K_root)
-  ├─ wrapped to each family device (ramparts envelope)
-  ├─ used only for the ramparts member directory/epoch marker (not content)
-  └─ per-object DEK_j (random) wrapped directly to each authorized family device
-       └─ no shared content key; revocation is future-only
+**The Fix (Keybase PUK chain + Shamir-split `XWing` Recovery Keypair, §7.2):**
+- At genesis, `K_root` (32 random bytes) deterministically derives a post-quantum hybrid **Recovery Keypair** `(sk_recovery, pk_recovery)` via `hpke::kem::XWing::derive_keypair(&k_root)` (`MLKEM768-X25519` in `hpke 0.15.1`, where `PrivateKey::OutputSize == U32`).
+- `K_root` is split 3-of-5 via Shamir and **immediately zeroized** on the genesis device. Only `pk_recovery` is stored publicly.
+- Each Keep epoch `e` generates a **fresh random 256-bit key** `K_keep_e` from the OS CSPRNG on whichever active device performs the rotation (matching Keybase’s Per-User Key seed `s_i` in `../book-content/D-docs/03-teams/03-puk.md`).
+- `K_keep_e` is HPKE-wrapped (`XWing` + `ChaCha20Poly1305`) to:
+  1. Each active principal device’s public key `pk_device`, and
+  2. `pk_recovery` (stored in a `kenvelope` record).
+- Additionally, `K_keep_{e-1}` is AEAD-wrapped under `K_keep_e` (a backwards secretbox chain, identical to Keybase’s `newPerUserKeyPrev` in `03-puk.md`).
+- **Result:** Any surviving device can revoke a lost device and rotate to a random `K_keep_{e+1}` offline with **zero** Shamir shares. The revoked device knows `K_keep_e` and learns **0 bits** about `K_keep_{e+1}`. Adding a new device requires wrapping only the latest `K_keep_e` (1 wrap) to unlock all historical epochs. Total loss of all devices reconstructs `K_root` -> `sk_recovery` from 3-of-5 Shamir shares, unwraps the latest `K_keep_e`, and walks the chain backward.
 
-Device keys (X25519 for HPKE; P-256 for ATProto/attestations; Ed25519 only for app-level signatures)
-  └─ each device publishes its public keys in the member directory
+### 1.2 Unscalable $O(M \times N \times D)$ Castle grants and an unused `K_ramparts_epoch`
+In §3.10, the Prior Plan noted that per-object per-device grants create $O(M \times N \times D)$ records (1.2M grant records for 100k objects × 6 members × 2 devices), yet in §7.2 it still specified:
+- `K_ramparts_epoch`: *“used only for the ramparts member directory/epoch marker (not content)”*
+- `per-object DEK_j`: *“wrapped directly to each authorized family device”*
+
+**Why this fails:**
+1. If `K_ramparts_epoch` does not wrap content DEKs, rotating `K_ramparts_epoch` on member removal does nothing for content!
+2. If every Castle object writes $N \times D$ grant records, adding a family member—or an existing family member buying a new phone—requires $O(M)$ new grant records across the entire archive.
+3. The Prior Plan missed how Keybase solved this exact problem in `../book-content/D-docs/03-teams/03-puk.md` (Per-User Keys) and `06-crypto.md` (Per-Team Keys).
+
+**The Fix (Member PUKs + Two-Tier Castle Wrapping, §7.2 & §7.4):**
+- **Member Per-User Key (`PUK_m`):** Each family member $m$ has a Per-User Keypair `(pk_puk_m, sk_puk_m)` wrapped to their own devices (with backwards chain across PUK generations). When a member adds or replaces a phone, they update **1 envelope** for their own `PUK_m`; zero Castle objects are touched.
+- **Whole-Castle objects (default):** Each Castle object $j$ has a fresh random 256-bit `DEK_j`. `DEK_j` is AEAD-wrapped **inline inside the `citem` record** under `K_castle_epoch` ($O(1)$ per object, zero separate `grant` records). `K_castle_epoch` is HPKE-wrapped via `cenvelope` to each active member’s `pk_puk_m` ($N$ records per epoch, independent of device count $D$ and object count $M$).
+- **Selective / “Mousehole” grants (R1 adjustable porosity):** When sharing a specific object with a subset of family members (e.g., Tognazzini’s Christmas gifts exclusion) or an external party, `DEK_j` is wrapped via `app.keytog.grant` to only those target recipients’ `pk_puk` (or a named sub-group key).
+- **Epoch rotation cost:** Removing a member increments the Castle epoch and writes $N-1$ `cenvelope` records (literally kilobytes, fulfilling Spec R1).
+
+### 1.3 Publishing `H(K_root)` in the public manifest breaks Shamir’s information-theoretic guarantee
+In §3.11 and §7.5, the Prior Plan proposed:
+> *“add a public commitment to `K_root` (e.g., a hash in the manifest) to validate reconstruction”*
+
+**Why this fails:**
+- Spec §2.4, §5.3, and §17.3 require that with $<k$ Shamir shares, **information-theoretically** every 256-bit candidate secret remains equally likely (0 bits learned even with unlimited compute).
+- Publishing `SHA-256(K_root)` in the public manifest reduces the candidate space to preimages of that hash, leaking ~256 bits of Shannon information to an unbounded adversary and falsifying §2.4 / §17.3.
+- **The Fix:** Do not publish a raw hash of `K_root`. Because `K_root` is the 32-byte seed of the `XWing` (`MLKEM768-X25519`) recovery keypair (`hpke::kem::XWing::derive_keypair(&k_root)`), reconstruction is verified during recovery by checking that the derived encapsulation key equals `pk_recovery` (and unwraps the latest `kenvelope`), while each offline share carries a local CRC32/BCH checksum to catch media bitrot before combining.
+
+### 1.4 False “corrections” of Keybase’s device keys, P3SKB, and server key-halves
+The Prior Plan did not inspect `../book-content` (`02-local-key-security.md`, `03-kbfs.md`, `03-puk.md`, `06-crypto.md`) and consequently made three false claims in §2 (rows 5–7) and §3.12:
+1. **Device keys vs. P3SKB:** The Prior Plan claimed the Spec was wrong to say *“per-device signing + encryption keypairs; secret keys never leave the device,”* citing `key/add` (`P3SKB`). In fact, the Spec was quoting `../book-content/D-docs/08-crypto/03-kbfs.md` §2 verbatim (*“Each user in Keybase keeps two keypairs per device; one keypair for signing, and one pair for encryption. Secret keys never leave the device”*) and `02-local-key-security.md` (*“device keys are never exposed to the server, even in encrypted form”*). `P3SKB` in `key/add` was only for optional legacy server-synced PGP keys (disabled for passphrase-less accounts since client v3.2).
+2. **Per-device server halves:** The Prior Plan claimed Keybase *“does not hold a per-device secret half in the way described.”* In fact, both **Local Key Security** (`02-local-key-security.md`: server stores 32-byte per-device mask $s^d_A = k^d_A \oplus \text{Scrypt}(p_A)$) and **classic KBFS** (`03-kbfs.md` §4.1.1: server stores a 32-byte random half $s^{f,0,i}_u$ **per user $u$, per device $i$**, XORed with $s^{f,0}$ to form the client half $t^{f,0,i}_u$) work exactly as the Spec’s §14.2 described!
+3. **Missed Keybase mechanisms worth harvesting:** Because the Prior Plan skipped `../book-content`, it missed **Per-User Keys (`03-puk.md`)**, **Per-Team Keys (`06-crypto.md`)**, **Fast Team Loader (`11-ftl.md`)**, and the **Team Box Auditor (`12-box-auditor.md`)**—which prevents a hostile server from hiding a member’s device revocation so admins keep encrypting to a compromised key. `keytog` needs that exact audit check when rotating Castle epochs on an untrusted PDS!
+
+### 1.5 `hpke 0.15.1` already ships hybrid post-quantum `XWing` (`MLKEM768-X25519`) by default
+In §2 row 12, §3.7, §6.2, and P6, the Prior Plan claimed:
+> *“X25519 is not PQ; ‘zero bits’ is impossible today... RFC 9180 does not standardize hybrid PQ KEMs. A hybrid X25519+ML-KEM envelope is application-level and experimental; design algorithm IDs and test vectors.”*
+
+**What is actually in `hpke 0.15.1` (`rozbb/rust-hpke`):**
+- `hpke 0.15.1` enables `default = ["getrandom", "alloc", "x25519", "mlkem", "chacha"]` out of the box.
+- It ships `hpke::kem::XWing` (`MLKEM768-X25519` per `draft-ietf-hpke-pq` / `draft-connolly-cfrg-xwing-kem`, `KEM_ID = 0x647a`), `MlKem768P256`, `MlKem768`, and `MlKem1024`, backed by RustCrypto’s `ml-kem 0.3` and `x-wing 0.1`, alongside `hpke::aead::ChaCha20Poly1305` (256-bit key) and official KAT vectors (`feature = "kat"`).
+- **Consequence:** `keytog` does **not** need to invent a custom hybrid PQ envelope or wait for a future migration to protect the Keep and Castle against harvest-now-decrypt-later (A4). It can use `hpke::kem::XWing` + `hpke::kdf::HkdfSha256` + `hpke::aead::ChaCha20Poly1305` from Day 1, while keeping classical `X25519HkdfSha256` as an agility enum variant.
+
+### 1.6 Misunderstanding `badge.blue` (`atproto-attestation`) and opening an `rkey`-relocation hole
+In §3.2, §3.13, and §7.3, the Prior Plan advised removing `"rkey"` from `app.keytog.entry` (*“remove it and use the actual rkey in the signing input”*) while simultaneously recommending `badge.blue` (`atproto-attestation`) for Town entry signatures.
+**Three flaws in that combination:**
+1. **`badge.blue` does not bind `rkey` automatically:** Per the `badge.blue` specification (`atproto-attestation`), the content CID is computed over `(record − signatures) ∪ { "$sig": meta_without_cid_sig ∪ { "repository": did } }`. Neither the record nor `$sig` includes the AT-URI’s `rkey` unless you explicitly put `rkey` (or `seq` with rule `rkey == seq`) into the record or `$sig` metadata! Removing `rkey` from the record while using standard `badge.blue` allows a hostile PDS to move a valid signed entry to a different `rkey` undetected on single-record lookups.
+2. **Two CIDs on inline-attested records:** `badge.blue` produces a **Content CID** (`signatures[i].cid`, signed by ECDSA) that differs from the **Record CID** (the DAG-CBOR hash of the complete record including `signatures[]`). If `entry.prev` and `manifest.town.head` reference the Record CID, appending a second attestation later mutates the Record CID and invalidates the hash chain. The spec must state whether `prev`/`head` reference the full **Record CID** (simplest; all signatures attached before commit) or the **Content CID**.
+3. **`badge.blue` binds `repository` (DID) and requires P-256 or K-256:** Because `$sig.repository` is injected into the content CID, `badge.blue` signatures are bound to the account DID at signing time. If an account re-registers under a new DID, verifiers must read the historical `did` from the manifest epoch to verify older entries. Also, `badge.blue` supports **P-256 and K-256 only** (P-384 fails `normalize_signature` in the Rust crate, and Ed25519 is unsupported).
+
+### 1.7 Recommending `age` STREAM / Saltpack without checking magic bytes, chunk random-access, or Saltpack v2 Signcryption
+1. **Magic bytes vs. P4:** `age` files start with ASCII `age-encryption.org/v1\n-> ...` and Saltpack starts with MessagePack `["saltpack", [2, 0], ...]`. Both violate Spec §7.2 P4 (*“ciphertext MUST have no recognisable magic bytes at its start”*).
+2. **Stream vs. per-blob content addressing:** Both `age` STREAM and Saltpack put a single header at the start of chunk 0 and concatenate chunks into one stream. In ATProto, each 1 MiB chunk is a separate blob fetched by CID (`getBlob`). A verifier or reader must be able to authenticate each 1 MiB blob independently against `(vaultId, zone, epoch, objectId, chunkIndex, paddedChunkCount)`.
+3. **Saltpack v1 vs. v2 Signcryption (`../saltpack/specs/`):** The Prior Plan did not inspect `../saltpack/specs/`. Saltpack v1 is legacy; Saltpack v2 (`saltpack_encryption_v2.md`, `saltpack_signcryption_v2.md`) added **Signcryption mode (`mode = 3`)** specifically because Encryption mode (`mode = 0`) uses repudiable pairwise MACs that are insecure when recipient keys are shared (`saltpack_signcryption_v2.md` lines 6–10 & 48–50). Even so, a minimal purpose-built `tck-frame/v1` per-blob format (with a written spec and KAT vectors) fits ATProto’s per-blob model far better than either `age` or Saltpack.
+
+### 1.8 Missing the PDS MIME-sniffing (`file-type`) trap on random leading bytes
+Neither the Spec (§7.2 P4) nor the Prior Plan checked how the reference PDS (`packages/pds/src/actor-store/blob/transactor.ts` on `main` and `permissioned-data`) actually handles `uploadBlob` and `createRecord`:
+1. `BlobTransactor.uploadBlobAndGetMetadata` pipes every uploaded blob through `FileTypePassThrough` (using the `file-type` npm package) and sets `mimeType = typeDuplex.fileTypeResult?.mime || fallbackMime`.
+2. When `createRecord` / `putRecord` / `applyWrites` is called, `verifyBlob(blob, found)` checks:
+   ```ts
+   if (blob.mimeType !== found.mimeType) throw new InvalidRequestError(..., 'InvalidMimeType')
+   if (blob.size !== found.size) throw new InvalidRequestError(..., 'InvalidSize')
+   ```
+3. **The trap:** If a ciphertext blob starts with uniformly random bytes (such as a 24-byte random nonce, as recommended in Spec §7.2 P4 and Prior Plan §3.4), `file-type` will periodically match short magic signatures by chance (for example, 2-byte MP3 frame sync `0xFF 0xFB` / `0xFF 0xF3` / `0xFF 0xF2` occurs on ~3 in 65,536 random blobs $\approx 1$ in 21,845 chunks!). When that happens, `uploadBlob` stores `audio/mpeg`, and when the client submits `createRecord` with `mimeType: "application/octet-stream"`, **the PDS rejects the write with `InvalidMimeType`!**
+4. **The Fix:** In `keytog-core`, when generating the random 24-byte chunk nonce placed at bytes `0..24` of a blob, rejection-sample the first 4 bytes so the first byte is in `0x01..=0x1E` (excluding `0x00`, `0x1A` EBML, `0x1F` gzip) and bytes `0..4` match no `file-type` prefix—or re-roll the nonce if `uploadBlob` ever returns `mimeType != "application/octet-stream"`.
+
+### 1.9 Leaving Spaces `getBlob`/`listBlobs` and `blobUploadLimit` “unverified” when PR #5187’s branch (`permissioned-data`) has the answers
+The Prior Plan tried to fetch `bluesky-social/atproto/spaces` (404) and left Q2/Q5/Q11 marked “unverified / operator-specific.” Inspecting PR #5187’s actual branch (`permissioned-data`) in `bluesky-social/atproto` establishes the reference behavior:
+- **Public `com.atproto.sync.getBlob` (`packages/pds/src/api/com/atproto/sync/getBlob.ts`):** Calls `store.repo.blob.hasRecordsForBlob(cid)`, which queries `record_blob` (public repo records only). A blob referenced only in a Space (`space_record_blob`) returns **`BlobNotFound`** on public `sync.getBlob`!
+- **Public `com.atproto.sync.listBlobs` (`actor-store/blob/reader.ts`):** Queries `record_blob` only; space-only blobs are **excluded**.
+- **Space blobs (`packages/pds/src/api/com/atproto/space/getBlob.ts`):** Served only via `com.atproto.space.getBlob` (requiring OAuth or `Atproto-Space-Credential` + HTTP Message Signature) after checking `store.space.isBlobInSpace(space, cid)`.
+- **Uploading blobs to a Space:** There is no `com.atproto.space.uploadBlob`. Blobs are uploaded via `com.atproto.repo.uploadBlob` into temporary storage (`blob.tempKey != null`) and then associated with a space record via `associateSpaceBlob` when `com.atproto.space.createRecord` / `putRecord` / `applyWrites` runs.
+- **Cross-table GC (`deleteBlobsIfUnreferenced` in `actor-store/blob/transactor.ts`):** Checks both `record_blob` and `space_record_blob` before deleting a blob.
+- **Default `blobUploadLimit` (`packages/pds/src/config/config.ts` line 41):** `5 * 1024 * 1024` (**5 MiB**), overridable via `PDS_BLOB_UPLOAD_LIMIT`.
+
+### 1.10 Failing to rule out Spec §10.3 Option B’s “CAR export + `importRepo`” path on a standard PDS
+The Prior Plan ruled out Option A (`createSignedCommit`) but left Option B ambiguous. Inspecting `packages/pds/src/api/com/atproto/repo/importRepo.ts` and `packages/repo/src/sync/consumer.ts` shows why the Spec’s “local process signs CAR and re-imports via `importRepo`” fails on a standard PDS:
+- `importRepo.ts` calls `verifyDiff(currRepo, blockMap, roots[0], undefined, undefined, { ensureLeaves: false })` — passing `undefined` for `did` and `signingKey`, so it **does not verify the client’s commit signature**.
+- It then overwrites `diff.commit.rev = TID.nextStr()` without re-signing the commit block, and **emits no firehose `#commit` or `#sync` event** (in the migration flow, `activateAccount` later re-signs the commit using the **PDS’s** held keypair!).
+- Therefore, on any unmodified PDS, **the PDS must hold the `#atproto` repo signing key**. Client-held repo signing (Option B) works **only** if you self-host the PDS or modify the PDS.
+
+### 1.11 Misstating `did:plc` `rotationKeys` as “no single PDS control”
+In §3.9 and P15, the Prior Plan proposed:
+> *“Principal holds an offline rotation key; PDS holds a separate rotation key; no single PDS control.”*
+
+**How `did:plc` actually works:**
+- `rotationKeys` in a `did:plc` operation is an ordered priority list of 1–5 keys (`rotationKeys[0]` highest priority), **not** a threshold multi-sig.
+- Any single key in `rotationKeys` can unilaterally sign and submit a PLC update! A higher-priority key (`rotationKeys[0]`) has a **72-hour recovery window** to fork over and revert an operation signed by a lower-priority key (`rotationKeys[1]`).
+- **The Fix:** After account creation, the principal should sign a PLC operation with `rotationKeys[0]` (held offline) that **removes the PDS’s key from `rotationKeys` entirely** (leaving only the principal’s offline primary and backup rotation keys in `rotationKeys`, while the PDS holds only the `#atproto` repo signing key and `#atproto_kem` key in `verificationMethods`). Then a hostile PDS **cannot** modify the DID document, change `#atproto`, or hijack the handle at all!
+
+### 1.12 Misunderstanding Space Authority key custody vs. Space Host
+In §3.8 and §7.4, the Prior Plan said: *“use a dedicated authority DID whose keys you control; do not let the PDS hold the only authority key.”*
+- Per Proposal 0016 (`0016-permissioned-data`), the Space Authority’s `#atproto` key must be **online inside the Space Host** (`#atproto_pds` service of the authority DID) because it mints and signs 10-minute `atproto-space-credential+jwt` tokens on every `com.atproto.space.getSpaceCredential` call!
+- You cannot keep the Space Authority’s `#atproto` signing key offline.
+- Instead, you have two clean options:
+  1. **Zero custom infrastructure:** Anchor the Castle Space on the principal’s DID using baseline `com.atproto.memberspace.policy` (`publicRead: false`, `publishMembers: false`), keep `rotationKeys` offline with the principal, and rely on **client-side AEAD + `XWing` HPKE** so that even if the PDS mints a space credential to an attacker, the attacker gets only padded ciphertext.
+  2. **Self-hosted Space Host (`rsky-space-host` / `rsky-pds`):** Run the Space Host for the authority DID on infrastructure you control (or use `com.atproto.managedspace.policy` to gate access decisions via `checkUserAccess`), while family members can still host their own Space Repos on any spaces-capable PDS.
+
+### 1.13 Introducing an unnecessary `keytog-server` crate that violates the vendor-survival principle
+In §6.3 and Appendix C, the Prior Plan proposed `keytog-server` for *“manifest/head, grants, anchor verification, backup.”*
+- Putting manifest/head management, grants, and anchor verification in a custom server violates Constraint C1 and Spec §14.3 (*“the design must survive the loss of every vendor”*) and fails the `codebase-design` **deletion test**.
+- Manifests, Town entries, Castle items/envelopes/grants, and Keep items/envelopes are **standard ATProto records** stored in the repository on the PDS (and replicated to R-2/R-3).
+- Verification of manifests, hash chains, `badge.blue` attestations, and Rekor/RFC 3161 anchors **must execute inside `keytog-core` on the client**, because any remote server is untrusted.
+- The workspace should have **no mandatory `keytog-server`**. An optional `keytog-mirror` command inside `keytog-cli` (run via cron/systemd) handles R-2/R-3 backup sync and PLC monitoring.
+
+### 1.14 Outdated/incomplete Rust crate audit (`vsss-rs`, `atproto-crates`, `chacha20poly1305`)
+- The Prior Plan suggested `shamir 2.0.0` (unmaintained since 2020-01-21) and `sharks 0.5.0` (unmaintained since 2021-03-14), missing **`vsss-rs 6.0.1`** (`Apache-2.0 OR MIT`, 2.08M downloads, updated 2026-07-31, `zeroize` + `subtle`, Shamir + Feldman/Pedersen VSS) and **`shamirs 0.7.0`** (updated 2026-04-11).
+- The Prior Plan wrote that `atproto-crates`’s license and versions were “not audited here,” failing to notice that `atproto-client 0.14.5`, `atproto-repo 0.14.5`, `atproto-lexicon 0.14.5`, and `atproto-attestation 0.14.5` on crates.io **are** `tangled.org/ngerakines.me/atproto-crates` and are licensed **MIT**.
+- `chacha20poly1305` is at **`0.11.0`** (`Apache-2.0 OR MIT`, updated 2026-08-05), and `ml-kem` (`0.3.4`) and `ml-dsa` (`0.1.2`) are published by RustCrypto.
+
+---
+
+## 2. Corrected Fact Table (All Claims Verified 2026-11-03)
+
+| # | Topic | Verified Fact | Primary Source | Architectural Consequence |
+|---|---|---|---|---|
+| 1 | **ATProto Spaces status** | Shipped as an **alpha on 2026-08-20** (Proposal 0016, `bluesky-social/atproto` PR #5187 branch `permissioned-data`, Docker `ghcr.io/bluesky-social/atproto:pds-spaces-alpha`, Rust `rsky-space 0.4.1`). Still absent from `atproto.com/specs`. Provides **access control, not confidentiality**. | `atproto.com/blog/atproto-spaces-alpha`; `proposals/0016-permissioned-data` | Use Spaces as optional defence-in-depth to hide record/blob metadata from public scrapers (A1); never rely on it for confidentiality against A2/A3. |
+| 2 | **Spaces blob isolation & upload** | In the `permissioned-data` reference PDS, public `sync.getBlob` and `sync.listBlobs` query `record_blob` only and **do not serve or list** space-only blobs (`space_record_blob`). Space blobs are uploaded via `com.atproto.repo.uploadBlob` (default limit **5 MiB**) and fetched via `com.atproto.space.getBlob`. | `bluesky-social/atproto` (`permissioned-data` branch): `sync/getBlob.ts`, `space/getBlob.ts`, `blob/transactor.ts` | Space blobs are hidden from unauthenticated public `getBlob`/`listBlobs` on compliant PDSes. Still encrypt every blob so PDS/app compromise learns 0 plaintext bits. |
+| 3 | **PDS MIME sniffing (`file-type`)** | `uploadBlob` pipes bytes through `FileTypePassThrough` (`file-type`) and overrides `mimeType` if magic bytes match; `createRecord` then calls `verifyBlob` and throws `InvalidMimeType` if the record’s `mimeType` differs from the stored `mimeType`, or `InvalidSize` if `size` differs. | `bluesky-social/atproto`: `packages/pds/src/actor-store/blob/transactor.ts` lines 76–106, 503–518 | Truly random leading bytes trigger false-positive MIME matches (~1 in 21,845 blobs for 2-byte MP3 sync). Constrain the first 4 bytes of the chunk header/nonce to a non-magic range (`byte[0] in 0x01..=0x1E`) and set `blob.size` to the exact ciphertext byte length (`1,048,576`). |
+| 4 | **Pre-signed commits & `importRepo`** | `createSignedCommit` does not exist. `importRepo` skips signature verification (`verifyDiff(..., undefined, undefined)`), overwrites `rev`, emits no firehose `#commit`, and relies on `activateAccount` re-signing with the PDS’s held key. | `packages/pds/src/api/com/atproto/repo/importRepo.ts`; `packages/repo/src/sync/consumer.ts` | On any hosted PDS, only **Option C** (PDS holds `#atproto` key; Town relies on TAK attestations + hash-chained head + anchor) works. Option B requires self-hosting/modifying the PDS. |
+| 5 | **DID mutability & `did:plc` `rotationKeys`** | DIDs are immutable across PDS migration (`atproto.com/specs/account`). In `did:plc`, `rotationKeys` is an ordered priority list (1–5 keys) with a 72-hour recovery window for higher-priority keys—**not** multi-sig. | `atproto.com/specs/account`; `atproto.com/specs/did`; `web.plc.directory` | After account creation, remove the PDS from `rotationKeys` so only the principal’s offline keys can update the `did:plc` document. Bind payload AAD to a stable `vaultId` so even re-registration under a new DID never requires payload re-encryption. |
+| 6 | **Post-quantum HPKE in Rust** | `hpke 0.15.1` enables `XWing` (`MLKEM768-X25519`, `KEM_ID = 0x647a`, 32-byte private key seed, 1216-byte public key, 1120-byte encapped key) and `ChaCha20Poly1305` (256-bit key) by default. | `crates.io/crates/hpke` (`0.15.1`); `rozbb/rust-hpke` `src/kem/xwing.rs` | Use `hpke::kem::XWing` + `HkdfSha256` + `ChaCha20Poly1305` from Day 1 for both Keep and Castle envelopes. Resolves the Spec’s A4 quantum contradiction cleanly. |
+| 7 | **`badge.blue` attestations** | `atproto-attestation 0.14.5` (MIT) signs the 36-byte binary `content_cid` of `(record − signatures) ∪ { "$sig": meta ∪ { "repository": did } }` using P-256 or K-256 low-S ECDSA. It does **not** inject `rkey` unless added to the record or `$sig` metadata. | `badge.blue`; `atproto-attestation 0.14.5` (`ngerakines.me/atproto-crates`) | Include `rkey` (or `seq` with invariant `rkey == seq`) and `prev` in the record so entries cannot be relocated or truncated. Use P-256 or K-256 for TAK. |
+| 8 | **Keybase device keys, LKS, KBFS, PUK, PTK** | Per-device Ed25519/Curve25519 secret keys **never leave the device** (protected by LKS server-side XOR mask $s^d_A$). `P3SKB` (`key/add`) is only for legacy PGP keys. Classic KBFS used per-device server halves $s^{f,0,i}_u$; modern KBFS uses **PUKs** (`03-puk.md`), **PTKs** (`06-crypto.md`), and **Box Auditor** (`12-box-auditor.md`). | `../book-content/D-docs/08-crypto/02-local-key-security.md`, `03-kbfs.md`; `03-teams/03-puk.md`, `06-crypto.md`, `12-box-auditor.md` | Adopt Keybase’s **PUK + PTK + Box Auditor** architecture (without server-held XOR halves) to get $O(1)$ per-object wrapping, $O(N)$ member revocation, and $O(1)$ device addition. |
+| 9 | **Saltpack v1/v2 & Rust support** | `../saltpack/specs/` defines v2 Encryption (`mode = 0`, repudiable pairwise MACs) and v2 Signcryption (`mode = 3`, Curve25519/symmetric recipients + Ed25519 sender sig). No maintained Rust crate exists on crates.io, and Saltpack headers have recognizable magic bytes (`"saltpack"`). | `../saltpack/specs/saltpack_encryption_v2.md`, `saltpack_signcryption_v2.md`; crates.io | Define `tck-frame/v1` for per-blob chunk encryption (no magic bytes, per-chunk random-access verification, `XChaCha20-Poly1305`). Add Saltpack v2 import/export only if CLI interop with existing `keybase` messages is desired. |
+| 10 | **Tognazzini’s 1999 column** | *“On Walls and Mouse Holes: Security and privacy,”* Ask Tog, Nov 1999 (`asktog.com/columns/031WallsAndMouseholes.html`, column **031**, not 059) defines four concentric boundaries: **Castle Keep** (owner alone), **Ramparts** (family/friends), **Town Wall** (trusted businesses), **Beyond the Town Wall** (outside world). | `asktog.com/columns/031WallsAndMouseholes.html` | Keep the user-facing names **Town / Castle / Keep** if preferred, and document the explicit mapping to Tognazzini’s four boundaries (plus how a scoped “Guild/Town-Business” tier is just another encrypted Castle-style sub-zone). |
+
+---
+
+## 3. Can We Create a Keybase Server Component from Client Code & Docs?
+
+### 3.1 Clarifying “Server Component”
+In the Keybase architecture (`../client` and `../book-content`), there are two very different things people call “the server”:
+1. **The local background daemon (`keybase service` + `kbfsd`):** Runs on the user’s machine, holds unlocked device keys in memory, mounts `/keybase` via FUSE/Dokan, and exposes local framed-msgpack-rpc over a Unix domain socket / named pipe to the `keybase` CLI and GUI. **This code is 100% open source in `../client/go/service` and `../client/go/kbfs`.**
+2. **The remote Keybase servers hosted by Keybase/Zoom (`github.com/keybase/server`):** Closed-source (GitHub 404; issue `#24105` open since 2020-05-07; issue `#6374` open since 2017-03-27).
+
+### 3.2 What the Remote Server Surface Actually Looks Like
+From `../client/go/` and `../client/protocol/avdl/`, the open client talks to five distinct remote backend services:
+
+| Remote Service | Transport & Wire Format | Scope in `../client` & `../book-content` | Feasibility of Clean-Room Rust Reimplementation |
+|---|---|---|---|
+| **1. Core HTTP API (`api-1.core.keybaseapi.com`)** | HTTPS REST (`/_/api/1.0/...`), JSON responses wrapped in `status`, NIST / session tokens (`X-Keybase-Session`, `X-CSRF-Token`) | **~180 `Endpoint:` strings** across `go/libkb`, `go/teams`, `go/chat`, `go/ephemeral`, etc. Public `../book-content/api/` documents **only 13 v1.0 endpoints** (`signup`, `getsalt`, `login`, `user/lookup`, `pgp_keys.asc`, `key/add`, `key/fetch`, `session/killall`, `sig/next_seqno`, `sig/post`, `sig/post_auth`, `merkle/root`, `merkle/block`). | **Low (12–24+ person-months).** Every request/response schema, error code (`SC*` in `constants.go`), sigchain link validator, team CLKR scheduler, and blind merkle tree builder would have to be reverse-engineered from Go client call sites. |
+| **2. Global & Blind Merkle Trees** | Served via `merkle/root`, `merkle/path`, `merkle/block`, `key/special` | Verified by `go/libkb/merkle_client.go` against pinned `MerkleProdKIDs` (overrideable via `keys.merkle` in `config.json`) and skip-sequences (`computeLogPatternMerkleSkips`). Includes main tree, KBFS public/private/team trees, and blind team tree. | **Medium (2–3 person-months)** if scoped only to user/team sigchains, because `go-merkle-tree` and `merkle_client.go` specify verification exactly. |
+| **3. KBFS Block Server (`bserver`)** | TLS + `go-framed-msgpack-rpc`, Avro protocol `keybase1.block` (`protocol/avdl/keybase1/block.avdl`) | **18 RPC methods** (`getSessionChallenge`, `authenticateSession`, `putBlock`, `putBlockAgain`, `getBlock`, `getBlockSizes`, `addReference`, `delReference`, `archiveReference`, `delReferenceWithCount`, `archiveReferenceWithCount`, `getReferenceCount`, `getUserQuotaInfo`, `getTeamQuotaInfo`, `blockPing`, etc.). Full local disk/memory reference implementations exist in `go/kbfs/libkbfs/bserver_disk.go` and `bserver_memory.go`! | **High (3–5 weeks in Rust).** The interface is small (18 methods), self-contained, content-addressed, and has a working reference implementation in `bserver_disk.go`. |
+| **4. KBFS Metadata & Key Server (`mdserver`)** | TLS + `go-framed-msgpack-rpc`, Avro protocol `keybase1.metadata` (`protocol/avdl/keybase1/metadata.avdl`) | **28 RPC methods** (`getChallenge`, `authenticate`, `putMetadata`, `getMetadata`, `getMetadataByTimestamp`, `registerForUpdates`, `pruneBranch`, `putKeys`, `getKey`, `deleteKey`, `truncateLock`, `truncateUnlock`, `getFolderHandle`, `getFoldersForRekey`, `lock`, `releaseLock`, `startImplicitTeamMigration`, `getKeyBundles`, `getMerkleRoot*`, `findNextMD`, etc.). Local disk/memory implementations exist in `mdserver_disk.go`, `mdserver_memory.go`, and `mdserver_tlf_storage.go`! | **Medium-High (2–3 person-months in Rust).** `mdserver_disk.go` and `mdserver_tlf_storage.go` give complete local semantics, though multi-user ACLs depend on user/team lookups (KBPKI). |
+| **5. Gregor Push / Notification Server (`gregord`)** | TLS + `go-framed-msgpack-rpc`, `gregor1` (`protocol/avdl/gregor1/`) | State-sync and push notification bus used for chat, badge counts, CLKR prompts, and reachability checks. | **Low-Medium.** Tightly coupled to chat and team state machines. |
+
+### 3.3 Verdict on Building a Keybase Server vs. Building “Keybase on ATProto”
+1. **Do not build a drop-in server for the legacy Go Keybase client.** Even though `bserver` and `mdserver` have local reference implementations in `go/kbfs/libkbfs/`, the Go `keybase` daemon cannot boot a user or resolve a TLF without `merkle/*`, `user/lookup`, `sig/*`, `team/*`, LKS, and Gregor. Reimplementing ~180 undocumented HTTP endpoints to keep a legacy Go/Electron client alive does not put data on ATProto.
+2. **Instead, harvest Keybase’s best cryptographic mechanisms (`03-puk.md`, `06-crypto.md`, `03-kbfs.md`, `12-box-auditor.md`) directly into a native Rust ATProto application (`keytog`):**
+   - ATProto **DID + PLC + DID Document + Repo MST** replaces Keybase’s UID + Sigchain + Global Merkle Tree.
+   - ATProto **PDS (`com.atproto.repo.*` / `com.atproto.sync.*` / `com.atproto.space.*`)** replaces Keybase’s `mdserver` and `bserver`.
+   - `keytog` (in Rust) provides the **client-side cryptographic engine, CLI, local cache/mount, and backup/verification tools**—requiring **zero custom server** to run against any standard PDS!
+
+---
+
+## 4. Corrected Reference Architecture for `keytog` (Town / Castle / Keep on ATProto)
+
+### 4.1 Mapping Tognazzini’s “On Walls and Mouse Holes” (1999) to `keytog`
+
+In *Ask Tog* column 031 (`https://www.asktog.com/columns/031WallsAndMouseholes.html`, Nov 1999), Bruce Tognazzini defines four concentric zones and two core laws (**adjustable porosity** for walls, and **plugging mouseholes** because a single leak in a lifetime can destroy a person):
+
+| Ask Tog (1999) | `keytog` Zone | Access Semantics | ATProto Substrate | Cryptographic Enforcement |
+|---|---|---|---|---|
+| **Beyond the Town Wall** (Outside world) | 🏘️ **Town** (`zone = "town"`) | Public read; principal (or TAK-delegated agent) write | Public ATProto broadcast repo (`com.atproto.repo.*`) | Plaintext payload; **hash-chained entries** (`seq`, `prev`) + **TAK signature (`badge.blue`)** + **manifest head** + **periodic external anchor**. |
+| **The Town Wall** (Sharply limited connection to businesses, employers, healthcare) | 🏛️ **Scoped Grant / Guild** (optional sub-zone of Castle) | Selective read per counterparty or sub-group; revocable mousehole | Public repo (encrypted) or dedicated Space (`skey = "<guild>"`) | Per-object `DEK` (or sub-zone epoch key) wrapped via `XWing` HPKE to the counterparty’s `PUK` (`app.keytog.grant`). |
+| **The Ramparts** (Home/Castle grounds shared with family & close friends) | 🏰 **Castle** (`zone = "castle"`, alias `ramparts`) | Family read/write with **R1 adjustable porosity** (e.g., hiding Christmas gifts from Oct–Dec) | Space repo (`com.atproto.space.*`, preferred to hide metadata from A1) or Public repo (encrypted) | Each member has a **Member `PUK_m`**. Whole-Castle objects wrap `DEK_j` inline under `K_castle_epoch` ($O(1)$); mousehole objects wrap `DEK_j` to selected `PUK_m`s. |
+| **The Castle Keep** (Owner’s private refuge; “airplane seat in Nairobi” access) | 🏯 **Keep** (`zone = "keep"`) | Principal’s devices only (**R2 strict independence** from Castle) | Personal Space repo (`personalspace`) or Public repo (encrypted) + local offline replica (R-3) | Independent `K_keep_epoch` chain wrapped to **principal’s devices** + **`pk_recovery`** (`XWing` hybrid PQ KEM). Recovery key seed `K_root` is split **3-of-5 via Shamir** and zeroized. |
+
+### 4.2 Corrected Key Hierarchy (Fixing Spec §5 & Prior Plan §7.2)
+
+```text
+═══════════════════════════════════════════════════════════════════════════════
+1. TOWN AUTHORITY HIERARCHY (Public Authenticity & Non-Truncation, Zone: "town")
+═══════════════════════════════════════════════════════════════════════════════
+  Town Authority Key (TAK): P-256 or K-256 keypair, OFFLINE
+    ├─ Pinned at client enrollment + published in anchored `manifest` + optional `did:web`
+    ├─ Signs `manifest` updates and (optionally) short-lived Publisher Delegation Certs
+    └─ Online Publisher Key (optional, P-256/K-256): signs daily `entry` attestations
+         └─ Every `entry` has `{ vaultId, seq, prev, rkey, payload, signatures[] }`
+         └─ `manifest.town` commits to `{ head: <latest entry CID>, seq: N }`
+
+═══════════════════════════════════════════════════════════════════════════════
+2. CASTLE / RAMPARTS HIERARCHY (Family Sharing & R1 Porosity, Zone: "castle")
+═══════════════════════════════════════════════════════════════════════════════
+  Each Family Member m has:
+    ├─ Per-Device Keypairs (d = 1..D): XWing (MLKEM768-X25519) + P-256 signing
+    └─ Member Per-User Key (PUK_{m,g}) at generation g:
+         ├─ XWing keypair (pk_puk_{m,g}, sk_puk_{m,g}) + P-256 signing keypair
+         ├─ sk_puk_{m,g} is HPKE-wrapped to each active device d of member m
+         └─ sk_puk_{m,g-1} is AEAD-wrapped under sk_puk_{m,g} (Keybase PUK chain)
+              (Adding a phone = 1 wrap to PUK_{m,g}; 0 Castle objects touched!)
+
+  Castle Epoch Key (K_castle_e): random 256-bit symmetric key at Castle epoch e
+    ├─ HPKE-wrapped (XWing) to each active member's current pk_puk_{m,g} -> `cenvelope`
+    ├─ K_castle_{e-1} optionally AEAD-wrapped under K_castle_e for historical reads
+    └─ Wraps per-object DEK_j (random 256-bit) INLINE inside `citem.wrappedDek` (O(1)!)
+         └─ (For R1 selective "mousehole" items: `citem.wrappedDek = null`, and
+             `DEK_j` is HPKE-wrapped via `grant` records only to chosen `pk_puk`s)
+
+═══════════════════════════════════════════════════════════════════════════════
+3. KEEP HIERARCHY (Personal Refuge & R2 Disjointness, Zone: "keep")
+   *** ZERO cryptographic link to K_castle_e or any family PUK ***
+═══════════════════════════════════════════════════════════════════════════════
+  Genesis Root Seed (K_root): random 256-bit seed, NEVER stored on any device or PDS
+    ├─ Split 3-of-5 via Shamir (GF(2^8)) -> 5 offline shares (with local CRC/BCH)
+    │    (Share holders MUST be disjoint from Castle members, or held offline by principal)
+    └─ Deterministically derives Recovery Keypair:
+         (sk_recovery, pk_recovery) = XWing::derive_keypair(K_root)
+         sk_recovery & K_root are ZEROIZED immediately after genesis.
+         pk_recovery (1216 bytes) is stored in the Keep manifest.
+
+  Keep Epoch Key (K_keep_e): independent random 256-bit key at Keep epoch e
+    ├─ Generated fresh by CSPRNG on any active principal device during init/rotation
+    ├─ HPKE-wrapped (XWing) to each active principal device's pk_device -> `kenvelope`
+    ├─ HPKE-wrapped (XWing) to `pk_recovery` -> `kenvelope` (for 3-of-5 disaster recovery)
+    ├─ Wraps previous epoch key `K_keep_{e-1}` via XChaCha20-Poly1305 (backwards chain)
+    ├─ Derives `K_keep_index_e = HKDF-SHA256(K_keep_e, vaultId, "keytog/v1/keep-index")`
+    │    └─ Encrypts the Keep catalog/index (true filenames, tags, CIDs, sizes)
+    └─ Wraps per-object `DEK_i` (random 256-bit) inline in `kitem.wrappedDek`
 ```
 
-Rules:
+**Why this key hierarchy is strictly superior to both the Spec and the Prior Plan:**
+1. **True R2 Independence:** Knowing `K_castle_e` and every family member’s `PUK_m` yields **zero bits** about `K_keep_e` or `K_root`.
+2. **Zero-Shamir Online Device Revocation:** If the principal loses a laptop, their phone generates a fresh random `K_keep_{e+1}`, wraps `K_keep_e` under `K_keep_{e+1}`, and wraps `K_keep_{e+1}` to the phone’s key and `pk_recovery`. No Shamir shares are gathered; the lost laptop cannot read future Keep objects (`e + 1`).
+3. **Post-Quantum by Default (A4):** Every asymmetric wrap (`PUK`, `cenvelope`, `kenvelope`, `pk_recovery`, `grant`) uses `hpke::kem::XWing` (`MLKEM768-X25519`) + `ChaCha20Poly1305` (256-bit key), achieving ~128-bit post-quantum security against harvest-now-decrypt-later adversaries on the PDS from Day 1.
+4. **Information-Theoretic Share Security:** Fewer than 3 Shamir shares reveal **0 bits** of information about `K_root` (no public `SHA-256(K_root)` hash is published; reconstruction is verified by checking `XWing::derive_keypair(K_root).1 == pk_recovery`).
+5. **$O(1)$ Object Writes & $O(N)$ Revocations:** Writing a whole-Castle object writes **1 record** (`citem` with inline `wrappedDek` and `blobs[]`). Adding a family device writes **1 record** (`PUK` envelope). Revoking a family member writes **$N - 1$ records** (`cenvelope` for the new epoch).
 
-- **Never** wrap `K_keep_epoch`, `K_root`, or a keep DEK under a ramparts secret.
-- Keep devices are equally trusted; `K_keep_epoch` per device is acceptable. Ramparts devices are less trusted; per-object grants are direct to each device.
-- Rotating the keep epoch (device revocation) encrypts the keep index under the new epoch key and rewraps that key to the remaining devices; old objects remain readable if the revoked device had the old epoch key (documented limit). Rotating `K_ramparts_epoch` affects future grants and member-directory entries only; object revocation is handled by withholding future grants.
-- If family-assisted keep recovery is wanted, it is one Shamir share, never the keep key.
-- The “town → castle → keep” gate is an authorization/UX flow, not a wrapping chain. A keep grant is signed by a principal device; castle membership is irrelevant.
-
-### 7.3 Town
-
-- **Manifest** (signed by TAK or a TAK-delegated publisher key, anchored): `vaultId`, `version`, `prev`, `authorityKeyIds`, `town.head`, `town.entryCount`, `lexicons`, `policy`, `createdAt`.
-- **Entry** (signed by TAK or a delegated publisher key, attested): `vaultId`, `zone`, `seq`, `prev`, `payload`, `createdAt`, `signatures`.
-- **Head/log:** `town.head` is the latest entry CID; `entryCount` and `prev` make truncation detectable. The verifier walks the chain and compares to the anchored manifest.
-- **Anchoring:** Rekor entry (UUID/index + SET + inclusion proof) and/or RFC 3161 timestamp; mirror the manifest/head on a second operator or a second DID. Verify the inclusion proof; do not trust the index alone.
-- **Freshness:** fetch the head from at least one independent source; warn if stale beyond a configured window.
-- **Pinning:** clients pin the TAK fingerprint at enrollment (config or QR code). The manifest and anchor are secondary sources; they should not be the only way to learn the TAK key.
-- **Attestations:** use badge.blue inline/remote signatures (`signatures[]`) if acceptable (P-256/K-256, ECDSA); otherwise a custom signed envelope over the full record minus signature. Attestations cover the record CID, not the AT-URI; the signed head/log binds the path. Do not use Ed25519 for ATProto attestations.
-- **Delegation:** if an agent writes town entries, use a delegated publisher key with a TAK-signed delegation certificate and a short validity window. Keep the TAK offline.
-
-### 7.4 Ramparts
-
-- **Storage choice:** space repo (if the PDS supports Spaces alpha) or encrypted public repo (accept metadata leak). The choice is per deployment, recorded in the manifest.
-- **Member directory:** signed by the principal/ramparts admin, published in the space or encrypted in the public repo. It contains public keys, device IDs, epochs, and grants. Do not publish family membership in the town.
-- **Grants:** one `grant` record per (object, recipient device), or a per-member grant key to reduce records. The grant is signed by the grantor and includes: `vaultId`, `zone`, `epoch`, `objectId`, `recipientKid`, `hpkeEnc`, `hpkeAlg`, `grantUri`, `createdAt`.
-- **Authorship:** AEAD tags prove possession of a key, not who wrote a record. If family authorship matters, sign each ramparts record or grant with the author’s device key. A shared epoch key alone is not attribution.
-- **Write authorization:** a space credential/OAuth scope controls who may write to the space, but the PDS can still forge. For stronger guarantees, require a device signature on every ramparts record and verify it against the member directory.
-- **Revocation:** stop granting future objects; rotate the epoch; optionally delete the member’s grants. Document that retroactive revocation is impossible if the member already unwrapped the DEK.
-- **Space authority:** if using Spaces, use a dedicated authority DID whose keys you control; do not let the PDS hold the only authority key. ATProto does not provide threshold signing for the `#atproto` key, so “held by multiple family members” requires a threshold signer or a shared service. Plan for authority account deletion.
-- **Scaling:** estimate `M × N × D` grants; use per-member grant keys if the record count is too high. Record the chosen trade-off.
-
-### 7.5 Keep
-
-- **Hierarchy:** `K_root` → `K_keep_epoch` → `K_index_epoch` → per-object DEKs; device wraps for convenience; Shamir 3-of-5 for recovery.
-- **Deletion detection:** the encrypted keep index lists the expected objects and CIDs. The principal can detect a deleted or replaced record by comparing the index to the repo; the PDS can still withhold the index or the object, which is an availability failure, not a confidentiality failure.
-- **No castle dependency:** the keep is readable from any principal device with no PDS, no ramparts, and no family member. Test the “airplane seat” case.
-- **Recovery:** 3-of-5 shares; public commitment to `K_root` in the manifest; share refresh; restore drill. If shares are held by family, document the trust-set overlap and the threshold protection.
-- **Crypto-shredding:** destroy `K_root`, all shares, all device wraps, and all backups containing wrapped keep keys; verify with a recovery attempt. Do not claim “including backups” unless every backup copy is destroyed.
-- **Leak assumption:** survive one family-member leak, one PDS compromise, or one malicious insider — not the principal’s device plus a share-holder compromise. Write it in the manifest and docs.
-
-### 7.6 Container format
-
-Choose one:
-
-1. **`age` STREAM-style payload** (documented, mature Rust `age`/`rage`): ChaCha20-Poly1305, HKDF, chunked, final-chunk flag. Use a keytog header for `vaultId`/zone/epoch/objectId and HPKE-wrapped DEKs. Pros: documented construction; cons: age’s recipient model is different, so you are using it as a payload container, not a full age file.
-2. **`tck-frame/v1`** (small custom spec): random 24-byte nonce per chunk, constant ciphertext chunk size, encrypted header with true length/count, AAD with `vaultId`/zone/epoch/objectId/chunkIndex. Pros: exact fit; cons: custom format needs a spec, vectors, and independent review.
-3. **Saltpack v1** only if interoperability with Keybase tools is a requirement; budget for a Rust implementation and pass official vectors.
-
-Recommendation: **age STREAM-style payload** if you value a documented construction; **`tck-frame/v1`** if you need exact metadata semantics and will fund review. Do not invent a format casually.
-
-### 7.7 Backup and restore
-
-- **Public repo:** `sync.getRepo` CAR (records/MST/commit) + `sync.listBlobs`/`sync.getBlob` (blobs, paginated). Verify commit signature, MST root, and each blob CID.
-- **Space repo:** `space.getRepo` STAR-lite + `space.listBlobs`/`space.getBlob`. Verify LtHash digest, MAC, and blob CIDs.
-- **Keys:** back up wrapped device keys, `K_root` shares, TAK/PLC/space authority key material (offline), and the manifest/head history. The CAR/STAR is not a key backup.
-- **Index:** encrypt the backup manifest under the zone key; do not publish a plaintext catalogue.
-- **Restore:** re-import records, re-upload blobs, re-derive CIDs, decrypt a random sample, compare plaintext hashes. Run a full restore drill; include a DID migration and a space-repo restore.
-
-### 7.8 Threat model table (revised)
-
-| Actor | Town | Ramparts | Keep |
-|---|---|---|---|
-| Anonymous scraper with full public PDS contents | read | none (ciphertext only) | none (ciphertext only) |
-| PDS operator, honest | read | ciphertext only; metadata | ciphertext only; metadata |
-| PDS operator, hostile | read + tamper detectable if head known | ciphertext only; can delete/withhold | ciphertext only; can delete/withhold |
-| Ramparts member, compliant | read | read as granted | none |
-| Ramparts member, device compromised | read | read as granted; future revoked | none (independent hierarchy) |
-| Malicious app with space credential | read (if town is a space) | read whole space; cannot decrypt | n/a |
-| Principal, own device | read/write | read/write | read/write |
-| Principal, all other devices offline | read/write | read/write if device has epoch key; otherwise none | read/write |
-| Holder of 2 of 5 shares | read | none | none (zero bits) |
-| Holder of 3 of 5 shares | read | none | read (by design) |
-
-Fix the Spec’s §17.2 row “Principal, all other devices offline | castle: none” — if the principal’s device has the ramparts epoch key, they can read the ramparts; if it does not, the row is correct. State which.
+### 4.3 How the “Town → Castle → Keep” Gate Chain Works Without Nesting Keys
+The Spec (§5.2) tried to express *“to gain access to the keep, you must first pass the town gate, then the castle gate”* by wrapping `$K_me` under `S_castle`, which broke R2.
+The right way to model concentric gates without coupling their secret keys is **Cryptographic Bootstrapping & Verification Order**:
+1. **Outer Gate (Town Gate — Authenticity & Root of Trust):** Before a client opens *any* Castle or Keep record, it must verify the **Town Manifest** (`vaultId`, pinned TAK signature, hash-chain continuity, and active principal/member `PUK` directory). If the Town Gate fails verification, the client halts before touching Castle or Keep ciphertexts.
+2. **Middle Gate (Castle Gate — Shared Context & Box Audit):** Authenticated family members pass into the Castle (`K_castle_e` via `PUK_m`), where shared family records and the **Box Auditor** run (verifying that no member device revocations have been suppressed by the PDS).
+3. **Inner Gate (Keep Gate — Principal-Only Bastion):** Verified against the principal’s own device key (or 3-of-5 recovery key `pk_recovery`), completely unreachable from `K_castle_e`. Even if the Castle is overrun (all family devices and the PDS compromised), the Keep’s walls hold.
 
 ---
 
-## 8. Phase 0 verification log
+## 5. Container Framing (`tck-frame/v1`), Chunking, AAD, and Anti-MIME-Sniffing
 
-### 8.1 The Spec’s questions
+### 5.1 Why `tck-frame/v1` Over Raw Saltpack or `age`
+As shown in §1.7, both `age` and Saltpack start with recognizable plaintext headers (`age-encryption.org/v1` / `"saltpack"`) that violate Spec §7.2 P4, and both are single-stream formats rather than independently verifiable 1 MiB content-addressed blobs.
 
-| ID | Question | Answer (2026-11-03) | Source | Status |
+Instead, `tck-frame/v1` makes **every blob** an independently authenticated **exactly 1,048,576-byte (1 MiB) ciphertext chunk**:
+
+```text
+┌────────────────────────────────────────────────────────────────────────────┐
+│ Blob Chunk i (Total size on PDS = EXACTLY 1,048,576 bytes = 1 MiB)         │
+├──────────────────────┬─────────────────────────────────────┬───────────────┤
+│ Nonce (24 bytes)     │ AEAD Ciphertext (1,048,536 bytes)   │ Tag (16 bytes)│
+│ bytes 0..24          │ bytes 24..1048560                   │ 1048560..576  │
+└──────────────────────┴─────────────────────────────────────┴───────────────┘
+```
+
+### 5.2 Exact Byte Layout & Anti-MIME-Sniffing Rule
+1. **Nonce (`24 bytes`, offset `0..24`):** Generated from OS CSPRNG (`getrandom`) for each chunk write, with **nonce rejection sampling** on bytes `0..4`:
+   - Require `nonce[0] in 0x01..=0x1E` and `nonce[0..4]` not in any `file-type` magic prefix (excluding `0x00`, `0x1A` WebM/EBML, `0x1F` gzip/compress, and all `>= 0x20` ASCII/UTF-8/MP3/PNG/JPEG/ZIP/PDF/ELF/Mach-O magic bytes).
+   - This reduces 192-bit nonce entropy by ~3.1 bits (leaving **188.9 bits** of random nonce per chunk) while **mathematically guaranteeing** that `FileTypePassThrough` (`file-type`) in the PDS never sniffs a false-positive MIME type and never triggers `InvalidMimeType` on `createRecord`!
+2. **Plaintext inside Chunk `0` (`1,048,536 bytes`):**
+   - Bytes `0..24` of Chunk `0` plaintext is the **Encrypted Object Header**:
+     - `magic`: `b"TCK1"` (`4 bytes`, inside the encrypted payload so never visible on the wire!)
+     - `true_plaintext_len`: `u64` big-endian (`8 bytes`)
+     - `true_chunk_count`: `u32` big-endian (`4 bytes`, `>= 1`)
+     - `padded_chunk_count`: `u32` big-endian (`4 bytes`, bucketed count)
+     - `flags`: `u32` big-endian (`4 bytes`, reserved = `0`)
+   - Bytes `24..1048536` of Chunk `0` plaintext carry up to `1,048,512 bytes` of payload data (padded with CSPRNG bytes if `true_plaintext_len < 1,048,512`).
+3. **Plaintext inside Chunk `i > 0` (`1,048,536 bytes`):**
+   - For `1 <= i < true_chunk_count`: carries up to `1,048,536 bytes` of payload data (final true chunk padded with CSPRNG bytes to `1,048,536`).
+   - For dummy padding chunks (`true_chunk_count <= i < padded_chunk_count`): `1,048,536` CSPRNG bytes, encrypted under the **same `DEK`** with `chunk_type = 0x00` (dummy) in the AAD so dummy chunks are indistinguishable on the wire and still authenticated by `DEK`.
+
+### 5.3 Strict Bucket Padding (Fixing the Power-of-Two Boundary Leak)
+As noted in §3.5 of the Prior Plan, “next power of two” leaks the exact chunk count whenever `true_chunk_count` is itself a power of two (`1, 2, 4, 8...`).
+- **Rule:** Define buckets $B = [1, 2, 4, 8, 16, 32, 64, 128, 256, \dots]$.
+- BecauseChunk `0` has a 24-byte encrypted header, any object up to `1,048,512` bytes fits in `1` chunk; if strict boundary hiding is enabled in policy, pad to the smallest bucket $b \in B$ such that $b \ge \text{true\_chunk\_count}$, with optional randomized $+1$ bucket jump (`50%` probability) for sensitive small objects.
+
+### 5.4 Canonical Binary AAD (Fixing Spec §6.2 Delimiter & DID-Portability Bugs)
+Instead of fragile string concatenation without length prefixes, construct AAD as a fixed-layout binary structure (`86 bytes` fixed):
+
+```text
+aad = "tck/v1/chunk-aad"       (16 bytes ASCII)
+   || vault_id                 (16 bytes UUID/random)
+   || zone_id                  (1 byte: 0x01 = Castle, 0x02 = Keep, 0x03 = Guild)
+   || epoch                    (8 bytes u64 big-endian)
+   || object_id                (16 bytes UUID v4)
+   || chunk_index              (4 bytes u32 big-endian, 0..padded_chunk_count-1)
+   || padded_chunk_count       (4 bytes u32 big-endian)
+   || is_dummy_chunk           (1 byte: 0x00 = real chunk, 0x01 = dummy padding chunk)
+   || nonce                    (24 bytes: binds nonce explicitly into AAD)
+```
+- **Why this works:**
+  1. Zero delimiter ambiguity: every field is fixed-width.
+  2. Portable across DID changes, handle changes, PDS migrations, and S3/local backups because it binds `vault_id` rather than `accountDID` or `atURI`.
+  3. Non-transferable across zones, epochs, objects, or chunk positions; truncating or swapping chunks or changing `padded_chunk_count` fails AEAD verification immediately.
+
+### 5.5 Grouping Chunks in a Single Record (`blobs[]` Array)
+In Spec §8.2, `app.tck.citem` had `"chunk": 0` and a single `"blob"`, requiring 8 separate ATProto records for an 8-chunk object.
+- **Fix:** Replace `"chunk"` and `"blob"` in `citem` and `kitem` with an ordered array `"blobs": [ <blobRef_0>, ..., <blobRef_{k-1}> ]` (up to 64 chunks = 64 MiB per record; larger objects chain via an optional `nextPartCid` inside the encrypted header).
+- All chunks of an object are uploaded first (`uploadBlob`) and then referenced **atomically in a single `createRecord` call**, satisfying Spec Rule B1 without multi-record race conditions.
+
+---
+
+## 6. Town Authenticity, `badge.blue`, and Anti-Truncation
+
+### 6.1 Fixing the Town Deletion / Truncation & `rkey`-Relocation Flaws
+A hostile PDS (A3) holds the `#atproto` repo signing key and can delete records, reorder `rkey`s, or serve a stale snapshot. To make every such action cryptographically detectable:
+
+1. **Hash-Chained Town Entries (`<ns>.entry`):**
+   ```json
+   {
+     "$type": "org.example.keytog.entry",
+     "vaultId": "0192f03a-7c8b-7000-8000-112233445566",
+     "zone": "town",
+     "rkey": "000000000042",
+     "seq": 42,
+     "prev": "bafyreihda...",
+     "payload": {
+       "$type": "org.example.keytog.note",
+       "text": "public town content"
+     },
+     "createdAt": "2026-11-03T12:00:00.000Z",
+     "signatures": [
+       {
+         "$type": "org.example.keytog.inlineSignature",
+         "key": "did:key:zDnaembg...",
+         "issuedAt": "2026-11-03T12:00:00.000Z",
+         "cid": "bafyreicontent...",
+         "signature": { "$bytes": "<base64 64-byte low-S ECDSA r||s>" }
+       }
+     ]
+   }
+   ```
+2. **Invariants enforced by the Verifier (`keytog verify`):**
+   - `rkey` inside the record **must equal** the AT-URI’s `rkey` (and is zero-padded decimal `seq`, e.g., `"000000000042"`, so MST lexicographic order equals chronological `seq` order!). Because `rkey` is a top-level field of the record, `badge.blue`’s `content_cid` covers it, preventing `rkey` relocation.
+   - `seq` starts at `1` (`prev = null`) and increments by `1` with no gaps.
+   - `prev` is the **ATProto Record CID** (`CIDv1(dag-cbor, sha256(DAG-CBOR(entry_with_signatures)))`) of entry `seq - 1`. (All TAK/publisher signatures on entry `seq - 1` are attached before publishing, so its Record CID is immutable.)
+   - Each entry in `signatures[]` is verified per the `badge.blue` (`atproto-attestation`) specification against the TAK (or a TAK-delegated online publisher key whose delegation cert is in the manifest).
+   - `manifest.town` contains `{ "head": "<Record CID of latest entry>", "seq": 42 }` and is signed by the TAK.
+   - **Result:** Deleting *any* entry `1..42`, modifying any payload or `rkey`, or truncating the repo below `manifest.town.seq` fails verification immediately.
+
+3. **Freshness & Periodic Anchoring (Preventing Whole-Repo Rollback):**
+   - To prevent a hostile PDS from serving an older `(manifest_k, entries_1..k)` pair, the manifest’s Record CID and `seq` are anchored periodically (on manifest changes and scheduled checkpoints, not on every social post) to:
+     1. A **witness repository** on a second independent PDS (or `did:web` endpoint controlled by the principal), and/or
+     2. **Sigstore Rekor** / an **RFC 3161 Timestamp Authority**.
+
+---
+
+## 7. Deep Module & Seam Design (`codebase-design` + `tdd`)
+
+Per the `codebase-design` and `tdd` skills, we avoid premature crate sprawl and design **deep modules** with small interfaces at real seams—where at least two concrete adapters exist—and test exclusively through those seams.
+
+### 7.1 Workspace Layout (Lean, No Unnecessary `keytog-server`)
+
+```text
+keytog/
+  Cargo.toml                 # workspace root (Rust 2024, MSRV 1.87+ for hpke 0.15)
+  crates/
+    keytog-core/             # Deep Module 1: pure crypto, containers, gates, verifiers
+    keytog-atproto/          # Deep Module 2: StorageAdapter trait + PDS/Space/Local/Hostile adapters
+    keytog-cli/              # Thin CLI adapter (`keytog` binary)
+```
+*(Why 3 crates instead of the Prior Plan’s 6? `keytog-lexicon` types belong in `keytog-core`/`keytog-atproto`; `keytog-backup` is simply `sync_replica(source: &impl StorageAdapter, dest: &mut impl StorageAdapter)` across Seam 2; and `keytog-server` failed the deletion test.)*
+
+### 7.2 Seam 1 — `keytog-core` (Pure Cryptographic & Gate Interface)
+- **What it hides (Deep Implementation):** `XWing` (`MLKEM768-X25519`) HPKE key encapsulation, `XChaCha20-Poly1305` chunk sealing/opening, nonce rejection sampling against `file-type` magic prefixes, bucket padding and dummy chunk generation, binary AAD construction, `PUK` / `K_keep_e` / `K_castle_e` backwards key-chain derivation, Shamir 3-of-5 splitting/combining (`vsss-rs`), `badge.blue` content-CID computation and low-S ECDSA verification, and Town hash-chain verification.
+- **Interface (`keytog-core` public surface):**
+  - Pure functions and value types; **zero I/O, zero network, zero filesystem, zero global clock/RNG** (accepts `&mut impl CryptoRng` and explicit timestamps).
+  - Secret keys wrapped in `zeroize::Zeroizing` / `secrecy::SecretBox` with redacted `Debug`.
+- **What testing at Seam 1 catches:** Every cryptographic KAT (RFC 9180 / `XWing`, `XChaCha20-Poly1305`, Shamir 2-of-5 zero-bit property, `badge.blue` CID determinism, low-S enforcement), chunk reorder/truncation/AAD mismatch, `file-type` magic-byte absence, and the full §17.2 Gate-Chain Truth Table (proving Castle keys cannot open Keep ciphertexts).
+- **What Seam 1 misses:** HTTP/XRPC wire serialization, PDS blob lifecycle (`uploadBlob` -> `createRecord`), and CAR/STAR archive parsing (caught at Seam 2).
+
+### 7.3 Seam 2 — `StorageAdapter` (Repository & Blob Storage Seam in `keytog-atproto`)
+- **Why this is a real seam:** Four concrete adapters implement `StorageAdapter`:
+  1. **`PublicPdsAdapter`:** Talks to an ATProto PDS via `com.atproto.repo.*` and `com.atproto.sync.*` (CAR export/import, `uploadBlob`, `getBlob`, `listBlobs`).
+  2. **`SpacePdsAdapter`:** Talks to an ATProto Spaces host via `com.atproto.space.*` (STAR-lite export/import, `Atproto-Space-Credential` + RFC 9421 HTTP Message Signatures, `#atproto_kem` ECDH MAC verification, `space.getBlob` / `listBlobs`) + `repo.uploadBlob`.
+  3. **`LocalReplicaAdapter`:** Reads and writes records (CAR / STAR-lite) and content-addressed blobs on a local directory or S3-compatible bucket (R-2 / R-3 backup, restore, and **“airplane seat” offline Keep access**).
+  4. **`HostilePdsAdapter` (Adversarial Fault-Injection Wrapper):** Wraps any `StorageAdapter` in tests to simulate Adversary A1/A2/A3: records every byte exposed to the scraper, injects flipped payload bytes, strips TAK signatures and re-signs commits with a forged PDS key, deletes or truncates Town entries, swaps manifests, relocates `rkey`s, corrupts blob bytes against their CID, and runs `file-type` MIME sniffing.
+- **Leverage:** Because backup/restore, verification, and Keep/Castle reads/writes all program against `StorageAdapter`, **`backup` and `restore` are the exact same function** copying between `PublicPdsAdapter`/`SpacePdsAdapter` and `LocalReplicaAdapter`, and “airplane seat” offline Keep decryption simply points the reader at `LocalReplicaAdapter`!
+
+---
+
+## 8. Phase 0 Verification Log (Updated with Primary-Source Answers)
+
+| ID | Question | Verified Answer (2026-11-03) | Source | Status |
 |---|---|---|---|---|
-| Q1 | Does the target PDS expose a pre-signed commit path (`createSignedCommit`)? | **No.** No such lexicon. `importRepo` is a whole-repo CAR import; `reserveSigningKey` reserves a PDS-held key. Hosted PDS = Option C; self-host/custom PDS = Option B. | `lexicons/com/atproto/repo/*`; `com.atproto.server.reserveSigningKey`; `atproto.com/specs/repository` | **Answered; selects B/C** |
-| Q2 | What is the status of Spaces? Which operators implement it? Does the operator restrict `getBlob`/`listBlobs` for space blobs? | Alpha live 2026-08-20; proposal 0016; reference PR #5187; Rust implementations; not in specs index; access control not confidentiality; separate repo/sync. Operator support and blob restriction are **operator-specific and must be verified**; do not assume public `getBlob` is restricted. | `atproto.com/blog/atproto-spaces-alpha`; proposal 0016; PR #5187 | **Partly answered; operator checks remain** |
-| Q3 | If the DID changes, how are AAD bindings updated without re-encrypting? | **Premise wrong for migration:** migration preserves the DID. Re-registration creates a new DID. Use a stable `vaultId` in the payload AAD and a rotatable identity binding for the DID/AT-URI; or accept re-encryption on re-registration. | `atproto.com/specs/account`; `atproto.com/specs/did` | **Answered; design change required** |
-| Q4 | Saltpack vs `tck-frame/v1`? | No maintained Rust Saltpack crate. Use a documented container (age STREAM-style or `tck-frame/v1` with spec/vectors) unless Saltpack interop is required; if required, implement Saltpack and pass official vectors. | crates.io; GitHub search; `github.com/keybase/saltpack` | **Answered; choose container** |
-| Q5 | Target PDS per-blob limits and account quotas? | Operator-set. `describeServer.blobUploadLimit`; reference PDS `PDS_BLOB_UPLOAD_LIMIT`; account quotas are policy. Do not hardcode 100 MiB. | `com.atproto.server.describeServer`; PDS config; `atproto.com/specs/blob` | **Needs operator verification** |
-| Q6 | Existing encrypted ATProto implementations? | Rust PDSes with Spaces (`rsky`, `atproto-crates`, `Tranquil PDS`, `adenosine-pds`); badge.blue attestations; no mature encrypted personal-data app found. Read `rsky-space` and the Spaces sample app (`bulletin`). | `github.com/blacksky-algorithms/rsky`; atproto blog; `github.com/bluesky-social/bulletin` | **Answered; informs design** |
-| Q7 | Blob GC window? | Spec recommends “several hours,” at least one hour firm lower bound; operator-specific. Verify the target PDS. | `atproto.com/specs/blob` | **Needs operator verification** |
-
-### 8.2 Additional Phase 0 questions the Spec missed
-
-| ID | Question | Why it matters | Where to check |
-|---|---|---|---|
-| Q8 | Does the target PDS support Spaces alpha, and which `com.atproto.space.*` methods? | Decides whether the ramparts/keep can use space repos. | PDS `describeServer`/docs; `rsky`/`atproto-crates` versions; operator |
-| Q9 | Does the target PDS accept `importRepo` for migration, and under what conditions? | Backup/restore and DID migration. | PDS docs/source; `com.atproto.repo.importRepo`; account migration guide |
-| Q10 | What is the record JSON body limit on the target PDS? | Town entries and manifest size. | `createRecord`/`putRecord`/`applyWrites`; operator |
-| Q11 | Does the target PDS serve space-only blobs via public `getBlob`? | Privacy: if yes, a CID leak exposes ciphertext (still encrypted, but metadata). | Operator; test with a space blob CID |
-| Q12 | Does the target PDS support `did:web`, custom handles, and PLC rotation key changes? | Identity choice and hijack resistance. | `atproto.com/specs/did`; PLC directory; operator |
-| Q13 | Can the principal hold a PLC rotation key separate from the PDS? | Prevents a hostile PDS from rewriting the DID. | PLC directory docs; account migration guide; operator |
-| Q14 | What OAuth scopes/permissions does the target PDS support for spaces? | App authorization and least privilege. | Spaces proposal; PDS OAuth implementation |
-| Q15 | Does the PDS rewrite `createdAt`/TIDs or expose `indexedAt`? | Timing metadata. | Operator; test records |
+| **Q1** | Does the target PDS expose a pre-signed commit path (`createSignedCommit`)? | **No.** Neither `createSignedCommit` nor client-signed `importRepo` works on a standard PDS (`importRepo.ts` skips sig verification, rewrites `rev`, and emits no firehose `#commit`). Hosted PDS = **Option C**; self-hosted/modified PDS = **Option B**. | `bluesky-social/atproto`: `lexicons/com/atproto/repo/*`, `importRepo.ts`, `consumer.ts` | **Closed (Option C on hosted PDS; Option B if self-hosted)** |
+| **Q2** | Current status of ATProto Spaces & blob restriction? | **Alpha live 2026-08-20** (Proposal 0016, PR #5187 `permissioned-data`). Reference PDS **does** restrict space-only blobs from public `sync.getBlob` and `sync.listBlobs` (queries `record_blob` vs. `space_record_blob`). Access control only, not confidentiality. | `atproto.com/blog/atproto-spaces-alpha`; `proposals/0016-permissioned-data`; `permissioned-data` branch `sync/getBlob.ts` & `space/getBlob.ts` | **Closed for reference PDS; verify on target operator** |
+| **Q3** | How do AAD bindings survive DID change without payload re-encryption? | Migration preserves the DID (`atproto.com/specs/account`). Re-registration changes the DID. Bind chunk AAD to an immutable 16-byte **`vaultId`** (not `accountDID`/`atURI`), and bind the current DID in the signed manifest. | `atproto.com/specs/account`; §5.4 above | **Closed (use `vaultId` in AAD)** |
+| **Q4** | Saltpack framing vs. `tck-frame/v1`? | Use **`tck-frame/v1`** (fixed 1 MiB blobs, 24-byte non-magic nonce prefix, `XChaCha20-Poly1305`, 86-byte binary AAD). Saltpack and `age` have magic headers and single-stream framing unsuitable for per-blob CIDs. | `../saltpack/specs/`; `age-encryption.org/v1`; §5 above | **Closed (`tck-frame/v1` for blobs; optional Saltpack v2 CLI subcommand later)** |
+| **Q5** | Per-blob size limits and account quotas? | Reference PDS default `blobUploadLimit` is **5 MiB** (`5 * 1024 * 1024` in `packages/pds/src/config/config.ts` line 41), queried dynamically via `com.atproto.server.describeServer`. 1 MiB (`1,048,576` B) chunks fit with $5\times$ margin. | `packages/pds/src/config/config.ts`; `describeServer.json` | **Closed for reference PDS (5 MiB); check target host `describeServer`** |
+| **Q6** | Existing Rust ATProto / encryption implementations? | `atproto-client` / `atproto-repo` / `atproto-lexicon` / `atproto-attestation` `0.14.5` (MIT, `ngerakines.me/atproto-crates`), `rsky-space 0.4.1` & `rsky-pds` (Apache-2.0, `blacksky-algorithms/rsky`), `hpke 0.15.1` (MIT/Apache-2.0, ships `XWing` PQ KEM), `vsss-rs 6.0.1` (Apache-2.0/MIT). | crates.io; GitHub; Tangled | **Closed** |
+| **Q7** | Blob GC window and MIME sniffing? | Spec mandates $\ge 1$ hour grace window for temporary blobs (`tempKey != null`). Reference PDS runs `file-type` on upload and enforces `verifyBlob` (`InvalidMimeType` / `InvalidSize`) on record creation. | `atproto.com/specs/blob`; `actor-store/blob/transactor.ts` | **Closed (upload immediately before record creation; rejection-sample nonce bytes `0..4`)** |
 
 ---
 
-## 9. Questions for the principal
+## 9. Decisions & Questions for the Principal (With Safe Defaults)
 
-These are written here because the principal cannot answer immediately. Each has a **provisional default** so planning can continue. Answering a question changes the architecture; the defaults are not commitments.
+You do not need to answer these before reading; each question carries a **recommended default** used in `plans/ROADMAP.md` and `plans/PHASE-0.md` / `plans/PHASE-1.md`. Override any default when ready.
 
-### 9.1 Scope and product
+### 9.1 Blocking Architecture Decisions (Confirm Before Phase 1 / Phase 2 Code)
 
-| ID | Question | Provisional default | Why/blocking |
+| ID | Question for Principal | Recommended Default | Impact if Changed |
 |---|---|---|---|
-| P1 | Is the goal a **new ATProto-native app** (recommended) or a **drop-in server for the existing Keybase client**? | New ATProto-native app; Keybase client compatibility out of scope. | Determines the entire architecture. The Keybase server path is not viable from docs alone. |
-| P2 | What is the MVP: encrypted files/objects + family sharing + personal keep, or also chat/git/wallet/identity proofs? | Files/objects + sharing + keep; no chat/git/wallet. | Chat/git/wallet multiply scope and require Keybase protocol compatibility. |
-| P3 | Is interoperability with Keybase/Saltpack required? | No. Use a documented container; add Saltpack only if needed. | Saltpack has no maintained Rust crate; interop is a separate project. |
-| P4 | Is this personal/family use, or a distributed product? | Personal/family first; design for distribution later. | Affects threat model, UX, operations, and legal. |
-
-### 9.2 Threat model
-
-| ID | Question | Provisional default | Why/blocking |
-|---|---|---|---|
-| P5 | Is the PDS hostile or merely curious? | Hostile. | Determines whether per-object HPKE grants are mandatory (they are, under hostile). |
-| P6 | Is the quantum adversary in scope for the keep? | Yes; implement a hybrid PQ KEM before real data. If that is not acceptable, explicitly scope A4 out. | X25519 is not PQ; “zero bits” is impossible today. |
-| P7 | Is metadata hiding (existence/count/timing) required, or only content confidentiality? | Content confidentiality mandatory; metadata best-effort. Use a space/separate account if existence matters. | Public repo leaks the object graph; Spaces hides it from public scrapers, not the PDS. |
-| P8 | Must the keep survive a compromised family member **and** a hostile PDS simultaneously? | Yes (strict R2). | Then the ramparts cannot hold a keep key/share; remove the castle-side wrap; shares must be disjoint or threshold-only. |
-| P9 | Is family membership public? | No. Keep the member directory in the ramparts space or encrypted. | Membership is sensitive metadata; publishing it in the town leaks the family graph. |
-
-### 9.3 Zones and metaphor
-
-| ID | Question | Provisional default | Why/blocking |
-|---|---|---|---|
-| P10 | Is the town fully public, or should a restricted business tier exist (the original Town)? | Fully public for MVP; add a separate “Guild/Market” zone later if needed. | The original Town was a restricted business zone; the Spec collapses it into public. |
-| P11 | Does “Castle” mean the original **Ramparts** (family/intimates)? | Yes; rename to Ramparts in docs, or keep “Castle” with a mapping note. | Avoids semantic confusion with the original metaphor. |
-| P12 | Should the keep be legible to family (D2)? | No; keep is principal-only. If yes, define a family-shared subset, not the whole keep. | Changes the Spec’s §5.2/§12; the current castle wrap is unsafe. |
-| P13 | Who can write to the town (D3): principal only, or agents/third parties? | Principal only for MVP; delegated publisher keys later. | Offline TAK cannot sign every agent write; delegation needs a design. |
-| P14 | Is a family-held recovery share of `K_root` allowed? | No for strict R2; if availability matters, use 3-of-5 with a mix of principal devices and trusted non-family holders. | Availability vs. confidentiality; the current “or offline with principal” clause weakens R2. |
-
-### 9.4 Keys and operations
-
-| ID | Question | Provisional default | Why/blocking |
-|---|---|---|---|
-| P15 | Who holds the PLC rotation key? | Principal holds an offline rotation key; PDS holds a separate rotation key; no single PDS control. | Prevents hostile-PDS DID hijack; stronger than monitoring. |
-| P16 | Is the TAK offline? | Yes; use a delegated online publisher key with a TAK-signed certificate for day-to-day writes. | Offline TAK + per-entry signing is operationally heavy. |
-| P17 | How many family members/devices (D5)? | 2–6 members, 1–3 devices each. | Sets grant fan-out and Shamir threshold; size the record counts. |
-| P18 | What is the Shamir threshold/share set? | 3-of-5; shares on offline media with principal + trusted non-family holders; no PDS share. | The most important operational process; see risk R10. |
-| P19 | Is passphrase-derived key backup allowed (Keybase P3SKB style)? | No; random `K_root` + Shamir only. If yes, document the offline dictionary risk. | Keybase’s server-side encrypted backup is a dictionary-attack surface. |
-| P20 | What is the key-loss recovery procedure? | 3-of-5 shares + device wraps; quarterly drill; written procedure. | An untested recovery is not a recovery. |
-
-### 9.5 ATProto and infrastructure
-
-| ID | Question | Provisional default | Why/blocking |
-|---|---|---|---|
-| P21 | Use Spaces alpha for ramparts/keep? | Optional defence-in-depth; encryption mandatory; do not rely on alpha availability. | Alpha may break; PDS can read; authority key control matters. |
-| P22 | Which PDS/operator? | Self-host a Rust PDS (`rsky`/`atproto-crates`) or use a trusted hosted PDS; verify blob/record quotas and Spaces support. | Limits and features are operator-specific. |
-| P23 | `did:plc` or `did:web`? | `did:plc` with a principal-held rotation key; `did:web` only with strong domain control. | did:web has no migration/recovery if the domain is lost. |
-| P24 | Is account migration/restore required? | Yes; test `importRepo` + blob transfer + new signing key; document the procedure. | The DID is stable, but the PDS/key change; backups must cover keys. |
-| P25 | What blob/record limits apply? | Query `describeServer`; choose chunk size from the operator’s limits; do not hardcode 1 MiB/100 MiB. | The Spec’s constants may not fit the target PDS. |
-
-### 9.6 Format and cryptography
-
-| ID | Question | Provisional default | Why/blocking |
-|---|---|---|---|
-| P26 | Saltpack vs documented container? | Documented container (age STREAM-style or `tck-frame/v1` with spec/vectors); Saltpack only for interop. | No maintained Rust Saltpack crate. |
-| P27 | Use badge.blue attestations for town authority signatures? | Yes if the principal accepts a community spec; otherwise a custom signed envelope with P-256/K-256. | Attestations are ECDSA; Ed25519 is not ATProto-compatible. |
-| P28 | PQ migration: hybrid from day one, or rewrap later? | Design algorithm IDs; implement hybrid X25519+ML-KEM for the keep before real data; mark experimental. | Harvest-now-decrypt-later; rewrapping is cheap but only if the envelope supports it. |
-| P29 | Is an independent crypto audit required before keep data? | Yes; budget for it. | The keep’s failure mode is permanent disclosure. |
-
-### 9.7 Rust and operations
-
-| ID | Question | Provisional default | Why/blocking |
-|---|---|---|---|
-| P30 | Accept WIP Rust ATProto crates, or build on the TypeScript reference via sidecar? | Rust crates; pin/vendor; budget for upstream fixes. | The Rust ecosystem is the reason this is viable; a sidecar adds a language and a process. |
-| P31 | Single binary/CLI + optional server? | Yes; workspace with `lib` + `bin`; server optional. | Matches the `keytog` CLI posture and deployment simplicity. |
-| P32 | Platforms? | macOS/Linux first; Windows later. | Affects keychain, file locking, and packaging. |
-| P33 | License? | Apache-2.0 or MIT/Apache-2.0 dual; verify compatibility with `rsky` (Apache-2.0). | Distribution and contribution. |
-| P34 | Is running a Keybase-compatible server (trademark/impersonation) acceptable? | No; use a new name and marks. | The full-server path is not recommended anyway. |
-
-**If no answers arrive:** proceed with the provisional defaults, but do not start Phase 3/4 (ramparts/keep key material) until P5, P8, P12, P18, and P21 are answered. Those are the decisions that can invalidate the key hierarchy or the threat model.
+| **D1** | **Scope of `keytog`:** Build the **ATProto-native Town/Castle/Keep CLI & library** (with no legacy Keybase server), and optionally add a standalone `keytog saltpack` subcommand only if you want local Saltpack file compatibility? | **ATProto-native Town/Castle/Keep app** (`tck-frame/v1` + `XWing` HPKE); no legacy Keybase server. | Building a Keybase server would divert 12–24 months into legacy RPC reverse-engineering. |
+| **D2** | **NSID Namespace:** Which domain do you control for the Lexicon NSIDs (replacing placeholder `app.tck.*`)? | Placeholder `dev.keytog.*` (parameterized in config so substituting your reverse-DNS domain is a one-line constant change). | Lexicon `$type` strings are baked into Town signatures and record paths; settle the real domain before publishing production Town records. |
+| **D3** | **Keep Independence (R2):** Confirm that the Keep has **zero** Castle-side key wrap (the Keep’s `K_keep_e` is wrapped only to your own devices and `pk_recovery`, and never to `K_castle_e`)? | **Strict R2 independence.** If you want a “family emergency recovery” tier, that is a Castle sub-zone or a 1-of-5 Shamir share (which alone reveals 0 bits), never a Castle wrap of the Keep key. | Wrapping Keep keys under Castle keys destroys R2 (as proved in §1.1 / §3.1). |
+| **D4** | **Post-Quantum KEM from Day 1:** Use `hpke::kem::XWing` (`MLKEM768-X25519` hybrid PQ KEM in `hpke 0.15.1`) as the default KEM for Keep and Castle envelopes? | **Yes (`XWing` + `ChaCha20Poly1305` default).** Public keys are 1,216 bytes and ciphertexts are 1,120 bytes (easily fitting in JSON/CBOR records), giving immediate A4 protection. | Using classical `X25519` reduces envelope size to 32 bytes but leaves archivedPDS data vulnerable to harvest-now-decrypt-later until rewrapped. |
+| **D5** | **Town Signing Curve & Format:** Use **P-256 (or K-256) with `badge.blue` inline attestations (`atproto-attestation`)** for the Town Authority Key (TAK), rather than Ed25519? | **P-256 with low-S (`badge.blue` inline signature).** Works with hardware enclaves (Secure Enclave / TPM / YubiKey / WebCrypto) AND interoperates with the ATProto attestation ecosystem. | Ed25519 is simpler in pure software but is not a supported ATProto or `badge.blue` curve. |
+| **D6** | **`did:plc` Rotation Key Custody:** After creating the ATProto account, should `keytog` remove the PDS’s key from `did:plc` `rotationKeys` so only your offline key(s) can update the DID document? | **Yes.** Hold `rotationKeys[0..1]` offline; remove the PDS from `rotationKeys`. | If the PDS remains in `rotationKeys`, it can hijack the DID/handle unless detected and reverted within 72 hours. |
+| **D7** | **Castle & Keep Repository Placement (Public Repo vs. Spaces Alpha):** Should Castle and Keep support **both** encrypted records in a standard public repo (works on every PDS today, leaks record count/timing to A1) **and** ATProto Spaces repos (hides record count/blobs from A1 on Spaces-capable PDSes)? | **Support both behind `StorageAdapter`** (`PublicPdsAdapter` in Phase 2–4; `SpacePdsAdapter` as an adapter option). | Spaces is still alpha (`permissioned-data` branch); supporting `PublicPdsAdapter` + `LocalReplicaAdapter` ensures `keytog` works on production PDSes today and offline. |
+| **D8** | **Shamir Threshold & Share Custody (`K_root`):** Is **3-of-5** over $GF(2^8)$ (via `vsss-rs`, encoding shares as human-transcribable words/hex with checksums, held on offline media / non-Castle trustees) the right recovery threshold? | **3-of-5**, with `K_root` deriving `XWing` `(sk_recovery, pk_recovery)` and immediately zeroized. | Threshold `(k, n)` is configurable at `keytog init` (`2 <= k <= n <= 10`). |
+| **D9** | **Town Write Delegation:** Will only you write to the Town initially (via an online Publisher Key delegated by your offline TAK), or do third-party agents need scoped Town write certs in MVP? | **Principal’s TAK + 1 TAK-signed online Publisher Key** (with expiration and scope in the manifest). | Multi-agent delegation uses the exact same TAK-signed delegation cert structure and can be extended to $K$ agents without schema changes. |
+| **D10** | **Project License & MSRV:** Dual **MIT OR Apache-2.0**, Rust **2024 edition** (MSRV **1.87**, required by `hpke 0.15.1`)? | **`MIT OR Apache-2.0`, Rust 2024, MSRV 1.87.** Compatible with all dependencies (`hpke`, `atproto-*`, `rsky-*`, `vsss-rs`). | None unless an older compiler must be supported. |
 
 ---
 
-## 10. Recommended plan
+## 10. Revised Phased Implementation Plan (Vertical TDD Slices)
 
-### Phase 0 — Verification and decisions (2–3 weeks)
+Unlike the Spec and the Prior Plan—which deferred the adversarial test harness to “Phase 6” (horizontal slicing)—every phase below builds its **positive and adversarial tests first at Seam 1 (`keytog-core`) and Seam 2 (`StorageAdapter` + `HostilePdsAdapter`)**. Details for the initial phases live in `plans/ROADMAP.md`, `plans/PHASE-0.md`, and `plans/PHASE-1.md`.
 
-- Answer P1–P34 or accept the provisional defaults.
-- Verify Q5, Q7–Q15 against the target PDS/operator.
-- Build a small Rust spike: `atproto-client` login, `atproto-repo` CAR parse, `hpke` wrap/unwrap, `chacha20poly1305` chunk round-trip.
-- Write the threat model and leak profile; review the keep/castle fix.
-
-**Exit:** no open question blocks Phase 1; the key hierarchy and town log design are approved.
-
-### Phase 1 — Crypto core and container (4–6 weeks)
-
-- `keytog-core`: HPKE wrapping, AEAD, HKDF, nonce handling, padding, AAD, container spec.
-- Known-answer vectors; property tests for chunk reorder/truncation; no custom primitives.
-- Choose `tck-frame/v1` or age STREAM-style; write the spec and vectors.
-
-**Exit:** container round-trips; tampering/truncation detected; vectors pass.
-
-### Phase 2 — Town (4–6 weeks)
-
-- Lexicons for `manifest`/`entry`; TAK generation/offline storage; delegated publisher key.
-- Manifest/head/log; attestations; Rekor/RFC 3161 anchor; verifier.
-- Tests: flipped payload, re-signed entry, swapped manifest, deleted entry, truncated head, tampered blob.
-
-**Exit:** the verifier rejects a hostile-PDS export without the TAK and detects deletion/truncation when the head is known.
-
-### Phase 3 — Ramparts (6–8 weeks)
-
-- Member directory; per-object grants; epoch rotation; revocation; space integration (optional).
-- Grant record schema/signatures; scaling analysis; quota budget.
-- Tests: revoked member future access; compromised device; space credential revocation; metadata leak profile.
-
-**Exit:** future objects unreadable to revoked members; retroactive limit documented/tested; ramparts cannot open the keep.
-
-### Phase 4 — Keep (4–6 weeks)
-
-- Independent hierarchy; device wraps; Shamir 3-of-5; `K_root` commitment; recovery drill.
-- Tests: castle member with full ramparts access cannot open keep; principal opens keep with PDS/ramparts/family offline; 2-of-5 shares zero information; 3-of-5 reconstructs.
-
-**Exit:** the gate-chain drill passes under the corrected hierarchy; recovery drill succeeds.
-
-### Phase 5 — Backup/restore (3–4 weeks)
-
-- Public CAR + blobs; space STAR + blobs; encrypted index; key backup.
-- Restore drill: records, blobs, CIDs, sample decrypt, DID migration, space repo.
-- **Exit:** a full restore has been run end-to-end; an un-restored backup does not count.
-
-### Phase 6 — Adversary simulation and audit (4–6 weeks)
-
-- Full PDS export + firehose + blobs + DID + anchors.
-- Report plaintext bytes, sizes, equality classes, count buckets, timestamps, signature failures.
-- Run each countermeasure individually; identify security theatre.
-- Independent crypto review of the container/AAD/key hierarchy.
-
-**Exit:** every claim has a passing test or an explicit “not guaranteed” statement.
-
-### Phase 7 — Docs/UX (2–3 weeks)
-
-- User-facing zone descriptions; leak assumptions; retroactive revocation limit; crypto-shredding warning; recovery procedure.
-- A non-implementer can answer “who can read this?” and “what happens if my family member’s phone is stolen?”
-
-### Out of scope (explicit)
-
-- Full Keybase-compatible server.
-- Keybase client bridge.
-- Chat, git, wallet, Stellar, PGP, sigchain.
-- Full Saltpack unless P3 says otherwise.
-- Production Spaces reliance (alpha).
-- PQ certification (experimental only).
-
----
-
-## 11. References
-
-### ATProto
-
-- Specs index: https://atproto.com/specs
-- Repository: https://atproto.com/specs/repository
-- Cryptography: https://atproto.com/specs/cryptography
-- DID: https://atproto.com/specs/did
-- Accounts: https://atproto.com/specs/account
-- Media blobs: https://atproto.com/specs/blob
-- Sync: https://atproto.com/specs/sync
-- XRPC: https://atproto.com/specs/xrpc
-- OAuth: https://atproto.com/specs/oauth
-- Lexicon: https://atproto.com/specs/lexicon
-- Account migration guide: https://atproto.com/guides/account-migration
-- Spaces alpha announcement (2026-08-20): https://atproto.com/blog/atproto-spaces-alpha
-- Spaces proposal 0016: https://github.com/bluesky-social/proposals/tree/main/0016-permissioned-data
-- Spaces reference implementation PR: https://github.com/bluesky-social/atproto/pull/5187
-- Repo lexicons: https://github.com/bluesky-social/atproto/tree/main/lexicons/com/atproto/repo
-- `importRepo` lexicon: https://github.com/bluesky-social/atproto/blob/main/lexicons/com/atproto/repo/importRepo.json
-- `reserveSigningKey` lexicon: https://github.com/bluesky-social/atproto/blob/main/lexicons/com/atproto/server/reserveSigningKey.json
-- `listBlobs` lexicon: https://github.com/bluesky-social/atproto/blob/main/lexicons/com/atproto/sync/listBlobs.json
-- `getBlob` lexicon: https://github.com/bluesky-social/atproto/blob/main/lexicons/com/atproto/sync/getBlob.json
-- `getRepo` lexicon: https://github.com/bluesky-social/atproto/blob/main/lexicons/com/atproto/sync/getRepo.json
-- Interop tests: https://github.com/bluesky-social/atproto-interop-tests
-- PLC directory: https://web.plc.directory
-- Rust PDS `rsky`: https://github.com/blacksky-algorithms/rsky
-- `rsky-space`: https://github.com/blacksky-algorithms/rsky/tree/main/rsky-space
-- `atproto-crates`: https://tangled.org/ngerakines.me/atproto-crates
-- `atproto-client` crate: https://crates.io/crates/atproto-client
-- `atproto-repo` crate: https://crates.io/crates/atproto-repo
-- `atproto-attestation` crate: https://crates.io/crates/atproto-attestation
-- badge.blue attestation spec: https://badge.blue/
-
-### Keybase
-
-- Client: https://github.com/keybase/client
-- Saltpack: https://github.com/keybase/saltpack
-- KBFS docs: https://keybase.io/docs/kbfs
-- Keybase Book server/security: https://book.keybase.io/docs/server
-- API docs (v1.0): https://keybase.io/docs/api/1.0
-- `key/add` (P3SKB): https://keybase.io/docs/api/1.0/call/key/add
-- P3SKB format: https://keybase.io/docs/api/1.0/p3skb_format
-- Server source request (open since 2020-05-07): https://github.com/keybase/client/issues/24105
-- Self-hosted server question (open since 2017-03-27): https://github.com/keybase/client/issues/6374
-- Public folders shutdown (2026-12-01): https://www.reddit.com/r/Keybase/comments/1x0atlu/kbfs_public_folders_shutting_down/
-- keybase.pub shutdown (2023-03): https://www.reddit.com/r/Keybase/comments/10xeqbw/keybasepub_shutting_down_on_short_notice/
-
-### Cryptography and standards
-
-- HPKE RFC 9180: https://www.rfc-editor.org/rfc/rfc9180
-- XChaCha20-Poly1305: https://doc.libsodium.org/secret-key_cryptography/aead/chacha20-poly1305
-- RFC 3161: https://www.rfc-editor.org/rfc/rfc3161
-- Sigstore Rekor: https://docs.sigstore.dev/
-- Shamir, “How to Share a Secret” (CACM 1979): https://dl.acm.org/doi/10.1145/359168.359352
-- NIST PQC: https://csrc.nist.gov/projects/post-quantum-cryptography
-- age format: https://age-encryption.org/v1
-
-### Foundational
-
-- Tognazzini, “On Walls and Mouse Holes: Security and privacy,” Ask Tog, November 1999: https://www.asktog.com/columns/031WallsAndMouseholes.html
-- HashiCorp Vault key sharing/seal wrap: https://developer.hashicorp.com/vault/docs/secrets/keys
-
----
-
-## Appendix A — Keybase endpoint surface (evidence for §5)
-
-The client’s `Endpoint:` strings group roughly as follows (counts from `grep -rho 'Endpoint: *"..."' go`; includes test and external URLs):
-
-| Prefix/group | Count |
-|---|---|
-| `stellar` | 37 |
-| `user` | 21 |
-| `test` | 12 |
-| `team` | 11 |
-| `kbfs` | 10 |
-| `sig` | 8 |
-| `key` | 6 |
-| `autoreset` | 6 |
-| `email` | 5 |
-| `account` | 5 |
-| `teambot` | 4 |
-| `merkle` | 4 |
-| `device` | 4 |
-| `downgrade` | 4 |
-| other | ~43 |
-| **Total** | **~180** |
-
-The public API docs list 13 calls. The gap is the point: the docs are not a server specification.
-
----
-
-## Appendix B — Corrections checklist for the Spec
-
-If the Spec is revised, apply these edits:
-
-- [ ] Replace the keep/castle nesting in §5.2/§12.1/§12.2 with an independent keep hierarchy; remove the castle-side wrap of `$K_me`.
-- [ ] Add a signed town head/log and `entryCount`/`prev` to §10; add deletion/truncation tests.
-- [ ] Replace the metadata claim in §9 with the actual public-repo leak; add space/separate-account options.
-- [ ] Replace the deterministic nonce in §6.2 with random per-chunk nonces.
-- [ ] Fix §7.2 P1/P5 chunk-size arithmetic; use a constant ciphertext size and strict buckets.
-- [ ] Replace `accountDID`/`atURI` AAD binding with `vaultId` + a rotatable identity binding; fix Q3.
-- [ ] Resolve the A4 contradiction: PQ hybrid for keep or scope A4 out.
-- [ ] Update §11.1/§15 Q2 with Spaces alpha status and the space-repo model.
-- [ ] Replace §10.3 Option A with the actual `importRepo`/`reserveSigningKey` situation.
-- [ ] Fix Keybase facts: P3SKB, TLF key halves, pinned merkle KIDs, server source.
-- [ ] Rename/mapping the metaphor: Castle → Ramparts; Town → public/outside; add the original four tiers.
-- [ ] Fix the blob backup path (`sync.listBlobs`/`getBlob`, not `listMissingBlobs`).
-- [ ] Add space-repo backup (`space.getRepo` STAR + blobs) and key backup.
-- [ ] Add the missing adversaries (compromised member, malicious share holder, malicious app, relay, device loss).
-- [ ] Add the record-shape/lexicon fixes (`rkey`, `payload`, signature coverage, NSID ownership).
-- [ ] Add the PLC rotation key requirement and the principal-held rotation key.
-- [ ] Update D4/D5/D7 with Rust, grant fan-out, and multiple-space options.
-
----
-
-## Appendix C — What “Keybase on ATProto” should mean for the MVP
-
-A concrete product definition, so the project does not drift into a Keybase reimplementation:
-
-1. **Identity:** ATProto DID + OAuth. No Keybase sigchain; the DID/repo is the identity layer. Device keys for encryption/signing; a device directory.
-2. **Town:** public `<your-ns>.*` records (placeholder; use an NSID you control), TAK-attested, signed head, anchored; readable by any ATProto client. Optional public AppView.
-3. **Ramparts:** family-shared encrypted objects; space repo (optional) or encrypted public records; per-object grants; member directory; revocation; family devices.
-4. **Keep:** personal encrypted objects; independent hierarchy; Shamir 3-of-5; device wraps; airplane-seat access.
-5. **CLI:** `keytog init`, `device add/revoke`, `member add/revoke`, `put/get/ls`, `grant/revoke`, `verify`, `backup/restore`, `anchor`.
-6. **Server:** `keytog-server` for manifest/head, grants, anchor verification, backup; optionally a space host; use an existing PDS for storage. No plaintext keys on the server.
-7. **Out of scope:** Keybase compatibility, chat, git, wallet, Stellar, PGP, full Saltpack, production Spaces reliance.
-
-This is a coherent “Keybase on ATProto”: Keybase-like encrypted objects and device/member grants, built on ATProto identity/repos/blobs, with the town/ramparts/keep security metaphors. It is not a Keybase server, and it should not pretend to be one.
+| Phase | Vertical Slice | Primary Seam | Exit Criterion (Checkable & Exhaustive) |
+|---|---|---|---|
+| **Phase 0** | **Scaffold & KAT Harness** (`keytog-core` skeleton, `XWing` HPKE, `XChaCha20-Poly1305`, `vsss-rs` Shamir, `badge.blue` CID/low-S KATs) | Seam 1 | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` pass; KAT vectors for RFC 9180/`XWing`, `XChaCha20-Poly1305`, Shamir 2-of-5 zero-bit distribution, and low-S ECDSA pass. |
+| **Phase 1** | **Encrypted Container (`tck-frame/v1`) & Anti-Metadata Engine** (1 MiB chunker, non-magic nonce rejection sampler, bucket padding, binary AAD, multi-chunk tampering/truncation tests) | Seam 1 | Adversary inspector on `tck-frame/v1` outputs reports **0** plaintext bytes, **0** exact sizes, **0** equality classes across identical plaintexts, **0** `file-type` magic matches across 10,000 random nonces, and rejects bit-flips, chunk swaps, truncations, and AAD mismatches. |
+| **Phase 2** | **Storage Seam & The Town Gate** (`StorageAdapter`, `LocalReplicaAdapter`, `HostilePdsAdapter`, `PublicPdsAdapter`; Town `manifest` + hash-chained `entry` + TAK `badge.blue` signing + verifier + anchor) | Seam 1 & Seam 2 | Verifier accepts valid Town export and rejects all 6 `HostilePdsAdapter` attacks: (a) flipped payload byte, (b) PDS-forged entry without TAK sig, (c) swapped manifest, (d) deleted middle entry, (e) truncated head (`seq < anchored seq`), (f) relocated `rkey`. |
+| **Phase 3** | **The Castle / Ramparts Gate** (Member `PUK` chain, `K_castle_epoch` `cenvelope`, inline `citem` DEK wrap, selective `grant` mouseholes, epoch rotation, Box/Epoch Auditor) | Seam 1 & Seam 2 | Revoking a member costs $N-1$ `cenvelope` records (<10 KiB); compromised member device cannot decrypt future epochs or ungranted mouseholes; Box Auditor detects PDS serving a stale member `PUK`. |
+| **Phase 4** | **The Keep Gate & Shamir Disaster Recovery** (Genesis `K_root` -> `XWing` `pk_recovery` + 3-of-5 Shamir split + zeroization; independent `K_keep_e` chain; encrypted Keep index; offline “airplane seat” access; crypto-shredding) | Seam 1 & Seam 2 | Full §17.2 Gate-Chain Truth Table passes: Castle member + hostile PDS combined learn **0 bits** of Keep plaintext; principal reads/writes Keep via `LocalReplicaAdapter` with PDS & Castle offline; 3-of-5 shares recover all Keep epochs; 2-of-5 shares leak 0 bits. |
+| **Phase 5** | **Multi-Replica Resilience (`R-1 / R-2 / R-3`), Spaces Adapter & CLI** (`SpacePdsAdapter`, CAR/STAR + paginated blob sync, scheduled restore drill, `keytog` CLI commands & exit-code contract) | Seam 2 & CLI | End-to-end restore drill from `LocalReplicaAdapter` (R-2/R-3) into a clean `PublicPdsAdapter` / `SpacePdsAdapter` account verifies every record CID and blob CID and decrypts random sample to matching plaintext hashes; all CLI commands enforce non-TTY / stdout / stderr / zeroize rules. |

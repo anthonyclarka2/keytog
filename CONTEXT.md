@@ -1,113 +1,121 @@
 # Context: keytog
 
-`keytog` is a Rust command-line tool for cryptographic work in the Keybase
-ecosystem. It does not exist yet: the repository has no manifest and no code.
-Scope is deliberately open. What is fixed is the operating posture: Rust, real
-interoperability where compatibility is claimed, vetted cryptography, and
-careful handling of secrets.
+`keytog` is a Rust CLI and library for cryptographic personal data management
+and sharing on ATProto, modelled on Tognazzini's **Town / Castle (Ramparts) /
+Keep** security architecture and harvesting Keybase's best client-side
+cryptographic patterns (Per-User Keys, Per-Team/Zone Keys, Box Auditing, and
+chunked authenticated containers).
+
+## Context pointers
+
+- **Adversarial review, protocol findings, corrected key hierarchy, and D1–D10
+  principal decisions:** read `plans/RESEARCH-atproto-keybase.md` before
+  changing cryptographic designs, record schemas, or scope.
+- **Original input specification (v0.1, with known errata):** read
+  `plans/SPEC-atproto-town-castle-keep-v0.1.md` when checking original
+  requirements (R1, R2, B1–B5, P1–P6).
+- **Phased vertical-slice plan and seams under test:** read `plans/ROADMAP.md`,
+  `plans/PHASE-0.md`, and `plans/PHASE-1.md` before scaffolding or writing code.
 
 ## Status
 
-- Pre-scaffold. No `Cargo.toml`, source tree, tests, or releases.
-- No command surface, input format, or output format has been agreed.
-- Nothing here authorizes a compatibility claim. A format is compatible when it
-  passes known-answer vectors from the format's spec or a sibling implementation.
-- Research (2026-11-03): `plans/RESEARCH-atproto-keybase.md` assesses the
-  ATProto town/castle/keep specification, Spaces, Keybase server feasibility, and
-  a Rust path. It records provisional defaults, not decisions.
+- Pre-scaffold. No `Cargo.toml`, source tree, tests, or releases yet.
+- Research & architecture review completed (2026-11-03, rev 2.0):
+  `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
+  planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key
+  hierarchy, `hpke 0.15.1` (`XWing` PQ KEM), `badge.blue` attestations, PDS
+  MIME-sniffing (`file-type`), Spaces blob isolation, and Keybase server
+  feasibility.
+- Principal decisions **D1–D10** (`plans/RESEARCH-atproto-keybase.md` §9) carry
+  documented defaults and await principal confirmation.
 
 ## Non-negotiables
 
 | Area | Rule |
 | --- | --- |
-| Language | Rust. Edition, MSRV, and crate layout are chosen at scaffold time. |
-| Cryptography | Library primitives only. No custom constructions, KDFs, or wire formats. |
-| Compatibility | Claim a format only after it passes that format's test vectors. |
-| Secrets | Zeroize buffers; keep secrets out of `Debug`, logs, errors, argv, and shell history. |
-| CLI contract | Machine-readable data on stdout, diagnostics on stderr, documented exit codes, no prompt in non-TTY mode. |
-| Dependencies | Audited, maintained crates; every new crypto dependency is justified under Decisions. |
+| Language | Rust 2024 edition (MSRV 1.87+ for `hpke 0.15.1`). |
+| Cryptography | Vetted crates only (`hpke`, `chacha20poly1305`, `vsss-rs`, `p256`/`k256`, `atproto-attestation`). Zero custom primitives or KDFs. |
+| Compatibility | Claim a format only after passing known-answer test vectors from the spec or reference implementation. |
+| Secrets | Wrap secrets in `zeroize` types; never expose secret bytes in `Debug`, `Display`, logs, error text, argv, or shell history. |
+| CLI contract | Machine-readable data on stdout, diagnostics on stderr, documented exit codes, no prompt when stdin is not a TTY. |
+| Vendor survival | The PDS is an untrusted ciphertext/record store, never a required custom server or key holder. |
 
 ## Ecosystem terms
 
-- **Keybase**: identity and end-to-end encryption service; `../client` is its
-  client and protocol repository.
-- **saltpack**: Keybase's chunked message format built on NaCl, with binary and
-  armored encodings. Specs and a Go implementation are in `../saltpack`.
-- **kbpgp**: Keybase's PGP implementation, in `../kbpgp`.
-- **triplesec**: Keybase's legacy encryption format, in `../triplesec`.
-- **Armor**: textual framing for binary ciphertext. saltpack uses a base62
-  variant with period markers rather than PGP's base64.
-- **ATProto**: the AT Protocol; identity is a DID, data lives in signed
-  repositories hosted by a PDS, blobs are content-addressed. The Rust ecosystem
-  includes `atproto-client`, `atproto-repo`, and the `rsky` PDS/Spaces crates.
-- **Spaces**: an ATProto alpha extension for permissioned data. It provides
-  access control, not confidentiality, and has its own repo/sync format.
-- **PDS**: Personal Data Server, the service hosting an ATProto account's repo
-  and blobs.
+- **Town / Castle (Ramparts) / Keep**: concentric zones from Tognazzini's *Ask
+  Tog* column 031 (*"On Walls and Mouse Holes"*, Nov 1999): public signed
+  broadcast (**Town**), family-shared with R1 adjustable porosity (**Castle**),
+  and principal-only refuge with R2 strict independence (**Keep**).
+- **PUK / PTK / Box Auditor**: Keybase's Per-User Key (`03-puk.md`),
+  Per-Team Key (`06-crypto.md`), and Box Auditor (`12-box-auditor.md`) in
+  `../book-content/D-docs/03-teams/`, adapted in `keytog` so adding a device is
+  $O(1)$, whole-Castle object writes are $O(1)$, and member revocation is
+  $O(N)$.
+- **`XWing` (`MLKEM768-X25519`)**: hybrid post-quantum HPKE KEM shipped by
+  default in `hpke 0.15.1` (`KEM_ID = 0x647a`), used with `ChaCha20Poly1305` to
+  protect Keep and Castle envelopes against harvest-now-decrypt-later (A4).
+- **`tck-frame/v1`**: `keytog`'s per-blob chunk container (exact 1 MiB
+  ciphertext blobs, 24-byte non-magic random nonce prefix that never triggers
+  PDS `file-type` MIME sniffing, 86-byte binary AAD bound to `vaultId`).
+- **`badge.blue`**: CID-first ECDSA (P-256 / K-256 low-S) record attestation
+  spec (`atproto-attestation 0.14.5`), used with a hash-chained `prev`/`seq` log
+  for Town authenticity and truncation detection.
+- **Spaces**: ATProto permissioned-data alpha (Proposal 0016, PR #5187 branch
+  `permissioned-data`). Provides access control (not confidentiality) and
+  isolates `space_record_blob` from public `sync.getBlob`/`listBlobs`.
 
-## Shape (proposal, not a decision)
+## Shape (Deep Modules & Seams)
 
-The scopes still on the table share a shape:
-
-- A pure core that maps bytes to bytes and never touches the terminal,
-  filesystem prompts, or network.
-- A thin CLI adapter that parses arguments, reads inputs, calls the core, and
-  formats output and exit codes.
-- Key and identity handling behind a storage seam, so formats can change without
-  rewriting commands.
-
-Build this only after the scope question is settled. It is a discussion
-placeholder, not an architecture commitment.
+1. **`keytog-core` (Seam 1 — Pure Cryptographic & Gate Module):** maps bytes to
+   bytes (`tck-frame/v1` seal/open, `XWing` HPKE wrap/unwrap, `PUK`/Keep/Castle
+   epoch chains, Shamir 3-of-5 recovery, `badge.blue` + Town hash-chain
+   verifier, Adversary Byte Inspector). Zero I/O, zero network, zero terminal.
+2. **`keytog-atproto` (Seam 2 — `StorageAdapter` Module):** abstracts repo and
+   blob persistence across four adapters: `LocalReplicaAdapter` (offline Keep &
+   R-2/R-3 backups), `HostilePdsAdapter` (fault-injecting adversary simulator),
+   `PublicPdsAdapter`, and `SpacePdsAdapter`.
+3. **`keytog-cli` (Thin CLI Adapter):** parses args, reads inputs, invokes
+   `keytog-core` and `StorageAdapter`, and formats output and exit codes.
 
 ## Decisions
 
 | Decision | Choice | Why |
 | --- | --- | --- |
-| Language | Rust | User choice for a portable single-binary CLI. |
-| Initial scope | Undecided | User has not chosen between saltpack operations, key conversion, broader tooling, or the ATProto town/castle/keep app. |
-| Scope authority | This file | Agents must not infer a command surface from the repository name. |
-| Interop evidence | Spec vectors or a sibling implementation | Round-tripping against our own code proves consistency, not compatibility. |
-| Documentation split | `AGENTS.md` for rules, `CONTEXT.md` for project truth | Keeps always-loaded instructions short and durable context separate. |
+| Language | Rust | Portable single-binary CLI, strong memory/type safety, mature crypto and ATProto crates. |
+| Keybase server replacement | **Rejected** (pending D1 confirmation) | Full Keybase server requires reverse-engineering ~180 undocumented HTTP endpoints and ~505 Avro RPCs (`plans/RESEARCH-atproto-keybase.md` §3); building native ATProto `keytog` achieves the goal directly. |
+| Custom `keytog-server` | **Rejected** | Manifests, entries, items, and grants are standard ATProto records; verification is client-side. A required custom server violates the vendor-survival rule. |
+| Scope authority | This file & `plans/RESEARCH-atproto-keybase.md` §9 | Agents must not invent commands or wire formats outside settled decisions. |
+| Interop evidence | Spec KAT vectors or sibling implementation | Round-tripping against our own code proves consistency, not compatibility. |
 
-## Open questions
+## Open questions (Principal Decisions D1–D10)
 
-1. **Scope**: saltpack encrypt/sign/verify, Keybase key export/import, a broader
-   crypto toolbox, or something else? Is it the ATProto town/castle/keep app
-   described in `plans/RESEARCH-atproto-keybase.md`, a Keybase-compatible
-   server, or both? (Research verdict: build the ATProto app, not the server.)
-2. **Compatibility targets**: which saltpack versions and message types, and does
-   anything need to match kbpgp or triplesec? If the ATProto app is chosen, does
-   Saltpack interoperability matter at all?
-3. **Network**: offline-only, or does the tool talk to Keybase servers? If the
-   ATProto app is chosen: which PDS, and does it support Spaces?
-4. **Key storage**: passphrase-derived keys, OS keychain, files, or an SSH/GPG
-   agent? The ATProto design requires random root keys plus Shamir shares, not a
-   passphrase-derived root.
-5. **Identity**: does the tool resolve Keybase users, or only operate on local
-   key material? If ATProto: `did:plc` or `did:web`, and who holds the PLC
-   rotation key?
-6. **Platforms**: macOS only, Linux, Windows, or all three?
-7. **Distribution**: single binary, Homebrew, crates.io, or none yet?
-8. **Layout**: one crate with `lib` + `bin`, or a workspace that grows?
-9. **License**: undecided. Choose before publishing.
-10. **Name**: confirm `keytog` is both the binary and the crate name.
-11. **ATProto threat model**: is the PDS hostile or curious; is the quantum
-    adversary in scope for the keep; must metadata (existence/count) be hidden?
-12. **Keybase server**: is a self-hosted or compatible Keybase server a goal, or
-    only a research question? The assessment says it is not viable from the
-    client and public docs alone.
+See `plans/RESEARCH-atproto-keybase.md` §9 for full context and recommended
+defaults:
 
-Resolve these in conversation, then move the answer to Decisions.
+1. **D1 (Scope):** Confirm ATProto-native Town/Castle/Keep app (no legacy
+   Keybase server), and whether optional Saltpack v2 CLI file encrypt/decrypt is
+   wanted.
+2. **D2 (NSID domain):** Which domain do you control for Lexicon NSIDs (default
+   placeholder `dev.keytog.*`)?
+3. **D3 (Keep R2 independence):** Confirm zero Castle-side wrap of Keep keys.
+4. **D4 (PQ KEM):** Confirm `hpke::kem::XWing` (`MLKEM768-X25519`) +
+   `ChaCha20Poly1305` as default KEM from Day 1.
+5. **D5 (Town TAK curve):** Confirm P-256 low-S with `badge.blue` inline
+   attestations.
+6. **D6 (`did:plc` rotationKeys):** Confirm removing the PDS from `rotationKeys`
+   after account creation so only your offline key(s) control the DID document.
+7. **D7 (Castle/Keep repo placement):** Confirm supporting both
+   `PublicPdsAdapter` and `SpacePdsAdapter` behind `StorageAdapter`.
+8. **D8 (Shamir threshold):** Confirm 3-of-5 Shamir over $GF(2^8)$ (`vsss-rs`)
+   for `K_root` -> `XWing` `pk_recovery`.
+9. **D9 (Town write delegation):** Principal TAK + 1 online Publisher Key for
+   MVP, or multi-agent delegation certs immediately?
+10. **D10 (License & MSRV):** Confirm `MIT OR Apache-2.0`, Rust 2024, MSRV 1.87.
 
 ## Near-term sequence
 
-1. Read `plans/RESEARCH-atproto-keybase.md`. Settle scope and compatibility
-   targets; answer questions 1, 2, 11, and 12 first.
-2. If the ATProto app is chosen, run the Phase 0 verification tasks in
-   `plans/RESEARCH-atproto-keybase.md` §8 against the target PDS/operator.
-3. Scaffold the smallest crate that supports the chosen scope.
-4. Add the first known-answer vector test before the first command.
-5. Keep `plans/ROADMAP.md` current once there is more than one phase of work.
-
-This file records settled decisions and open questions, not implementation
-detail. Update it in the same change that changes a decision.
+1. Principal reviews `plans/RESEARCH-atproto-keybase.md` §9 and confirms or
+   overrides D1–D10.
+2. Execute `plans/PHASE-0.md` (workspace scaffold + 4 KAT slices at Seam 1).
+3. Execute `plans/PHASE-1.md` (`tck-frame/v1` chunk container + Adversary Byte
+   Inspector at Seam 1).

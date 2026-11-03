@@ -1,0 +1,38 @@
+# Phase 1: `tck-frame/v1` Container, Padding, and Adversary Byte Inspector
+
+**Status:** Blocked on Phase 0 completion.
+**Seam under test:** Seam 1 (`keytog-core::container` and `keytog-core::adversary`).
+
+## Goal
+
+Implement the `tck-frame/v1` chunked authenticated container (§5 of `plans/RESEARCH-atproto-keybase.md`) so that any plaintext object is transformed into a bucketed sequence of **exact 1,048,576-byte (1 MiB) ciphertext blobs** with non-magic leading nonce bytes, 86-byte binary AAD binding, and encrypted header metadata (`true_plaintext_len`, `true_chunk_count`, `padded_chunk_count`).
+
+## Vertical Slices (Red → Green)
+
+1. **Slice 1.1 — Non-Magic Nonce Generator (`keytog-core::nonce`):**
+   - **Test (Red):** Generate 10,000 nonces; assert every nonce has `nonce[0] in 0x01..=0x1E`, matches zero `file-type` / IANA magic signatures (`infer` crate check returns `None` for all 10,000), and has zero duplicates.
+   - **Implementation (Green):** CSPRNG 24-byte nonce generator with rejection sampling on `nonce[0..4]`.
+2. **Slice 1.2 — Fixed 1 MiB Chunk Sealer & Opener (`keytog-core::container`):**
+   - **Test (Red):** Round-trip plaintexts of `0 B`, `1 B`, `1,048,512 B` (exact 1-chunk boundary), `1,048,513 B` (2 chunks), and `5 MiB` (padded to 8 chunks):
+     - Assert every emitted chunk is **exactly `1,048,576` bytes**.
+     - Assert chunk count is padded to the configured bucket.
+     - Assert dummy chunks (`i >= true_chunk_count`) decrypt under `DEK` with `is_dummy_chunk = 1` in AAD and are discarded on reassembly.
+   - **Implementation (Green):** `seal_object` and `open_object` using `XChaCha20Poly1305` and the 86-byte binary AAD (§5.4).
+3. **Slice 1.3 — Tamper, Reorder, Truncation, and Context-Transfer Rejection:**
+   - **Test (Red):** Verify `open_object` fails with a specific error when:
+     - Any byte in nonce, ciphertext, or tag is flipped.
+     - Chunk `0` and Chunk `1` are swapped or duplicated.
+     - The final chunk (or a dummy padding chunk) is dropped (`chunks.len() != padded_chunk_count`).
+     - Any AAD field (`vault_id`, `zone_id`, `epoch`, `object_id`, `chunk_index`, `padded_chunk_count`) is altered.
+   - **Implementation (Green):** Header cross-check (`header.padded_chunk_count == chunks.len()`) and per-chunk AAD verification.
+4. **Slice 1.4 — Seam 1 Adversary Byte Inspector (`keytog-core::adversary`):**
+   - **Test (Red):** Encrypt two identical plaintexts and two different plaintexts of the same bucket size; pass only the resulting blobs and record metadata to `AdversaryInspector::analyze`:
+     - Assert `plaintext_bytes_recovered == 0`.
+     - Assert `exact_sizes_recovered == 0`.
+     - Assert `equality_classes_found == 0` (distinct CIDs and nonces for identical plaintexts).
+     - Assert `mime_sniff_matches == 0`.
+   - **Implementation (Green):** `AdversaryInspector` analyzer in `keytog-core`.
+
+## Completion Criterion
+
+All four slices pass `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `cargo check`.
