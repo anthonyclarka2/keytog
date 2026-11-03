@@ -8,10 +8,11 @@ authenticated containers.
 
 ## Status
 
-Phase 0 complete: workspace scaffold and cryptographic known-answer harness.
-Phase 1 (`tck-frame/v1`) is next. Pre-alpha: wire formats, record schemas, and
-command names may change. Principal decisions D1–D10 were confirmed on
-2026-11-03 and are recorded in `CONTEXT.md`.
+Phase 0 and Phase 1 complete: workspace scaffold, cryptographic known-answer
+harness, `tck-frame/v1` container, and adversary byte inspector. Phase 2
+(`StorageAdapter` + Town authenticity) is next. Pre-alpha: wire formats, record
+schemas, and command names may change. Principal decisions D1–D10 were
+confirmed on 2026-11-03 and are recorded in `CONTEXT.md`.
 
 ## Scope
 

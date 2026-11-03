@@ -21,9 +21,10 @@ chunked authenticated containers).
 
 ## Status
 
-- Phase 0 complete (2026-11-03): workspace scaffold and cryptographic KAT
-  harness pass `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test` (34 tests), and `cargo check`. Phase 1 is next.
+- Phase 0 and Phase 1 complete (2026-11-03). The workspace, KAT harness,
+  `tck-frame/v1` container, nonce generator, and adversary inspector pass
+  `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+  `cargo test` (64 tests), and `cargo check`. Phase 2 is next.
 - Research & architecture review completed (2026-11-03, rev 2.0):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key
@@ -121,5 +122,6 @@ and any user-facing account-setup flow.
    of D1–D10.~~ Completed 2026-11-03.
 2. ~~Execute `plans/PHASE-0.md` (workspace scaffold + four KAT slices at Seam
    1).~~ Completed 2026-11-03.
-3. Execute `plans/PHASE-1.md` (`tck-frame/v1` chunk container + Adversary Byte
-   Inspector at Seam 1). Next.
+3. ~~Execute `plans/PHASE-1.md` (`tck-frame/v1` chunk container + Adversary Byte
+   Inspector at Seam 1).~~ Completed 2026-11-03.
+4. Plan and execute Phase 2 (`StorageAdapter` + Town authenticity). Next.

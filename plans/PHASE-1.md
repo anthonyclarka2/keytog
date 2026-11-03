@@ -1,8 +1,8 @@
 # Phase 1: `tck-frame/v1` Container, Padding, and Adversary Byte Inspector
 
-**Status:** Active. Phase 0 is complete. Two parallel tracks are defined in
-`plans/PHASE-1-SPLIT.md`: macOS owns nonce + container; Linux owns the
-adversary inspector and independent `file-type` verification.
+**Status:** Complete 2026-11-03. Both parallel tracks merged: macOS nonce +
+container (PR #1) and Linux adversary inspector + `file-type` oracle (PR #2).
+The split contract is recorded in `plans/PHASE-1-SPLIT.md`.
 **Seam under test:** Seam 1 (`keytog-core::container` and `keytog-core::adversary`).
 
 ## Goal
@@ -38,3 +38,28 @@ Implement the `tck-frame/v1` chunked authenticated container (§5 of `plans/RESE
 ## Completion Criterion
 
 All four slices pass `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `cargo check`.
+
+## Verification (2026-11-03)
+
+```text
+cargo fmt --all -- --check                      # clean
+cargo clippy --all-targets -- -D warnings       # clean
+cargo test                                      # 64 passed
+cargo check                                     # clean
+```
+
+Test breakdown: 50 library tests (Phase 0 KATs, nonce, container), 11 adversary
+integration tests, 1 HPKE KAT, 2 XChaCha20-Poly1305 KATs.
+
+Independent Linux verification:
+
+- Node `file-type` 22.3.0: **0 matches** across 10,000 generated nonces and
+  6 real sealed chunks.
+- Real-blob black-box analysis over two identical plaintexts re-sealed under
+  different nonces plus one different plaintext of the same bucket: all four
+  counters `0`.
+- The oracle resolves `file-type` through `FILE_TYPE_MODULE`; `node_modules`
+  is not committed.
+
+The macOS branch was rebased onto the Linux merge and the full suite re-ran
+before merging. Merge commits: Linux `5ee6396`, macOS `6a55848` / `bf63005`.

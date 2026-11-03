@@ -1,6 +1,8 @@
 # Phase 1 Parallel Split
 
-**Status:** Active. Two tracks branch from `main` and merge sequentially.
+**Status:** Complete 2026-11-03. Both tracks merged sequentially (Linux PR #2
+first, macOS PR #1 rebased and merged second). This file remains as the record
+of the split contract and the verification procedure.
 **Base commit:** `2ae060f` (Phase 0 complete).
 
 ## Tracks
