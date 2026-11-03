@@ -1,0 +1,825 @@
+//! `tck-frame/v1` fixed-size chunk container.
+//!
+//! Every blob is exactly 1 MiB: a 24-byte nonce, 1,048,536 bytes of
+//! XChaCha20-Poly1305 ciphertext, and a 16-byte tag. Chunk 0 carries a
+//! 24-byte encrypted header followed by up to 1,048,512 bytes of plaintext.
+//! Later chunks carry up to 1,048,536 bytes. Objects are padded to a
+//! power-of-two chunk count with authenticated dummy chunks.
+
+use std::fmt;
+
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use hpke::rand_core::{CryptoRng, UnwrapErr};
+use zeroize::Zeroizing;
+
+use crate::keys::ObjectDek;
+use crate::nonce::{NONCE_LEN, generate_nonce_with_rng};
+
+/// Total size of one `tck-frame/v1` blob.
+pub const CHUNK_TOTAL_LEN: usize = 1_048_576;
+
+/// AEAD plaintext capacity of a non-header chunk.
+pub const CHUNK_PLAINTEXT_LEN: usize = CHUNK_TOTAL_LEN - NONCE_LEN - 16;
+
+/// Encrypted object-header length.
+pub const HEADER_LEN: usize = 24;
+
+/// Payload capacity of chunk 0 after its encrypted header.
+pub const FIRST_CHUNK_PAYLOAD_LEN: usize = CHUNK_PLAINTEXT_LEN - HEADER_LEN;
+
+/// Fixed binary AAD length.
+pub const AAD_LEN: usize = 90;
+
+/// Maximum chunks in one record (64 MiB of plaintext).
+pub const MAX_CHUNKS: u32 = 64;
+
+/// Maximum plaintext length supported by one record.
+pub const MAX_PLAINTEXT_LEN: u64 =
+    FIRST_CHUNK_PAYLOAD_LEN as u64 + (MAX_CHUNKS as u64 - 1) * CHUNK_PLAINTEXT_LEN as u64;
+
+const HEADER_MAGIC: &[u8] = b"TCK1";
+const AAD_PREFIX: &[u8; 16] = b"tck/v1/chunk-aad";
+
+/// Zone identifier bound into the chunk AAD.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZoneId {
+    /// Family-shared Castle zone.
+    Castle = 1,
+    /// Principal-only Keep zone.
+    Keep = 2,
+    /// Guild or other scoped shared zone.
+    Guild = 3,
+}
+
+/// Stable object context bound into every chunk's AAD.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectContext {
+    /// Vault identifier, stable across DID and handle changes.
+    pub vault_id: [u8; 16],
+    /// Zone identifier.
+    pub zone_id: ZoneId,
+    /// Zone epoch.
+    pub epoch: u64,
+    /// Object identifier.
+    pub object_id: [u8; 16],
+}
+
+/// Decrypted `tck-frame/v1` object header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectHeader {
+    /// Exact plaintext length.
+    pub true_plaintext_len: u64,
+    /// Number of chunks that carry plaintext.
+    pub true_chunk_count: u32,
+    /// Number of chunks in the padded bucket.
+    pub padded_chunk_count: u32,
+}
+
+impl ObjectHeader {
+    fn encode(&self) -> [u8; HEADER_LEN] {
+        let mut encoded = [0u8; HEADER_LEN];
+        encoded[..4].copy_from_slice(HEADER_MAGIC);
+        encoded[4..12].copy_from_slice(&self.true_plaintext_len.to_be_bytes());
+        encoded[12..16].copy_from_slice(&self.true_chunk_count.to_be_bytes());
+        encoded[16..20].copy_from_slice(&self.padded_chunk_count.to_be_bytes());
+        encoded[20..24].copy_from_slice(&0u32.to_be_bytes());
+        encoded
+    }
+
+    fn decode(encoded: &[u8]) -> Result<Self, ContainerError> {
+        if encoded.len() != HEADER_LEN || &encoded[..4] != HEADER_MAGIC {
+            return Err(ContainerError::InvalidHeader);
+        }
+
+        let true_plaintext_len = u64::from_be_bytes(
+            encoded[4..12]
+                .try_into()
+                .map_err(|_| ContainerError::InvalidHeader)?,
+        );
+        let true_chunk_count = u32::from_be_bytes(
+            encoded[12..16]
+                .try_into()
+                .map_err(|_| ContainerError::InvalidHeader)?,
+        );
+        let padded_chunk_count = u32::from_be_bytes(
+            encoded[16..20]
+                .try_into()
+                .map_err(|_| ContainerError::InvalidHeader)?,
+        );
+        let flags = u32::from_be_bytes(
+            encoded[20..24]
+                .try_into()
+                .map_err(|_| ContainerError::InvalidHeader)?,
+        );
+
+        if flags != 0 {
+            return Err(ContainerError::InvalidHeader);
+        }
+
+        Ok(Self {
+            true_plaintext_len,
+            true_chunk_count,
+            padded_chunk_count,
+        })
+    }
+}
+
+/// A sealed object and its plaintext metadata.
+pub struct SealedObject {
+    header: ObjectHeader,
+    chunks: Vec<Vec<u8>>,
+}
+
+impl SealedObject {
+    /// Returns the header that is encrypted inside chunk 0.
+    #[must_use]
+    pub fn header(&self) -> ObjectHeader {
+        self.header
+    }
+
+    /// Returns the exact 1 MiB blobs.
+    #[must_use]
+    pub fn chunks(&self) -> &[Vec<u8>] {
+        &self.chunks
+    }
+
+    /// Consumes the object and returns its blobs.
+    #[must_use]
+    pub fn into_chunks(self) -> Vec<Vec<u8>> {
+        self.chunks
+    }
+}
+
+impl fmt::Debug for SealedObject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealedObject")
+            .field("header", &self.header)
+            .field("chunk_count", &self.chunks.len())
+            .finish()
+    }
+}
+
+/// Errors from `tck-frame/v1` sealing and opening.
+#[derive(Debug, thiserror::Error)]
+pub enum ContainerError {
+    /// The object exceeds one record's 64-chunk limit.
+    #[error("object is too large for one record")]
+    TooLarge,
+    /// The chunk count is zero, non-power-of-two, or above the limit.
+    #[error("invalid chunk count")]
+    InvalidChunkCount,
+    /// A chunk is not exactly 1 MiB.
+    #[error("invalid chunk length")]
+    InvalidChunkLength,
+    /// The encrypted header is malformed or inconsistent with the blob set.
+    #[error("invalid object header")]
+    InvalidHeader,
+    /// AEAD authentication failed.
+    #[error("chunk authentication failed")]
+    Authentication,
+    /// The reassembled plaintext length does not match the header.
+    #[error("object length mismatch")]
+    LengthMismatch,
+    /// Encryption failed.
+    #[error("chunk encryption failed")]
+    Encrypt,
+    /// Decryption context construction failed.
+    #[error("chunk decryption failed")]
+    Decrypt,
+}
+
+/// Builds the fixed 90-byte binary AAD for one chunk.
+#[must_use]
+pub fn build_aad(
+    context: &ObjectContext,
+    chunk_index: u32,
+    padded_chunk_count: u32,
+    is_dummy: bool,
+    nonce: &[u8; NONCE_LEN],
+) -> [u8; AAD_LEN] {
+    let mut aad = [0u8; AAD_LEN];
+    aad[..16].copy_from_slice(AAD_PREFIX);
+    aad[16..32].copy_from_slice(&context.vault_id);
+    aad[32] = context.zone_id as u8;
+    aad[33..41].copy_from_slice(&context.epoch.to_be_bytes());
+    aad[41..57].copy_from_slice(&context.object_id);
+    aad[57..61].copy_from_slice(&chunk_index.to_be_bytes());
+    aad[61..65].copy_from_slice(&padded_chunk_count.to_be_bytes());
+    aad[65] = u8::from(is_dummy);
+    aad[66..90].copy_from_slice(nonce);
+    aad
+}
+
+/// Returns the number of real chunks needed for `len` plaintext bytes.
+///
+/// # Errors
+///
+/// Returns [`ContainerError::TooLarge`] when the object exceeds
+/// [`MAX_PLAINTEXT_LEN`].
+pub fn chunk_count_for_len(len: u64) -> Result<u32, ContainerError> {
+    let first = FIRST_CHUNK_PAYLOAD_LEN as u64;
+    let count = if len <= first {
+        1
+    } else {
+        1 + (len - first).div_ceil(CHUNK_PLAINTEXT_LEN as u64)
+    };
+
+    if count > u64::from(MAX_CHUNKS) {
+        return Err(ContainerError::TooLarge);
+    }
+
+    u32::try_from(count).map_err(|_| ContainerError::TooLarge)
+}
+
+/// Returns the power-of-two bucket for a real chunk count.
+///
+/// # Errors
+///
+/// Returns [`ContainerError::InvalidChunkCount`] for zero and
+/// [`ContainerError::TooLarge`] above [`MAX_CHUNKS`].
+pub fn padded_chunk_count(true_chunk_count: u32) -> Result<u32, ContainerError> {
+    if true_chunk_count == 0 {
+        return Err(ContainerError::InvalidChunkCount);
+    }
+    if true_chunk_count > MAX_CHUNKS {
+        return Err(ContainerError::TooLarge);
+    }
+    Ok(true_chunk_count.next_power_of_two())
+}
+
+/// Seals an object using the OS CSPRNG.
+///
+/// # Errors
+///
+/// Returns [`ContainerError::TooLarge`] when the plaintext exceeds one record,
+/// or an encryption error when the AEAD fails.
+///
+/// # Panics
+///
+/// Panics if the operating system CSPRNG fails. Use
+/// [`seal_object_with_rng`] for deterministic or injected randomness.
+pub fn seal_object(
+    plaintext: &[u8],
+    dek: &ObjectDek,
+    context: &ObjectContext,
+) -> Result<SealedObject, ContainerError> {
+    seal_object_with_rng(plaintext, dek, context, &mut UnwrapErr(getrandom::SysRng))
+}
+
+/// Seals an object with an explicit RNG for nonces and padding.
+///
+/// # Errors
+///
+/// Returns [`ContainerError::TooLarge`] when the plaintext exceeds one record,
+/// or an encryption error when the AEAD fails.
+pub fn seal_object_with_rng(
+    plaintext: &[u8],
+    dek: &ObjectDek,
+    context: &ObjectContext,
+    rng: &mut impl CryptoRng,
+) -> Result<SealedObject, ContainerError> {
+    let true_plaintext_len =
+        u64::try_from(plaintext.len()).map_err(|_| ContainerError::TooLarge)?;
+    let true_chunk_count = chunk_count_for_len(true_plaintext_len)?;
+    let padded_chunk_count = padded_chunk_count(true_chunk_count)?;
+    let padded_len = usize::try_from(padded_chunk_count).map_err(|_| ContainerError::TooLarge)?;
+
+    let header = ObjectHeader {
+        true_plaintext_len,
+        true_chunk_count,
+        padded_chunk_count,
+    };
+
+    let mut chunks = Vec::with_capacity(padded_len);
+    let mut offset = 0usize;
+
+    for index in 0..padded_chunk_count {
+        let is_dummy = index >= true_chunk_count;
+        let mut buffer = Zeroizing::new(vec![0u8; CHUNK_PLAINTEXT_LEN]);
+        let mut used = 0usize;
+
+        if index == 0 {
+            buffer[..HEADER_LEN].copy_from_slice(&header.encode());
+            let remaining = true_plaintext_len - offset as u64;
+            let take = usize::try_from(remaining.min(FIRST_CHUNK_PAYLOAD_LEN as u64))
+                .map_err(|_| ContainerError::TooLarge)?;
+            buffer[HEADER_LEN..HEADER_LEN + take]
+                .copy_from_slice(&plaintext[offset..offset + take]);
+            offset += take;
+            used = HEADER_LEN + take;
+        } else if !is_dummy {
+            let remaining = true_plaintext_len - offset as u64;
+            let take = usize::try_from(remaining.min(CHUNK_PLAINTEXT_LEN as u64))
+                .map_err(|_| ContainerError::TooLarge)?;
+            buffer[..take].copy_from_slice(&plaintext[offset..offset + take]);
+            offset += take;
+            used = take;
+        }
+
+        if used < CHUNK_PLAINTEXT_LEN {
+            rng.fill_bytes(&mut buffer[used..]);
+        }
+
+        let nonce = generate_nonce_with_rng(rng);
+        let aad = build_aad(context, index, padded_chunk_count, is_dummy, &nonce);
+        chunks.push(seal_chunk(dek, &nonce, &aad, &buffer)?);
+    }
+
+    debug_assert_eq!(offset, plaintext.len());
+
+    Ok(SealedObject { header, chunks })
+}
+
+/// Opens a sealed object.
+///
+/// The header is read from chunk 0 and cross-checked against the observed
+/// chunk count. No caller-supplied header is trusted.
+///
+/// # Errors
+///
+/// Returns [`ContainerError::InvalidChunkCount`],
+/// [`ContainerError::InvalidChunkLength`], [`ContainerError::InvalidHeader`],
+/// [`ContainerError::Authentication`], or [`ContainerError::LengthMismatch`].
+pub fn open_object(
+    chunks: &[Vec<u8>],
+    dek: &ObjectDek,
+    context: &ObjectContext,
+) -> Result<Vec<u8>, ContainerError> {
+    let observed_chunk_count =
+        u32::try_from(chunks.len()).map_err(|_| ContainerError::InvalidChunkCount)?;
+    if observed_chunk_count == 0
+        || observed_chunk_count > MAX_CHUNKS
+        || !observed_chunk_count.is_power_of_two()
+    {
+        return Err(ContainerError::InvalidChunkCount);
+    }
+    if chunks.iter().any(|chunk| chunk.len() != CHUNK_TOTAL_LEN) {
+        return Err(ContainerError::InvalidChunkLength);
+    }
+
+    let first = open_chunk(dek, &chunks[0], context, 0, observed_chunk_count, false)?;
+    let header = ObjectHeader::decode(&first[..HEADER_LEN])?;
+
+    if header.padded_chunk_count != observed_chunk_count
+        || header.true_chunk_count == 0
+        || header.true_chunk_count > observed_chunk_count
+        || padded_chunk_count(header.true_chunk_count).map_err(|_| ContainerError::InvalidHeader)?
+            != observed_chunk_count
+        || chunk_count_for_len(header.true_plaintext_len)
+            .map_err(|_| ContainerError::InvalidHeader)?
+            != header.true_chunk_count
+    {
+        return Err(ContainerError::InvalidHeader);
+    }
+
+    let mut output = Vec::with_capacity(
+        usize::try_from(header.true_plaintext_len).map_err(|_| ContainerError::InvalidHeader)?,
+    );
+    let mut remaining = header.true_plaintext_len;
+    let take = usize::try_from(remaining.min(FIRST_CHUNK_PAYLOAD_LEN as u64))
+        .map_err(|_| ContainerError::InvalidHeader)?;
+    output.extend_from_slice(&first[HEADER_LEN..HEADER_LEN + take]);
+    remaining -= take as u64;
+
+    for index in 1..observed_chunk_count {
+        let is_dummy = index >= header.true_chunk_count;
+        let chunk = &chunks[usize::try_from(index).map_err(|_| ContainerError::InvalidHeader)?];
+        let plaintext = open_chunk(dek, chunk, context, index, observed_chunk_count, is_dummy)?;
+
+        if !is_dummy {
+            let take = usize::try_from(remaining.min(CHUNK_PLAINTEXT_LEN as u64))
+                .map_err(|_| ContainerError::LengthMismatch)?;
+            output.extend_from_slice(&plaintext[..take]);
+            remaining -= take as u64;
+        }
+    }
+
+    if remaining != 0 {
+        return Err(ContainerError::LengthMismatch);
+    }
+
+    Ok(output)
+}
+
+fn seal_chunk(
+    dek: &ObjectDek,
+    nonce: &[u8; NONCE_LEN],
+    aad: &[u8; AAD_LEN],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, ContainerError> {
+    if plaintext.len() != CHUNK_PLAINTEXT_LEN {
+        return Err(ContainerError::InvalidChunkLength);
+    }
+
+    let cipher = XChaCha20Poly1305::new_from_slice(dek.expose_secret())
+        .map_err(|_| ContainerError::Encrypt)?;
+    let nonce = XNonce::try_from(nonce.as_slice()).map_err(|_| ContainerError::Encrypt)?;
+    let ciphertext = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| ContainerError::Encrypt)?;
+
+    let mut chunk = Vec::with_capacity(CHUNK_TOTAL_LEN);
+    chunk.extend_from_slice(nonce.as_slice());
+    chunk.extend_from_slice(&ciphertext);
+    if chunk.len() != CHUNK_TOTAL_LEN {
+        return Err(ContainerError::Encrypt);
+    }
+
+    Ok(chunk)
+}
+
+fn open_chunk(
+    dek: &ObjectDek,
+    chunk: &[u8],
+    context: &ObjectContext,
+    chunk_index: u32,
+    padded_chunk_count: u32,
+    is_dummy: bool,
+) -> Result<Zeroizing<Vec<u8>>, ContainerError> {
+    if chunk.len() != CHUNK_TOTAL_LEN {
+        return Err(ContainerError::InvalidChunkLength);
+    }
+
+    let nonce: [u8; NONCE_LEN] = chunk[..NONCE_LEN]
+        .try_into()
+        .map_err(|_| ContainerError::InvalidChunkLength)?;
+    let aad = build_aad(context, chunk_index, padded_chunk_count, is_dummy, &nonce);
+    let cipher = XChaCha20Poly1305::new_from_slice(dek.expose_secret())
+        .map_err(|_| ContainerError::Decrypt)?;
+    let nonce = XNonce::try_from(nonce.as_slice()).map_err(|_| ContainerError::Decrypt)?;
+    let plaintext = cipher
+        .decrypt(
+            &nonce,
+            Payload {
+                msg: &chunk[NONCE_LEN..],
+                aad: &aad,
+            },
+        )
+        .map_err(|_| ContainerError::Authentication)?;
+
+    Ok(Zeroizing::new(plaintext))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand_chacha::ChaCha20Rng;
+    use rand_chacha::rand_core::SeedableRng;
+
+    fn context() -> ObjectContext {
+        ObjectContext {
+            vault_id: [0x11; 16],
+            zone_id: ZoneId::Castle,
+            epoch: 7,
+            object_id: [0x22; 16],
+        }
+    }
+
+    fn dek() -> ObjectDek {
+        ObjectDek::from_bytes([0x42; 32])
+    }
+
+    fn rng() -> ChaCha20Rng {
+        ChaCha20Rng::from_seed([0x33; 32])
+    }
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|index| (index % 251) as u8).collect()
+    }
+
+    fn seal(plaintext: &[u8]) -> SealedObject {
+        seal_object_with_rng(plaintext, &dek(), &context(), &mut rng()).expect("seal")
+    }
+
+    #[test]
+    fn aad_is_ninety_bytes_and_binds_every_field() {
+        let nonce = [0xAA; NONCE_LEN];
+        let aad = build_aad(&context(), 1, 8, true, &nonce);
+
+        assert_eq!(aad.len(), AAD_LEN);
+        assert_eq!(
+            hex::encode(aad),
+            concat!(
+                "74636b2f76312f6368756e6b2d616164", // "tck/v1/chunk-aad"
+                "11111111111111111111111111111111", // vault_id
+                "01",                               // Castle
+                "0000000000000007",                 // epoch
+                "22222222222222222222222222222222", // object_id
+                "00000001",                         // chunk_index
+                "00000008",                         // padded_chunk_count
+                "01",                               // dummy
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"  // nonce
+            )
+        );
+    }
+
+    #[test]
+    fn header_encoding_is_a_known_answer() {
+        let header = ObjectHeader {
+            true_plaintext_len: 0x0102_0304_0506_0708,
+            true_chunk_count: 2,
+            padded_chunk_count: 4,
+        };
+
+        assert_eq!(
+            hex::encode(header.encode()),
+            "54434b310102030405060708000000020000000400000000"
+        );
+        assert_eq!(
+            ObjectHeader::decode(&header.encode()).expect("decode"),
+            header
+        );
+    }
+
+    #[test]
+    fn header_rejects_bad_magic_flags_and_length() {
+        let header = ObjectHeader {
+            true_plaintext_len: 1,
+            true_chunk_count: 1,
+            padded_chunk_count: 1,
+        };
+        let mut encoded = header.encode();
+        encoded[0] ^= 0x01;
+        assert!(matches!(
+            ObjectHeader::decode(&encoded),
+            Err(ContainerError::InvalidHeader)
+        ));
+
+        let mut encoded = header.encode();
+        encoded[23] = 1;
+        assert!(matches!(
+            ObjectHeader::decode(&encoded),
+            Err(ContainerError::InvalidHeader)
+        ));
+
+        assert!(matches!(
+            ObjectHeader::decode(&header.encode()[..20]),
+            Err(ContainerError::InvalidHeader)
+        ));
+    }
+
+    #[test]
+    fn bucket_padding_uses_powers_of_two() {
+        for (true_count, padded) in [(1, 1), (2, 2), (3, 4), (5, 8), (6, 8), (9, 16), (64, 64)] {
+            assert_eq!(padded_chunk_count(true_count).expect("padding"), padded);
+        }
+
+        assert!(matches!(
+            padded_chunk_count(0),
+            Err(ContainerError::InvalidChunkCount)
+        ));
+        assert!(matches!(
+            padded_chunk_count(MAX_CHUNKS + 1),
+            Err(ContainerError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn chunk_count_accounts_for_the_header_chunk() {
+        assert_eq!(chunk_count_for_len(0).expect("count"), 1);
+        assert_eq!(chunk_count_for_len(1).expect("count"), 1);
+        assert_eq!(
+            chunk_count_for_len(FIRST_CHUNK_PAYLOAD_LEN as u64).expect("count"),
+            1
+        );
+        assert_eq!(
+            chunk_count_for_len(FIRST_CHUNK_PAYLOAD_LEN as u64 + 1).expect("count"),
+            2
+        );
+        assert_eq!(
+            chunk_count_for_len((5 * 1024 * 1024) as u64).expect("count"),
+            6
+        );
+        assert_eq!(
+            chunk_count_for_len(MAX_PLAINTEXT_LEN).expect("count"),
+            MAX_CHUNKS
+        );
+        assert!(matches!(
+            chunk_count_for_len(MAX_PLAINTEXT_LEN + 1),
+            Err(ContainerError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn roundtrips_object_sizes_with_exact_chunk_lengths() {
+        let cases: &[(usize, usize)] = &[
+            (0, 1),
+            (1, 1),
+            (FIRST_CHUNK_PAYLOAD_LEN, 1),
+            (FIRST_CHUNK_PAYLOAD_LEN + 1, 2),
+            (5 * 1024 * 1024, 8),
+        ];
+
+        for &(len, expected_padded) in cases {
+            let plaintext = pattern(len);
+            let sealed = seal(&plaintext);
+
+            assert_eq!(
+                sealed.chunks().len(),
+                expected_padded,
+                "padded chunk count for {len} bytes"
+            );
+            assert!(
+                sealed
+                    .chunks()
+                    .iter()
+                    .all(|chunk| chunk.len() == CHUNK_TOTAL_LEN),
+                "every blob must be exactly {CHUNK_TOTAL_LEN} bytes"
+            );
+
+            let opened = open_object(sealed.chunks(), &dek(), &context()).expect("open");
+            assert_eq!(opened, plaintext, "roundtrip for {len} bytes");
+        }
+    }
+
+    #[test]
+    fn header_reports_true_and_padded_counts() {
+        let len = 5 * 1024 * 1024;
+        let sealed = seal(&pattern(len));
+        let header = sealed.header();
+
+        assert_eq!(header.true_plaintext_len, len as u64);
+        assert_eq!(header.true_chunk_count, 6);
+        assert_eq!(header.padded_chunk_count, 8);
+    }
+
+    #[test]
+    fn dummy_chunks_require_the_dummy_aad_flag() {
+        let sealed = seal(&pattern(5 * 1024 * 1024));
+        let header = sealed.header();
+
+        for index in header.true_chunk_count..header.padded_chunk_count {
+            let chunk = &sealed.chunks()[usize::try_from(index).expect("index")];
+            let plaintext = open_chunk(
+                &dek(),
+                chunk,
+                &context(),
+                index,
+                header.padded_chunk_count,
+                true,
+            )
+            .expect("dummy chunk opens");
+            assert_eq!(plaintext.len(), CHUNK_PLAINTEXT_LEN);
+
+            assert!(matches!(
+                open_chunk(
+                    &dek(),
+                    chunk,
+                    &context(),
+                    index,
+                    header.padded_chunk_count,
+                    false
+                ),
+                Err(ContainerError::Authentication)
+            ));
+        }
+    }
+
+    #[test]
+    fn deterministic_sealing_is_reproducible() {
+        let plaintext = pattern(4096);
+        let first = seal_object_with_rng(&plaintext, &dek(), &context(), &mut rng()).expect("seal");
+        let second =
+            seal_object_with_rng(&plaintext, &dek(), &context(), &mut rng()).expect("seal");
+
+        assert_eq!(first.chunks(), second.chunks());
+    }
+
+    #[test]
+    fn rejects_modified_nonce_ciphertext_and_tag() {
+        let sealed = seal(&pattern(FIRST_CHUNK_PAYLOAD_LEN + 1));
+
+        for offset in [0, NONCE_LEN, CHUNK_TOTAL_LEN - 1] {
+            let mut chunks = sealed.chunks().to_vec();
+            chunks[0][offset] ^= 0x01;
+            assert!(matches!(
+                open_object(&chunks, &dek(), &context()),
+                Err(ContainerError::Authentication)
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_swapped_duplicated_truncated_and_appended_chunks() {
+        let sealed = seal(&pattern(FIRST_CHUNK_PAYLOAD_LEN + 1));
+
+        let mut swapped = sealed.chunks().to_vec();
+        swapped.swap(0, 1);
+        assert!(matches!(
+            open_object(&swapped, &dek(), &context()),
+            Err(ContainerError::Authentication)
+        ));
+
+        let mut duplicated = sealed.chunks().to_vec();
+        duplicated[1] = duplicated[0].clone();
+        assert!(matches!(
+            open_object(&duplicated, &dek(), &context()),
+            Err(ContainerError::Authentication)
+        ));
+
+        let mut truncated = sealed.chunks().to_vec();
+        truncated.pop();
+        assert!(matches!(
+            open_object(&truncated, &dek(), &context()),
+            Err(ContainerError::Authentication)
+        ));
+
+        let mut appended = sealed.chunks().to_vec();
+        appended.push(appended[0].clone());
+        assert!(matches!(
+            open_object(&appended, &dek(), &context()),
+            Err(ContainerError::InvalidChunkCount)
+        ));
+    }
+
+    #[test]
+    fn drops_dummy_chunks_without_affecting_plaintext() {
+        let plaintext = pattern(5 * 1024 * 1024);
+        let sealed = seal(&plaintext);
+
+        let mut missing_dummy = sealed.chunks().to_vec();
+        missing_dummy.pop();
+        assert!(matches!(
+            open_object(&missing_dummy, &dek(), &context()),
+            Err(ContainerError::InvalidChunkCount)
+        ));
+
+        let opened = open_object(sealed.chunks(), &dek(), &context()).expect("open");
+        assert_eq!(opened, plaintext);
+    }
+
+    #[test]
+    fn rejects_context_transfer_and_wrong_dek() {
+        let sealed = seal(&pattern(FIRST_CHUNK_PAYLOAD_LEN + 1));
+
+        for changed in [
+            ObjectContext {
+                vault_id: [0x12; 16],
+                ..context()
+            },
+            ObjectContext {
+                zone_id: ZoneId::Keep,
+                ..context()
+            },
+            ObjectContext {
+                epoch: 8,
+                ..context()
+            },
+            ObjectContext {
+                object_id: [0x23; 16],
+                ..context()
+            },
+        ] {
+            assert!(matches!(
+                open_object(sealed.chunks(), &dek(), &changed),
+                Err(ContainerError::Authentication)
+            ));
+        }
+
+        let wrong_dek = ObjectDek::from_bytes([0x43; 32]);
+        assert!(matches!(
+            open_object(sealed.chunks(), &wrong_dek, &context()),
+            Err(ContainerError::Authentication)
+        ));
+    }
+
+    #[test]
+    fn rejects_wrong_chunk_lengths_and_counts() {
+        let sealed = seal(&pattern(FIRST_CHUNK_PAYLOAD_LEN + 1));
+
+        let mut short_chunk = sealed.chunks().to_vec();
+        short_chunk[0].pop();
+        assert!(matches!(
+            open_object(&short_chunk, &dek(), &context()),
+            Err(ContainerError::InvalidChunkLength)
+        ));
+
+        assert!(matches!(
+            open_object(&[], &dek(), &context()),
+            Err(ContainerError::InvalidChunkCount)
+        ));
+
+        let three_chunks = vec![vec![0u8; CHUNK_TOTAL_LEN]; 3];
+        assert!(matches!(
+            open_object(&three_chunks, &dek(), &context()),
+            Err(ContainerError::InvalidChunkCount)
+        ));
+    }
+
+    #[test]
+    fn rejects_oversized_objects() {
+        let too_large = usize::try_from(MAX_PLAINTEXT_LEN + 1).expect("fits usize");
+        assert!(matches!(
+            seal_object_with_rng(&vec![0u8; too_large], &dek(), &context(), &mut rng()),
+            Err(ContainerError::TooLarge)
+        ));
+    }
+}

@@ -8,6 +8,8 @@
 
 pub mod adversary;
 pub mod attest;
+pub mod container;
 pub mod keys;
+pub mod nonce;
 pub mod shamir;
 pub mod wrap;
