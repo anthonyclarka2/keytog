@@ -957,6 +957,7 @@ dependencies = [
  "rand_chacha",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "thiserror",
  "vsss-rs",
  "zeroize",

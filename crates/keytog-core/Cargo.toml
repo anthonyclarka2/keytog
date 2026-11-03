@@ -24,6 +24,7 @@ zeroize.workspace = true
 [dev-dependencies]
 hex.workspace = true
 rand_chacha.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

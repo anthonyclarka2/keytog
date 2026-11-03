@@ -495,6 +495,7 @@ mod tests {
     use crate::entropy::unavailable;
     use rand_chacha::ChaCha20Rng;
     use rand_chacha::rand_core::SeedableRng;
+    use sha2::{Digest, Sha256};
 
     fn context() -> ObjectContext {
         ObjectContext {
@@ -862,5 +863,26 @@ mod tests {
         let opened: Zeroizing<Vec<u8>> =
             open_object(sealed.chunks(), &dek(), &context()).expect("open");
         assert_eq!(*opened, plaintext);
+    }
+
+    /// Regression pin, not an interoperability vector: no sibling implements
+    /// `tck-frame/v1`, so this digest catches only unintended changes to the
+    /// byte layout or to the order of RNG draws. Change it only with a format
+    /// version bump.
+    #[test]
+    fn sealed_bytes_match_the_frozen_digest() {
+        let plaintext = pattern(FIRST_CHUNK_PAYLOAD_LEN + CHUNK_PLAINTEXT_LEN + 1000);
+        let sealed = seal(&plaintext);
+        let header = sealed.header();
+        assert_eq!((header.true_chunk_count, header.padded_chunk_count), (3, 4));
+
+        let mut digest = Sha256::new();
+        for chunk in sealed.chunks() {
+            digest.update(chunk);
+        }
+        assert_eq!(
+            hex::encode(digest.finalize()),
+            "eb3b0074e54829da11d9041a03d6ce77ebb8ca71d04891147fcb95813cfb3b8e"
+        );
     }
 }

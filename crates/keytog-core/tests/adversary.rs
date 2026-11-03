@@ -1,15 +1,18 @@
 //! Integration tests for the adversary byte inspector.
 //!
-//! Unit-level fixtures use synthetic AEAD blobs built with
-//! `XChaCha20Poly1305` and fixed keys, which is enough to prove the
-//! inspector reports nothing about ciphertext. Byte-for-byte fixtures
-//! sealed by the macOS `container` track are verified out of band with
-//! `scripts/file_type_oracle.mjs` and the scratch analyzer; the container
-//! itself is out of scope for this branch.
+//! Most fixtures are synthetic AEAD blobs built with `XChaCha20Poly1305` and
+//! fixed keys, which shows the inspector reports nothing about ciphertext
+//! alone. The last test seals real objects with `seal_object` and inspects
+//! them. MIME sniffing is not asserted on random blobs: a uniform blob matches
+//! some `file-type` signature about 4 times in 10,000, so that check would be
+//! flaky. `scripts/file_type_oracle.mjs` is the authoritative sniff for release
+//! runs.
 
 use chacha20poly1305::XChaCha20Poly1305;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use keytog_core::adversary::{AdversaryError, AdversaryInspector, BlobInput};
+use keytog_core::container::{CHUNK_TOTAL_LEN, ObjectContext, ZoneId, seal_object};
+use keytog_core::keys::ObjectDek;
 
 const KEY: [u8; 32] = [0x42; 32];
 
@@ -263,4 +266,37 @@ fn a_single_sync_byte_is_not_flagged() {
     let report =
         AdversaryInspector::analyze(&[blob(&partial, "cid-partial")], &[]).expect("analysis");
     assert_eq!(report.mime_sniff_matches, 0);
+}
+
+#[test]
+fn real_sealed_objects_leak_no_plaintext_size_or_equality() {
+    let plaintext = SAMPLE_PLAINTEXT.repeat(40_000);
+    let dek = ObjectDek::from_bytes([0x42; 32]);
+    let context = ObjectContext {
+        vault_id: [0x11; 16],
+        zone_id: ZoneId::Castle,
+        epoch: 7,
+        object_id: [0x22; 16],
+    };
+    let first = seal_object(&plaintext, &dek, &context).expect("seal");
+    let second = seal_object(&plaintext, &dek, &context).expect("seal");
+    let raw: Vec<Vec<u8>> = first
+        .into_chunks()
+        .into_iter()
+        .chain(second.into_chunks())
+        .collect();
+
+    assert!(raw.iter().all(|bytes| bytes.len() == CHUNK_TOTAL_LEN));
+
+    let cids: Vec<String> = (0..raw.len()).map(|i| format!("cid-real-{i}")).collect();
+    let inputs: Vec<BlobInput<'_>> = raw
+        .iter()
+        .zip(&cids)
+        .map(|(bytes, cid)| blob(bytes, cid))
+        .collect();
+
+    let report = AdversaryInspector::analyze(&inputs, &[SAMPLE_PLAINTEXT]).expect("analysis");
+    assert_eq!(report.plaintext_bytes_recovered, 0);
+    assert_eq!(report.exact_sizes_recovered, 0);
+    assert_eq!(report.equality_classes_found, 0);
 }
