@@ -137,8 +137,19 @@ npm install file-type
 ```
 
 The committed script reads newline-delimited hex blobs from stdin and reports
-`fileTypeFromBuffer` matches. Run it against the 10,000 nonces from the macOS
-track plus representative sealed chunks after the merge.
+`fileTypeFromBuffer` matches. Run it on full sealed blobs, never on nonces:
+`file-type` checks offsets past 23, so a 24-byte input cannot show a BDAV match
+at offset 196. Generate blobs with `dump_blobs` and redirect them to a file
+(`readFileSync` on a macOS pipe can fail with EAGAIN):
+
+```sh
+cargo run -q -p keytog-core --example dump_blobs -- 2 --control > blobs.hex
+FILE_TYPE_MODULE=/tmp/keytog-file-type/node_modules/file-type/source/index.js \
+  node scripts/file_type_oracle.mjs < blobs.hex
+```
+
+Expect `0 matches` for sealed chunks and exactly one `video/mp2t` match for the
+`--control` blob.
 
 ## Coordination rules
 

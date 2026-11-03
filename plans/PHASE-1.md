@@ -7,13 +7,14 @@ The split contract is recorded in `plans/PHASE-1-SPLIT.md`.
 
 ## Goal
 
-Implement the `tck-frame/v1` chunked authenticated container (§5 of `plans/RESEARCH-atproto-keybase.md`) so that any plaintext object is transformed into a bucketed sequence of **exact 1,048,576-byte (1 MiB) ciphertext blobs** with non-magic leading nonce bytes, 90-byte binary AAD binding, and encrypted header metadata (`true_plaintext_len`, `true_chunk_count`, `padded_chunk_count`).
+Implement the `tck-frame/v1` chunked authenticated container (§5 of `plans/RESEARCH-atproto-keybase.md`) so that any plaintext object is transformed into a bucketed sequence of **exact 1,048,576-byte (1 MiB) ciphertext blobs** with uniform random 24-byte nonce prefixes, 90-byte binary AAD binding, and encrypted header metadata (`true_plaintext_len`, `true_chunk_count`, `padded_chunk_count`).
 
 ## Vertical Slices (Red → Green)
 
-1. **Slice 1.1 — Non-Magic Nonce Generator (`keytog-core::nonce`):**
-   - **Test (Red):** Generate 10,000 nonces; assert every nonce has `nonce[0] in 0x01..=0x1E`, matches zero `file-type` / IANA magic signatures (`infer` crate check returns `None` for all 10,000), and has zero duplicates. `infer` is only a proxy for the PDS's JS `file-type` table, so also vendor the `file-type` signature list (or run a Node oracle) and assert zero matches against it; do not claim a mathematical guarantee from `infer` alone. Known low-byte magic starts such as LZ4 (`04 22 4D 18`) and MXF (`06 0E 2B 34`) must be checked explicitly.
-   - **Implementation (Green):** CSPRNG 24-byte nonce generator with rejection sampling on `nonce[0..4]`.
+1. **Slice 1.1 — Uniform Nonce Generator (`keytog-core::nonce`):** (corrected 2026-11-03)
+   - **Test (Red):** Generate 10,000 nonces; assert every nonce is unique and that first-byte values above `0x1E` occur. The second check guards against a re-introduced first-byte sampler (SPEC P4).
+   - **Implementation (Green):** 24 bytes from the OS CSPRNG, no rejection sampling.
+   - **Superseded:** the original slice rejection-sampled `nonce[0] in 0x01..=0x1E` and checked 24-byte nonces with `infer`. The sampler fingerprinted every blob, and a 24-byte input cannot show signatures at offsets 4 and 196 (BDAV). MIME handling moved to upload; see `plans/ROADMAP.md` Phase 2.
 2. **Slice 1.2 — Fixed 1 MiB Chunk Sealer & Opener (`keytog-core::container`):**
    - **Test (Red):** Round-trip plaintexts of `0 B`, `1 B`, `1,048,512 B` (exact 1-chunk boundary), `1,048,513 B` (2 chunks), and `5 MiB` (padded to 8 chunks):
      - Assert every emitted chunk is **exactly `1,048,576` bytes**.
@@ -63,3 +64,31 @@ Independent Linux verification:
 
 The macOS branch was rebased onto the Linux merge and the full suite re-ran
 before merging. Merge commits: Linux `5ee6396`, macOS `6a55848` / `bf63005`.
+
+## Post-review corrections (2026-11-03)
+
+Review found that three claims in this phase were wrong. Each is fixed in code
+and docs:
+
+- Nonces are uniform. The first-byte sampler and `infer` check are removed
+  (Slice 1.1). The "0 magic-byte matches across 10,000 nonces" result above
+  checked 24-byte inputs and could not see offsets past 23.
+- The MIME check flags MPEG-TS sync (`0x47` at offsets 0 and 188, or 4 and 196).
+  Full-blob positive-control tests were added to `tests/adversary.rs`.
+- The `file-type` oracle runs on full blobs. `dump_blobs` replaces
+  `dump_nonces`.
+
+Fresh verification (2026-11-03):
+
+```text
+cargo fmt --all -- --check                      # clean
+cargo clippy --all-targets -- -D warnings       # clean
+cargo test --workspace                          # 66 passed (49 lib, 14 adversary, 1 HPKE KAT, 2 XChaCha KAT)
+cargo check                                     # clean
+cargo run -q -p keytog-core --example dump_blobs -- 2 --control > blobs.hex
+node scripts/file_type_oracle.mjs < blobs.hex   # scanned 17 blobs, 1 matches
+```
+
+The one match is line 17, the BDAV control blob, reported as `video/mp2t`. The
+16 sealed chunks are clean. That is a sample result, not a rate: the per-blob
+BDAV rate is about 2^-16, so most samples show zero.

@@ -60,8 +60,9 @@ chunked authenticated containers).
   default in `hpke 0.15.1` (`KEM_ID = 0x647a`), used with `ChaCha20Poly1305` to
   protect Keep and Castle envelopes against harvest-now-decrypt-later (A4).
 - **`tck-frame/v1`**: `keytog`'s per-blob chunk container (exact 1 MiB
-  ciphertext blobs, 24-byte non-magic random nonce prefix that never triggers
-  PDS `file-type` MIME sniffing, 90-byte binary AAD bound to `vaultId`).
+  ciphertext blobs, 24-byte uniform random nonce prefix, 90-byte binary AAD
+  bound to `vaultId`). PDS `file-type` MIME sniffs are handled at upload, not
+  by the nonce.
 - **`badge.blue`**: CID-first ECDSA (P-256 / K-256 low-S) record attestation
   spec (`atproto-attestation 0.14.5`), used with a hash-chained `prev`/`seq` log
   for Town authenticity and truncation detection.
@@ -93,6 +94,7 @@ chunked authenticated containers).
 | Interop evidence | Spec KAT vectors or sibling implementation | Round-tripping against our own code proves consistency, not compatibility. |
 | Attestation CID encoding | `atproto-dasl 0.14.5` (DRISL) | `atproto-attestation` computes `$sig` content CIDs with this encoder. `serde_ipld_dagcbor` is not byte-identical for every map, so it is not a safe substitute for badge.blue interop. |
 | Core dependency boundary | No `atproto-attestation` in `keytog-core` | It unconditionally pulls `atproto-client`/`identity`/`record`. Core uses `atproto-dasl` + `p256`; attestation interop belongs in `keytog-atproto` or dev-tests. |
+| Nonce and MIME sniffing | Uniform random 24-byte nonces; no first-byte sampler. Upload uses the `mimeType` that `uploadBlob` returns; a mismatch re-seals the chunk with a fresh nonce (Phase 2). | SPEC P4 requires ciphertext indistinguishable from random. A first-byte rule fingerprints every blob. `file-type` still matches MPEG-TS sync (offsets 4 and 196) about once per 65,536 random blobs, so only upload-time checks are sound. |
 
 ## Principal decisions (confirmed 2026-11-03)
 

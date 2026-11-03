@@ -22,9 +22,10 @@
 //!   byte-identical blobs. Distinct nonces defeat this for identical
 //!   plaintexts.
 //! - `mime_sniff_matches` — number of blobs whose bytes match a known
-//!   `file-type`-style magic signature. The built-in table is a
-//!   defence-in-depth spot check; the Node `file-type` oracle is the
-//!   authoritative sniff for release verification.
+//!   `file-type`-style magic signature or an MPEG-TS sync pattern
+//!   (`is_mpeg_ts_sync`). The built-in table is a spot check of offsets up
+//!   to 262, not a copy of `file-type`; `scripts/file_type_oracle.mjs` run on
+//!   full blobs is the authoritative sniff for release verification.
 //!
 //! All counts saturate at `u64::MAX` rather than wrap.
 
@@ -102,8 +103,8 @@ pub enum AdversaryError {
 
 /// Stateless entry point for adversary analysis.
 ///
-/// The inspector holds no state and performs no I/O. Construct it freely;
-/// calling [`AdversaryInspector::analyze`] is the only operation.
+/// The inspector holds no state and performs no I/O. It is a unit struct used
+/// as a namespace: call [`AdversaryInspector::analyze`] directly.
 pub struct AdversaryInspector;
 
 impl AdversaryInspector {
@@ -221,18 +222,27 @@ fn count_equality_classes(blobs: &[BlobInput<'_>]) -> u64 {
     classes
 }
 
-/// Counts blobs matching a known magic signature.
+/// Counts blobs matching a known magic signature or an MPEG-TS sync pattern.
 fn count_mime_matches(blobs: &[BlobInput<'_>]) -> u64 {
     blobs
         .iter()
         .filter(|blob| {
-            MAGIC_SIGNATURES.iter().any(|(offset, magic)| {
-                blob.bytes
-                    .get(*offset..offset.saturating_add(magic.len()))
-                    .is_some_and(|window| window == *magic)
-            })
+            is_mpeg_ts_sync(blob.bytes)
+                || MAGIC_SIGNATURES.iter().any(|(offset, magic)| {
+                    blob.bytes
+                        .get(*offset..offset.saturating_add(magic.len()))
+                        .is_some_and(|window| window == *magic)
+                })
         })
         .count() as u64
+}
+
+/// Matches `file-type`'s MPEG-TS checks: `0x47` at offsets 0 and 188 (raw
+/// transport stream), or at 4 and 196 (BDAV, with a 4-byte timestamp prefix).
+/// Uniform random bytes match the BDAV pair with probability 2^-16 per blob.
+fn is_mpeg_ts_sync(bytes: &[u8]) -> bool {
+    let at = |offset: usize| bytes.get(offset) == Some(&0x47);
+    (at(0) && at(188)) || (at(4) && at(196))
 }
 
 /// Returns the offset of `needle` in `haystack`, or `None`.

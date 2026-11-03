@@ -230,3 +230,37 @@ fn rejects_invalid_requests() {
         Err(AdversaryError::EmptyProbe { index: 0 })
     ));
 }
+
+/// One full `tck-frame/v1` blob of uniform filler with `0x47` at `sync_offsets`.
+fn full_blob_with_sync_bytes(sync_offsets: &[usize]) -> Vec<u8> {
+    let mut blob = vec![0x11u8; 1_048_576];
+    for &offset in sync_offsets {
+        blob[offset] = 0x47;
+    }
+    blob
+}
+
+#[test]
+fn bdav_transport_stream_sync_is_flagged_in_a_full_blob() {
+    let bdav = full_blob_with_sync_bytes(&[4, 196]);
+
+    let report = AdversaryInspector::analyze(&[blob(&bdav, "cid-bdav")], &[]).expect("analysis");
+    assert_eq!(report.mime_sniff_matches, 1);
+}
+
+#[test]
+fn raw_mpeg_ts_sync_is_flagged_in_a_full_blob() {
+    let raw_ts = full_blob_with_sync_bytes(&[0, 188]);
+
+    let report = AdversaryInspector::analyze(&[blob(&raw_ts, "cid-ts")], &[]).expect("analysis");
+    assert_eq!(report.mime_sniff_matches, 1);
+}
+
+#[test]
+fn a_single_sync_byte_is_not_flagged() {
+    let partial = full_blob_with_sync_bytes(&[4]);
+
+    let report =
+        AdversaryInspector::analyze(&[blob(&partial, "cid-partial")], &[]).expect("analysis");
+    assert_eq!(report.mime_sniff_matches, 0);
+}
