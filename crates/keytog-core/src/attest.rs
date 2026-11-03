@@ -91,7 +91,9 @@ pub fn content_cid(
 
 /// Verifies a P-256 signature and rejects high-S encodings.
 ///
-/// `signature` must be 64 bytes in IEEE P1363 `r || s` form. The low-S check
+/// `signature` must be 64 bytes in IEEE P1363 `r || s` form. `message` is the
+/// raw message: ECDSA hashes it with SHA-256 internally, which matches badge.blue
+/// signing the CID bytes. The low-S check
 /// happens before verification: `atproto-attestation` normalizes signatures on
 /// signing, and its verification path accepts high-S, so strictness belongs
 /// here.

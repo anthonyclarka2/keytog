@@ -24,8 +24,11 @@ chunked authenticated containers).
 - Phase 0 and Phase 1 complete (2026-11-03). The workspace, KAT harness,
   `tck-frame/v1` container, nonce generator, and adversary inspector pass
   `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test` (64 tests), and `cargo check`. Phase 2 is next.
-- Research & architecture review completed (2026-11-03, rev 2.0):
+  `cargo test` (80 tests), and `cargo check`. Post-review fixes (2026-11-03) are
+  in place: uniform nonces, MPEG-TS sniff check, key-verified Shamir `combine`,
+  and data-model attestation hashing. Phase 2 is next and starts with the
+  blocking upload gate.
+- Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key
   hierarchy, `hpke 0.15.1` (`XWing` PQ KEM), `badge.blue` attestations, PDS
@@ -94,7 +97,7 @@ chunked authenticated containers).
 | Interop evidence | Spec KAT vectors or sibling implementation | Round-tripping against our own code proves consistency, not compatibility. |
 | Attestation CID encoding | `atproto-dasl 0.14.5` (DRISL) | `atproto-attestation` computes `$sig` content CIDs with this encoder. `serde_ipld_dagcbor` is not byte-identical for every map, so it is not a safe substitute for badge.blue interop. |
 | Core dependency boundary | No `atproto-attestation` in `keytog-core` | It unconditionally pulls `atproto-client`/`identity`/`record`. Core uses `atproto-dasl` + `p256`; attestation interop belongs in `keytog-atproto` or dev-tests. |
-| Nonce and MIME sniffing | Uniform random 24-byte nonces; no first-byte sampler. Upload uses the `mimeType` that `uploadBlob` returns; a mismatch re-seals the chunk with a fresh nonce (Phase 2). | SPEC P4 requires ciphertext indistinguishable from random. A first-byte rule fingerprints every blob. `file-type` still matches MPEG-TS sync (offsets 4 and 196) about once per 65,536 random blobs, so only upload-time checks are sound. |
+| Nonce and MIME sniffing | Uniform random 24-byte nonces; no first-byte sampler. Upload uses the `mimeType` that `uploadBlob` returns; a mismatch re-seals the chunk with a fresh nonce (Phase 2). | SPEC P4 requires ciphertext indistinguishable from random. A first-byte rule fingerprints every blob. Uniform blobs match some `file-type` signature about 4.2 in 10,000 times (MP3/AAC sync dominates; MPEG-TS at offsets 4 and 196 is one class), so only upload-time checks are sound. |
 | Recovery shares | Format v1, 44 bytes: version, k, n, random 4-byte set ID, participant ID, 32-byte secret, CRC32. `combine` takes exactly k shares from one set and errors unless the seed derives the expected `pk_recovery`. | CRC32 detects transcription errors only. Before this change, `combine` returned a wrong seed for a mixed set, a wrong threshold, or a forged share with a valid CRC (probe, 2026-11-03). |
 | Attested-record hashing | ATProto data model before DRISL (`datamodel.rs`). `{"$link"}` becomes CID tag 42 (blessed CIDv1 only), floats are rejected, and `{"$bytes"}` is rejected until a base64 dependency is approved (none added). `badge.blue` §3 says "DAG-CBOR" without stating the mapping; the data model is the only JSON-to-DAG-CBOR mapping ATProto defines. `atproto-attestation` 0.14.5 hashes raw JSON, so its CIDs differ for `$link` records (scratch check, 2026-11-03; values in `plans/PHASE-0.md`). Records without `$link`, `$bytes`, or floats match it exactly. Report the divergence upstream. |
 

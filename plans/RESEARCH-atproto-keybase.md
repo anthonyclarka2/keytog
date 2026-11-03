@@ -1,6 +1,6 @@
 # Assessment & Architecture Review: ATProto “Town / Castle / Keep” (`keytog`)
 
-**Date:** 2026-11-03 · **Revision:** 2.0 (supersedes `bf7a323`)
+**Date:** 2026-11-03 · **Revision:** 2.1 (errata; supersedes `bf7a323` and Revision 2.0 where listed in the errata)
 **Status:** Research, adversarial review of both the v0.1 Spec and the prior model’s plan (`bf7a323`), and revised reference architecture.
 **Inputs reviewed:**
 1. `plans/SPEC-atproto-town-castle-keep-v0.1.md` (the attached `atproto-town-castle-keep.md`, referred to as **the Spec**).
@@ -9,6 +9,43 @@
 4. Upstream ATProto sources (`bluesky-social/atproto` `main` and `permissioned-data` PR #5187, `bluesky-social/proposals` 0016) and Rust crate sources (`rozbb/rust-hpke`, `blacksky-algorithms/rsky`, `ngerakines.me/atproto-crates`, `mikelodder7/vsss-rs`).
 
 ---
+
+## Revision 2.1 errata (2026-11-03)
+
+A post-review fix pass checked the claims below against code and sources. The
+code, tests, and `CONTEXT.md` follow these corrections.
+
+- **MIME sniffing (§1.8, §2 row 3, §5.2, §7.2, §8 Q4 and Q7, §10 Phase 1 exit).**
+  The first-byte sampler is dropped. It fixed the range of byte 0 in every blob,
+  which fingerprints the blob (SPEC P4 requires ciphertext indistinguishable from
+  random). It also left the MPEG-TS pattern open. Measured without it: about 4.2
+  in 10,000 uniform blobs match some `file-type` 22.3.0 signature (2^22 samples,
+  300-byte prefixes). The sampler had excluded most of that class, so dropping it
+  before an upload check existed raised the rate. Phase 2 therefore has a
+  blocking upload gate: use the `mimeType` that `uploadBlob` returns, and re-seal
+  with a fresh nonce on any value other than `application/octet-stream`. No blob
+  may be uploaded before that gate exists. The "mathematically guaranteeing"
+  wording was wrong.
+- **MP3 example (§1.8 item 3).** The MP3 example stands. Uniform nonces allow
+  offset-0 MP3 and AAC matches, about 2.4 in 10,000 blobs, and the sampler had
+  excluded them.
+- **MPEG-TS (§1.8, §5.2).** `0x47` at offsets 0 and 188, or at 4 and 196, matches
+  about one random blob in 65,536 for each pattern. The sampler never constrained
+  offsets 4 or 196.
+- **badge.blue key types (§1.6 item 3).** badge.blue §9 lists P-256, P-384, and
+  K-256. The Rust reference `atproto-attestation` 0.14.5 rejects P-384 in
+  `normalize_signature`. The "P-256 and K-256 only" claim was wrong.
+- **Attested-record hashing (§1.6 item 2, §2 row 7).** Records hash under the
+  ATProto data model (`datamodel.rs`): `$link` becomes CID tag 42, and floats are
+  rejected. The reference crate hashes raw JSON, so its CIDs differ for `$link`
+  records. Reproduction values are in `plans/PHASE-0.md`.
+- **Shamir recovery (§1.3, D8).** Shares carry k, n, and a set ID. `combine` takes
+  exactly k shares and returns an error unless the seed derives `pk_recovery`.
+  Before this, mixed or forged shares returned a wrong seed.
+- **Dummy chunk flag (§5.2).** `is_dummy_chunk = 0x01` (§5.4 and the code). The
+  `chunk_type = 0x00` label in §5.2 was wrong.
+- **Superseded text.** §2 row 3, §7.2, §8 Q4 and Q7, and §10 Phase 1 exit still
+  describe the sampler. Read them under the first bullet.
 
 ## 0. Executive Summary & Verdicts
 
@@ -92,7 +129,7 @@ In §3.2, §3.13, and §7.3, the Prior Plan advised removing `"rkey"` from `app.
 **Three flaws in that combination:**
 1. **`badge.blue` does not bind `rkey` automatically:** Per the `badge.blue` specification (`atproto-attestation`), the content CID is computed over `(record − signatures) ∪ { "$sig": meta_without_cid_sig ∪ { "repository": did } }`. Neither the record nor `$sig` includes the AT-URI’s `rkey` unless you explicitly put `rkey` (or `seq` with rule `rkey == seq`) into the record or `$sig` metadata! Removing `rkey` from the record while using standard `badge.blue` allows a hostile PDS to move a valid signed entry to a different `rkey` undetected on single-record lookups.
 2. **Two CIDs on inline-attested records:** `badge.blue` produces a **Content CID** (`signatures[i].cid`, signed by ECDSA) that differs from the **Record CID** (the DAG-CBOR hash of the complete record including `signatures[]`). If `entry.prev` and `manifest.town.head` reference the Record CID, appending a second attestation later mutates the Record CID and invalidates the hash chain. The spec must state whether `prev`/`head` reference the full **Record CID** (simplest; all signatures attached before commit) or the **Content CID**.
-3. **`badge.blue` binds `repository` (DID) and requires P-256 or K-256:** Because `$sig.repository` is injected into the content CID, `badge.blue` signatures are bound to the account DID at signing time. If an account re-registers under a new DID, verifiers must read the historical `did` from the manifest epoch to verify older entries. Also, `badge.blue` supports **P-256 and K-256 only** (P-384 fails `normalize_signature` in the Rust crate, and Ed25519 is unsupported).
+3. **`badge.blue` binds `repository` (DID) and requires P-256 or K-256:** Because `$sig.repository` is injected into the content CID, `badge.blue` signatures are bound to the account DID at signing time. If an account re-registers under a new DID, verifiers must read the historical `did` from the manifest epoch to verify older entries. Also, `badge.blue` §9 lists P-256, P-384, and K-256 as supported curves (Ed25519 is not listed). The Rust reference `atproto-attestation` 0.14.5 rejects P-384 in `normalize_signature`, and keytog uses P-256 only.
 
 ### 1.7 Recommending `age` STREAM / Saltpack without checking magic bytes, chunk random-access, or Saltpack v2 Signcryption
 1. **Magic bytes vs. P4:** `age` files start with ASCII `age-encryption.org/v1\n-> ...` and Saltpack starts with MessagePack `["saltpack", [2, 0], ...]`. Both violate Spec §7.2 P4 (*“ciphertext MUST have no recognisable magic bytes at its start”*).
@@ -107,8 +144,8 @@ Neither the Spec (§7.2 P4) nor the Prior Plan checked how the reference PDS (`p
    if (blob.mimeType !== found.mimeType) throw new InvalidRequestError(..., 'InvalidMimeType')
    if (blob.size !== found.size) throw new InvalidRequestError(..., 'InvalidSize')
    ```
-3. **The trap:** If a ciphertext blob starts with uniformly random bytes (such as a 24-byte random nonce, as recommended in Spec §7.2 P4 and Prior Plan §3.4), `file-type` will periodically match short magic signatures by chance (for example, 2-byte MP3 frame sync `0xFF 0xFB` / `0xFF 0xF3` / `0xFF 0xF2` occurs on ~3 in 65,536 random blobs $\approx 1$ in 21,845 chunks!). When that happens, `uploadBlob` stores `audio/mpeg`, and when the client submits `createRecord` with `mimeType: "application/octet-stream"`, **the PDS rejects the write with `InvalidMimeType`!**
-4. **The Fix:** In `keytog-core`, when generating the random 24-byte chunk nonce placed at bytes `0..24` of a blob, rejection-sample the first 4 bytes so the first byte is in `0x01..=0x1E` (excluding `0x00`, `0x1A` EBML, `0x1F` gzip) and bytes `0..4` match no `file-type` prefix—or re-roll the nonce if `uploadBlob` ever returns `mimeType != "application/octet-stream"`.
+3. **The trap:** If a ciphertext blob starts with uniformly random bytes (such as a 24-byte random nonce, as recommended in Spec §7.2 P4 and Prior Plan §3.4), `file-type` will periodically match short magic signatures by chance (measured 2026-11-03 over 2^22 uniform 300-byte samples: about 4.2 in 10,000 blobs match some `file-type` signature. MP3 and AAC sync at offset 0 are about 2.4 in 10,000; MZ, BM, AC-3, and other two-byte magics supply most of the rest; MPEG-TS at offsets 0/188 or 4/196 is about 0.3 in 10,000.). When that happens, `uploadBlob` stores `audio/mpeg`, and when the client submits `createRecord` with `mimeType: "application/octet-stream"`, **the PDS rejects the write with `InvalidMimeType`!**
+4. **The Fix (revised in Revision 2.1; the sampler was dropped):** nonces are uniform. The storage adapter takes the `mimeType` that `uploadBlob` returns, and if it is not `application/octet-stream` (SPEC P4) it re-seals the chunk with a fresh nonce and uploads again. This is a blocking Phase 2 gate.
 
 ### 1.9 Leaving Spaces `getBlob`/`listBlobs` and `blobUploadLimit` “unverified” when PR #5187’s branch (`permissioned-data`) has the answers
 The Prior Plan tried to fetch `bluesky-social/atproto/spaces` (404) and left Q2/Q5/Q11 marked “unverified / operator-specific.” Inspecting PR #5187’s actual branch (`permissioned-data`) in `bluesky-social/atproto` establishes the reference behavior:
@@ -299,9 +336,8 @@ Instead, `tck-frame/v1` makes **every blob** an independently authenticated **ex
 ```
 
 ### 5.2 Exact Byte Layout & Anti-MIME-Sniffing Rule
-1. **Nonce (`24 bytes`, offset `0..24`):** Generated from OS CSPRNG (`getrandom`) for each chunk write, with **nonce rejection sampling** on bytes `0..4`:
-   - Require `nonce[0] in 0x01..=0x1E` and `nonce[0..4]` not in any `file-type` magic prefix (excluding `0x00`, `0x1A` WebM/EBML, `0x1F` gzip/compress, and all `>= 0x20` ASCII/UTF-8/MP3/PNG/JPEG/ZIP/PDF/ELF/Mach-O magic bytes).
-   - This reduces 192-bit nonce entropy by ~3.1 bits (leaving **188.9 bits** of random nonce per chunk) while **mathematically guaranteeing** that `FileTypePassThrough` (`file-type`) in the PDS never sniffs a false-positive MIME type and never triggers `InvalidMimeType` on `createRecord`!
+1. **Nonce (`24 bytes`, offset `0..24`):** Uniform OS CSPRNG output (`getrandom`) for each chunk write. Revision 2.1 dropped the first-byte sampler that this section originally specified (see the errata). Entropy stays at 192 bits.
+   - No nonce rule prevents PDS sniffing. The blob's MIME type is checked at upload (see §1.8 item 4 as revised).
 2. **Plaintext inside Chunk `0` (`1,048,536 bytes`):**
    - Bytes `0..24` of Chunk `0` plaintext is the **Encrypted Object Header**:
      - `magic`: `b"TCK1"` (`4 bytes`, inside the encrypted payload so never visible on the wire!)
@@ -312,7 +348,7 @@ Instead, `tck-frame/v1` makes **every blob** an independently authenticated **ex
    - Bytes `24..1048536` of Chunk `0` plaintext carry up to `1,048,512 bytes` of payload data (padded with CSPRNG bytes if `true_plaintext_len < 1,048,512`).
 3. **Plaintext inside Chunk `i > 0` (`1,048,536 bytes`):**
    - For `1 <= i < true_chunk_count`: carries up to `1,048,536 bytes` of payload data (final true chunk padded with CSPRNG bytes to `1,048,536`).
-   - For dummy padding chunks (`true_chunk_count <= i < padded_chunk_count`): `1,048,536` CSPRNG bytes, encrypted under the **same `DEK`** with `chunk_type = 0x00` (dummy) in the AAD so dummy chunks are indistinguishable on the wire and still authenticated by `DEK`.
+   - For dummy padding chunks (`true_chunk_count <= i < padded_chunk_count`): `1,048,536` CSPRNG bytes, encrypted under the **same `DEK`** with `is_dummy_chunk = 0x01` in the AAD (§5.4; the earlier `chunk_type = 0x00` label was wrong) so dummy chunks are indistinguishable on the wire and still authenticated by `DEK`.
 
 ### 5.3 Strict Bucket Padding (Fixing the Power-of-Two Boundary Leak)
 As noted in §3.5 of the Prior Plan, “next power of two” leaks the exact chunk count whenever `true_chunk_count` is itself a power of two (`1, 2, 4, 8...`).

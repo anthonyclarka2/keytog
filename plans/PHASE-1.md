@@ -92,3 +92,8 @@ node scripts/file_type_oracle.mjs < blobs.hex   # scanned 17 blobs, 1 matches
 The one match is line 17, the BDAV control blob, reported as `video/mp2t`. The
 16 sealed chunks are clean. That is a sample result, not a rate: the per-blob
 BDAV rate is about 2^-16, so most samples show zero.
+
+Sniff rate without the sampler (2^22 uniform 300-byte samples): about 4.2 in
+10,000 blobs match some `file-type` signature. MP3 and AAC sync dominate, and
+MPEG-TS is about 0.3 in 10,000. Phase 2's upload gate is therefore blocking; see
+`plans/RESEARCH-atproto-keybase.md` Revision 2.1.

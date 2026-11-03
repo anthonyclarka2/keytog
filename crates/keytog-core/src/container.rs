@@ -31,7 +31,7 @@ pub const FIRST_CHUNK_PAYLOAD_LEN: usize = CHUNK_PLAINTEXT_LEN - HEADER_LEN;
 /// Fixed binary AAD length.
 pub const AAD_LEN: usize = 90;
 
-/// Maximum chunks in one record (64 MiB of plaintext).
+/// Maximum chunks in one record (67,106,280 bytes of plaintext).
 pub const MAX_CHUNKS: u32 = 64;
 
 /// Maximum plaintext length supported by one record.
@@ -133,7 +133,9 @@ pub struct SealedObject {
 }
 
 impl SealedObject {
-    /// Returns the header that is encrypted inside chunk 0.
+    /// Returns the header that is encrypted inside chunk 0. Do not persist it
+    /// beside the blobs: it holds the exact plaintext length, which SPEC P2 keeps
+    /// out of record and blob metadata.
     #[must_use]
     pub fn header(&self) -> ObjectHeader {
         self.header

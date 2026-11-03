@@ -61,3 +61,19 @@ Known-answer sources:
 - `shamir` unit tests: any 3-of-5 reconstruction, checksum rejection, and the
   2-of-5 zero-bit bijection construction (exhaustive 1-byte candidates plus
   sampled 32-byte candidates).
+
+## Post-review corrections (2026-11-03)
+
+- Slice 0.3: share format v1 (44 bytes). `combine` takes exactly k shares and
+  checks the seed against `pk_recovery`. Mixed split sets, a wrong key, and a
+  forged share with a valid CRC are rejected (tests in `shamir`).
+- Slice 0.4: content CIDs use the ATProto data model. Reference agreement is
+  recorded under Known-answer sources.
+
+```text
+cargo fmt --all -- --check                      # clean
+cargo clippy --all-targets -- -D warnings       # clean
+cargo test --workspace                          # 80 passed (63 lib, 14 adversary, 1 HPKE, 2 XChaCha)
+cargo check                                     # clean
+cargo +1.90.0 check --workspace --all-targets   # clean
+```
