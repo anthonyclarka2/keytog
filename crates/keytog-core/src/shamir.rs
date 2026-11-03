@@ -9,10 +9,11 @@
 
 use std::fmt;
 
-use hpke::rand_core::{CryptoRng, UnwrapErr};
+use hpke::rand_core::CryptoRng;
 use vsss_rs::{Gf256, IdentifierGf256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::entropy::{Entropy, OsEntropy};
 use crate::keys::{RootSeed, XWingPrivateKey, XWingPublicKey};
 
 /// Default recovery threshold.
@@ -81,6 +82,9 @@ pub enum ShamirError {
     /// The secret-reconstruction backend failed.
     #[error("secret reconstruction failed")]
     Combine,
+    /// The operating-system CSPRNG failed.
+    #[error("operating-system entropy is unavailable")]
+    Entropy,
 }
 
 /// One recovery share. The secret bytes are redacted from `Debug`.
@@ -201,25 +205,37 @@ impl ZeroizeOnDrop for Share {}
 /// # Errors
 ///
 /// Returns [`ShamirError::InvalidShareCount`] or
-/// [`ShamirError::InvalidThreshold`] for invalid parameters, or
+/// [`ShamirError::InvalidThreshold`] for invalid parameters,
+/// [`ShamirError::Entropy`] when the OS CSPRNG fails, or
 /// [`ShamirError::Split`] when the backend fails.
-///
-/// # Panics
-///
-/// Panics if the operating system CSPRNG fails. Use [`split_with_rng`] to
-/// supply a deterministic or fallible RNG.
 pub fn split(secret: &RootSeed, threshold: u8, count: u8) -> Result<Vec<Share>, ShamirError> {
-    split_with_rng(secret, threshold, count, &mut UnwrapErr(getrandom::SysRng))
+    split_with_entropy(secret, threshold, count, OsEntropy::os())
+}
+
+fn split_with_entropy<S>(
+    secret: &RootSeed,
+    threshold: u8,
+    count: u8,
+    mut entropy: Entropy<S>,
+) -> Result<Vec<Share>, ShamirError>
+where
+    S: FnMut(&mut [u8]) -> Result<(), getrandom::Error>,
+{
+    let shares = split_with_rng(secret, threshold, count, &mut entropy);
+    entropy.finish().map_err(|_| ShamirError::Entropy)?;
+    shares
 }
 
 /// Splits a root seed with an explicit RNG.
+///
+/// Crate-private: a predictable RNG would let the shares reveal the seed.
 ///
 /// # Errors
 ///
 /// Returns [`ShamirError::InvalidShareCount`] or
 /// [`ShamirError::InvalidThreshold`] for invalid parameters, or
 /// [`ShamirError::Split`] when the backend fails.
-pub fn split_with_rng(
+pub(crate) fn split_with_rng(
     secret: &RootSeed,
     threshold: u8,
     count: u8,
@@ -340,6 +356,7 @@ fn validate_parameters(threshold: u8, count: u8) -> Result<(), ShamirError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::entropy::unavailable;
     use rand_chacha::ChaCha20Rng;
     use rand_chacha::rand_core::SeedableRng;
 
@@ -593,6 +610,22 @@ mod tests {
             let recovered = Gf256::combine_bytes(&raw).expect("combine");
             assert_eq!(recovered, candidate);
         }
+    }
+
+    #[test]
+    fn entropy_failure_is_an_error_not_a_panic() {
+        let result = split_with_entropy(&seed(), 3, 5, Entropy::new(unavailable));
+
+        assert!(matches!(result, Err(ShamirError::Entropy)));
+    }
+
+    #[test]
+    fn os_entropy_split_reconstructs_the_seed() {
+        let secret = seed();
+        let shares = split(&secret, 3, 5).expect("split");
+        let recovered = combine(&shares[..3], &recovery_public_key(&secret)).expect("combine");
+
+        assert_eq!(recovered.expose_secret(), secret.expose_secret());
     }
 
     fn interpolate_third_share(

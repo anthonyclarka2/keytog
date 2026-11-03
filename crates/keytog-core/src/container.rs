@@ -10,9 +10,10 @@ use std::fmt;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use hpke::rand_core::{CryptoRng, UnwrapErr};
+use hpke::rand_core::CryptoRng;
 use zeroize::Zeroizing;
 
+use crate::entropy::{Entropy, OsEntropy};
 use crate::keys::ObjectDek;
 use crate::nonce::{NONCE_LEN, generate_nonce_with_rng};
 
@@ -190,6 +191,9 @@ pub enum ContainerError {
     /// Decryption context construction failed.
     #[error("chunk decryption failed")]
     Decrypt,
+    /// The operating-system CSPRNG failed.
+    #[error("operating-system entropy is unavailable")]
+    Entropy,
 }
 
 /// Builds the fixed 90-byte binary AAD for one chunk.
@@ -256,27 +260,40 @@ pub fn padded_chunk_count(true_chunk_count: u32) -> Result<u32, ContainerError> 
 /// # Errors
 ///
 /// Returns [`ContainerError::TooLarge`] when the plaintext exceeds one record,
-/// or an encryption error when the AEAD fails.
-///
-/// # Panics
-///
-/// Panics if the operating system CSPRNG fails. Use
-/// [`seal_object_with_rng`] for deterministic or injected randomness.
+/// [`ContainerError::Entropy`] when the OS CSPRNG fails, or an encryption error
+/// when the AEAD fails.
 pub fn seal_object(
     plaintext: &[u8],
     dek: &ObjectDek,
     context: &ObjectContext,
 ) -> Result<SealedObject, ContainerError> {
-    seal_object_with_rng(plaintext, dek, context, &mut UnwrapErr(getrandom::SysRng))
+    seal_object_with_entropy(plaintext, dek, context, OsEntropy::os())
+}
+
+fn seal_object_with_entropy<S>(
+    plaintext: &[u8],
+    dek: &ObjectDek,
+    context: &ObjectContext,
+    mut entropy: Entropy<S>,
+) -> Result<SealedObject, ContainerError>
+where
+    S: FnMut(&mut [u8]) -> Result<(), getrandom::Error>,
+{
+    let sealed = seal_object_with_rng(plaintext, dek, context, &mut entropy);
+    entropy.finish().map_err(|_| ContainerError::Entropy)?;
+    sealed
 }
 
 /// Seals an object with an explicit RNG for nonces and padding.
+///
+/// Crate-private: a caller-chosen RNG can repeat nonces under one DEK. The
+/// output is valid only if the RNG did not fail.
 ///
 /// # Errors
 ///
 /// Returns [`ContainerError::TooLarge`] when the plaintext exceeds one record,
 /// or an encryption error when the AEAD fails.
-pub fn seal_object_with_rng(
+pub(crate) fn seal_object_with_rng(
     plaintext: &[u8],
     dek: &ObjectDek,
     context: &ObjectContext,
@@ -473,6 +490,7 @@ fn open_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::entropy::unavailable;
     use rand_chacha::ChaCha20Rng;
     use rand_chacha::rand_core::SeedableRng;
 
@@ -823,5 +841,23 @@ mod tests {
             seal_object_with_rng(&vec![0u8; too_large], &dek(), &context(), &mut rng()),
             Err(ContainerError::TooLarge)
         ));
+    }
+
+    #[test]
+    fn entropy_failure_is_an_error_not_a_panic() {
+        let result =
+            seal_object_with_entropy(&pattern(16), &dek(), &context(), Entropy::new(unavailable));
+
+        assert!(matches!(result, Err(ContainerError::Entropy)));
+    }
+
+    #[test]
+    fn os_entropy_seal_roundtrips() {
+        let plaintext = pattern(FIRST_CHUNK_PAYLOAD_LEN + 1);
+        let sealed = seal_object(&plaintext, &dek(), &context()).expect("seal");
+
+        assert_eq!(sealed.chunks().len(), 2);
+        let opened = open_object(sealed.chunks(), &dek(), &context()).expect("open");
+        assert_eq!(opened, plaintext);
     }
 }

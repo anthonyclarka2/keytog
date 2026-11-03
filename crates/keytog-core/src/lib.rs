@@ -10,6 +10,7 @@ pub mod adversary;
 pub mod attest;
 pub mod container;
 pub mod datamodel;
+mod entropy;
 pub mod keys;
 pub mod nonce;
 pub mod shamir;

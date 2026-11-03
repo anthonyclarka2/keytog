@@ -6,11 +6,11 @@
 
 use hpke::{
     Deserializable, OpModeR, OpModeS, Serializable, aead::ChaCha20Poly1305, kdf::HkdfSha256,
-    kem::Kem, kem::XWing, rand_core::CryptoRng, rand_core::UnwrapErr, setup_receiver,
-    setup_sender_with_rng,
+    kem::Kem, kem::XWing, rand_core::CryptoRng, setup_receiver, setup_sender_with_rng,
 };
 use zeroize::Zeroizing;
 
+use crate::entropy::{Entropy, OsEntropy};
 use crate::keys::{ObjectDek, XWingPrivateKey, XWingPublicKey};
 
 /// Domain separator for key-wrap envelopes.
@@ -34,6 +34,9 @@ pub enum WrapError {
     /// The envelope fields have the wrong shape.
     #[error("invalid key envelope")]
     InvalidEnvelope,
+    /// The operating-system CSPRNG failed.
+    #[error("operating-system entropy is unavailable")]
+    Entropy,
 }
 
 /// An XWing HPKE envelope containing a wrapped 32-byte object DEK.
@@ -80,26 +83,39 @@ impl KeyEnvelope {
 ///
 /// # Errors
 ///
-/// Returns [`WrapError::Seal`] when the HPKE context or AEAD sealing fails.
-///
-/// # Panics
-///
-/// Panics if the operating system CSPRNG fails. Use
-/// [`seal_key_with_rng`] to supply a fallible or deterministic RNG.
+/// Returns [`WrapError::Entropy`] when the OS CSPRNG fails, or
+/// [`WrapError::Seal`] when the HPKE context or AEAD sealing fails.
 pub fn seal_key(
     recipient: &XWingPublicKey,
     dek: &ObjectDek,
     aad: &[u8],
 ) -> Result<KeyEnvelope, WrapError> {
-    seal_key_with_rng(recipient, dek, aad, &mut UnwrapErr(getrandom::SysRng))
+    seal_key_with_entropy(recipient, dek, aad, OsEntropy::os())
+}
+
+fn seal_key_with_entropy<S>(
+    recipient: &XWingPublicKey,
+    dek: &ObjectDek,
+    aad: &[u8],
+    mut entropy: Entropy<S>,
+) -> Result<KeyEnvelope, WrapError>
+where
+    S: FnMut(&mut [u8]) -> Result<(), getrandom::Error>,
+{
+    let sealed = seal_key_with_rng(recipient, dek, aad, &mut entropy);
+    entropy.finish().map_err(|_| WrapError::Entropy)?;
+    sealed
 }
 
 /// Seals a 32-byte object DEK with an explicit RNG.
 ///
+/// Crate-private: a predictable RNG would make the HPKE ephemeral key, and so
+/// the shared secret, predictable.
+///
 /// # Errors
 ///
 /// Returns [`WrapError::Seal`] when the HPKE context or AEAD sealing fails.
-pub fn seal_key_with_rng(
+pub(crate) fn seal_key_with_rng(
     recipient: &XWingPublicKey,
     dek: &ObjectDek,
     aad: &[u8],
@@ -164,6 +180,7 @@ pub fn open_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::entropy::unavailable;
     use rand_chacha::ChaCha20Rng;
     use rand_chacha::rand_core::SeedableRng;
 
@@ -276,5 +293,23 @@ mod tests {
             ),
             Err(WrapError::InvalidEnvelope)
         ));
+    }
+
+    #[test]
+    fn entropy_failure_is_an_error_not_a_panic() {
+        let key = private_key();
+        let result =
+            seal_key_with_entropy(&key.public_key(), &dek(), AAD, Entropy::new(unavailable));
+
+        assert!(matches!(result, Err(WrapError::Entropy)));
+    }
+
+    #[test]
+    fn os_entropy_seal_roundtrips() {
+        let key = private_key();
+        let envelope = seal_key(&key.public_key(), &dek(), AAD).expect("seal");
+        let opened = open_key(&key, &envelope, AAD).expect("open");
+
+        assert_eq!(opened.expose_secret(), dek().expose_secret());
     }
 }

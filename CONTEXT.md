@@ -24,10 +24,10 @@ chunked authenticated containers).
 - Phase 0 and Phase 1 complete (2026-11-03). The workspace, KAT harness,
   `tck-frame/v1` container, nonce generator, and adversary inspector pass
   `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test` (87 tests), and `cargo check`. Post-review fixes (2026-11-03) are
+  `cargo test` (97 tests), and `cargo check`. Post-review fixes (2026-11-03) are
   in place: uniform nonces, MPEG-TS sniff check, key-verified Shamir `combine`,
-  data-model attestation hashing, and `$bytes` decoding. Phase 2 is next and starts with the
-  blocking upload gate.
+  data-model attestation hashing, `$bytes` decoding, and OS-entropy failures
+  returned as errors. Phase 2 is next and starts with the blocking upload gate.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key
@@ -100,6 +100,7 @@ chunked authenticated containers).
 | Nonce and MIME sniffing | Uniform random 24-byte nonces; no first-byte sampler. Upload uses the `mimeType` that `uploadBlob` returns; a mismatch re-seals the chunk with a fresh nonce (Phase 2). | SPEC P4 requires ciphertext indistinguishable from random. A first-byte rule fingerprints every blob. Uniform blobs match some `file-type` signature about 4.2 in 10,000 times (MP3/AAC sync dominates; MPEG-TS at offsets 4 and 196 is one class), so only upload-time checks are sound. |
 | Recovery shares | Format v1, 44 bytes: version, k, n, random 4-byte set ID, participant ID, 32-byte secret, CRC32. `combine` takes exactly k shares from one set and errors unless the seed derives the expected `pk_recovery`. | CRC32 detects transcription errors only. Before this change, `combine` returned a wrong seed for a mixed set, a wrong threshold, or a forged share with a valid CRC (probe, 2026-11-03). |
 | Attested-record hashing | ATProto data model before DRISL (`datamodel.rs`). `{"$link"}` becomes CID tag 42 (blessed CIDv1 only), floats are rejected, and `{"$bytes"}` becomes a byte string (next row). `badge.blue` §3 says "DAG-CBOR" without stating the mapping; the data model is the only JSON-to-DAG-CBOR mapping ATProto defines. `atproto-attestation` 0.14.5 hashes raw JSON, so its CIDs differ for `$link` records (scratch check, 2026-11-03; values in `plans/PHASE-0.md`). Records without `$link`, `$bytes`, or floats match it exactly. Report the divergence upstream. Settled 2026-11-03 against `@atproto/lex-json` and `@atproto/lex-cbor` 0.1.7 in strict mode: 12 of 13 vector cases match byte for byte. The exception is `$link` CIDv0, which the reference accepts and the data model does not bless (`crates/keytog-core/tests/vectors/atproto_record_cids.json`). |
+| OS-entropy failure | `seal_object`, `seal_key`, and `split` return `ContainerError::Entropy`, `WrapError::Entropy`, or `ShamirError::Entropy` when the OS CSPRNG fails. They never panic and never return output built from failed randomness. The `*_with_rng` helpers are crate-private: a caller-chosen RNG can repeat nonces, predict HPKE ephemeral keys, or make Shamir polynomials predictable. |
 | `$bytes` decoding | Standard base64 (RFC 4648 §4). Padding is optional: padded input must be fully padded, and unpadded input must have no `=`. Non-zero trailing bits are ignored, as the reference does, so the decoded bytes are identical. Characters outside the alphabet and wrong padding are rejected. Uses `data-encoding` 2.11.1, already in the build through `cid`/multibase, so no new crate. Phase 2 needs it: Record CIDs for `prev` cover signature bytes. |
 
 ## Principal decisions (confirmed 2026-11-03)
