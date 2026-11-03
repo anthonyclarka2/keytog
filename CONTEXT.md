@@ -12,6 +12,9 @@ careful handling of secrets.
 - No command surface, input format, or output format has been agreed.
 - Nothing here authorizes a compatibility claim. A format is compatible when it
   passes known-answer vectors from the format's spec or a sibling implementation.
+- Research (2026-11-03): `plans/RESEARCH-atproto-keybase.md` assesses the
+  ATProto town/castle/keep specification, Spaces, Keybase server feasibility, and
+  a Rust path. It records provisional defaults, not decisions.
 
 ## Non-negotiables
 
@@ -34,6 +37,13 @@ careful handling of secrets.
 - **triplesec**: Keybase's legacy encryption format, in `../triplesec`.
 - **Armor**: textual framing for binary ciphertext. saltpack uses a base62
   variant with period markers rather than PGP's base64.
+- **ATProto**: the AT Protocol; identity is a DID, data lives in signed
+  repositories hosted by a PDS, blobs are content-addressed. The Rust ecosystem
+  includes `atproto-client`, `atproto-repo`, and the `rsky` PDS/Spaces crates.
+- **Spaces**: an ATProto alpha extension for permissioned data. It provides
+  access control, not confidentiality, and has its own repo/sync format.
+- **PDS**: Personal Data Server, the service hosting an ATProto account's repo
+  and blobs.
 
 ## Shape (proposal, not a decision)
 
@@ -54,7 +64,7 @@ placeholder, not an architecture commitment.
 | Decision | Choice | Why |
 | --- | --- | --- |
 | Language | Rust | User choice for a portable single-binary CLI. |
-| Initial scope | Undecided | User has not chosen between saltpack operations, key conversion, and broader tooling. |
+| Initial scope | Undecided | User has not chosen between saltpack operations, key conversion, broader tooling, or the ATProto town/castle/keep app. |
 | Scope authority | This file | Agents must not infer a command surface from the repository name. |
 | Interop evidence | Spec vectors or a sibling implementation | Round-tripping against our own code proves consistency, not compatibility. |
 | Documentation split | `AGENTS.md` for rules, `CONTEXT.md` for project truth | Keeps always-loaded instructions short and durable context separate. |
@@ -62,28 +72,42 @@ placeholder, not an architecture commitment.
 ## Open questions
 
 1. **Scope**: saltpack encrypt/sign/verify, Keybase key export/import, a broader
-   crypto toolbox, or something else?
+   crypto toolbox, or something else? Is it the ATProto town/castle/keep app
+   described in `plans/RESEARCH-atproto-keybase.md`, a Keybase-compatible
+   server, or both? (Research verdict: build the ATProto app, not the server.)
 2. **Compatibility targets**: which saltpack versions and message types, and does
-   anything need to match kbpgp or triplesec?
-3. **Network**: offline-only, or does the tool talk to Keybase servers?
+   anything need to match kbpgp or triplesec? If the ATProto app is chosen, does
+   Saltpack interoperability matter at all?
+3. **Network**: offline-only, or does the tool talk to Keybase servers? If the
+   ATProto app is chosen: which PDS, and does it support Spaces?
 4. **Key storage**: passphrase-derived keys, OS keychain, files, or an SSH/GPG
-   agent?
+   agent? The ATProto design requires random root keys plus Shamir shares, not a
+   passphrase-derived root.
 5. **Identity**: does the tool resolve Keybase users, or only operate on local
-   key material?
+   key material? If ATProto: `did:plc` or `did:web`, and who holds the PLC
+   rotation key?
 6. **Platforms**: macOS only, Linux, Windows, or all three?
 7. **Distribution**: single binary, Homebrew, crates.io, or none yet?
 8. **Layout**: one crate with `lib` + `bin`, or a workspace that grows?
 9. **License**: undecided. Choose before publishing.
 10. **Name**: confirm `keytog` is both the binary and the crate name.
+11. **ATProto threat model**: is the PDS hostile or curious; is the quantum
+    adversary in scope for the keep; must metadata (existence/count) be hidden?
+12. **Keybase server**: is a self-hosted or compatible Keybase server a goal, or
+    only a research question? The assessment says it is not viable from the
+    client and public docs alone.
 
 Resolve these in conversation, then move the answer to Decisions.
 
 ## Near-term sequence
 
-1. Settle scope and compatibility targets; answer questions 1 and 2 first.
-2. Scaffold the smallest crate that supports the chosen scope.
-3. Add the first known-answer vector test before the first command.
-4. Write `plans/ROADMAP.md` once there is more than one phase of work.
+1. Read `plans/RESEARCH-atproto-keybase.md`. Settle scope and compatibility
+   targets; answer questions 1, 2, 11, and 12 first.
+2. If the ATProto app is chosen, run the Phase 0 verification tasks in
+   `plans/RESEARCH-atproto-keybase.md` §8 against the target PDS/operator.
+3. Scaffold the smallest crate that supports the chosen scope.
+4. Add the first known-answer vector test before the first command.
+5. Keep `plans/ROADMAP.md` current once there is more than one phase of work.
 
 This file records settled decisions and open questions, not implementation
 detail. Update it in the same change that changes a decision.
