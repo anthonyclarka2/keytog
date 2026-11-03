@@ -1,12 +1,17 @@
 //! ATProto data model encoding for hashed and signed records.
 //!
 //! Records are hashed as DRISL-CBOR under the ATProto data model. `{"$link":
-//! cid}` becomes CID tag 42, and the encoder sorts map keys length-first. Encoding
-//! raw `serde_json` values instead writes `$link` as an ordinary text-keyed map,
-//! so the CID would not match the data model. Floats are not allowed in atproto
-//! records. `{"$bytes": ...}` is rejected until base64 decoding is added:
-//! attestation inputs carry no bytes, because `signature` objects are stripped
-//! before hashing.
+//! cid}` becomes CID tag 42 (blessed CIDv1 only), and `{"$bytes": base64}`
+//! becomes a CBOR byte string. The encoder sorts map keys length-first. Encoding
+//! raw `serde_json` values instead writes both reserved objects as ordinary
+//! text-keyed maps, so the CID would not match the data model. Floats are not
+//! allowed in atproto records. Record CIDs (for `prev` chains) cover signature
+//! bytes; content CIDs strip `signatures` first.
+//!
+//! Settled 2026-11-03 against `@atproto/lex-json` and `@atproto/lex-cbor` 0.1.7
+//! in strict mode: identical CIDs for every case except `$link` CIDv0, which the
+//! reference accepts and the data model does not bless. The reference's default
+//! (non-strict) mode hashes malformed `$bytes` as maps; keytog rejects them.
 
 use std::collections::BTreeMap;
 
@@ -20,9 +25,9 @@ pub enum DataModelError {
     /// Floats are not allowed in atproto records.
     #[error("floats are not allowed in the ATProto data model")]
     FloatNotAllowed,
-    /// `$bytes` objects need base64 decoding, which keytog does not support yet.
-    #[error("$bytes values are not supported in hashed records yet")]
-    UnsupportedBytes,
+    /// A `$bytes` value is not base64 (RFC 4648 section 4, padding optional).
+    #[error("$bytes value is not valid base64")]
+    InvalidBytes,
     /// A `$link` value is not a CIDv1 with DRISL or raw codec and SHA-256.
     #[error("$link value is not a supported CIDv1")]
     InvalidLink,
@@ -38,8 +43,8 @@ pub enum DataModelError {
 ///
 /// # Errors
 ///
-/// Returns [`DataModelError`] for floats, `$bytes` objects, malformed or
-/// unsupported `$link` values, and `$link` objects with other keys.
+/// Returns [`DataModelError`] for floats, malformed `$bytes` or `$link` values,
+/// and `$link` or `$bytes` objects with other keys.
 pub fn drisl_bytes(value: &Value) -> Result<Vec<u8>, DataModelError> {
     let model = DataModel::from_json(value)?;
     atproto_dasl::to_vec(&model).map_err(|_| DataModelError::Encoding)
@@ -61,6 +66,7 @@ enum DataModel {
     Bool(bool),
     Number(Number),
     String(String),
+    Bytes(Vec<u8>),
     Link(Cid),
     Array(Vec<DataModel>),
     Map(BTreeMap<String, DataModel>),
@@ -89,12 +95,15 @@ impl DataModel {
             if object.len() != 1 {
                 return Err(DataModelError::MixedReservedKeys);
             }
-            return match object.get("$link") {
-                Some(link) => {
-                    parse_link(link.as_str().ok_or(DataModelError::InvalidLink)?).map(Self::Link)
-                }
-                None => Err(DataModelError::UnsupportedBytes),
-            };
+            if let Some(link) = object.get("$link") {
+                let text = link.as_str().ok_or(DataModelError::InvalidLink)?;
+                return parse_link(text).map(Self::Link);
+            }
+            let text = object
+                .get("$bytes")
+                .and_then(Value::as_str)
+                .ok_or(DataModelError::InvalidBytes)?;
+            return decode_base64(text).map(Self::Bytes);
         }
 
         object
@@ -112,6 +121,7 @@ impl Serialize for DataModel {
             Self::Bool(flag) => serializer.serialize_bool(*flag),
             Self::Number(number) => number.serialize(serializer),
             Self::String(text) => serializer.serialize_str(text),
+            Self::Bytes(bytes) => serializer.serialize_bytes(bytes),
             Self::Link(cid) => cid.serialize(serializer),
             Self::Array(items) => items.serialize(serializer),
             Self::Map(entries) => entries.serialize(serializer),
@@ -129,6 +139,26 @@ fn parse_link(text: &str) -> Result<Cid, DataModelError> {
         [0x01, 0x71 | 0x55, 0x12, 0x20, ..] if bytes.len() == 36 => Ok(Cid(cid)),
         _ => Err(DataModelError::InvalidLink),
     }
+}
+
+/// Decodes standard base64 (RFC 4648 section 4). Padding is optional: input that
+/// contains `=` must be fully padded, and input without it must be unpadded.
+/// Non-zero trailing bits are ignored, as in the TypeScript reference, so
+/// non-canonical strings decode to the same bytes.
+fn decode_base64(text: &str) -> Result<Vec<u8>, DataModelError> {
+    let base = if text.ends_with('=') {
+        data_encoding::BASE64
+    } else {
+        data_encoding::BASE64_NOPAD
+    };
+    let mut specification = base.specification();
+    specification.check_trailing_bits = false;
+    let encoding = specification
+        .encoding()
+        .map_err(|_| DataModelError::InvalidBytes)?;
+    encoding
+        .decode(text.as_bytes())
+        .map_err(|_| DataModelError::InvalidBytes)
 }
 
 #[cfg(test)]
@@ -185,11 +215,78 @@ mod tests {
     }
 
     #[test]
-    fn bytes_objects_are_rejected_until_base64_is_supported() {
+    fn bytes_are_encoded_as_cbor_byte_strings() {
+        let record = json!({"b": {"$bytes": "AAECAw=="}});
+        let expected = concat!(
+            "a1",   // map(1)
+            "6162", // "b"
+            "44",   // byte string of 4 bytes
+            "00010203",
+        );
+
+        assert_eq!(hex::encode(drisl_bytes(&record).expect("encode")), expected);
+    }
+
+    #[test]
+    fn unpadded_bytes_encode_like_padded_bytes() {
+        let padded = drisl_bytes(&json!({"b": {"$bytes": "AAECAw=="}})).expect("padded");
+        let unpadded = drisl_bytes(&json!({"b": {"$bytes": "AAECAw"}})).expect("unpadded");
+
+        assert_eq!(unpadded, padded);
+    }
+
+    #[test]
+    fn empty_bytes_are_an_empty_byte_string() {
+        let record = json!({"b": {"$bytes": ""}});
+        let expected = concat!(
+            "a1",   // map(1)
+            "6162", // "b"
+            "40",   // empty byte string
+        );
+
+        assert_eq!(hex::encode(drisl_bytes(&record).expect("encode")), expected);
+    }
+
+    #[test]
+    fn non_zero_trailing_bits_decode_like_the_reference() {
+        let canonical = drisl_bytes(&json!({"b": {"$bytes": "AAECAw=="}})).expect("canonical");
+        let trailing = drisl_bytes(&json!({"b": {"$bytes": "AAECAx=="}})).expect("trailing");
+
+        assert_eq!(trailing, canonical);
+    }
+
+    #[test]
+    fn malformed_base64_is_rejected() {
+        for text in ["AAEC!w==", "AAECAw=", "AAECAw==="] {
+            assert!(
+                matches!(
+                    drisl_bytes(&json!({"b": {"$bytes": text}})),
+                    Err(DataModelError::InvalidBytes)
+                ),
+                "accepted {text}"
+            );
+        }
         assert!(matches!(
-            drisl_bytes(&json!({"b": {"$bytes": "AAAA"}})),
-            Err(DataModelError::UnsupportedBytes)
+            drisl_bytes(&json!({"b": {"$bytes": 5}})),
+            Err(DataModelError::InvalidBytes)
         ));
+    }
+
+    #[test]
+    fn bytes_objects_with_other_keys_are_rejected() {
+        assert!(matches!(
+            drisl_bytes(&json!({"b": {"$bytes": "AAEC", "x": 1}})),
+            Err(DataModelError::MixedReservedKeys)
+        ));
+    }
+
+    #[test]
+    fn record_cid_covers_signature_bytes() {
+        let signed = json!({
+            "signatures": [{"key": "did:key:zExample", "signature": {"$bytes": "AAECAw=="}}]
+        });
+
+        assert!(record_cid(&signed).is_ok());
     }
 
     #[test]
