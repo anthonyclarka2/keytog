@@ -24,7 +24,7 @@ chunked authenticated containers).
 - Phase 0 and Phase 1 complete (2026-11-03). The workspace, KAT harness,
   `tck-frame/v1` container, nonce generator, and adversary inspector pass
   `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test` (86 tests), and `cargo check`. Post-review fixes (2026-11-03) are
+  `cargo test` (87 tests), and `cargo check`. Post-review fixes (2026-11-03) are
   in place: uniform nonces, MPEG-TS sniff check, key-verified Shamir `combine`,
   data-model attestation hashing, and `$bytes` decoding. Phase 2 is next and starts with the
   blocking upload gate.

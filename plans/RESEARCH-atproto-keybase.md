@@ -38,7 +38,9 @@ code, tests, and `CONTEXT.md` follow these corrections.
 - **Attested-record hashing (§1.6 item 2, §2 row 7).** Records hash under the
   ATProto data model (`datamodel.rs`): `$link` becomes CID tag 42, and floats are
   rejected. The reference crate hashes raw JSON, so its CIDs differ for `$link`
-  records. Reproduction values are in `plans/PHASE-0.md`.
+  records. Reproduction values are in `plans/PHASE-0.md`. `$bytes` is decoded (base64,
+  padding optional), and `crates/keytog-core/tests/vectors/atproto_record_cids.json`
+  pins the record CIDs to `@atproto/lex-cbor` 0.1.7.
 - **Shamir recovery (§1.3, D8).** Shares carry k, n, and a set ID. `combine` takes
   exactly k shares and returns an error unless the seed derives `pk_recovery`.
   Before this, mixed or forged shares returned a wrong seed.

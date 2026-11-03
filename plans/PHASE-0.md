@@ -57,7 +57,9 @@ Known-answer sources:
   gives `bafyreigxtbrxcv3ee4anj4esm7zspelt564my5wtgombdrawt7p23kctkm`.
 - `datamodel` unit tests: `$link` as CBOR tag 42 (hand-built bytes), raw-codec
   links, length-first key order, floats, `$bytes`, mixed reserved keys, and
-  non-blessed CIDs.
+  non-blessed CIDs. `tests/kat_datamodel.rs` checks 13 records against
+  `@atproto/lex-cbor` 0.1.7 in strict mode: 9 CIDs and 4 rejections, all
+  matching. The vectors come from `scripts/lex_cbor_vectors.mjs`.
 - `shamir` unit tests: any 3-of-5 reconstruction, checksum rejection, and the
   2-of-5 zero-bit bijection construction (exhaustive 1-byte candidates plus
   sampled 32-byte candidates).
