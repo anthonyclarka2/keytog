@@ -82,3 +82,9 @@ review in `plans/RESEARCH-atproto-keybase.md` Revision 2.1 and from SPEC §9
   `createdAt`. The Phase 4 criterion that Castle and a hostile PDS learn 0 bits of
   Keep rules out TID keys, which would give the PDS each object's creation time.
   The generator is shared with Castle and lands once, in Phase 3.
+- **Write cadence (SPEC §9):** a Keep session writes a fixed number of chunks,
+  including no-op rewrites under fresh nonces. This is the Keep counterpart of
+  the Phase 3 gate.
+- **Write timing (SPEC §9):** Keep upload times are jittered. Logical timestamps
+  go inside the encrypted header, never in public records. This is the Phase 2
+  upload-timing rule, applied to Keep.
