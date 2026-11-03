@@ -63,6 +63,9 @@ review in `plans/RESEARCH-atproto-keybase.md` Revision 2.1 and from SPEC §9
   (CONTEXT.md, epoch row).
 - **Write cadence (SPEC §9):** a session writes a fixed number of chunks,
   including no-op rewrites under fresh nonces.
+- **Write timing (SPEC §9):** Castle upload times are jittered. Logical timestamps
+  go inside the encrypted header, never in public records. This is the Phase 2
+  upload-timing rule, applied to Castle.
 - **Record keys (SPEC §9, decided 2026-11-03):** Castle per-object records use
   random keys, not TIDs (CONTEXT.md). The generator takes 16 bytes from the OS
   CSPRNG and encodes them as 26 lowercase base32 characters. Known-answer tests
