@@ -71,3 +71,14 @@ review in `plans/RESEARCH-atproto-keybase.md` Revision 2.1 and from SPEC §9
   declares `key: "any"`. A test rejects any Castle write that leaves `rkey`
   unset. No Castle record carries a plaintext `createdAt`. Commit `rev` and the
   firehose `time` stay visible, so the write-cadence gate still applies.
+
+### Phase 4 gates
+
+- **Record keys (SPEC §9, decided 2026-11-03):** Keep per-object records follow
+  the Castle rule (CONTEXT.md). Keys are 16 bytes from the OS CSPRNG, encoded as
+  26 lowercase base32 characters (16 zero bytes give 26 lowercase `a`
+  characters), and each Keep record lexicon declares `key: "any"`. A test rejects
+  any Keep write that leaves `rkey` unset. No Keep record carries a plaintext
+  `createdAt`. The Phase 4 criterion that Castle and a hostile PDS learn 0 bits of
+  Keep rules out TID keys, which would give the PDS each object's creation time.
+  The generator is shared with Castle and lands once, in Phase 3.

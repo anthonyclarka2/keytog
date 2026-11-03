@@ -59,10 +59,9 @@ code, tests, and `CONTEXT.md` follow these corrections.
   `xwing.rs`, and draft-ietf-hpke-pq-04 with draft-connolly-cfrg-xwing-kem-10 in
   its README and `kem.rs`. The KAT is pq-03 and comes from the crate's own test
   fixtures. Re-check before any interop claim or `hpke` bump.
-- **Record keys (SPEC §8, §9).** SPEC §9 leaves Castle record keys open. Castle
+- **Record keys (SPEC §8, §9).** SPEC §9 leaves record keys open. Castle and Keep
   per-object records now use random keys (CONTEXT.md). The SPEC §8 `app.tck.entry`
-  example uses a TID key, but Town keys are zero-padded `seq` (§6.1). Keep keys
-  stay open until Phase 4.
+  example uses a TID key, but Town keys are zero-padded `seq` (§6.1).
 - **Superseded text.** §2 row 3, §7.2, §8 Q4 and Q7, and §10 Phase 1 exit still
   describe the sampler. Read them under the first bullet.
 
