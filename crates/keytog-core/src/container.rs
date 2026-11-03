@@ -166,6 +166,7 @@ impl fmt::Debug for SealedObject {
 
 /// Errors from `tck-frame/v1` sealing and opening.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ContainerError {
     /// The object exceeds one record's 64-chunk limit.
     #[error("object is too large for one record")]
@@ -354,7 +355,8 @@ pub(crate) fn seal_object_with_rng(
 /// Opens a sealed object.
 ///
 /// The header is read from chunk 0 and cross-checked against the observed
-/// chunk count. No caller-supplied header is trusted.
+/// chunk count. No caller-supplied header is trusted. The plaintext is returned
+/// in a zeroizing buffer, which is also wiped when opening fails partway.
 ///
 /// # Errors
 ///
@@ -365,7 +367,7 @@ pub fn open_object(
     chunks: &[Vec<u8>],
     dek: &ObjectDek,
     context: &ObjectContext,
-) -> Result<Vec<u8>, ContainerError> {
+) -> Result<Zeroizing<Vec<u8>>, ContainerError> {
     let observed_chunk_count =
         u32::try_from(chunks.len()).map_err(|_| ContainerError::InvalidChunkCount)?;
     if observed_chunk_count == 0
@@ -393,9 +395,9 @@ pub fn open_object(
         return Err(ContainerError::InvalidHeader);
     }
 
-    let mut output = Vec::with_capacity(
+    let mut output = Zeroizing::new(Vec::with_capacity(
         usize::try_from(header.true_plaintext_len).map_err(|_| ContainerError::InvalidHeader)?,
-    );
+    ));
     let mut remaining = header.true_plaintext_len;
     let take = usize::try_from(remaining.min(FIRST_CHUNK_PAYLOAD_LEN as u64))
         .map_err(|_| ContainerError::InvalidHeader)?;
@@ -656,7 +658,7 @@ mod tests {
             );
 
             let opened = open_object(sealed.chunks(), &dek(), &context()).expect("open");
-            assert_eq!(opened, plaintext, "roundtrip for {len} bytes");
+            assert_eq!(*opened, plaintext, "roundtrip for {len} bytes");
         }
     }
 
@@ -773,7 +775,7 @@ mod tests {
         ));
 
         let opened = open_object(sealed.chunks(), &dek(), &context()).expect("open");
-        assert_eq!(opened, plaintext);
+        assert_eq!(*opened, plaintext);
     }
 
     #[test]
@@ -857,7 +859,8 @@ mod tests {
         let sealed = seal_object(&plaintext, &dek(), &context()).expect("seal");
 
         assert_eq!(sealed.chunks().len(), 2);
-        let opened = open_object(sealed.chunks(), &dek(), &context()).expect("open");
-        assert_eq!(opened, plaintext);
+        let opened: Zeroizing<Vec<u8>> =
+            open_object(sealed.chunks(), &dek(), &context()).expect("open");
+        assert_eq!(*opened, plaintext);
     }
 }

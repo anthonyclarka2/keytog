@@ -21,6 +21,7 @@ use serde_json::{Map, Number, Value};
 
 /// Errors from encoding a record under the ATProto data model.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum DataModelError {
     /// Floats are not allowed in atproto records.
     #[error("floats are not allowed in the ATProto data model")]

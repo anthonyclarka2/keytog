@@ -16,6 +16,7 @@ pub const NONCE_LEN: usize = 24;
 
 /// Errors from nonce generation.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum NonceError {
     /// The operating system CSPRNG failed.
     #[error("nonce generation failed")]

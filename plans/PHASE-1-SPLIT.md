@@ -67,12 +67,13 @@ pub fn seal_object(
     context: &ObjectContext,
 ) -> Result<SealedObject, ContainerError>;
 pub fn open_object(
-    sealed: &SealedObject,
+    chunks: &[Vec<u8>],
     dek: &ObjectDek,
     context: &ObjectContext,
-) -> Result<Vec<u8>, ContainerError>;
+) -> Result<Zeroizing<Vec<u8>>, ContainerError>;
 
 // adversary.rs (Linux)
+#[non_exhaustive]
 pub struct InspectionReport {
     pub plaintext_bytes_recovered: u64,
     pub exact_sizes_recovered: u64,

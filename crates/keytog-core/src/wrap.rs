@@ -24,6 +24,7 @@ pub const KEY_WRAP_CIPHERTEXT_LEN: usize = 48;
 
 /// Errors from key wrapping and unwrapping.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum WrapError {
     /// The envelope could not be sealed.
     #[error("key envelope sealing failed")]
@@ -169,12 +170,7 @@ pub fn open_key(
             .map_err(|_| WrapError::Open)?,
     );
 
-    let dek: [u8; 32] = plaintext
-        .as_slice()
-        .try_into()
-        .map_err(|_| WrapError::Open)?;
-
-    Ok(ObjectDek::from_bytes(dek))
+    ObjectDek::from_slice(plaintext.as_slice()).ok_or(WrapError::Open)
 }
 
 #[cfg(test)]

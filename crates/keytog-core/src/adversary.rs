@@ -53,6 +53,7 @@ pub struct BlobInput<'a> {
 /// Every field is a count of findings. `0` across the board means the
 /// analyst recovered nothing from the supplied blobs and metadata.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct InspectionReport {
     /// Bytes recovered via known-plaintext fragment matching.
     pub plaintext_bytes_recovered: u64,
@@ -77,6 +78,7 @@ impl InspectionReport {
 
 /// Errors from adversary analysis.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum AdversaryError {
     /// No blobs were supplied.
     #[error("at least one blob is required")]

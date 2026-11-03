@@ -16,6 +16,7 @@ pub const XWING_PUBLIC_KEY_LEN: usize = 1216;
 
 /// Errors from key construction.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum KeyError {
     /// The encoded XWing public key is malformed.
     #[error("invalid XWing public key")]
@@ -25,6 +26,7 @@ pub enum KeyError {
 macro_rules! secret32_newtype {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
+        #[derive(Zeroize, ZeroizeOnDrop)]
         pub struct $name(Zeroizing<[u8; 32]>);
 
         impl $name {
@@ -34,15 +36,30 @@ macro_rules! secret32_newtype {
                 Self(Zeroizing::new(bytes))
             }
 
+            /// Copies a secret from a slice, or returns `None` unless the slice is
+            /// exactly 32 bytes.
+            #[must_use]
+            pub fn from_slice(bytes: &[u8]) -> Option<Self> {
+                let mut secret = Self(Zeroizing::new([0u8; 32]));
+                if bytes.len() != secret.0.len() {
+                    return None;
+                }
+                secret.0.copy_from_slice(bytes);
+                Some(secret)
+            }
+
             /// Generates a new secret from the operating system CSPRNG.
+            ///
+            /// The bytes are written straight into the zeroizing buffer, so the
+            /// secret never sits in an unprotected local.
             ///
             /// # Errors
             ///
             /// Returns an error when the operating system CSPRNG fails.
             pub fn generate() -> Result<Self, getrandom::Error> {
-                let mut bytes = [0u8; 32];
-                getrandom::fill(&mut bytes)?;
-                Ok(Self::from_bytes(bytes))
+                let mut secret = Self(Zeroizing::new([0u8; 32]));
+                getrandom::fill(secret.0.as_mut_slice())?;
+                Ok(secret)
             }
 
             /// Borrows the secret bytes.
@@ -66,14 +83,6 @@ macro_rules! secret32_newtype {
                 f.write_str("[REDACTED]")
             }
         }
-
-        impl Zeroize for $name {
-            fn zeroize(&mut self) {
-                self.0.zeroize();
-            }
-        }
-
-        impl ZeroizeOnDrop for $name {}
     };
 }
 
@@ -176,18 +185,19 @@ mod tests {
         let epoch = EpochKey::from_bytes([0xCD; 32]);
         let dek = ObjectDek::from_bytes([0xEF; 32]);
 
-        for rendered in [
-            format!("{root:?}"),
-            format!("{root}"),
-            format!("{epoch:?}"),
-            format!("{epoch}"),
-            format!("{dek:?}"),
-            format!("{dek}"),
+        assert_eq!(format!("{root:?}"), "RootSeed([REDACTED])");
+        assert_eq!(format!("{root}"), "[REDACTED]");
+        assert_eq!(format!("{epoch:?}"), "EpochKey([REDACTED])");
+        assert_eq!(format!("{epoch}"), "[REDACTED]");
+        assert_eq!(format!("{dek:?}"), "ObjectDek([REDACTED])");
+        assert_eq!(format!("{dek}"), "[REDACTED]");
+
+        for (rendered, secret) in [
+            (format!("{root:?}"), [0xABu8; 32]),
+            (format!("{epoch:?}"), [0xCDu8; 32]),
+            (format!("{dek:?}"), [0xEFu8; 32]),
         ] {
-            assert!(rendered.contains("[REDACTED]"));
-            assert!(!rendered.contains("ab"));
-            assert!(!rendered.contains("cd"));
-            assert!(!rendered.contains("ef"));
+            assert!(!rendered.contains(&hex::encode(secret)), "{rendered}");
         }
     }
 
@@ -218,10 +228,9 @@ mod tests {
     fn xwing_private_key_redacts_debug_and_display() {
         let key = XWingPrivateKey::from_seed(&[7u8; 32]);
 
-        for rendered in [format!("{key:?}"), format!("{key}")] {
-            assert!(rendered.contains("[REDACTED]"));
-            assert!(!rendered.contains("07"));
-        }
+        assert_eq!(format!("{key:?}"), "XWingPrivateKey([REDACTED])");
+        assert_eq!(format!("{key}"), "[REDACTED]");
+        assert!(!format!("{key:?}").contains(&hex::encode([7u8; 32])));
     }
 
     #[test]
@@ -241,5 +250,20 @@ mod tests {
             XWingPublicKey::from_bytes(&[0u8; 32]),
             Err(KeyError::InvalidPublicKey)
         ));
+    }
+
+    #[test]
+    fn from_slice_accepts_only_thirty_two_bytes() {
+        let bytes = [0x5A; 32];
+
+        let secret = ObjectDek::from_slice(&bytes).expect("32 bytes");
+        assert_eq!(secret.expose_secret(), &bytes);
+
+        assert!(ObjectDek::from_slice(&bytes[..31]).is_none());
+        assert!(ObjectDek::from_slice(&[]).is_none());
+
+        let mut longer = bytes.to_vec();
+        longer.push(0);
+        assert!(ObjectDek::from_slice(&longer).is_none());
     }
 }

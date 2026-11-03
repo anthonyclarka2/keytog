@@ -37,6 +37,7 @@ pub const SHARE_ENCODED_LEN: usize = 44;
 
 /// Errors from secret sharing and reconstruction.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ShamirError {
     /// The threshold is outside `2..=count`.
     #[error("threshold must be between 2 and the share count")]
@@ -88,7 +89,7 @@ pub enum ShamirError {
 }
 
 /// One recovery share. The secret bytes are redacted from `Debug`.
-#[derive(Clone)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct Share {
     threshold: u8,
     count: u8,
@@ -105,9 +106,11 @@ impl Share {
     }
 
     /// Encodes the share as `version || k || n || set ID || id || secret || CRC32`.
+    ///
+    /// The encoding contains the secret, so it is returned in a zeroizing buffer.
     #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let mut encoded = Vec::with_capacity(SHARE_ENCODED_LEN);
+    pub fn encode(&self) -> Zeroizing<Vec<u8>> {
+        let mut encoded = Zeroizing::new(Vec::with_capacity(SHARE_ENCODED_LEN));
         encoded.push(FORMAT_VERSION);
         encoded.push(self.threshold);
         encoded.push(self.count);
@@ -192,14 +195,6 @@ impl fmt::Debug for Share {
     }
 }
 
-impl Zeroize for Share {
-    fn zeroize(&mut self) {
-        self.value.zeroize();
-    }
-}
-
-impl ZeroizeOnDrop for Share {}
-
 /// Splits a root seed into `count` shares using the OS CSPRNG.
 ///
 /// # Errors
@@ -247,32 +242,32 @@ pub(crate) fn split_with_rng(
     rng.fill_bytes(&mut set_id);
 
     let ids = (1..=count).map(|id| IdentifierGf256(Gf256(id)));
-    let raw = Gf256::split_bytes_with_participant_ids_iter(
-        usize::from(threshold),
-        usize::from(count),
-        secret.expose_secret(),
-        rng,
-        ids,
-    )
-    .map_err(|_| ShamirError::Split)?;
+    // Every item is secret share material. The wrapper wipes all of them when
+    // `raw` drops, including on the early return below.
+    let raw = Zeroizing::new(
+        Gf256::split_bytes_with_participant_ids_iter(
+            usize::from(threshold),
+            usize::from(count),
+            secret.expose_secret(),
+            rng,
+            ids,
+        )
+        .map_err(|_| ShamirError::Split)?,
+    );
 
     let mut shares = Vec::with_capacity(raw.len());
-    for mut item in raw {
+    for item in raw.iter() {
         if item.len() != 33 || item[0] == 0 {
-            item.zeroize();
             return Err(ShamirError::Split);
         }
 
-        let id = item[0];
         let mut value = Zeroizing::new([0u8; 32]);
         value.copy_from_slice(&item[1..]);
-        item.zeroize();
-
         shares.push(Share {
             threshold,
             count,
             set_id,
-            id,
+            id: item[0],
             value,
         });
     }
@@ -325,11 +320,7 @@ pub fn combine(shares: &[Share], expected: &XWingPublicKey) -> Result<RootSeed, 
 
     let secret =
         Zeroizing::new(Gf256::combine_bytes(raw.as_slice()).map_err(|_| ShamirError::Combine)?);
-    let bytes: [u8; 32] = secret
-        .as_slice()
-        .try_into()
-        .map_err(|_| ShamirError::Combine)?;
-    let seed = RootSeed::from_bytes(bytes);
+    let seed = RootSeed::from_slice(secret.as_slice()).ok_or(ShamirError::Combine)?;
 
     if recovery_public_key(&seed) != *expected {
         return Err(ShamirError::RecoveryKeyMismatch);
@@ -369,7 +360,7 @@ mod tests {
     }
 
     /// Recomputes the trailing CRC32 so a tampered share still decodes.
-    fn with_valid_checksum(mut encoded: Vec<u8>) -> Vec<u8> {
+    fn with_valid_checksum(mut encoded: Zeroizing<Vec<u8>>) -> Zeroizing<Vec<u8>> {
         let body_len = encoded.len() - 4;
         let checksum = crc32fast::hash(&encoded[..body_len]);
         encoded[body_len..].copy_from_slice(&checksum.to_be_bytes());
@@ -557,7 +548,7 @@ mod tests {
         for share in &shares {
             let decoded = Share::decode(&share.encode()).expect("decode");
             assert_eq!(decoded.id(), share.id());
-            assert_eq!(decoded.encode(), share.encode());
+            assert_eq!(*decoded.encode(), *share.encode());
         }
     }
 
@@ -626,6 +617,13 @@ mod tests {
         let recovered = combine(&shares[..3], &recovery_public_key(&secret)).expect("combine");
 
         assert_eq!(recovered.expose_secret(), secret.expose_secret());
+    }
+
+    #[test]
+    fn share_secrets_are_zeroized_on_drop() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+
+        assert_zeroize_on_drop::<Share>();
     }
 
     fn interpolate_third_share(

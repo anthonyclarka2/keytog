@@ -14,6 +14,7 @@ use crate::datamodel::{self, DataModelError};
 
 /// Errors from attestation CID construction and signature verification.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum AttestError {
     /// The record is not a JSON object.
     #[error("attestation record must be a JSON object")]
