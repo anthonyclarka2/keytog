@@ -114,7 +114,7 @@ Fresh verification (2026-11-03, after the fixes above):
 ```text
 cargo fmt --all -- --check                      # clean
 cargo clippy --all-targets -- -D warnings       # clean
-cargo test --workspace                          # 102 passed (82 lib, 15 adversary, 1 datamodel KAT, 2 HPKE KAT, 2 XChaCha KAT)
+cargo test --workspace                          # 103 passed (83 lib, 15 adversary, 1 datamodel KAT, 2 HPKE KAT, 2 XChaCha KAT)
 cargo check                                     # clean
 cargo +1.90.0 check --workspace --all-targets   # clean
 ```

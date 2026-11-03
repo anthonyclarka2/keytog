@@ -216,6 +216,17 @@ mod tests {
     }
 
     #[test]
+    fn integral_float_literals_are_rejected_not_normalized() {
+        let parsed: serde_json::Value =
+            serde_json::from_str(r#"{"x": 1.0, "y": 1e2}"#).expect("json");
+
+        assert!(matches!(
+            drisl_bytes(&parsed),
+            Err(DataModelError::FloatNotAllowed)
+        ));
+    }
+
+    #[test]
     fn bytes_are_encoded_as_cbor_byte_strings() {
         let record = json!({"b": {"$bytes": "AAECAw=="}});
         let expected = concat!(
