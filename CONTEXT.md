@@ -19,21 +19,23 @@ chunked authenticated containers).
 
 ## Status
 
-- Pre-scaffold. No `Cargo.toml`, source tree, tests, or releases yet.
+- Phase 0 complete (2026-11-03): workspace scaffold and cryptographic KAT
+  harness pass `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+  `cargo test` (34 tests), and `cargo check`. Phase 1 is next.
 - Research & architecture review completed (2026-11-03, rev 2.0):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key
   hierarchy, `hpke 0.15.1` (`XWing` PQ KEM), `badge.blue` attestations, PDS
   MIME-sniffing (`file-type`), Spaces blob isolation, and Keybase server
   feasibility.
-- Principal decisions **D1–D10** (`plans/RESEARCH-atproto-keybase.md` §9) carry
-  documented defaults and await principal confirmation.
+- No open architectural questions block Phase 0. D2 remains a placeholder NSID
+  namespace until Phase 2; see the confirmed-decisions table below.
 
 ## Non-negotiables
 
 | Area | Rule |
 | --- | --- |
-| Language | Rust 2024 edition (MSRV 1.87+ for `hpke 0.15.1`). |
+| Language | Rust 2024 edition (MSRV 1.90+, required by `atproto-attestation` / `atproto-dasl` 0.14.5; `hpke 0.15.1` needs 1.87). |
 | Cryptography | Vetted crates only (`hpke`, `chacha20poly1305`, `vsss-rs`, `p256`/`k256`, `atproto-attestation`). Zero custom primitives or KDFs. |
 | Compatibility | Claim a format only after passing known-answer test vectors from the spec or reference implementation. |
 | Secrets | Wrap secrets in `zeroize` types; never expose secret bytes in `Debug`, `Display`, logs, error text, argv, or shell history. |
@@ -56,7 +58,7 @@ chunked authenticated containers).
   protect Keep and Castle envelopes against harvest-now-decrypt-later (A4).
 - **`tck-frame/v1`**: `keytog`'s per-blob chunk container (exact 1 MiB
   ciphertext blobs, 24-byte non-magic random nonce prefix that never triggers
-  PDS `file-type` MIME sniffing, 86-byte binary AAD bound to `vaultId`).
+  PDS `file-type` MIME sniffing, 90-byte binary AAD bound to `vaultId`).
 - **`badge.blue`**: CID-first ECDSA (P-256 / K-256 low-S) record attestation
   spec (`atproto-attestation 0.14.5`), used with a hash-chained `prev`/`seq` log
   for Town authenticity and truncation detection.
@@ -82,40 +84,40 @@ chunked authenticated containers).
 | Decision | Choice | Why |
 | --- | --- | --- |
 | Language | Rust | Portable single-binary CLI, strong memory/type safety, mature crypto and ATProto crates. |
-| Keybase server replacement | **Rejected** (pending D1 confirmation) | Full Keybase server requires reverse-engineering ~180 undocumented HTTP endpoints and ~505 Avro RPCs (`plans/RESEARCH-atproto-keybase.md` §3); building native ATProto `keytog` achieves the goal directly. |
+| Keybase server replacement | **Rejected** (D1) | Full Keybase server requires reverse-engineering ~180 undocumented HTTP endpoints and ~505 Avro RPCs (`plans/RESEARCH-atproto-keybase.md` §3); building native ATProto `keytog` achieves the goal directly. |
 | Custom `keytog-server` | **Rejected** | Manifests, entries, items, and grants are standard ATProto records; verification is client-side. A required custom server violates the vendor-survival rule. |
 | Scope authority | This file & `plans/RESEARCH-atproto-keybase.md` §9 | Agents must not invent commands or wire formats outside settled decisions. |
 | Interop evidence | Spec KAT vectors or sibling implementation | Round-tripping against our own code proves consistency, not compatibility. |
+| Attestation CID encoding | `atproto-dasl 0.14.5` (DRISL) | `atproto-attestation` computes `$sig` content CIDs with this encoder. `serde_ipld_dagcbor` is not byte-identical for every map, so it is not a safe substitute for badge.blue interop. |
+| Core dependency boundary | No `atproto-attestation` in `keytog-core` | It unconditionally pulls `atproto-client`/`identity`/`record`. Core uses `atproto-dasl` + `p256`; attestation interop belongs in `keytog-atproto` or dev-tests. |
 
-## Open questions (Principal Decisions D1–D10)
+## Principal decisions (confirmed 2026-11-03)
 
-See `plans/RESEARCH-atproto-keybase.md` §9 for full context and recommended
-defaults:
+| ID | Decision | Confirmed |
+| --- | --- | --- |
+| **D1** | Scope | ATProto-native Town/Castle/Keep CLI and library. No legacy Keybase server. Saltpack v2 is deferred, not part of the MVP. |
+| **D2** | NSID namespace | Placeholder `dev.keytog.*`, parameterized in config. Replace with the production reverse-DNS domain before publishing Town records in Phase 2. |
+| **D3** | Keep independence | Strict R2: zero Castle-side wrap of Keep keys. Keep keys wrap only to principal devices and `pk_recovery`. |
+| **D4** | PQ KEM | `hpke::kem::XWing` (`MLKEM768-X25519`) + `ChaCha20Poly1305` as the default KEM from Day 1. |
+| **D5** | Town TAK | P-256 low-S signatures with `badge.blue` inline attestations. K-256 may be added later without changing the record shape. |
+| **D6** | `did:plc` rotation keys | Remove the PDS from `rotationKeys` after account creation. Hold rotation keys offline. See the security warning below. |
+| **D7** | Castle/Keep placement | Support both `PublicPdsAdapter` and `SpacePdsAdapter` behind `StorageAdapter`. |
+| **D8** | Shamir threshold | Default 3-of-5 over $GF(2^8)$ (`vsss-rs`); configurable at init with $2 \le k \le n \le 10$. `K_root` derives `XWing` `pk_recovery` and is zeroized. |
+| **D9** | Town write delegation | Principal TAK plus one TAK-signed online Publisher Key for the MVP. Multi-agent delegation certificates use the same structure later. |
+| **D10** | License & MSRV | `MIT OR Apache-2.0`, Rust 2024, MSRV 1.90 (corrected from 1.87 for `atproto-attestation` / `atproto-dasl` 0.14.5). |
 
-1. **D1 (Scope):** Confirm ATProto-native Town/Castle/Keep app (no legacy
-   Keybase server), and whether optional Saltpack v2 CLI file encrypt/decrypt is
-   wanted.
-2. **D2 (NSID domain):** Which domain do you control for Lexicon NSIDs (default
-   placeholder `dev.keytog.*`)?
-3. **D3 (Keep R2 independence):** Confirm zero Castle-side wrap of Keep keys.
-4. **D4 (PQ KEM):** Confirm `hpke::kem::XWing` (`MLKEM768-X25519`) +
-   `ChaCha20Poly1305` as default KEM from Day 1.
-5. **D5 (Town TAK curve):** Confirm P-256 low-S with `badge.blue` inline
-   attestations.
-6. **D6 (`did:plc` rotationKeys):** Confirm removing the PDS from `rotationKeys`
-   after account creation so only your offline key(s) control the DID document.
-7. **D7 (Castle/Keep repo placement):** Confirm supporting both
-   `PublicPdsAdapter` and `SpacePdsAdapter` behind `StorageAdapter`.
-8. **D8 (Shamir threshold):** Confirm 3-of-5 Shamir over $GF(2^8)$ (`vsss-rs`)
-   for `K_root` -> `XWing` `pk_recovery`.
-9. **D9 (Town write delegation):** Principal TAK + 1 online Publisher Key for
-   MVP, or multi-agent delegation certs immediately?
-10. **D10 (License & MSRV):** Confirm `MIT OR Apache-2.0`, Rust 2024, MSRV 1.87.
+**D6 security warning:** after account creation, remove the PDS key from the
+`did:plc` `rotationKeys` list and keep the remaining rotation keys offline. A PDS
+left in `rotationKeys` can rewrite the DID document and redirect the account;
+the 72-hour PLC recovery window is the only mitigation. `keytog` never treats the
+PDS as a trusted rotation authority. This warning must also appear in `README.md`
+and any user-facing account-setup flow.
 
 ## Near-term sequence
 
-1. Principal reviews `plans/RESEARCH-atproto-keybase.md` §9 and confirms or
-   overrides D1–D10.
-2. Execute `plans/PHASE-0.md` (workspace scaffold + 4 KAT slices at Seam 1).
+1. ~~Principal review of `plans/RESEARCH-atproto-keybase.md` §9 and confirmation
+   of D1–D10.~~ Completed 2026-11-03.
+2. ~~Execute `plans/PHASE-0.md` (workspace scaffold + four KAT slices at Seam
+   1).~~ Completed 2026-11-03.
 3. Execute `plans/PHASE-1.md` (`tck-frame/v1` chunk container + Adversary Byte
-   Inspector at Seam 1).
+   Inspector at Seam 1). Next.

@@ -1,6 +1,8 @@
 # Roadmap: `keytog` (ATProto Town / Castle / Keep)
 
-**Status:** Provisional pending principal review of `plans/RESEARCH-atproto-keybase.md` §9 (D1–D10).
+**Status:** Active. Principal decisions D1–D10 confirmed 2026-11-03. Phase 0
+complete (workspace scaffold + KAT harness); Phase 1 is next. D2 remains the
+`dev.keytog.*` placeholder until Phase 2.
 **Architecture & Evidence:** `plans/RESEARCH-atproto-keybase.md`.
 **Original Input Spec:** `plans/SPEC-atproto-town-castle-keep-v0.1.md`.
 

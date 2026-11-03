@@ -320,7 +320,7 @@ As noted in §3.5 of the Prior Plan, “next power of two” leaks the exact chu
 - BecauseChunk `0` has a 24-byte encrypted header, any object up to `1,048,512` bytes fits in `1` chunk; if strict boundary hiding is enabled in policy, pad to the smallest bucket $b \in B$ such that $b \ge \text{true\_chunk\_count}$, with optional randomized $+1$ bucket jump (`50%` probability) for sensitive small objects.
 
 ### 5.4 Canonical Binary AAD (Fixing Spec §6.2 Delimiter & DID-Portability Bugs)
-Instead of fragile string concatenation without length prefixes, construct AAD as a fixed-layout binary structure (`86 bytes` fixed):
+Instead of fragile string concatenation without length prefixes, construct AAD as a fixed-layout binary structure (`90 bytes` fixed; the field widths below sum to 90, not the earlier 86):
 
 ```text
 aad = "tck/v1/chunk-aad"       (16 bytes ASCII)
@@ -398,7 +398,7 @@ Per the `codebase-design` and `tdd` skills, we avoid premature crate sprawl and 
 
 ```text
 keytog/
-  Cargo.toml                 # workspace root (Rust 2024, MSRV 1.87+ for hpke 0.15)
+  Cargo.toml                 # workspace root (Rust 2024, MSRV 1.90+ for atproto-* 0.14.5)
   crates/
     keytog-core/             # Deep Module 1: pure crypto, containers, gates, verifiers
     keytog-atproto/          # Deep Module 2: StorageAdapter trait + PDS/Space/Local/Hostile adapters
@@ -431,7 +431,7 @@ keytog/
 | **Q1** | Does the target PDS expose a pre-signed commit path (`createSignedCommit`)? | **No.** Neither `createSignedCommit` nor client-signed `importRepo` works on a standard PDS (`importRepo.ts` skips sig verification, rewrites `rev`, and emits no firehose `#commit`). Hosted PDS = **Option C**; self-hosted/modified PDS = **Option B**. | `bluesky-social/atproto`: `lexicons/com/atproto/repo/*`, `importRepo.ts`, `consumer.ts` | **Closed (Option C on hosted PDS; Option B if self-hosted)** |
 | **Q2** | Current status of ATProto Spaces & blob restriction? | **Alpha live 2026-08-20** (Proposal 0016, PR #5187 `permissioned-data`). Reference PDS **does** restrict space-only blobs from public `sync.getBlob` and `sync.listBlobs` (queries `record_blob` vs. `space_record_blob`). Access control only, not confidentiality. | `atproto.com/blog/atproto-spaces-alpha`; `proposals/0016-permissioned-data`; `permissioned-data` branch `sync/getBlob.ts` & `space/getBlob.ts` | **Closed for reference PDS; verify on target operator** |
 | **Q3** | How do AAD bindings survive DID change without payload re-encryption? | Migration preserves the DID (`atproto.com/specs/account`). Re-registration changes the DID. Bind chunk AAD to an immutable 16-byte **`vaultId`** (not `accountDID`/`atURI`), and bind the current DID in the signed manifest. | `atproto.com/specs/account`; §5.4 above | **Closed (use `vaultId` in AAD)** |
-| **Q4** | Saltpack framing vs. `tck-frame/v1`? | Use **`tck-frame/v1`** (fixed 1 MiB blobs, 24-byte non-magic nonce prefix, `XChaCha20-Poly1305`, 86-byte binary AAD). Saltpack and `age` have magic headers and single-stream framing unsuitable for per-blob CIDs. | `../saltpack/specs/`; `age-encryption.org/v1`; §5 above | **Closed (`tck-frame/v1` for blobs; optional Saltpack v2 CLI subcommand later)** |
+| **Q4** | Saltpack framing vs. `tck-frame/v1`? | Use **`tck-frame/v1`** (fixed 1 MiB blobs, 24-byte non-magic nonce prefix, `XChaCha20-Poly1305`, 90-byte binary AAD). Saltpack and `age` have magic headers and single-stream framing unsuitable for per-blob CIDs. | `../saltpack/specs/`; `age-encryption.org/v1`; §5 above | **Closed (`tck-frame/v1` for blobs; optional Saltpack v2 CLI subcommand later)** |
 | **Q5** | Per-blob size limits and account quotas? | Reference PDS default `blobUploadLimit` is **5 MiB** (`5 * 1024 * 1024` in `packages/pds/src/config/config.ts` line 41), queried dynamically via `com.atproto.server.describeServer`. 1 MiB (`1,048,576` B) chunks fit with $5\times$ margin. | `packages/pds/src/config/config.ts`; `describeServer.json` | **Closed for reference PDS (5 MiB); check target host `describeServer`** |
 | **Q6** | Existing Rust ATProto / encryption implementations? | `atproto-client` / `atproto-repo` / `atproto-lexicon` / `atproto-attestation` `0.14.5` (MIT, `ngerakines.me/atproto-crates`), `rsky-space 0.4.1` & `rsky-pds` (Apache-2.0, `blacksky-algorithms/rsky`), `hpke 0.15.1` (MIT/Apache-2.0, ships `XWing` PQ KEM), `vsss-rs 6.0.1` (Apache-2.0/MIT). | crates.io; GitHub; Tangled | **Closed** |
 | **Q7** | Blob GC window and MIME sniffing? | Spec mandates $\ge 1$ hour grace window for temporary blobs (`tempKey != null`). Reference PDS runs `file-type` on upload and enforces `verifyBlob` (`InvalidMimeType` / `InvalidSize`) on record creation. | `atproto.com/specs/blob`; `actor-store/blob/transactor.ts` | **Closed (upload immediately before record creation; rejection-sample nonce bytes `0..4`)** |
@@ -440,22 +440,27 @@ keytog/
 
 ## 9. Decisions & Questions for the Principal (With Safe Defaults)
 
+**Status: all ten decisions confirmed 2026-11-03 using the recommended defaults.**
+D6 is flagged as a security warning in `README.md` and `CONTEXT.md`; D10's MSRV
+is corrected to 1.90 for `atproto-attestation` / `atproto-dasl` 0.14.5. D2
+remains the `dev.keytog.*` placeholder until Phase 2.
+
 You do not need to answer these before reading; each question carries a **recommended default** used in `plans/ROADMAP.md` and `plans/PHASE-0.md` / `plans/PHASE-1.md`. Override any default when ready.
 
-### 9.1 Blocking Architecture Decisions (Confirm Before Phase 1 / Phase 2 Code)
+### 9.1 Blocking Architecture Decisions (Confirmed 2026-11-03)
 
 | ID | Question for Principal | Recommended Default | Impact if Changed |
 |---|---|---|---|
-| **D1** | **Scope of `keytog`:** Build the **ATProto-native Town/Castle/Keep CLI & library** (with no legacy Keybase server), and optionally add a standalone `keytog saltpack` subcommand only if you want local Saltpack file compatibility? | **ATProto-native Town/Castle/Keep app** (`tck-frame/v1` + `XWing` HPKE); no legacy Keybase server. | Building a Keybase server would divert 12–24 months into legacy RPC reverse-engineering. |
-| **D2** | **NSID Namespace:** Which domain do you control for the Lexicon NSIDs (replacing placeholder `app.tck.*`)? | Placeholder `dev.keytog.*` (parameterized in config so substituting your reverse-DNS domain is a one-line constant change). | Lexicon `$type` strings are baked into Town signatures and record paths; settle the real domain before publishing production Town records. |
+| **D1** | **Scope of `keytog`:** Build the **ATProto-native Town/Castle/Keep CLI & library** (with no legacy Keybase server), and optionally add a standalone `keytog saltpack` subcommand only if you want local Saltpack file compatibility? | **Confirmed: ATProto-native Town/Castle/Keep app** (`tck-frame/v1` + `XWing` HPKE); no legacy Keybase server; Saltpack deferred. | Building a Keybase server would divert 12–24 months into legacy RPC reverse-engineering. |
+| **D2** | **NSID Namespace:** Which domain do you control for the Lexicon NSIDs (replacing placeholder `app.tck.*`)? | **Confirmed: placeholder `dev.keytog.*`** (parameterized in config so substituting your reverse-DNS domain is a one-line constant change). | Lexicon `$type` strings are baked into Town signatures and record paths; settle the real domain before publishing production Town records. |
 | **D3** | **Keep Independence (R2):** Confirm that the Keep has **zero** Castle-side key wrap (the Keep’s `K_keep_e` is wrapped only to your own devices and `pk_recovery`, and never to `K_castle_e`)? | **Strict R2 independence.** If you want a “family emergency recovery” tier, that is a Castle sub-zone or a 1-of-5 Shamir share (which alone reveals 0 bits), never a Castle wrap of the Keep key. | Wrapping Keep keys under Castle keys destroys R2 (as proved in §1.1 / §3.1). |
 | **D4** | **Post-Quantum KEM from Day 1:** Use `hpke::kem::XWing` (`MLKEM768-X25519` hybrid PQ KEM in `hpke 0.15.1`) as the default KEM for Keep and Castle envelopes? | **Yes (`XWing` + `ChaCha20Poly1305` default).** Public keys are 1,216 bytes and ciphertexts are 1,120 bytes (easily fitting in JSON/CBOR records), giving immediate A4 protection. | Using classical `X25519` reduces envelope size to 32 bytes but leaves archivedPDS data vulnerable to harvest-now-decrypt-later until rewrapped. |
 | **D5** | **Town Signing Curve & Format:** Use **P-256 (or K-256) with `badge.blue` inline attestations (`atproto-attestation`)** for the Town Authority Key (TAK), rather than Ed25519? | **P-256 with low-S (`badge.blue` inline signature).** Works with hardware enclaves (Secure Enclave / TPM / YubiKey / WebCrypto) AND interoperates with the ATProto attestation ecosystem. | Ed25519 is simpler in pure software but is not a supported ATProto or `badge.blue` curve. |
-| **D6** | **`did:plc` Rotation Key Custody:** After creating the ATProto account, should `keytog` remove the PDS’s key from `did:plc` `rotationKeys` so only your offline key(s) can update the DID document? | **Yes.** Hold `rotationKeys[0..1]` offline; remove the PDS from `rotationKeys`. | If the PDS remains in `rotationKeys`, it can hijack the DID/handle unless detected and reverted within 72 hours. |
+| **D6** | **`did:plc` Rotation Key Custody:** After creating the ATProto account, should `keytog` remove the PDS’s key from `did:plc` `rotationKeys` so only your offline key(s) can update the DID document? | **Confirmed: yes.** Hold `rotationKeys[0..1]` offline; remove the PDS from `rotationKeys`. Flag this as a security warning in `README.md` and `CONTEXT.md`. | If the PDS remains in `rotationKeys`, it can hijack the DID/handle unless detected and reverted within 72 hours. |
 | **D7** | **Castle & Keep Repository Placement (Public Repo vs. Spaces Alpha):** Should Castle and Keep support **both** encrypted records in a standard public repo (works on every PDS today, leaks record count/timing to A1) **and** ATProto Spaces repos (hides record count/blobs from A1 on Spaces-capable PDSes)? | **Support both behind `StorageAdapter`** (`PublicPdsAdapter` in Phase 2–4; `SpacePdsAdapter` as an adapter option). | Spaces is still alpha (`permissioned-data` branch); supporting `PublicPdsAdapter` + `LocalReplicaAdapter` ensures `keytog` works on production PDSes today and offline. |
 | **D8** | **Shamir Threshold & Share Custody (`K_root`):** Is **3-of-5** over $GF(2^8)$ (via `vsss-rs`, encoding shares as human-transcribable words/hex with checksums, held on offline media / non-Castle trustees) the right recovery threshold? | **3-of-5**, with `K_root` deriving `XWing` `(sk_recovery, pk_recovery)` and immediately zeroized. | Threshold `(k, n)` is configurable at `keytog init` (`2 <= k <= n <= 10`). |
 | **D9** | **Town Write Delegation:** Will only you write to the Town initially (via an online Publisher Key delegated by your offline TAK), or do third-party agents need scoped Town write certs in MVP? | **Principal’s TAK + 1 TAK-signed online Publisher Key** (with expiration and scope in the manifest). | Multi-agent delegation uses the exact same TAK-signed delegation cert structure and can be extended to $K$ agents without schema changes. |
-| **D10** | **Project License & MSRV:** Dual **MIT OR Apache-2.0**, Rust **2024 edition** (MSRV **1.87**, required by `hpke 0.15.1`)? | **`MIT OR Apache-2.0`, Rust 2024, MSRV 1.87.** Compatible with all dependencies (`hpke`, `atproto-*`, `rsky-*`, `vsss-rs`). | None unless an older compiler must be supported. |
+| **D10** | **Project License & MSRV:** Dual **MIT OR Apache-2.0**, Rust **2024 edition** (MSRV **1.90**, required by `atproto-attestation` / `atproto-dasl` 0.14.5)? | **Confirmed: `MIT OR Apache-2.0`, Rust 2024, MSRV 1.90.** `hpke 0.15.1` needs 1.87, but the ATProto 0.14.5 crates need 1.90. | None unless an older compiler must be supported. |
 
 ---
 
