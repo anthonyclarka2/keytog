@@ -16,6 +16,8 @@ chunked authenticated containers).
   requirements (R1, R2, B1–B5, P1–P6).
 - **Phased vertical-slice plan and seams under test:** read `plans/ROADMAP.md`,
   `plans/PHASE-0.md`, and `plans/PHASE-1.md` before scaffolding or writing code.
+- **Phase 1 parallel work split, branch ownership, and cross-track interfaces:**
+  read `plans/PHASE-1-SPLIT.md` before starting either track.
 
 ## Status
 

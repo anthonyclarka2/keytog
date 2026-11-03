@@ -1,8 +1,9 @@
 # Roadmap: `keytog` (ATProto Town / Castle / Keep)
 
 **Status:** Active. Principal decisions D1–D10 confirmed 2026-11-03. Phase 0
-complete (workspace scaffold + KAT harness); Phase 1 is next. D2 remains the
-`dev.keytog.*` placeholder until Phase 2.
+complete (workspace scaffold + KAT harness). Phase 1 runs as two parallel
+tracks; see `plans/PHASE-1-SPLIT.md`. D2 remains the `dev.keytog.*` placeholder
+until Phase 2.
 **Architecture & Evidence:** `plans/RESEARCH-atproto-keybase.md`.
 **Original Input Spec:** `plans/SPEC-atproto-town-castle-keep-v0.1.md`.
 

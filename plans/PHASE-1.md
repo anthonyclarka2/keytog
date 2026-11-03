@@ -1,6 +1,8 @@
 # Phase 1: `tck-frame/v1` Container, Padding, and Adversary Byte Inspector
 
-**Status:** Blocked on Phase 0 completion.
+**Status:** Active. Phase 0 is complete. Two parallel tracks are defined in
+`plans/PHASE-1-SPLIT.md`: macOS owns nonce + container; Linux owns the
+adversary inspector and independent `file-type` verification.
 **Seam under test:** Seam 1 (`keytog-core::container` and `keytog-core::adversary`).
 
 ## Goal
