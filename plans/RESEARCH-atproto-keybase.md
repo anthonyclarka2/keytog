@@ -46,6 +46,19 @@ code, tests, and `CONTEXT.md` follow these corrections.
   Before this, mixed or forged shares returned a wrong seed.
 - **Dummy chunk flag (§5.2).** `is_dummy_chunk = 0x01` (§5.4 and the code). The
   `chunk_type = 0x00` label in §5.2 was wrong.
+- **Sender authentication (§4.2).** Base-mode HPKE authenticates no sender, and
+  `hpke 0.15.1` cannot authenticate an X-Wing sender: `OpModeS::Auth` panics.
+  Each key-wrap envelope needs a sender signature, checked before unwrap
+  (ROADMAP Phase 3 gates).
+- **Rollback (SPEC §11).** A signed entry does not stop a hostile PDS from serving
+  an older valid version. Castle state needs a signed head with a sequence number,
+  and readers reject any head older than the last one they verified.
+- **AAD epoch (§5.4).** The AAD carries the epoch of object creation. Rotation
+  re-wraps the DEK and leaves the body alone (CONTEXT.md, epoch row).
+- **X-Wing revision (§1.5).** `hpke 0.15.1` cites draft-ietf-hpke-pq-03 in
+  `xwing.rs`, and draft-ietf-hpke-pq-04 with draft-connolly-cfrg-xwing-kem-10 in
+  its README and `kem.rs`. The KAT is pq-03 and comes from the crate's own test
+  fixtures. Re-check before any interop claim or `hpke` bump.
 - **Superseded text.** §2 row 3, §7.2, §8 Q4 and Q7, and §10 Phase 1 exit still
   describe the sampler. Read them under the first bullet.
 

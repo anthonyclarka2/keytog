@@ -97,3 +97,24 @@ Sniff rate without the sampler (2^22 uniform 300-byte samples): about 4.2 in
 10,000 blobs match some `file-type` signature. MP3 and AAC sync dominate, and
 MPEG-TS is about 0.3 in 10,000. Phase 2's upload gate is therefore blocking; see
 `plans/RESEARCH-atproto-keybase.md` Revision 2.1.
+
+Review fixes after the sampler change (2026-11-03):
+
+- Seal and split return an `Entropy` error instead of panicking when the OS
+  CSPRNG fails. The `*_with_rng` helpers are crate-private.
+- `open_object` returns `Zeroizing<Vec<u8>>`, so partial plaintext is wiped when
+  a later chunk fails authentication.
+- `sealed_bytes_match_the_frozen_digest` pins a seeded seal to a SHA-256. It is a
+  regression pin: no sibling implements `tck-frame/v1`.
+- `real_sealed_objects_leak_no_plaintext_size_or_equality` runs the adversary on
+  two real sealings of a 2.8 MB object (8 blobs).
+
+Fresh verification (2026-11-03, after the fixes above):
+
+```text
+cargo fmt --all -- --check                      # clean
+cargo clippy --all-targets -- -D warnings       # clean
+cargo test --workspace                          # 102 passed (82 lib, 15 adversary, 1 datamodel KAT, 2 HPKE KAT, 2 XChaCha KAT)
+cargo check                                     # clean
+cargo +1.90.0 check --workspace --all-targets   # clean
+```

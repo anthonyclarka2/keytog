@@ -1,0 +1,75 @@
+# Upstream issues found by keytog
+
+Defects in dependencies, found while building keytog. Each entry gives the
+component, the evidence, the impact, and a proposed fix. Every entry is
+`not filed`. The principal decides whether an upstream project accepts reports
+written with model help. Until that decision is made, nothing here is sent.
+
+## 1. `atproto-attestation` 0.14.5 hashes raw JSON, not the ATProto data model
+
+- **Component:** `atproto-attestation` 0.14.5 (`ngerakines.me/atproto-crates`).
+- **Problem:** `create_attestation_cid` hashes the record's JSON form. A
+  `{"$link": cid}` object is hashed as an ordinary map instead of CBOR tag 42.
+  A `{"$bytes": base64}` object is hashed as a map instead of a byte string.
+  The ATProto data model defines both mappings.
+- **Evidence:** for the PHASE-0 KAT payload
+  `{"kind": "post", "ref": {"$link": "bafyreiezfiv2kquv52fyefq2eqg7fwbybo2dfkkjbrho72mwh5mm44u7zq"}}`,
+  the reference gives `bafyreidmut4tg3dzrv3usvypa4abizq24d76cp7l5rvxh5w62aooj2ypkq`,
+  and keytog gives `bafyreigxtbrxcv3ee4anj4esm7zspelt564my5wtgombdrawt7p23kctkm`.
+  Records without `$link`, `$bytes`, or floats match.
+- **Impact:** attestations over such records do not verify across
+  implementations. keytog follows the data model, so it will not match 0.14.5
+  on these records.
+- **Proposed fix:** encode the record with the data-model mapping before hashing,
+  and add these records to the crate's tests.
+- **Status:** not filed.
+
+## 2. `@atproto/lex-json` 0.1.7 accepts CIDv0 `$link` in strict mode
+
+- **Evidence:** `{"$link": "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG"}`
+  yields a CID in strict mode. The data model blesses CIDv1 only. keytog rejects
+  it (`links_must_be_supported_cidv1` in `datamodel.rs`).
+- **Proposed fix:** reject CIDv0 `$link` in strict mode.
+- **Status:** not filed.
+
+## 3. `@atproto/lex-json` 0.1.7 hashes malformed `$bytes` in non-strict mode
+
+- **Evidence:** in the default (non-strict) mode, `{"sig": {"$bytes": "AAEC!w=="}}`
+  and `{"sig": {"$bytes": "AAECAw="}}` both produce CIDs, hashed as ordinary
+  maps. Strict mode rejects both with `Invalid $bytes object`.
+- **Impact:** a record with a corrupt byte string gets a valid-looking CID by
+  default, so the corruption is silent.
+- **Proposed fix:** throw in non-strict mode too, or make strict mode the default.
+- **Status:** not filed.
+
+## 4. `hpke` 0.15.1 panics on authenticated X-Wing encapsulation
+
+- **Component:** `hpke` 0.15.1, `src/kem/xwing.rs` (`encap_with_rng` and `decap`).
+- **Problem:** both functions `assert!` that the sender key is `None` and panic
+  otherwise. Both return `Result<_, HpkeError>`, so a caller should get an error.
+- **Evidence:** `keytog-core/tests/kat_hpke.rs::xwing_panics_on_authenticated_encapsulation`.
+- **Impact:** keytog uses Base mode only and never selects Auth mode, so keytog's
+  API cannot reach this path. Other callers can crash the process.
+- **Proposed fix:** return `HpkeError` for `OpModeS::Auth` and `OpModeR::Auth`.
+- **Status:** not filed.
+
+## 5. `hpke` 0.15.1 cites conflicting X-Wing drafts
+
+- **Problem:** `xwing.rs` cites draft-ietf-hpke-pq-03. The crate README cites
+  draft-ietf-hpke-pq-04 and draft-connolly-cfrg-xwing-kem-10, and `kem.rs` cites
+  xwing-kem-10 §5.2. No module names the revision it implements.
+- **Impact:** a KAT cannot be tied to one revision without the vector's note.
+  keytog's vector is pq-03 (CONTEXT.md, XWing draft revisions row).
+- **Proposed fix:** name the implemented revision and keep the citations in step.
+- **Status:** not filed.
+
+## 6. `atproto-attestation` 0.14.5 rejects P-384, which badge.blue §9 lists
+
+- **Problem:** `normalize_signature` rejects P-384. The research document says
+  badge.blue §9 lists P-256, P-384, and K-256 (`plans/RESEARCH-atproto-keybase.md`
+  §1.6 item 3).
+- **Impact:** a P-384 TAK signed by another implementation fails verification in
+  this crate. keytog uses P-256 only, so its own records are not affected.
+- **Caveat:** this review did not re-check the badge.blue §9 wording. Check it
+  before any filing.
+- **Status:** not filed.

@@ -31,3 +31,39 @@ Every phase writes failing tests first at one of two seams before writing implem
 | **Phase 3** | *(After Phase 2)* | Castle / Ramparts gate: Member `PUK` chain, `K_castle_epoch` `cenvelope`, inline `citem` DEK wrap, selective `grant` mouseholes, revocation, and Box/Epoch Auditor. | Member revocation writes $N-1$ `cenvelope` records (<10 KiB); compromised member device fails to open future epochs or ungranted mouseholes; Box Auditor catches stale-`PUK` injection. |
 | **Phase 4** | *(After Phase 3)* | Keep gate: Genesis `K_root` -> `XWing` `pk_recovery` + 3-of-5 Shamir split + zeroization; independent `K_keep_e` chain; encrypted Keep index; offline `LocalReplicaAdapter` access; crypto-shredding. | Full §17.2 Gate-Chain Truth Table passes; Castle + hostile PDS learn 0 bits of Keep; offline Keep read/write works without PDS; 3-of-5 shares recover all Keep epochs, and recovery fails unless the seed matches `pk_recovery`; 2-of-5 shares leak 0 bits. |
 | **Phase 5** | *(After Phase 4)* | Multi-replica sync (`R-1 / R-2 / R-3`), `SpacePdsAdapter`, end-to-end restore drill, and `keytog` CLI commands with exit-code contract. | Full account deletion + restore drill from `LocalReplicaAdapter` reproduces all record/blob CIDs and decrypts sample to matching hashes; CLI passes non-TTY/stdout/stderr/zeroize tests. |
+
+## Gates added by the 2026-11-03 review
+
+Each gate must pass before the phase it names is complete. They come from the
+review in `plans/RESEARCH-atproto-keybase.md` Revision 2.1 and from SPEC §9
+(metadata hygiene).
+
+### Phase 2 gates
+
+- **Manifest contents (SPEC §9):** the public Town manifest never enumerates
+  Castle or Keep objects, and never states their count or size.
+- **Plaintext media (SPEC §9):** any plaintext media written to the Town has its
+  EXIF and location metadata removed first.
+- **Upload timing (SPEC §9):** upload times are jittered. Logical timestamps go
+  inside the encrypted header, never in public records.
+
+### Phase 3 gates
+
+- **Sender authentication:** every key-wrap envelope carries a signature by the
+  sending device key, and the signature is verified before `open_key` runs.
+  `hpke 0.15.1` has no authenticated mode for X-Wing: it panics on
+  `OpModeS::Auth`, and `xwing_panics_on_authenticated_encapsulation` pins that.
+  HPKE alone never authenticates a sender.
+- **Freshness:** Castle membership and epoch state live in a signed head that
+  holds the epoch, a sequence number, and the hash of the previous head. A
+  reader accepts a head only if it is not older than the newest head it has
+  already verified. Without this, a hostile PDS can roll back a revocation.
+- **Epoch semantics:** an object's AAD epoch is its creation epoch. Rotation
+  re-wraps the object DEK under the new epoch key and never re-encrypts the body
+  (CONTEXT.md, epoch row).
+- **Write cadence (SPEC §9):** a session writes a fixed number of chunks,
+  including no-op rewrites under fresh nonces.
+- **Record keys (SPEC §9, open):** TID-based record keys leak write time. Decide
+  whether Castle keys become client-generated and non-time-ordered, or whether
+  the leak is accepted and documented. The principal must answer this before
+  Phase 3.
