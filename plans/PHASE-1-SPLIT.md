@@ -21,7 +21,7 @@ Owns:
 - `crates/keytog-core/tests/` for container and nonce
 - `crates/keytog-core/src/lib.rs` module declarations for those modules
 
-Implements PHASE-1 slices 1.1, 1.2, and 1.3: the non-magic nonce generator,
+Implements PHASE-1 slices 1.1, 1.2, and 1.3: the uniform nonce generator,
 the fixed 1 MiB chunk sealer/opener, bucket padding, and tamper/reorder/
 truncation rejection.
 
@@ -52,7 +52,9 @@ comment on the PR before editing.
 // nonce.rs (macOS)
 pub const NONCE_LEN: usize = 24;
 pub fn generate_nonce() -> Result<[u8; NONCE_LEN], NonceError>;
-pub fn generate_nonce_with_rng(rng: &mut impl CryptoRng) -> [u8; NONCE_LEN];
+// Crate-private after the 2026-11-04 review: a caller-chosen RNG can repeat
+// nonces under one DEK.
+pub(crate) fn generate_nonce_with_rng(rng: &mut impl CryptoRng) -> [u8; NONCE_LEN];
 
 // container.rs (macOS)
 pub struct ObjectContext {
@@ -79,11 +81,14 @@ pub struct InspectionReport {
     pub exact_sizes_recovered: u64,
     pub equality_classes_found: u64,
     pub mime_sniff_matches: u64,
+    pub mime_label_leaks: u64, // added 2026-11-04
 }
 ```
 
 The adversary inspector consumes raw blobs and metadata. It must not depend on
-`container` internals; feed it bytes.
+`container` internals; feed it bytes. The inspector is per-blob; it cannot test
+object-level chunk-count bucket inference (see
+`plans/RESEARCH-atproto-keybase.md` §5.3).
 
 ## Shared files and merge order
 

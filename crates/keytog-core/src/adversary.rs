@@ -25,7 +25,11 @@
 //!   `file-type`-style magic signature or an MPEG-TS sync pattern
 //!   (`is_mpeg_ts_sync`). The built-in table is a spot check of offsets up
 //!   to 262, not a copy of `file-type`; `scripts/file_type_oracle.mjs` run on
-//!   full blobs is the authoritative sniff for release verification.
+//!   full blobs is the authoritative sniff for release verification. Uniform
+//!   random blobs can match a signature by chance, so only deterministic
+//!   fixtures and the Phase 2 upload gate establish the MIME guarantee.
+//! - `mime_label_leaks` — number of blobs whose public upload metadata declares
+//!   a MIME type other than `application/octet-stream`.
 //!
 //! All counts saturate at `u64::MAX` rather than wrap.
 
@@ -39,6 +43,9 @@ pub struct BlobInput<'a> {
     /// CID or other stable identifier assigned by the store.
     pub cid: &'a str,
     /// MIME type declared at upload time, if any.
+    ///
+    /// Any value other than `application/octet-stream` is reported as a
+    /// `mime_label_leaks` finding.
     pub declared_mime: Option<&'a str>,
     /// Exact plaintext length if a leaky record exposes one.
     ///
@@ -63,6 +70,8 @@ pub struct InspectionReport {
     pub equality_classes_found: u64,
     /// Blobs matching a known MIME magic signature.
     pub mime_sniff_matches: u64,
+    /// Blobs whose public metadata declares a non-generic MIME type.
+    pub mime_label_leaks: u64,
 }
 
 impl InspectionReport {
@@ -73,6 +82,7 @@ impl InspectionReport {
             && self.exact_sizes_recovered == 0
             && self.equality_classes_found == 0
             && self.mime_sniff_matches == 0
+            && self.mime_label_leaks == 0
     }
 }
 
@@ -152,6 +162,7 @@ impl AdversaryInspector {
             exact_sizes_recovered: count_exact_size_leaks(blobs),
             equality_classes_found: count_equality_classes(blobs),
             mime_sniff_matches: count_mime_matches(blobs),
+            mime_label_leaks: count_mime_label_leaks(blobs),
         })
     }
 }
@@ -235,6 +246,22 @@ fn count_mime_matches(blobs: &[BlobInput<'_>]) -> u64 {
                         .get(*offset..offset.saturating_add(magic.len()))
                         .is_some_and(|window| window == *magic)
                 })
+        })
+        .count() as u64
+}
+
+/// Counts blobs whose public metadata declares a MIME type other than the
+/// generic binary type.
+///
+/// `application/octet-stream` is the only safe public label. MIME types are
+/// case-insensitive, so the comparison ignores ASCII case and surrounding
+/// whitespace.
+fn count_mime_label_leaks(blobs: &[BlobInput<'_>]) -> u64 {
+    blobs
+        .iter()
+        .filter(|blob| {
+            blob.declared_mime
+                .is_some_and(|mime| !mime.trim().eq_ignore_ascii_case("application/octet-stream"))
         })
         .count() as u64
 }

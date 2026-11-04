@@ -42,7 +42,9 @@ onboarding material added later.
 - Chunk AEAD: `XChaCha20-Poly1305` in the `tck-frame/v1` container.
 - Town signatures: P-256 low-S with `badge.blue` inline attestations.
 - Recovery: 3-of-5 Shamir over GF(2^8), configurable at initialization.
-- Vetted crates only; no hand-rolled primitives, KDFs, or wire formats.
+- Vetted crates only; no hand-rolled primitives or KDFs. Wire formats are
+  limited to those documented and versioned in this repository (for example
+  `tck-frame/v1` and recovery-share format v1); ad-hoc formats are prohibited.
 
 ## Layout
 

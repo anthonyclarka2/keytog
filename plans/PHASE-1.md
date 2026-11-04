@@ -33,7 +33,8 @@ Implement the `tck-frame/v1` chunked authenticated container (§5 of `plans/RESE
      - Assert `plaintext_bytes_recovered == 0`.
      - Assert `exact_sizes_recovered == 0`.
      - Assert `equality_classes_found == 0` (distinct CIDs and nonces for identical plaintexts).
-     - Assert `mime_sniff_matches == 0`.
+     - Assert `mime_sniff_matches == 0` only on deterministic synthetic fixtures. Do not assert it on OS-entropy blobs: a uniform 1 MiB blob matches some `file-type` signature about 4.2 times in 10,000, so that assertion would be flaky. The Phase 2 upload/reseal gate is the authoritative MIME guarantee.
+     - Assert `mime_label_leaks == 0` when the metadata declares `application/octet-stream` or no MIME type.
    - **Implementation (Green):** `AdversaryInspector` analyzer in `keytog-core`.
 
 ## Completion Criterion
@@ -54,13 +55,18 @@ integration tests, 1 HPKE KAT, 2 XChaCha20-Poly1305 KATs.
 
 Independent Linux verification:
 
-- Node `file-type` 22.3.0: **0 matches** across 10,000 generated nonces and
-  6 real sealed chunks.
+- Node `file-type` 22.3.0: **0 matches** across 6 real sealed full blobs. The
+  earlier 10,000-input run used 24-byte nonces, could not exercise offsets past
+  23, and is not evidence for full blobs. This sample is not a guarantee:
+  uniform blobs match some signature about 4.2 times in 10,000, so the Phase 2
+  upload/reseal gate owns MIME privacy.
 - Real-blob black-box analysis over two identical plaintexts re-sealed under
   different nonces plus one different plaintext of the same bucket: all four
-  counters `0`.
+  counters `0`. The 2026-11-04 review added `mime_label_leaks`; this fixture
+  declares no MIME, so it remains `0`.
 - The oracle resolves `file-type` through `FILE_TYPE_MODULE`; `node_modules`
-  is not committed.
+  is not committed. `--fail-on-match` makes a match exit non-zero for manual
+  sealed-blob checks.
 
 The macOS branch was rebased onto the Linux merge and the full suite re-ran
 before merging. Merge commits: Linux `5ee6396`, macOS `6a55848` / `bf63005`.
@@ -115,6 +121,30 @@ Fresh verification (2026-11-03, after the fixes above):
 cargo fmt --all -- --check                      # clean
 cargo clippy --all-targets -- -D warnings       # clean
 cargo test --workspace                          # 103 passed (83 lib, 15 adversary, 1 datamodel KAT, 2 HPKE KAT, 2 XChaCha KAT)
+cargo check                                     # clean
+cargo +1.90.0 check --workspace --all-targets   # clean
+```
+
+Review fixes (2026-11-04):
+
+- `mime_sniff_matches` is no longer a Phase 1 release criterion for
+  OS-entropy blobs. The adversary inspector reports `mime_label_leaks` for a
+  public non-generic MIME declaration, and deterministic fixtures still assert
+  zero sniff matches. The Phase 2 upload/reseal gate is authoritative.
+- `<scripts/file_type_oracle.mjs>` accepts `--fail-on-match` and its usage
+  example reads full 1 MiB blobs, not nonces.
+- The per-blob inspector does not test object-level chunk-count buckets. Bucket
+  inference is defined in `plans/RESEARCH-atproto-keybase.md` §5.3.
+- `ObjectHeader`'s `Debug` redacts `true_plaintext_len`; `SealedObject` no
+  longer exposes the header through a public getter.
+- `mime_label_leaks` was added to the non-exhaustive `InspectionReport`.
+
+Fresh verification (2026-11-04):
+
+```text
+cargo fmt --all -- --check                      # clean
+cargo clippy --all-targets -- -D warnings       # clean
+cargo test --workspace                          # 107 passed (85 lib, 17 adversary, 1 datamodel KAT, 2 HPKE KAT, 2 XChaCha KAT)
 cargo check                                     # clean
 cargo +1.90.0 check --workspace --all-targets   # clean
 ```

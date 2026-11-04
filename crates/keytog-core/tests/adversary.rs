@@ -167,6 +167,32 @@ fn distinct_blobs_form_no_equality_classes() {
 }
 
 #[test]
+fn declared_generic_mime_is_not_a_leak() {
+    let sealed = synthetic_sealed(SAMPLE_PLAINTEXT, 0x63);
+    let inputs = [BlobInput {
+        declared_mime: Some(" Application/Octet-Stream "),
+        ..blob(&sealed, "cid-generic-mime")
+    }];
+
+    let report = AdversaryInspector::analyze(&inputs, &[]).expect("analysis");
+    assert_eq!(report.mime_label_leaks, 0);
+    assert!(report.is_clean());
+}
+
+#[test]
+fn declared_specific_mime_is_reported() {
+    let sealed = synthetic_sealed(SAMPLE_PLAINTEXT, 0x64);
+    let inputs = [BlobInput {
+        declared_mime: Some("image/png"),
+        ..blob(&sealed, "cid-specific-mime")
+    }];
+
+    let report = AdversaryInspector::analyze(&inputs, &[]).expect("analysis");
+    assert_eq!(report.mime_label_leaks, 1);
+    assert!(!report.is_clean());
+}
+
+#[test]
 fn exact_size_is_recovered_only_from_leaky_metadata() {
     let sealed = synthetic_sealed(SAMPLE_PLAINTEXT, 0x61);
     let leaky_cid = "cid-leaky-len";
@@ -299,4 +325,9 @@ fn real_sealed_objects_leak_no_plaintext_size_or_equality() {
     assert_eq!(report.plaintext_bytes_recovered, 0);
     assert_eq!(report.exact_sizes_recovered, 0);
     assert_eq!(report.equality_classes_found, 0);
+    assert_eq!(report.mime_label_leaks, 0);
+    // `mime_sniff_matches` is deliberately not asserted here: `seal_object`
+    // draws OS entropy, and a uniform 1 MiB blob matches some `file-type`
+    // signature about 4.2 times in 10,000. The Phase 2 upload/reseal gate is
+    // the authoritative MIME check; see PHASE-1.md.
 }

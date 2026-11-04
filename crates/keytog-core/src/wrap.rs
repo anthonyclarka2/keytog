@@ -98,14 +98,15 @@ fn seal_key_with_entropy<S>(
     recipient: &XWingPublicKey,
     dek: &ObjectDek,
     aad: &[u8],
-    mut entropy: Entropy<S>,
+    entropy: Entropy<S>,
 ) -> Result<KeyEnvelope, WrapError>
 where
     S: FnMut(&mut [u8]) -> Result<(), getrandom::Error>,
 {
-    let sealed = seal_key_with_rng(recipient, dek, aad, &mut entropy);
-    entropy.finish().map_err(|_| WrapError::Entropy)?;
-    sealed
+    entropy.run(
+        |entropy| seal_key_with_rng(recipient, dek, aad, entropy),
+        WrapError::Entropy,
+    )
 }
 
 /// Seals a 32-byte object DEK with an explicit RNG.
@@ -183,7 +184,7 @@ mod tests {
     const AAD: &[u8] = b"keytog/test/context";
 
     fn private_key() -> XWingPrivateKey {
-        XWingPrivateKey::from_seed(&[7u8; 32])
+        XWingPrivateKey::from_seed_bytes(&[7u8; 32])
     }
 
     fn dek() -> ObjectDek {
@@ -265,7 +266,7 @@ mod tests {
     fn wrong_recipient_key_is_rejected() {
         let key = private_key();
         let envelope = seal_key_with_rng(&key.public_key(), &dek(), AAD, &mut rng()).expect("seal");
-        let other = XWingPrivateKey::from_seed(&[8u8; 32]);
+        let other = XWingPrivateKey::from_seed_bytes(&[8u8; 32]);
 
         assert!(matches!(
             open_key(&other, &envelope, AAD),

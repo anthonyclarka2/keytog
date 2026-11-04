@@ -7,16 +7,21 @@
 //
 //   <line-number>\t<detected-ext>\t<detected-mime>\t<hex-prefix>
 //
+// Pass --fail-on-match to turn any match into exit code 3. Use that when
+// sampling sealed blobs without the positive control. The Phase 2 upload
+// gate, not this script, enforces MIME privacy in production.
+//
 // Exit codes:
 //   0  analysis complete (matches or none; see stdout)
 //   1  usage or input error (bad hex, unreadable lines)
 //   2  FILE_TYPE_MODULE is unset or the module failed to load
+//   3  --fail-on-match was set and at least one blob matched
 //
 // The `file-type` package is deliberately not a dependency of this
 // repository. Resolve it through FILE_TYPE_MODULE, e.g.:
 //
 //   FILE_TYPE_MODULE=/tmp/keytog-file-type/node_modules/file-type/source/index.js \
-//     node scripts/file_type_oracle.mjs < /tmp/nonces.hex
+//     node scripts/file_type_oracle.mjs < blobs.hex
 
 import { readFileSync } from 'node:fs';
 import process from 'node:process';
@@ -39,6 +44,7 @@ if (typeof fileTypeFromBuffer !== 'function') {
   process.exit(2);
 }
 
+const failOnMatch = process.argv.includes('--fail-on-match');
 const input = readFileSync(0, 'utf8');
 const lines = input.split('\n');
 
@@ -64,4 +70,7 @@ for (const rawLine of lines) {
 }
 
 console.error(`scanned ${lineNumber} blobs, ${matches} matches`);
+if (failOnMatch && matches > 0) {
+  process.exit(3);
+}
 process.exit(0);

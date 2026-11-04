@@ -10,7 +10,7 @@
 use std::fmt;
 
 use hpke::rand_core::CryptoRng;
-use vsss_rs::{Gf256, IdentifierGf256};
+use vsss_rs::{DefaultShare, Gf256, IdentifierGf256, Polynomial};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::entropy::{Entropy, OsEntropy};
@@ -34,6 +34,12 @@ const SET_ID_LEN: usize = 4;
 /// Encoded share length: version (1), threshold (1), count (1), set ID (4),
 /// participant ID (1), secret (32), and CRC32 (4).
 pub const SHARE_ENCODED_LEN: usize = 44;
+
+/// `vsss-rs`'s GF(2^8) share, named here so the split polynomial has an
+/// explicit type. Keeping the polynomial in [`Zeroizing`] is what wipes the
+/// secret-derived coefficients; the crate's `split_bytes_*` helpers allocate
+/// the same polynomial on the heap but drop it without zeroizing.
+type GfShare = DefaultShare<IdentifierGf256, IdentifierGf256>;
 
 /// Errors from secret sharing and reconstruction.
 #[derive(Debug, thiserror::Error)]
@@ -211,14 +217,15 @@ fn split_with_entropy<S>(
     secret: &RootSeed,
     threshold: u8,
     count: u8,
-    mut entropy: Entropy<S>,
+    entropy: Entropy<S>,
 ) -> Result<Vec<Share>, ShamirError>
 where
     S: FnMut(&mut [u8]) -> Result<(), getrandom::Error>,
 {
-    let shares = split_with_rng(secret, threshold, count, &mut entropy);
-    entropy.finish().map_err(|_| ShamirError::Entropy)?;
-    shares
+    entropy.run(
+        |entropy| split_with_rng(secret, threshold, count, entropy),
+        ShamirError::Entropy,
+    )
 }
 
 /// Splits a root seed with an explicit RNG.
@@ -241,19 +248,38 @@ pub(crate) fn split_with_rng(
     let mut set_id = [0u8; SET_ID_LEN];
     rng.fill_bytes(&mut set_id);
 
-    let ids = (1..=count).map(|id| IdentifierGf256(Gf256(id)));
-    // Every item is secret share material. The wrapper wipes all of them when
-    // `raw` drops, including on the early return below.
-    let raw = Zeroizing::new(
-        Gf256::split_bytes_with_participant_ids_iter(
-            usize::from(threshold),
-            usize::from(count),
-            secret.expose_secret(),
-            rng,
-            ids,
-        )
-        .map_err(|_| ShamirError::Split)?,
-    );
+    // Use the backend's polynomial evaluation directly instead of
+    // `Gf256::split_bytes_with_participant_ids_iter`, which allocates the
+    // secret-bearing polynomial and drops it without zeroizing. The algorithm
+    // and RNG draw order are identical to the crate helper.
+    let mut raw = Zeroizing::new(Vec::with_capacity(usize::from(count)));
+    for id in 1..=count {
+        raw.push(vec![id]);
+    }
+
+    let mut polynomial = Zeroizing::new(<Vec<GfShare> as Polynomial<GfShare>>::create(
+        usize::from(threshold),
+    ));
+    for byte in secret.expose_secret() {
+        polynomial
+            .fill(
+                &IdentifierGf256(Gf256(*byte)),
+                &mut *rng,
+                usize::from(threshold),
+            )
+            .map_err(|_| ShamirError::Split)?;
+
+        for (index, share) in raw.iter_mut().enumerate() {
+            let participant_id = u8::try_from(index + 1).map_err(|_| ShamirError::Split)?;
+            let mut value = Zeroizing::new(IdentifierGf256::default());
+            polynomial.evaluate_in_place(
+                &IdentifierGf256(Gf256(participant_id)),
+                usize::from(threshold),
+                &mut *value,
+            );
+            share.push(value.0.0);
+        }
+    }
 
     let mut shares = Vec::with_capacity(raw.len());
     for item in raw.iter() {
@@ -331,7 +357,7 @@ pub fn combine(shares: &[Share], expected: &XWingPublicKey) -> Result<RootSeed, 
 /// Derives the recovery public key for a root seed.
 #[must_use]
 pub fn recovery_public_key(seed: &RootSeed) -> XWingPublicKey {
-    XWingPrivateKey::from_seed(seed.expose_secret()).public_key()
+    XWingPrivateKey::from_root_seed(seed).public_key()
 }
 
 fn validate_parameters(threshold: u8, count: u8) -> Result<(), ShamirError> {
@@ -393,10 +419,10 @@ mod tests {
     fn reconstruction_derives_the_same_recovery_public_key() {
         let secret = seed();
         let shares = split_with_rng(&secret, 3, 5, &mut rng()).expect("split");
-        let original = XWingPrivateKey::from_seed(secret.expose_secret());
+        let original = XWingPrivateKey::from_root_seed(&secret);
 
         let recovered = combine(&shares[..3], &recovery_public_key(&secret)).expect("combine");
-        let rederived = XWingPrivateKey::from_seed(recovered.expose_secret());
+        let rederived = XWingPrivateKey::from_root_seed(&recovered);
 
         assert_eq!(
             original.public_key().to_bytes(),
@@ -542,6 +568,30 @@ mod tests {
     }
 
     #[test]
+    fn share_encoding_v1_is_pinned() {
+        let shares = split_with_rng(
+            &RootSeed::from_bytes([0x5A; 32]),
+            3,
+            5,
+            &mut ChaCha20Rng::from_seed([0x11; 32]),
+        )
+        .expect("split");
+        let encoded = shares[0].encode();
+
+        // Fixed compatibility vector for share format v1. Changing the
+        // encoding, the RNG draw order, or the checksum requires a version
+        // bump and a migration for previously saved shares.
+        assert_eq!(
+            hex::encode(&*encoded),
+            "0103050c222d5901bb4e84400793c8c6e4116d52c56897db1f9f4b065bf9a6a8ab72d8a5ad88caf37edf1339"
+        );
+
+        let decoded = Share::decode(&encoded).expect("decode the pinned vector");
+        assert_eq!(decoded.id(), 1);
+        assert_eq!(*decoded.encode(), *encoded);
+    }
+
+    #[test]
     fn share_encoding_roundtrips() {
         let shares = split_with_rng(&seed(), 3, 5, &mut rng()).expect("split");
 
@@ -568,13 +618,17 @@ mod tests {
         let shares = split_with_rng(&seed(), 3, 5, &mut rng()).expect("split");
         let first = &shares[0];
         let second = &shares[1];
-        let third_id = 9;
+        let third_id = 3;
 
         for candidate_byte in 0u8..=u8::MAX {
             let mut candidate = [0u8; 32];
             candidate[0] = candidate_byte;
             let third = interpolate_third_share(first, second, third_id, &candidate);
-            let raw = [first.to_vsss_share(), second.to_vsss_share(), third];
+            let raw = [
+                first.to_vsss_share(),
+                second.to_vsss_share(),
+                third.to_vsss_share(),
+            ];
             let recovered = Gf256::combine_bytes(&raw).expect("combine");
             assert_eq!(recovered, candidate);
         }
@@ -585,7 +639,7 @@ mod tests {
         let shares = split_with_rng(&seed(), 3, 5, &mut rng()).expect("split");
         let first = &shares[0];
         let second = &shares[1];
-        let third_id = 9;
+        let third_id = 3;
 
         let mut candidates = vec![[0u8; 32], [0xFF; 32]];
         let mut candidate_rng = rng();
@@ -597,7 +651,11 @@ mod tests {
 
         for candidate in candidates {
             let third = interpolate_third_share(first, second, third_id, &candidate);
-            let raw = [first.to_vsss_share(), second.to_vsss_share(), third];
+            let raw = [
+                first.to_vsss_share(),
+                second.to_vsss_share(),
+                third.to_vsss_share(),
+            ];
             let recovered = Gf256::combine_bytes(&raw).expect("combine");
             assert_eq!(recovered, candidate);
         }
@@ -626,12 +684,19 @@ mod tests {
         assert_zeroize_on_drop::<Share>();
     }
 
+    /// Interpolates the share a valid `third_id` participant would hold if
+    /// `candidate` were the secret. The result is decoded through the real
+    /// share format so the test cannot rely on an out-of-range identifier or
+    /// malformed bytes.
     fn interpolate_third_share(
         first: &Share,
         second: &Share,
         third_id: u8,
         candidate: &[u8; 32],
-    ) -> Vec<u8> {
+    ) -> Share {
+        assert!(third_id >= 1 && third_id <= first.count);
+        assert!(third_id != first.id() && third_id != second.id());
+
         let x0 = Gf256(0);
         let x1 = Gf256(first.id());
         let x2 = Gf256(second.id());
@@ -652,6 +717,18 @@ mod tests {
                 l0 * Gf256(*candidate_byte) + l1 * Gf256(*first_byte) + l2 * Gf256(*second_byte);
             third.push(value.0);
         }
-        third
+
+        let share = Share {
+            threshold: first.threshold,
+            count: first.count,
+            set_id: first.set_id,
+            id: third_id,
+            value: Zeroizing::new(
+                third[1..]
+                    .try_into()
+                    .expect("interpolated share has 32 secret bytes"),
+            ),
+        };
+        Share::decode(&share.encode()).expect("interpolated share is a valid encoded share")
     }
 }

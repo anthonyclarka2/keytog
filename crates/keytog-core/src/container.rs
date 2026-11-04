@@ -55,6 +55,13 @@ pub enum ZoneId {
 }
 
 /// Stable object context bound into every chunk's AAD.
+///
+/// The record key (`rkey`) and AT-URI are deliberately not fields: the AAD
+/// binds `object_id`, not the record's current location. A hostile PDS can
+/// therefore relocate an intact Castle/Keep record and it will still decrypt.
+/// This is an accepted replay/relocation limitation, not a confidentiality
+/// break; see the record-relocation row in `CONTEXT.md`. Treat `rkey` as an
+/// opaque locator and the encrypted `object_id` as object identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ObjectContext {
     /// Vault identifier, stable across DID and handle changes.
@@ -68,7 +75,11 @@ pub struct ObjectContext {
 }
 
 /// Decrypted `tck-frame/v1` object header.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// `Debug` redacts `true_plaintext_len`: the exact length is metadata that
+/// SPEC P2 keeps out of public records and blob metadata, and accidental
+/// persistence is easy if it appears in logs.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ObjectHeader {
     /// Exact plaintext length.
     pub true_plaintext_len: u64,
@@ -76,6 +87,16 @@ pub struct ObjectHeader {
     pub true_chunk_count: u32,
     /// Number of chunks in the padded bucket.
     pub padded_chunk_count: u32,
+}
+
+impl fmt::Debug for ObjectHeader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObjectHeader")
+            .field("true_plaintext_len", &"[REDACTED]")
+            .field("true_chunk_count", &self.true_chunk_count)
+            .field("padded_chunk_count", &self.padded_chunk_count)
+            .finish()
+    }
 }
 
 impl ObjectHeader {
@@ -134,14 +155,6 @@ pub struct SealedObject {
 }
 
 impl SealedObject {
-    /// Returns the header that is encrypted inside chunk 0. Do not persist it
-    /// beside the blobs: it holds the exact plaintext length, which SPEC P2 keeps
-    /// out of record and blob metadata.
-    #[must_use]
-    pub fn header(&self) -> ObjectHeader {
-        self.header
-    }
-
     /// Returns the exact 1 MiB blobs.
     #[must_use]
     pub fn chunks(&self) -> &[Vec<u8>] {
@@ -275,14 +288,15 @@ fn seal_object_with_entropy<S>(
     plaintext: &[u8],
     dek: &ObjectDek,
     context: &ObjectContext,
-    mut entropy: Entropy<S>,
+    entropy: Entropy<S>,
 ) -> Result<SealedObject, ContainerError>
 where
     S: FnMut(&mut [u8]) -> Result<(), getrandom::Error>,
 {
-    let sealed = seal_object_with_rng(plaintext, dek, context, &mut entropy);
-    entropy.finish().map_err(|_| ContainerError::Entropy)?;
-    sealed
+    entropy.run(
+        |entropy| seal_object_with_rng(plaintext, dek, context, entropy),
+        ContainerError::Entropy,
+    )
 }
 
 /// Seals an object with an explicit RNG for nonces and padding.
@@ -563,6 +577,24 @@ mod tests {
     }
 
     #[test]
+    fn debug_output_redacts_the_exact_plaintext_length() {
+        let sealed = seal(&pattern(4096));
+        let rendered = format!("{sealed:?}");
+
+        assert!(!rendered.contains("4096"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+
+        let header = ObjectHeader {
+            true_plaintext_len: 4096,
+            true_chunk_count: 1,
+            padded_chunk_count: 1,
+        };
+        let rendered = format!("{header:?}");
+        assert!(!rendered.contains("4096"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+    }
+
+    #[test]
     fn header_rejects_bad_magic_flags_and_length() {
         let header = ObjectHeader {
             true_plaintext_len: 1,
@@ -667,7 +699,7 @@ mod tests {
     fn header_reports_true_and_padded_counts() {
         let len = 5 * 1024 * 1024;
         let sealed = seal(&pattern(len));
-        let header = sealed.header();
+        let header = sealed.header;
 
         assert_eq!(header.true_plaintext_len, len as u64);
         assert_eq!(header.true_chunk_count, 6);
@@ -677,7 +709,7 @@ mod tests {
     #[test]
     fn dummy_chunks_require_the_dummy_aad_flag() {
         let sealed = seal(&pattern(5 * 1024 * 1024));
-        let header = sealed.header();
+        let header = sealed.header;
 
         for index in header.true_chunk_count..header.padded_chunk_count {
             let chunk = &sealed.chunks()[usize::try_from(index).expect("index")];
@@ -873,7 +905,7 @@ mod tests {
     fn sealed_bytes_match_the_frozen_digest() {
         let plaintext = pattern(FIRST_CHUNK_PAYLOAD_LEN + CHUNK_PLAINTEXT_LEN + 1000);
         let sealed = seal(&plaintext);
-        let header = sealed.header();
+        let header = sealed.header;
         assert_eq!((header.true_chunk_count, header.padded_chunk_count), (3, 4));
 
         let mut digest = Sha256::new();

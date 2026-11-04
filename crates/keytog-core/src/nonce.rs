@@ -35,7 +35,10 @@ pub fn generate_nonce() -> Result<[u8; NONCE_LEN], NonceError> {
 }
 
 /// Generates a 24-byte nonce from an explicit RNG.
-pub fn generate_nonce_with_rng(rng: &mut impl CryptoRng) -> [u8; NONCE_LEN] {
+///
+/// Crate-private: a caller-chosen RNG can repeat nonces under one DEK. Public
+/// sealing uses [`generate_nonce`] and the OS CSPRNG.
+pub(crate) fn generate_nonce_with_rng(rng: &mut impl CryptoRng) -> [u8; NONCE_LEN] {
     let mut nonce = [0u8; NONCE_LEN];
     rng.fill_bytes(&mut nonce);
     nonce

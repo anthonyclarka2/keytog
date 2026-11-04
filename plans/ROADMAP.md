@@ -14,7 +14,7 @@ Phase 2.
 Every phase writes failing tests first at one of two seams before writing implementation code:
 
 1. **Seam 1 — `keytog-core` (Pure Cryptographic & Gate Interface):**
-   - **Catches:** KAT mismatches (`XWing` HPKE, `XChaCha20-Poly1305`, Shamir 2-of-5 zero-bit property, `badge.blue` CID and low-S ECDSA), `tck-frame/v1` framing/padding/AAD bugs, `file-type` magic-prefix collisions, Town hash-chain/truncation/relocation attacks, Castle `PUK`/epoch rotation and Box Audit failures, and Keep/Castle key-isolation (R2) violations.
+   - **Catches:** KAT mismatches (`XWing` HPKE, `XChaCha20-Poly1305`, Shamir 2-of-5 candidate consistency and share-vector compatibility, `badge.blue` CID and low-S ECDSA), `tck-frame/v1` framing/padding/AAD bugs, `file-type` magic-prefix collisions, Town hash-chain/truncation/relocation attacks, Castle `PUK`/epoch rotation and Box Audit failures, and Keep/Castle key-isolation (R2) violations.
    - **Misses:** HTTP/XRPC transport, PDS SQLite/blobstore lifecycle, and CLI argument/stdio handling.
 2. **Seam 2 — `StorageAdapter` (`keytog-atproto`):**
    - **Adapters:** `LocalReplicaAdapter` (CAR/STAR + local/S3 blobs), `HostilePdsAdapter` (fault-injecting wrapper for A1/A2/A3 simulation), `PublicPdsAdapter` (`com.atproto.repo.*` / `sync.*`), `SpacePdsAdapter` (`com.atproto.space.*`).
@@ -26,10 +26,10 @@ Every phase writes failing tests first at one of two seams before writing implem
 | Phase | Plan File | Summary | Completion Criterion |
 |---|---|---|---|
 | **Phase 0** | `plans/PHASE-0.md` | Workspace scaffold & cryptographic KAT harness (`hpke` `XWing`, `chacha20poly1305`, `vsss-rs`, `atproto-attestation` low-S & CID). | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` pass on all 4 KAT suites; zero secrets in `Debug`. |
-| **Phase 1** | `plans/PHASE-1.md` | `tck-frame/v1` 1 MiB chunk container, uniform 24-byte nonces, bucket padding, 90-byte binary AAD, and adversary byte inspector (incl. MPEG-TS sync). | Adversary inspector reports 0 plaintext bytes, 0 exact sizes, 0 equality classes on full 1 MiB blobs; `dump_blobs` through `file-type` reports no matches except the BDAV positive control; all tamper/reorder/truncation tests pass. |
+| **Phase 1** | `plans/PHASE-1.md` | `tck-frame/v1` 1 MiB chunk container, uniform 24-byte nonces, bucket padding, 90-byte binary AAD, and adversary byte inspector (incl. MPEG-TS sync and declared-MIME leaks). | Adversary inspector reports 0 plaintext bytes, 0 exact sizes, 0 equality classes, and 0 declared non-generic MIME labels on full 1 MiB blobs; deterministic fixtures assert 0 sniff matches; all tamper/reorder/truncation tests pass. MIME privacy on OS-entropy blobs is the Phase 2 upload/reseal gate, not a Phase 1 criterion. |
 | **Phase 2** | *(Next)* | `StorageAdapter` (`LocalReplicaAdapter`, `HostilePdsAdapter`, `PublicPdsAdapter`) + blocking upload gate (use the `mimeType` that `uploadBlob` returns; re-seal on mismatch; measured sniff rate about 4.2 in 10,000 uniform blobs) + Town `manifest`, hash-chained `entry`, TAK `badge.blue` signing, periodic anchor, and verifier. | Verifier passes valid Town repo and rejects all 6 `HostilePdsAdapter` mutations (byte flip, PDS-forged commit without TAK, swapped manifest, deleted middle entry, truncated head, relocated `rkey`); a BDAV-positive blob causes exactly one re-seal and the record write then succeeds; attested records and Record CIDs hash under the ATProto data model (`datamodel.rs`, pinned to `@atproto/lex-cbor` by `tests/vectors/atproto_record_cids.json`). |
 | **Phase 3** | *(After Phase 2)* | Castle / Ramparts gate: Member `PUK` chain, `K_castle_epoch` `cenvelope`, inline `citem` DEK wrap, selective `grant` mouseholes, revocation, and Box/Epoch Auditor. | Member revocation writes $N-1$ `cenvelope` records (<10 KiB); compromised member device fails to open future epochs or ungranted mouseholes; Box Auditor catches stale-`PUK` injection. |
-| **Phase 4** | *(After Phase 3)* | Keep gate: Genesis `K_root` -> `XWing` `pk_recovery` + 3-of-5 Shamir split + zeroization; independent `K_keep_e` chain; encrypted Keep index; offline `LocalReplicaAdapter` access; crypto-shredding. | Full §17.2 Gate-Chain Truth Table passes; Castle + hostile PDS learn 0 bits of Keep; offline Keep read/write works without PDS; 3-of-5 shares recover all Keep epochs, and recovery fails unless the seed matches `pk_recovery`; 2-of-5 shares leak 0 bits. |
+| **Phase 4** | *(After Phase 3)* | Keep gate: Genesis `K_root` -> `XWing` `pk_recovery` + 3-of-5 Shamir split + zeroization; independent `K_keep_e` chain; encrypted Keep index; offline `LocalReplicaAdapter` access; crypto-shredding. | Full §17.2 Gate-Chain Truth Table passes; Castle + hostile PDS learn 0 bits of Keep plaintext and key material (session timing is the accepted leak below); offline Keep read/write works without PDS; 3-of-5 shares recover all Keep epochs, and recovery fails unless the seed matches `pk_recovery`; fewer than 3 shares alone leak 0 bits, while the public `pk_recovery` makes recovery security computational (~128-bit PQ), not information-theoretic. |
 | **Phase 5** | *(After Phase 4)* | Multi-replica sync (`R-1 / R-2 / R-3`), `SpacePdsAdapter`, end-to-end restore drill, and `keytog` CLI commands with exit-code contract. | Full account deletion + restore drill from `LocalReplicaAdapter` reproduces all record/blob CIDs and decrypts sample to matching hashes; CLI passes non-TTY/stdout/stderr/zeroize tests. |
 
 ## Gates added by the 2026-11-03 review
@@ -64,8 +64,16 @@ review in `plans/RESEARCH-atproto-keybase.md` Revision 2.1 and from SPEC §9
 - **Write cadence (SPEC §9):** a session writes a fixed number of chunks,
   including no-op rewrites under fresh nonces.
 - **Write timing (SPEC §9):** Castle upload times are jittered. Logical timestamps
-  go inside the encrypted header, never in public records. This is the Phase 2
-  upload-timing rule, applied to Castle.
+  go inside the encrypted header, never in public records. Jitter blurs when in
+  a window a session happened; it does not hide that one happened. Constant-rate
+  cover traffic independent of user activity is not implemented, so commit `rev`
+  and firehose `time` remain an accepted timing leak (CONTEXT.md).
+- **Record relocation (SPEC §3.7 limitation):** `tck-frame/v1` AAD binds
+  `object_id`, not `rkey` or the AT-URI. A hostile PDS can move an intact Castle
+  record to another key and it still decrypts. Castle clients treat `rkey` as an
+  opaque locator and `object_id` as identity. If Phase 3 adds an authenticated
+  `rkey` mapping, test that a relocated record is rejected; otherwise the
+  accepted limitation stands (CONTEXT.md).
 - **Record keys (SPEC §9, decided 2026-11-03):** Castle per-object records use
   random keys, not TIDs (CONTEXT.md). The generator takes 16 bytes from the OS
   CSPRNG and encodes them as 26 lowercase base32 characters. Known-answer tests
@@ -83,11 +91,19 @@ review in `plans/RESEARCH-atproto-keybase.md` Revision 2.1 and from SPEC §9
   characters), and each Keep record lexicon declares `key: "any"`. A test rejects
   any Keep write that leaves `rkey` unset. No Keep record carries a plaintext
   `createdAt`. The Phase 4 criterion that Castle and a hostile PDS learn 0 bits of
-  Keep rules out TID keys, which would give the PDS each object's creation time.
-  The generator is shared with Castle and lands once, in Phase 3.
+  Keep plaintext and key material rules out TID keys, which would give the PDS
+  each object's creation time. Session timing remains the accepted leak stated
+  above. The generator is shared with Castle and lands once, in Phase 3.
 - **Write cadence (SPEC §9):** a Keep session writes a fixed number of chunks,
   including no-op rewrites under fresh nonces. This is the Keep counterpart of
   the Phase 3 gate.
 - **Write timing (SPEC §9):** Keep upload times are jittered. Logical timestamps
-  go inside the encrypted header, never in public records. This is the Phase 2
-  upload-timing rule, applied to Keep.
+  go inside the encrypted header, never in public records. As with Castle,
+  jitter does not hide session existence; constant-rate cover traffic is not
+  implemented, so commit `rev` and firehose `time` remain an accepted timing
+  leak. The Phase 4 0-bit criterion excludes timing.
+- **Record relocation (SPEC §3.7 limitation):** the Castle rule applies to Keep:
+  AAD binds `object_id`, not `rkey`. A relocated intact Keep record still
+  decrypts; `rkey` is an opaque locator. Add a record-layer authenticated
+  mapping and a relocation test if Phase 4 chooses to close the gap; otherwise
+  the accepted limitation in CONTEXT.md applies.

@@ -66,7 +66,24 @@ the hold under open items, so it is not forgotten.
 - **Proposed fix:** name the implemented revision and keep the citations in step.
 - **Status:** not filed.
 
-## 6. `atproto-attestation` 0.14.5 rejects P-384, which badge.blue §9 lists
+## 6. `vsss-rs` 6.0.1 drops the split polynomial without zeroizing it
+
+- **Component:** `vsss-rs` 6.0.1, `src/gf256.rs`
+  (`split_bytes_with_participant_ids_iter`, ~lines 667–677) and
+  `src/polynomial.rs` (`Polynomial::fill`, ~lines 27–40).
+- **Problem:** the split helper allocates a `Vec<GfShare>` polynomial whose
+  intercept is each secret byte. `Polynomial::fill` writes the secret into that
+  Vec. The `zeroize` feature is enabled, but the Vec is dropped normally, so the
+  secret-derived coefficients are not wiped.
+- **Evidence:** reading the 6.0.1 sources; `crates/keytog-core/src/shamir.rs`
+  now drives `Polynomial` directly and keeps it in `Zeroizing` as a workaround.
+- **Impact:** a process that splits a root seed can leave it in freed heap
+  memory. keytog's own path no longer uses the helper.
+- **Proposed fix:** zeroize the polynomial before returning from every
+  `split_bytes_*` helper, or expose a caller-owned polynomial API.
+- **Status:** not filed.
+
+## 7. `atproto-attestation` 0.14.5 rejects P-384, which badge.blue §9 lists
 
 - **Problem:** `normalize_signature` rejects P-384. The research document says
   badge.blue §9 lists P-256, P-384, and K-256 (`plans/RESEARCH-atproto-keybase.md`

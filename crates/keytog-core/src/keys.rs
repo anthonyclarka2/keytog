@@ -138,9 +138,22 @@ impl XWingPublicKey {
 pub struct XWingPrivateKey(XWingPrivate);
 
 impl XWingPrivateKey {
-    /// Derives an XWing keypair from a 32-byte seed.
+    /// Derives the Keep recovery keypair from the root seed.
+    ///
+    /// `pk_recovery` is public, so recovery is computationally secure, not
+    /// information-theoretic: an unbounded adversary can test candidate seeds
+    /// against the public key. See `CONTEXT.md`.
     #[must_use]
-    pub fn from_seed(seed: &[u8; 32]) -> Self {
+    pub fn from_root_seed(seed: &RootSeed) -> Self {
+        Self::from_seed_bytes(seed.expose_secret())
+    }
+
+    /// Derives an XWing keypair from a raw 32-byte KEM seed.
+    ///
+    /// Crate-private: callers must use a typed secret rather than passing an
+    /// ad-hoc byte array through the public API.
+    #[must_use]
+    pub(crate) fn from_seed_bytes(seed: &[u8; 32]) -> Self {
         let (private, _public) = <XWing as Kem>::derive_keypair(seed);
         Self(private)
     }
@@ -226,7 +239,7 @@ mod tests {
 
     #[test]
     fn xwing_private_key_redacts_debug_and_display() {
-        let key = XWingPrivateKey::from_seed(&[7u8; 32]);
+        let key = XWingPrivateKey::from_seed_bytes(&[7u8; 32]);
 
         assert_eq!(format!("{key:?}"), "XWingPrivateKey([REDACTED])");
         assert_eq!(format!("{key}"), "[REDACTED]");
@@ -235,7 +248,7 @@ mod tests {
 
     #[test]
     fn xwing_public_key_roundtrips() {
-        let key = XWingPrivateKey::from_seed(&[7u8; 32]);
+        let key = XWingPrivateKey::from_seed_bytes(&[7u8; 32]);
         let public = key.public_key();
         let encoded = public.to_bytes();
 

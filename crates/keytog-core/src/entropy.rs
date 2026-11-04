@@ -44,6 +44,22 @@ where
     pub(crate) fn finish(self) -> Result<(), getrandom::Error> {
         self.failure.map_or(Ok(()), Err)
     }
+
+    /// Runs `operation` with this RNG and discards its result if the source
+    /// failed.
+    ///
+    /// Callers use this instead of repeating the "run, finish, map to the
+    /// module's entropy error" sequence. The operation's own error is returned
+    /// only when the entropy source did not fail.
+    pub(crate) fn run<T, E>(
+        mut self,
+        operation: impl FnOnce(&mut Self) -> Result<T, E>,
+        on_failure: E,
+    ) -> Result<T, E> {
+        let result = operation(&mut self);
+        self.finish().map_err(|_| on_failure)?;
+        result
+    }
 }
 
 impl<S> TryRng for Entropy<S>
