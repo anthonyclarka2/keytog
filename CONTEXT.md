@@ -18,6 +18,9 @@ chunked authenticated containers).
   `plans/PHASE-0.md`, and `plans/PHASE-1.md` before scaffolding or writing code.
 - **Phase 1 parallel work split, branch ownership, and cross-track interfaces:**
   read `plans/PHASE-1-SPLIT.md` before starting either track.
+- **Rust code-quality backlog (`rust-skills` review, 2026-11-04):** read
+  `plans/REVIEW-2026-11-04-RUST-SKILLS.md` before changing public APIs,
+  container arithmetic, or error constructors.
 - **Upstream defects found in dependencies (not filed):** read
   `plans/UPSTREAM-ISSUES.md` before reporting or working around one.
 

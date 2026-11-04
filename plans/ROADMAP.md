@@ -107,3 +107,13 @@ review in `plans/RESEARCH-atproto-keybase.md` Revision 2.1 and from SPEC §9
   decrypts; `rkey` is an opaque locator. Add a record-layer authenticated
   mapping and a relocation test if Phase 4 chooses to close the gap; otherwise
   the accepted limitation in CONTEXT.md applies.
+
+## Code-quality backlog
+
+The 2026-11-04 `rust-skills` review records two medium and nine low findings in
+`plans/REVIEW-2026-11-04-RUST-SKILLS.md`. Address P2-1 (typed context IDs and
+validated DIDs) and P2-2 (checked container arithmetic) before Phase 2 hardens
+the storage API. The remaining P3 items are opportunistic: API constructors and
+`TryFrom`, error source chains, JSON cloning, `Share` `Debug`, fixed-size
+buffers, lint/doc metadata, property/benchmark tests, and example panic
+handling.
