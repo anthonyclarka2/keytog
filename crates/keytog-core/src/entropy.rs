@@ -10,7 +10,12 @@ use std::convert::Infallible;
 use hpke::rand_core::{TryCryptoRng, TryRng};
 
 /// A fallible byte source, such as the operating-system CSPRNG.
-pub(crate) type Source = fn(&mut [u8]) -> Result<(), getrandom::Error>;
+pub(crate) trait ByteSource: FnMut(&mut [u8]) -> Result<(), getrandom::Error> {}
+
+impl<F> ByteSource for F where F: FnMut(&mut [u8]) -> Result<(), getrandom::Error> {}
+
+/// A source backed by the operating-system CSPRNG.
+pub(crate) type OsSource = fn(&mut [u8]) -> Result<(), getrandom::Error>;
 
 /// An RNG over a fallible byte source that records the first failure.
 pub(crate) struct Entropy<S> {
@@ -19,7 +24,7 @@ pub(crate) struct Entropy<S> {
 }
 
 /// Entropy drawn from the operating-system CSPRNG.
-pub(crate) type OsEntropy = Entropy<Source>;
+pub(crate) type OsEntropy = Entropy<OsSource>;
 
 impl OsEntropy {
     /// Creates an RNG over the operating-system CSPRNG.
@@ -30,7 +35,7 @@ impl OsEntropy {
 
 impl<S> Entropy<S>
 where
-    S: FnMut(&mut [u8]) -> Result<(), getrandom::Error>,
+    S: ByteSource,
 {
     /// Creates an RNG over `source`.
     pub(crate) fn new(source: S) -> Self {
@@ -64,7 +69,7 @@ where
 
 impl<S> TryRng for Entropy<S>
 where
-    S: FnMut(&mut [u8]) -> Result<(), getrandom::Error>,
+    S: ByteSource,
 {
     type Error = Infallible;
 
@@ -91,7 +96,7 @@ where
     }
 }
 
-impl<S> TryCryptoRng for Entropy<S> where S: FnMut(&mut [u8]) -> Result<(), getrandom::Error> {}
+impl<S> TryCryptoRng for Entropy<S> where S: ByteSource {}
 
 /// A source that always fails, for exercising the error paths.
 #[cfg(test)]

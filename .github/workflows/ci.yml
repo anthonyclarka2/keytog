@@ -27,6 +27,8 @@ jobs:
         run: cargo test --workspace --locked
       - name: Check
         run: cargo check --workspace --all-targets --locked
+      - name: Docs (warnings are errors)
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
   msrv:
     name: MSRV (1.90)
@@ -38,3 +40,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check on the minimum supported Rust version
         run: cargo check --workspace --all-targets --locked
+
+  advisories:
+    name: Advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories

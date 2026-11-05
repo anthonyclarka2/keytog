@@ -132,6 +132,34 @@
         }
       },
       "error": "Invalid $link object"
+    },
+    {
+      "name": "integer-safe-max",
+      "record": {
+        "seq": 9007199254740991
+      },
+      "cid": "bafyreic2wellemzg4sz2h7afrgwpfahu6c5erlf4dkwgqarnhu4rbwagtu"
+    },
+    {
+      "name": "integer-safe-min",
+      "record": {
+        "seq": -9007199254740991
+      },
+      "cid": "bafyreiaeinhgqqeh5xhaaxemay3d3ezk62ru2s7y2qqi7u4dk2v6bnkd6i"
+    },
+    {
+      "name": "integer-unsafe",
+      "record": {
+        "seq": 9007199254740992
+      },
+      "error": "Invalid non-integer number: 9007199254740992"
+    },
+    {
+      "name": "integer-unsafe-negative",
+      "record": {
+        "seq": -9007199254740992
+      },
+      "error": "Invalid non-integer number: -9007199254740992"
     }
   ]
 }

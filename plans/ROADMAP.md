@@ -111,11 +111,9 @@ review in `plans/RESEARCH-atproto-keybase.md` Revision 2.1 and from SPEC §9
 ## Code-quality backlog
 
 The `rust-skills` review in `plans/REVIEW-2026-11-04-RUST-SKILLS.md` (pass 2
-folded in 2026-11-05) records one medium and sixteen low findings, plus one open
-question. N-1 (secret share buffers in `split_with_rng`) is fixed. Address P2-1
-(typed context IDs) and P2-2 (container invariants) before Phase 2 hardens the
-storage API, together with N-3 and P3-1, which touch the same surface. The
-remaining items are opportunistic: dependency and CI gates, entropy-bound
-plumbing, `TryFrom` constructors, error source chains, JSON cloning, `Share`
-traits, per-chunk allocation, lint and metadata debt, property and benchmark
-tests, example panics, and the integer-range question (O-1).
+folded in 2026-11-05) is closed: one medium and sixteen low findings are fixed,
+and O-1 is settled against the reference (integers outside ±(2^53 - 1) are
+rejected). N-1 landed in `015a445`; the pass-2 fixes landed with the review
+update. Follow-ups are the two RustCrypto generations (`p256` 0.13 against
+`hpke`/`chacha20poly1305`), which need an upgrade or replacement decision, and
+regenerating the reference vectors on a `@atproto/lex-*` bump.

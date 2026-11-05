@@ -37,6 +37,7 @@ use std::collections::HashMap;
 
 /// Public, store-visible metadata for one blob.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BlobInput<'a> {
     /// Blob bytes exactly as stored, including the nonce prefix.
     pub bytes: &'a [u8],
@@ -53,6 +54,33 @@ pub struct BlobInput<'a> {
     /// chunk 0. The field exists so the inspector can report a metadata
     /// leak when some other writer records one.
     pub declared_plaintext_len: Option<u64>,
+}
+
+impl<'a> BlobInput<'a> {
+    /// Builds an input with no declared MIME type or plaintext length.
+    #[must_use]
+    pub const fn new(bytes: &'a [u8], cid: &'a str) -> Self {
+        Self {
+            bytes,
+            cid,
+            declared_mime: None,
+            declared_plaintext_len: None,
+        }
+    }
+
+    /// Records the MIME type declared at upload time.
+    #[must_use]
+    pub const fn with_declared_mime(mut self, mime: &'a str) -> Self {
+        self.declared_mime = Some(mime);
+        self
+    }
+
+    /// Records an exact plaintext length exposed by the record metadata.
+    #[must_use]
+    pub const fn with_declared_plaintext_len(mut self, len: u64) -> Self {
+        self.declared_plaintext_len = Some(len);
+        self
+    }
 }
 
 /// Outcome of an adversary analysis.
@@ -117,6 +145,7 @@ pub enum AdversaryError {
 ///
 /// The inspector holds no state and performs no I/O. It is a unit struct used
 /// as a namespace: call [`AdversaryInspector::analyze`] directly.
+#[derive(Clone, Copy, Debug)]
 pub struct AdversaryInspector;
 
 impl AdversaryInspector {
@@ -136,6 +165,17 @@ impl AdversaryInspector {
     /// - [`AdversaryError::EmptyCid`] when a blob's `cid` is empty.
     /// - [`AdversaryError::EmptyProbe`] when a known-plaintext fragment
     ///   has no bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use keytog_core::adversary::{AdversaryInspector, BlobInput};
+    ///
+    /// let blobs = [BlobInput::new(b"opaque sealed bytes", "blob-cid")];
+    /// let report = AdversaryInspector::analyze(&blobs, &[])?;
+    /// assert!(report.is_clean());
+    /// # Ok::<(), keytog_core::adversary::AdversaryError>(())
+    /// ```
     pub fn analyze(
         blobs: &[BlobInput<'_>],
         known_plaintexts: &[&[u8]],
@@ -196,43 +236,14 @@ fn count_exact_size_leaks(blobs: &[BlobInput<'_>]) -> u64 {
 
 /// Counts groups of two or more byte-identical blobs.
 ///
-/// Grouping is keyed on a CRC-32 of the blob and confirmed with a full byte
-/// comparison, so 1 MiB blobs are never held twice and CRC collisions
-/// cannot merge distinct blobs.
+/// Keys are borrowed slices, so no blob is copied. Counting is linear in the
+/// total input bytes.
 fn count_equality_classes(blobs: &[BlobInput<'_>]) -> u64 {
-    let mut by_crc: HashMap<u32, Vec<usize>> = HashMap::new();
-    for (index, blob) in blobs.iter().enumerate() {
-        by_crc
-            .entry(crc32fast::hash(blob.bytes))
-            .or_default()
-            .push(index);
+    let mut sizes: HashMap<&[u8], u64> = HashMap::with_capacity(blobs.len());
+    for blob in blobs {
+        *sizes.entry(blob.bytes).or_insert(0) += 1;
     }
-
-    let mut classes = 0u64;
-    for indices in by_crc.values() {
-        // Partition the CRC bucket into byte-equality groups, then count the
-        // groups with at least two members.
-        let mut representatives: Vec<usize> = Vec::new();
-        let mut sizes: Vec<u64> = Vec::new();
-        for &index in indices {
-            let mut found = None;
-            for (position, &representative) in representatives.iter().enumerate() {
-                if blobs[representative].bytes == blobs[index].bytes {
-                    found = Some(position);
-                    break;
-                }
-            }
-            match found {
-                Some(position) => sizes[position] += 1,
-                None => {
-                    representatives.push(index);
-                    sizes.push(1);
-                }
-            }
-        }
-        classes = classes.saturating_add(sizes.iter().filter(|&&size| size >= 2).count() as u64);
-    }
-    classes
+    sizes.values().filter(|&&size| size >= 2).count() as u64
 }
 
 /// Counts blobs matching a known magic signature or an MPEG-TS sync pattern.

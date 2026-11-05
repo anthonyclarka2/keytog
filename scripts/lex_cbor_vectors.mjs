@@ -67,6 +67,10 @@ const cases = [
   { name: 'bytes-wrong-padding', record: { sig: { $bytes: 'AAECAw=' } } },
   { name: 'float', record: { score: 1.5 } },
   { name: 'link-invalid', record: { x: { $link: 'not-a-cid' } } },
+  { name: 'integer-safe-max', record: { seq: 9007199254740991 } },
+  { name: 'integer-safe-min', record: { seq: -9007199254740991 } },
+  { name: 'integer-unsafe', record: { seq: 9007199254740992 } },
+  { name: 'integer-unsafe-negative', record: { seq: -9007199254740992 } },
 ];
 
 const vectors = [];

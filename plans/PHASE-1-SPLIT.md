@@ -50,18 +50,19 @@ comment on the PR before editing.
 
 ```rust
 // nonce.rs (macOS)
-pub const NONCE_LEN: usize = 24;
-pub fn generate_nonce() -> Result<[u8; NONCE_LEN], NonceError>;
-// Crate-private after the 2026-11-04 review: a caller-chosen RNG can repeat
-// nonces under one DEK.
+pub(crate) const NONCE_LEN: usize = 24;
+// Crate-private: a caller-chosen RNG can repeat nonces under one DEK. The
+// module and this helper are crate-private after the 2026-11-05 review.
 pub(crate) fn generate_nonce_with_rng(rng: &mut impl CryptoRng) -> [u8; NONCE_LEN];
 
 // container.rs (macOS)
+pub struct VaultId([u8; 16]); // VaultId::new(bytes)
+pub struct ObjectId([u8; 16]); // ObjectId::new(bytes)
 pub struct ObjectContext {
-    pub vault_id: [u8; 16],
-    pub zone_id: ZoneId,
+    pub vault_id: VaultId,
+    pub zone_id: ZoneId, // wire byte from ZoneId::wire_byte
     pub epoch: u64,
-    pub object_id: [u8; 16],
+    pub object_id: ObjectId,
 }
 pub fn seal_object(
     plaintext: &[u8],

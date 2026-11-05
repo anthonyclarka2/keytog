@@ -13,7 +13,7 @@ use hpke::rand_core::CryptoRng;
 use vsss_rs::{DefaultShare, Gf256, IdentifierGf256, Polynomial};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::entropy::{Entropy, OsEntropy};
+use crate::entropy::{ByteSource, Entropy, OsEntropy};
 use crate::keys::{RootSeed, XWingPrivateKey, XWingPublicKey};
 
 /// Default recovery threshold.
@@ -118,16 +118,19 @@ impl Share {
     ///
     /// The encoding contains the secret, so it is returned in a zeroizing buffer.
     #[must_use]
-    pub fn encode(&self) -> Zeroizing<Vec<u8>> {
-        let mut encoded = Zeroizing::new(Vec::with_capacity(SHARE_ENCODED_LEN));
-        encoded.push(FORMAT_VERSION);
-        encoded.push(self.threshold);
-        encoded.push(self.count);
-        encoded.extend_from_slice(&self.set_id);
-        encoded.push(self.id);
-        encoded.extend_from_slice(&*self.value);
-        let checksum = crc32fast::hash(&encoded);
-        encoded.extend_from_slice(&checksum.to_be_bytes());
+    pub fn encode(&self) -> Zeroizing<[u8; SHARE_ENCODED_LEN]> {
+        const BODY_LEN: usize = SHARE_ENCODED_LEN - 4;
+        const VALUE_START: usize = 4 + SET_ID_LEN;
+
+        let mut encoded = Zeroizing::new([0u8; SHARE_ENCODED_LEN]);
+        encoded[0] = FORMAT_VERSION;
+        encoded[1] = self.threshold;
+        encoded[2] = self.count;
+        encoded[3..3 + SET_ID_LEN].copy_from_slice(&self.set_id);
+        encoded[3 + SET_ID_LEN] = self.id;
+        encoded[VALUE_START..BODY_LEN].copy_from_slice(&*self.value);
+        let checksum = crc32fast::hash(&encoded[..BODY_LEN]);
+        encoded[BODY_LEN..].copy_from_slice(&checksum.to_be_bytes());
         encoded
     }
 
@@ -142,43 +145,59 @@ impl Share {
     /// and [`ShamirError::InvalidShareId`] for a participant identifier outside
     /// `1..=count`.
     pub fn decode(encoded: &[u8]) -> Result<Self, ShamirError> {
-        if encoded.len() != SHARE_ENCODED_LEN {
+        const BODY_LEN: usize = SHARE_ENCODED_LEN - 4;
+
+        let (body, checksum) = encoded
+            .split_last_chunk::<4>()
+            .ok_or(ShamirError::InvalidShareLength)?;
+        if body.len() != BODY_LEN {
+            return Err(ShamirError::InvalidShareLength);
+        }
+        if crc32fast::hash(body) != u32::from_be_bytes(*checksum) {
+            return Err(ShamirError::CorruptShare);
+        }
+
+        let (version, rest) = body
+            .split_first_chunk::<1>()
+            .ok_or(ShamirError::InvalidShareLength)?;
+        let (threshold, rest) = rest
+            .split_first_chunk::<1>()
+            .ok_or(ShamirError::InvalidShareLength)?;
+        let (count, rest) = rest
+            .split_first_chunk::<1>()
+            .ok_or(ShamirError::InvalidShareLength)?;
+        let (set_id, rest) = rest
+            .split_first_chunk::<SET_ID_LEN>()
+            .ok_or(ShamirError::InvalidShareLength)?;
+        let (id, rest) = rest
+            .split_first_chunk::<1>()
+            .ok_or(ShamirError::InvalidShareLength)?;
+        let (value, rest) = rest
+            .split_first_chunk::<SHARE_VALUE_LEN>()
+            .ok_or(ShamirError::InvalidShareLength)?;
+        if !rest.is_empty() {
             return Err(ShamirError::InvalidShareLength);
         }
 
-        let (body, checksum) = encoded.split_at(SHARE_ENCODED_LEN - 4);
-        let expected = u32::from_be_bytes(
-            checksum
-                .try_into()
-                .map_err(|_| ShamirError::InvalidShareLength)?,
-        );
-        if crc32fast::hash(body) != expected {
-            return Err(ShamirError::CorruptShare);
-        }
-        if body[0] != FORMAT_VERSION {
+        if version[0] != FORMAT_VERSION {
             return Err(ShamirError::UnsupportedVersion);
         }
 
-        let threshold = body[1];
-        let count = body[2];
+        let threshold = threshold[0];
+        let count = count[0];
         validate_parameters(threshold, count).map_err(|_| ShamirError::InvalidShareHeader)?;
 
-        let id = body[7];
+        let id = id[0];
         if id == 0 || id > count {
             return Err(ShamirError::InvalidShareId);
         }
 
-        let mut set_id = [0u8; SET_ID_LEN];
-        set_id.copy_from_slice(&body[3..7]);
-        let mut value = Zeroizing::new([0u8; SHARE_VALUE_LEN]);
-        value.copy_from_slice(&body[8..40]);
-
         Ok(Self {
             threshold,
             count,
-            set_id,
+            set_id: *set_id,
             id,
-            value,
+            value: Zeroizing::new(*value),
         })
     }
 
@@ -198,9 +217,20 @@ impl Share {
 impl fmt::Debug for Share {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Share")
+            .field("threshold", &self.threshold)
+            .field("count", &self.count)
+            .field("set_id", &self.set_id)
             .field("id", &self.id)
             .field("value", &"[REDACTED]")
             .finish()
+    }
+}
+
+impl TryFrom<&[u8]> for Share {
+    type Error = ShamirError;
+
+    fn try_from(encoded: &[u8]) -> Result<Self, ShamirError> {
+        Self::decode(encoded)
     }
 }
 
@@ -212,6 +242,20 @@ impl fmt::Debug for Share {
 /// [`ShamirError::InvalidThreshold`] for invalid parameters,
 /// [`ShamirError::Entropy`] when the OS CSPRNG fails, or
 /// [`ShamirError::Split`] when the backend fails.
+///
+/// # Examples
+///
+/// ```
+/// use keytog_core::keys::RootSeed;
+/// use keytog_core::shamir::{combine, recovery_public_key, split};
+///
+/// let seed = RootSeed::from_bytes([7u8; 32]);
+/// let public = recovery_public_key(&seed);
+/// let shares = split(&seed, 3, 5)?;
+/// let recovered = combine(&shares[..3], &public)?;
+/// assert_eq!(recovered.expose_secret(), seed.expose_secret());
+/// # Ok::<(), keytog_core::shamir::ShamirError>(())
+/// ```
 pub fn split(secret: &RootSeed, threshold: u8, count: u8) -> Result<Vec<Share>, ShamirError> {
     split_with_entropy(secret, threshold, count, OsEntropy::os())
 }
@@ -223,7 +267,7 @@ fn split_with_entropy<S>(
     entropy: Entropy<S>,
 ) -> Result<Vec<Share>, ShamirError>
 where
-    S: FnMut(&mut [u8]) -> Result<(), getrandom::Error>,
+    S: ByteSource,
 {
     entropy.run(
         |entropy| split_with_rng(secret, threshold, count, entropy),
@@ -340,7 +384,7 @@ pub fn combine(shares: &[Share], expected: &XWingPublicKey) -> Result<RootSeed, 
 
     let secret =
         Zeroizing::new(Gf256::combine_bytes(raw.as_slice()).map_err(|_| ShamirError::Combine)?);
-    let seed = RootSeed::from_slice(secret.as_slice()).ok_or(ShamirError::Combine)?;
+    let seed = RootSeed::try_from(secret.as_slice()).map_err(|_| ShamirError::Combine)?;
 
     if recovery_public_key(&seed) != *expected {
         return Err(ShamirError::RecoveryKeyMismatch);
@@ -380,7 +424,9 @@ mod tests {
     }
 
     /// Recomputes the trailing CRC32 so a tampered share still decodes.
-    fn with_valid_checksum(mut encoded: Zeroizing<Vec<u8>>) -> Zeroizing<Vec<u8>> {
+    fn with_valid_checksum(
+        mut encoded: Zeroizing<[u8; SHARE_ENCODED_LEN]>,
+    ) -> Zeroizing<[u8; SHARE_ENCODED_LEN]> {
         let body_len = encoded.len() - 4;
         let checksum = crc32fast::hash(&encoded[..body_len]);
         encoded[body_len..].copy_from_slice(&checksum.to_be_bytes());
@@ -456,7 +502,8 @@ mod tests {
         let shares = split_with_rng(&secret, 3, 5, &mut rng()).expect("split");
         let mut encoded = shares[0].encode();
         encoded[10] ^= 0x01; // inside the 32-byte secret value, bytes 8..40
-        let forged = Share::decode(&with_valid_checksum(encoded)).expect("checksum is valid");
+        let forged =
+            Share::decode(with_valid_checksum(encoded).as_slice()).expect("checksum is valid");
         let forged_set = [forged, shares[1].clone(), shares[2].clone()];
 
         assert!(matches!(
@@ -525,7 +572,7 @@ mod tests {
         encoded[last] ^= 0x01;
 
         assert!(matches!(
-            Share::decode(&encoded),
+            Share::decode(encoded.as_slice()),
             Err(ShamirError::CorruptShare)
         ));
     }
@@ -537,7 +584,7 @@ mod tests {
         encoded[0] = 0x02;
 
         assert!(matches!(
-            Share::decode(&with_valid_checksum(encoded)),
+            Share::decode(with_valid_checksum(encoded).as_slice()),
             Err(ShamirError::UnsupportedVersion)
         ));
     }
@@ -549,14 +596,14 @@ mod tests {
         let mut threshold_above_count = shares[0].encode();
         threshold_above_count[1] = 6;
         assert!(matches!(
-            Share::decode(&with_valid_checksum(threshold_above_count)),
+            Share::decode(with_valid_checksum(threshold_above_count).as_slice()),
             Err(ShamirError::InvalidShareHeader)
         ));
 
         let mut id_above_count = shares[0].encode();
         id_above_count[7] = 6;
         assert!(matches!(
-            Share::decode(&with_valid_checksum(id_above_count)),
+            Share::decode(with_valid_checksum(id_above_count).as_slice()),
             Err(ShamirError::InvalidShareId)
         ));
     }
@@ -576,11 +623,11 @@ mod tests {
         // encoding, the RNG draw order, or the checksum requires a version
         // bump and a migration for previously saved shares.
         assert_eq!(
-            hex::encode(&*encoded),
+            hex::encode(*encoded),
             "0103050c222d5901bb4e84400793c8c6e4116d52c56897db1f9f4b065bf9a6a8ab72d8a5ad88caf37edf1339"
         );
 
-        let decoded = Share::decode(&encoded).expect("decode the pinned vector");
+        let decoded = Share::decode(encoded.as_slice()).expect("decode the pinned vector");
         assert_eq!(decoded.id(), 1);
         assert_eq!(*decoded.encode(), *encoded);
     }
@@ -590,7 +637,7 @@ mod tests {
         let shares = split_with_rng(&seed(), 3, 5, &mut rng()).expect("split");
 
         for share in &shares {
-            let decoded = Share::decode(&share.encode()).expect("decode");
+            let decoded = Share::decode(share.encode().as_slice()).expect("decode");
             assert_eq!(decoded.id(), share.id());
             assert_eq!(*decoded.encode(), *share.encode());
         }
@@ -723,6 +770,7 @@ mod tests {
                     .expect("interpolated share has 32 secret bytes"),
             ),
         };
-        Share::decode(&share.encode()).expect("interpolated share is a valid encoded share")
+        Share::decode(share.encode().as_slice())
+            .expect("interpolated share is a valid encoded share")
     }
 }

@@ -2,18 +2,21 @@
 //!
 //! Records are hashed as DRISL-CBOR under the ATProto data model. `{"$link":
 //! cid}` becomes CID tag 42 (blessed CIDv1 only), and `{"$bytes": base64}`
-//! becomes a CBOR byte string. The encoder sorts map keys length-first. Encoding
-//! raw `serde_json` values instead writes both reserved objects as ordinary
-//! text-keyed maps, so the CID would not match the data model. Floats are not
-//! allowed in atproto records. Record CIDs (for `prev` chains) cover signature
-//! bytes; content CIDs strip `signatures` first.
+//! becomes a CBOR byte string. The encoder sorts map keys itself, so the model
+//! keeps entries in input order. Encoding raw `serde_json` values instead writes
+//! both reserved objects as ordinary text-keyed maps, so the CID would not match
+//! the data model. Floats are not allowed in atproto records, and integers must
+//! be JavaScript-safe (±(2^53 - 1)); larger values are rejected, matching the
+//! reference in strict mode (checked 2026-11-05). Record CIDs (for `prev` chains)
+//! cover signature bytes; content CIDs strip `signatures` first.
+//!
+//! The model borrows strings, numbers, and keys from the input. Only tree nodes,
+//! decoded `$bytes` values, and `$link` CIDs are owned.
 //!
 //! Settled 2026-11-03 against `@atproto/lex-json` and `@atproto/lex-cbor` 0.1.7
 //! in strict mode: identical CIDs for every case except `$link` CIDv0, which the
 //! reference accepts and the data model does not bless. The reference's default
 //! (non-strict) mode hashes malformed `$bytes` as maps; keytog rejects them.
-
-use std::collections::BTreeMap;
 
 use atproto_dasl::{Cid, CidCore};
 use serde::Serialize;
@@ -26,6 +29,9 @@ pub enum DataModelError {
     /// Floats are not allowed in atproto records.
     #[error("floats are not allowed in the ATProto data model")]
     FloatNotAllowed,
+    /// An integer is outside the JavaScript-safe range, ±(2^53 - 1).
+    #[error("integer is outside the ATProto data model range")]
+    IntegerOutOfRange,
     /// A `$bytes` value is not base64 (RFC 4648 section 4, padding optional).
     #[error("$bytes value is not valid base64")]
     InvalidBytes,
@@ -37,8 +43,11 @@ pub enum DataModelError {
     MixedReservedKeys,
     /// DRISL encoding failed.
     #[error("DRISL encoding failed")]
-    Encoding,
+    Encoding(#[source] atproto_dasl::EncodeError),
 }
+
+/// Largest integer magnitude the data model accepts (2^53 - 1).
+const MAX_SAFE_INTEGER: i128 = (1i128 << 53) - 1;
 
 /// Encodes a JSON record as DRISL-CBOR under the ATProto data model.
 ///
@@ -47,8 +56,8 @@ pub enum DataModelError {
 /// Returns [`DataModelError`] for floats, malformed `$bytes` or `$link` values,
 /// and `$link` or `$bytes` objects with other keys.
 pub fn drisl_bytes(value: &Value) -> Result<Vec<u8>, DataModelError> {
-    let model = DataModel::from_json(value)?;
-    atproto_dasl::to_vec(&model).map_err(|_| DataModelError::Encoding)
+    let model = DataModelRef::from_json(value)?;
+    atproto_dasl::to_vec(&model).map_err(DataModelError::Encoding)
 }
 
 /// Computes the CIDv1 (DRISL codec, SHA-256) of a record's DRISL-CBOR.
@@ -56,31 +65,81 @@ pub fn drisl_bytes(value: &Value) -> Result<Vec<u8>, DataModelError> {
 /// # Errors
 ///
 /// Returns the same errors as [`drisl_bytes`].
+///
+/// # Examples
+///
+/// ```
+/// use keytog_core::datamodel::record_cid;
+/// use serde_json::json;
+///
+/// let cid = record_cid(&json!({"$type": "dev.keytog.entry", "seq": 1}))?;
+/// assert!(cid.to_string().starts_with("bafyrei"));
+/// # Ok::<(), keytog_core::datamodel::DataModelError>(())
+/// ```
 pub fn record_cid(value: &Value) -> Result<CidCore, DataModelError> {
-    let model = DataModel::from_json(value)?;
-    atproto_dasl::compute_cid_for(&model).map_err(|_| DataModelError::Encoding)
+    let model = DataModelRef::from_json(value)?;
+    atproto_dasl::compute_cid_for(&model).map_err(DataModelError::Encoding)
 }
 
-/// A JSON value converted to the data model, ready for DRISL encoding.
-enum DataModel {
+/// Computes a record CID from an object view, skipping `skip` keys and adding
+/// `extra` if present.
+///
+/// The record is borrowed, not cloned. Callers that strip fields use this
+/// instead of cloning the whole record.
+pub(crate) fn record_cid_from_object(
+    object: &Map<String, Value>,
+    skip: &[&str],
+    extra: Option<(&str, &Value)>,
+) -> Result<CidCore, DataModelError> {
+    let entries = object_view(object, skip, extra)?;
+    atproto_dasl::compute_cid_for(&DataModelRef::Map(entries)).map_err(DataModelError::Encoding)
+}
+
+/// Builds map entries from `object`, dropping `skip` keys and appending `extra`.
+fn object_view<'a>(
+    object: &'a Map<String, Value>,
+    skip: &[&str],
+    extra: Option<(&'a str, &'a Value)>,
+) -> Result<Vec<(&'a str, DataModelRef<'a>)>, DataModelError> {
+    let mut entries = Vec::with_capacity(object.len() + usize::from(extra.is_some()));
+    for (key, value) in object {
+        if skip.contains(&key.as_str()) {
+            continue;
+        }
+        entries.push((key.as_str(), DataModelRef::from_json(value)?));
+    }
+    if let Some((key, value)) = extra {
+        entries.push((key, DataModelRef::from_json(value)?));
+    }
+    Ok(entries)
+}
+
+/// A JSON value borrowed into the data model, ready for DRISL encoding.
+///
+/// Strings, numbers, and map keys borrow from the input. The DRISL serializer
+/// sorts map keys, so entries stay in input order.
+enum DataModelRef<'a> {
     Null,
     Bool(bool),
-    Number(Number),
-    String(String),
+    Number(&'a Number),
+    String(&'a str),
     Bytes(Vec<u8>),
     Link(Cid),
-    Array(Vec<DataModel>),
-    Map(BTreeMap<String, DataModel>),
+    Array(Vec<DataModelRef<'a>>),
+    Map(Vec<(&'a str, DataModelRef<'a>)>),
 }
 
-impl DataModel {
-    fn from_json(value: &Value) -> Result<Self, DataModelError> {
+impl<'a> DataModelRef<'a> {
+    fn from_json(value: &'a Value) -> Result<Self, DataModelError> {
         match value {
             Value::Null => Ok(Self::Null),
             Value::Bool(flag) => Ok(Self::Bool(*flag)),
             Value::Number(number) if number.is_f64() => Err(DataModelError::FloatNotAllowed),
-            Value::Number(number) => Ok(Self::Number(number.clone())),
-            Value::String(text) => Ok(Self::String(text.clone())),
+            Value::Number(number) => {
+                check_integer_range(number)?;
+                Ok(Self::Number(number))
+            }
+            Value::String(text) => Ok(Self::String(text)),
             Value::Array(items) => items
                 .iter()
                 .map(Self::from_json)
@@ -90,7 +149,7 @@ impl DataModel {
         }
     }
 
-    fn from_object(object: &Map<String, Value>) -> Result<Self, DataModelError> {
+    fn from_object(object: &'a Map<String, Value>) -> Result<Self, DataModelError> {
         let reserved = object.contains_key("$link") || object.contains_key("$bytes");
         if reserved {
             if object.len() != 1 {
@@ -109,13 +168,13 @@ impl DataModel {
 
         object
             .iter()
-            .map(|(key, value)| Ok((key.clone(), Self::from_json(value)?)))
-            .collect::<Result<BTreeMap<_, _>, DataModelError>>()
+            .map(|(key, value)| Ok((key.as_str(), Self::from_json(value)?)))
+            .collect::<Result<Vec<_>, DataModelError>>()
             .map(Self::Map)
     }
 }
 
-impl Serialize for DataModel {
+impl Serialize for DataModelRef<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Null => serializer.serialize_unit(),
@@ -125,9 +184,27 @@ impl Serialize for DataModel {
             Self::Bytes(bytes) => serializer.serialize_bytes(bytes),
             Self::Link(cid) => cid.serialize(serializer),
             Self::Array(items) => items.serialize(serializer),
-            Self::Map(entries) => entries.serialize(serializer),
+            Self::Map(entries) => {
+                serializer.collect_map(entries.iter().map(|(key, value)| (*key, value)))
+            }
         }
     }
+}
+
+/// Rejects integers outside the JavaScript-safe range the data model allows.
+fn check_integer_range(number: &Number) -> Result<(), DataModelError> {
+    let value = if let Some(value) = number.as_i64() {
+        i128::from(value)
+    } else if let Some(value) = number.as_u64() {
+        i128::from(value)
+    } else {
+        return Err(DataModelError::IntegerOutOfRange);
+    };
+
+    if value.abs() > MAX_SAFE_INTEGER {
+        return Err(DataModelError::IntegerOutOfRange);
+    }
+    Ok(())
 }
 
 /// Accepts CIDv1 with the DRISL (`0x71`) or raw (`0x55`) codec and SHA-256,
@@ -319,5 +396,43 @@ mod tests {
             drisl_bytes(&json!({"x": {"$link": "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG"}})),
             Err(DataModelError::InvalidLink)
         ));
+    }
+
+    #[test]
+    fn integers_outside_the_safe_range_are_rejected() {
+        for value in [9_007_199_254_740_992u64, u64::MAX] {
+            assert!(
+                matches!(
+                    drisl_bytes(&json!({ "x": value })),
+                    Err(DataModelError::IntegerOutOfRange)
+                ),
+                "accepted {value}"
+            );
+        }
+        for value in [-9_007_199_254_740_992i64, i64::MIN] {
+            assert!(
+                matches!(
+                    drisl_bytes(&json!({ "x": value })),
+                    Err(DataModelError::IntegerOutOfRange)
+                ),
+                "accepted {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_integer_boundaries_encode() {
+        for value in [9_007_199_254_740_991u64, 0, u64::from(u32::MAX)] {
+            assert!(
+                drisl_bytes(&json!({ "x": value })).is_ok(),
+                "rejected {value}"
+            );
+        }
+        for value in [-9_007_199_254_740_991i64, -1] {
+            assert!(
+                drisl_bytes(&json!({ "x": value })).is_ok(),
+                "rejected {value}"
+            );
+        }
     }
 }

@@ -12,32 +12,12 @@
 use hpke::rand_core::CryptoRng;
 
 /// Length of a `tck-frame/v1` nonce.
-pub const NONCE_LEN: usize = 24;
-
-/// Errors from nonce generation.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum NonceError {
-    /// The operating system CSPRNG failed.
-    #[error("nonce generation failed")]
-    Entropy,
-}
-
-/// Generates a 24-byte nonce from the OS CSPRNG.
-///
-/// # Errors
-///
-/// Returns [`NonceError::Entropy`] when the operating system CSPRNG fails.
-pub fn generate_nonce() -> Result<[u8; NONCE_LEN], NonceError> {
-    let mut nonce = [0u8; NONCE_LEN];
-    getrandom::fill(&mut nonce).map_err(|_| NonceError::Entropy)?;
-    Ok(nonce)
-}
+pub(crate) const NONCE_LEN: usize = 24;
 
 /// Generates a 24-byte nonce from an explicit RNG.
 ///
 /// Crate-private: a caller-chosen RNG can repeat nonces under one DEK. Public
-/// sealing uses [`generate_nonce`] and the OS CSPRNG.
+/// sealing draws nonces from the OS CSPRNG through [`crate::entropy::OsEntropy`].
 pub(crate) fn generate_nonce_with_rng(rng: &mut impl CryptoRng) -> [u8; NONCE_LEN] {
     let mut nonce = [0u8; NONCE_LEN];
     rng.fill_bytes(&mut nonce);
@@ -47,16 +27,24 @@ pub(crate) fn generate_nonce_with_rng(rng: &mut impl CryptoRng) -> [u8; NONCE_LE
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::entropy::OsEntropy;
     use rand_chacha::ChaCha20Rng;
     use rand_chacha::rand_core::SeedableRng;
     use std::collections::HashSet;
+
+    fn os_nonce() -> [u8; NONCE_LEN] {
+        let mut entropy = OsEntropy::os();
+        let nonce = generate_nonce_with_rng(&mut entropy);
+        entropy.finish().expect("OS CSPRNG");
+        nonce
+    }
 
     #[test]
     fn ten_thousand_nonces_are_unique() {
         let mut seen = HashSet::with_capacity(10_000);
 
         for _ in 0..10_000 {
-            let nonce = generate_nonce().expect("OS CSPRNG");
+            let nonce = os_nonce();
             assert!(
                 seen.insert(nonce),
                 "duplicate nonce: {}",
@@ -70,7 +58,7 @@ mod tests {
         let mut first_bytes = [false; 256];
 
         for _ in 0..10_000 {
-            first_bytes[usize::from(generate_nonce().expect("OS CSPRNG")[0])] = true;
+            first_bytes[usize::from(os_nonce()[0])] = true;
         }
 
         assert!(

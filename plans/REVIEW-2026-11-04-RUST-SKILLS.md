@@ -2,74 +2,135 @@
 
 **Date:** 2026-11-04
 **Updated:** 2026-11-05 (pass 2 folded in; `N-*` IDs are new in pass 2)
+**Resolved:** 2026-11-05. All findings are fixed and `O-1` is closed; see
+Resolution.
 **Scope:** All Rust under `crates/` (about 4,100 lines), workspace
 manifests, CI, examples, and integration tests.
 **Skill:** `rust-skills` (265 rules across 26 categories).
-**Status:** Review only; no code changes. Findings are a code-quality backlog,
-not a phase gate unless stated.
+**Status:** The review is complete. `N-1` landed in `015a445`; the pass-2 fixes
+landed in the 2026-11-05 pass-2 commit.
 
 ## Verdict
 
-No critical or high-severity rule violations. The code is idiomatic,
-security-aware, and well tested.
+No critical or high-severity rule violations were found. The code was
+idiomatic, security-aware, and well tested.
 
-Pass 2 adds one medium finding and downgrades the two pass-1 medium findings:
+Pass 2 added one medium finding and downgraded the two pass-1 medium findings to
+low. All findings are fixed:
 
-- **N-1 (medium, new; fixed 2026-11-05):** `split_with_rng` left secret share
-  bytes in freed heap blocks, breaking the zeroizing rule in `AGENTS.md` and the
-  recovery-shares row in `CONTEXT.md`. Each share now writes straight into its
-  zeroizing value buffer.
-- **P2-1 and P2-2 (low, was medium):** swapped context IDs fail closed, and the
-  container arithmetic is safe today. Both fixes are still cheapest before
-  Phase 2 adds callers.
-
-The rest is low-priority API, performance, documentation, dependency, and lint
-debt.
+- **N-1:** shares are written in place, so no freed block holds share bytes.
+- **P2-1 and P2-2:** typed context IDs; explicit container invariants.
+- **P3-*:** API, error, memory, performance, lint, metadata, and test debt.
+- **N-2 through N-6:** marker, surface, equality count, entropy bound, and
+  CI/dependency hygiene.
+- **O-1:** integers outside ±(2^53 - 1) are rejected, matching the reference.
 
 Baseline gates, re-run 2026-11-05:
 
 ```text
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked        # 107 passed
+cargo test --workspace --locked        # 122 passed
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```
 
-A stricter pass reports 38 warnings in `keytog-core`:
+Benchmark baseline, `cargo bench -p keytog-core --bench keytog -- --quick`:
+
+```text
+tck-frame/seal_1_mib       5.04 ms
+tck-frame/open_1_mib       2.29 ms
+record_cid_1k_fields      70.1 us
+content_cid_1k_fields     72.4 us
+```
+
+A stricter pass reported 38 warnings in `keytog-core` before the fixes:
 
 ```text
 cargo clippy --workspace --all-targets --locked \
-  -- -W clippy::pedantic -W clippy::nursery
+  -W clippy::pedantic -W clippy::nursery
 ```
 
-Most of those are `doc_markdown`; the substantive ones are called out below.
+Most of those were `doc_markdown`; the substantive ones are called out below.
 
 ## Findings
 
 `P2-*` and `P3-*` come from pass 1 and keep their IDs, so references still
-resolve. `N-*` are new in pass 2. `O-1` is an open question. A severity marked
-`was` changed in pass 2.
+resolve. `N-*` are new in pass 2. `O-1` was an open question and is now closed.
+A severity marked `was` changed in pass 2.
 
-| ID | Severity | Rule(s) | Location | Finding |
-|---|---|---|---|---|
-| N-1 | Fixed (was Medium, new) | `mem-with-capacity`; AGENTS.md zeroizing rule | `shamir.rs:101`, `:262-266`, `:291` | Secret share bytes survived in freed heap blocks during `split`; fixed by writing shares in place |
-| P2-1 | Low (was Medium) | `api-newtype-safety`, `type-newtype-ids`, `api-parse-dont-validate` | `container.rs:66-74`, `attest.rs:60-64`, `adversary.rs:40-44` | Raw context IDs and an unvalidated DID string |
-| P2-2 | Low (was Medium) | `num-overflow-explicit`, `err-result-over-panic`, `const-block` | `container.rs:24-40`, `:339-364`, `:416-430`, `:451-453`, `:490-492` | Container invariants are implicit: arithmetic, constants, dead error branches |
-| P3-1 | Low | `api-non-exhaustive`, `pat-exhaustive-enum` | `adversary.rs:39-56`, `container.rs:46-75`, `:225` | Public input structs lack constructors; AAD-bound types stay exhaustive |
-| P3-2 | Low | `conv-tryfrom-fallible`, `api-parse-dont-validate`, `err-custom-type` | `keys.rs:42-49`, `:59-63`, `:117-121`, `shamir.rs:141`, `container.rs:118-137` | Ad-hoc fallible constructors; fixed-size input parsed late |
-| P3-3 | Low | `err-source-chain` | `datamodel.rs:51`, `:61`, `shamir.rs:270-348` | Backend error causes discarded where a source would help |
-| P3-4 | Low | `own-borrow-over-clone`, `mem-zero-copy`, `anti-clone-excessive` | `datamodel.rs:77-115`, `attest.rs:65-88` | Deep JSON cloning on every CID computation |
-| P3-5 | Low | `api-common-traits`, `lint-pedantic-selective` | `shamir.rs:195-201` | `Share` manual `Debug` omits non-secret fields |
-| P3-6 | Low | `mem-boxed-slice`, `mem-reuse-collections`, `perf-profile-first` | `wrap.rs:43-68`, `keys.rs:125-127`, `shamir.rs:118-129`, `container.rs:334`, `:454-466`, `:493-503` | Fixed-size `Vec`s; three 1 MiB allocations and two copies per sealed chunk |
-| P3-7 | Low | `lint-workspace-lints`, `lint-pedantic-selective`, `doc-cargo-metadata`, `doc-examples-section` | `Cargo.toml`, `keytog-core/src/lib.rs:6-7`, crate manifests | Lint, metadata, and example debt |
-| P3-8 | Low | `test-proptest-properties`, `test-criterion-bench` | `crates/keytog-core/tests/` | No property or benchmark tests |
-| P3-9 | Low | `err-no-unwrap-prod`, `err-result-over-panic` | `examples/dump_blobs.rs:22`, `:37-49` | Example panics on user input and I/O |
-| N-2 | Low (new) | none direct; closest `unsafe-send-sync-manual` | `keys.rs:184-186`, `:222` | `ZeroizeOnDrop` marker depends on a transitive feature |
-| N-3 | Low (new) | `proj-pub-crate-internal`, `api-common-traits` | `container.rs:82-90`, `nonce.rs:17-40`, `adversary.rs:116-120` | Public surface wider than callers need; stale nonce doc |
-| N-4 | Low (new) | `coll-map-choice`, `perf-entry-api` | `adversary.rs:199-236` | Equality classes use a hand-rolled CRC partition |
-| N-5 | Low (new) | `trait-blanket-impl`, `type-generic-bounds` | `entropy.rs:33,67,94`, `container.rs:294`, `shamir.rs:223`, `wrap.rs:104` | Entropy bound repeated six times |
-| N-6 | Low (new) | none; AGENTS.md dependency rule | `Cargo.toml`, `Cargo.lock`, `.github/workflows/ci.yml` | 12 duplicate crate majors; no audit, deny, or doc gate; redundant serde request |
-| O-1 | Open | none | `datamodel.rs:81-82` | Integers beyond ±(2^53 - 1) are encoded; no vector covers them |
+| ID | Status | Severity | Rule(s) | Location (pre-fix) | Finding |
+|---|---|---|---|---|---|
+| N-1 | Fixed (`015a445`) | Medium (new) | `mem-with-capacity`; AGENTS.md zeroizing rule | `shamir.rs:101`, `:262-266`, `:291` | Secret share bytes survived in freed heap blocks during `split` |
+| P2-1 | Fixed | Low (was Medium) | `api-newtype-safety`, `type-newtype-ids`, `api-parse-dont-validate` | `container.rs:66-74`, `attest.rs:60-64`, `adversary.rs:40-44` | Raw context IDs and an unvalidated DID string |
+| P2-2 | Fixed | Low (was Medium) | `num-overflow-explicit`, `err-result-over-panic`, `const-block` | `container.rs:24-40`, `:339-364`, `:416-430`, `:451-453`, `:490-492` | Container invariants are implicit: arithmetic, constants, dead error branches |
+| P3-1 | Fixed | Low | `api-non-exhaustive`, `pat-exhaustive-enum` | `adversary.rs:39-56`, `container.rs:46-75`, `:225` | Public input structs lack constructors; AAD-bound types stay exhaustive |
+| P3-2 | Fixed | Low | `conv-tryfrom-fallible`, `api-parse-dont-validate`, `err-custom-type` | `keys.rs:42-49`, `:59-63`, `:117-121`, `shamir.rs:141`, `container.rs:118-137` | Ad-hoc fallible constructors; fixed-size input parsed late |
+| P3-3 | Fixed | Low | `err-source-chain` | `datamodel.rs:51`, `:61`, `shamir.rs:270-348` | Backend error causes discarded where a source would help |
+| P3-4 | Fixed | Low | `own-borrow-over-clone`, `mem-zero-copy`, `anti-clone-excessive` | `datamodel.rs:77-115`, `attest.rs:65-88` | Deep JSON cloning on every CID computation |
+| P3-5 | Fixed | Low | `api-common-traits`, `lint-pedantic-selective` | `shamir.rs:195-201` | `Share` manual `Debug` omits non-secret fields |
+| P3-6 | Fixed | Low | `mem-boxed-slice`, `mem-reuse-collections`, `perf-profile-first` | `wrap.rs:43-68`, `keys.rs:125-127`, `shamir.rs:118-129`, `container.rs:334`, `:454-466`, `:493-503` | Fixed-size `Vec`s; three 1 MiB allocations and two copies per sealed chunk |
+| P3-7 | Fixed | Low | `lint-workspace-lints`, `lint-pedantic-selective`, `doc-cargo-metadata`, `doc-examples-section` | `Cargo.toml`, `keytog-core/src/lib.rs:6-7`, crate manifests | Lint, metadata, and example debt |
+| P3-8 | Fixed | Low | `test-proptest-properties`, `test-criterion-bench` | `crates/keytog-core/tests/` | No property or benchmark tests |
+| P3-9 | Fixed | Low | `err-no-unwrap-prod`, `err-result-over-panic` | `examples/dump_blobs.rs:22`, `:37-49` | Example panics on user input and I/O |
+| N-2 | Fixed | Low (new) | none direct; closest `unsafe-send-sync-manual` | `keys.rs:184-186`, `:222` | `ZeroizeOnDrop` marker depends on a transitive feature |
+| N-3 | Fixed | Low (new) | `proj-pub-crate-internal`, `api-common-traits` | `container.rs:82-90`, `nonce.rs:17-40`, `adversary.rs:116-120` | Public surface wider than callers need; stale nonce doc |
+| N-4 | Fixed | Low (new) | `coll-map-choice`, `perf-entry-api` | `adversary.rs:199-236` | Equality classes use a hand-rolled CRC partition |
+| N-5 | Fixed | Low (new) | `trait-blanket-impl`, `type-generic-bounds` | `entropy.rs:33,67,94`, `container.rs:294`, `shamir.rs:223`, `wrap.rs:104` | Entropy bound repeated six times |
+| N-6 | Fixed | Low (new) | none; AGENTS.md dependency rule | `Cargo.toml`, `Cargo.lock`, `.github/workflows/ci.yml` | 12 duplicate crate majors; no audit, deny, or doc gate; redundant serde request |
+| O-1 | Closed | Open | none | `datamodel.rs:81-82` | Integers beyond ±(2^53 - 1) were encoded; no vector covered them |
+
+## Resolution
+
+`N-1` landed in `015a445`. The rest landed in the 2026-11-05 pass-2 commit.
+
+- **N-1:** `split_with_rng` creates the shares first and writes each evaluated
+  byte into `share.value[index]`, a `Zeroizing<[u8; 32]>`. No intermediate buffer
+  exists. `Share` keeps `Clone`; each copy is `ZeroizeOnDrop`.
+- **P2-1:** `VaultId` and `ObjectId` newtypes. `ZoneId` keeps an exhaustive wire
+  map. A swapped-pair test asserts `Authentication`. `repository` stays `&str`:
+  a stricter parser could reject what the reference accepts.
+- **P2-2:** `seal` and `open` walk input with `split_at` and bounds-checked
+  `get_mut`, `MAX_CHUNKS` is a compile-time power-of-two assertion, `AAD_LEN` is
+  derived from its fields, `TAG_LEN` is named, `padded_chunk_count` checks the
+  padded bound, and the key/nonce conversions use typed arrays. The unreachable
+  `ContainerError::Decrypt` variant is gone.
+- **P3-1:** `BlobInput` has `new`/`with_*` builders and is `#[non_exhaustive]`.
+  `ZoneId::wire_byte` is an exhaustive `match`. `ObjectContext` is documented as
+  version-locked and stays exhaustive.
+- **P3-2:** `TryFrom<&[u8]>` for the secret newtypes, `XWingPublicKey`, and
+  `Share`; `KeyError::InvalidLength` and `KeyError::Entropy`; `generate` returns
+  `KeyError`; fixed-size headers and shares parse with `split_first_chunk`.
+- **P3-3:** `DataModelError::Encoding` keeps its `atproto_dasl` source.
+  `vsss-rs::Error` implements `Display` but not `std::error::Error`, so
+  `ShamirError` stays coarse, as do the AEAD and HPKE errors.
+- **P3-4:** `DataModelRef` borrows strings, numbers, and keys.
+  `record_cid_from_object` lets `content_cid` strip `signatures` without cloning
+  the record; only the small metadata object is copied. The bench covers both.
+- **P3-5:** `Share`'s `Debug` includes `threshold`, `count`, `set_id`, and `id`,
+  and redacts only `value`.
+- **P3-6:** `KeyEnvelope` holds arrays, `XWingPublicKey::to_bytes` returns
+  `[u8; 1216]`, and `Share::encode` returns `Zeroizing<[u8; 44]>`. Sealing
+  encrypts in place with `AeadInOut`, and opening reuses one scratch buffer.
+- **P3-7:** the workspace sets `publish = false`, so package metadata is not
+  required. Selected lints are enabled at workspace level, duplicate crate
+  attributes are gone, and the core APIs have doctests.
+- **P3-8:** proptest properties cover chunk math and integer ranges; criterion
+  covers 1 MiB seal/open and record/content CIDs.
+- **P3-9:** the example returns `Result` and propagates parse, crypto, and I/O
+  errors.
+- **N-2:** `x-wing` is a direct dependency with the `zeroize` feature, so the
+  manual marker's premise is stated in this workspace.
+- **N-3:** `ObjectHeader` is `pub(crate)`, the `nonce` module is private, and
+  `AdversaryInspector` derives `Debug, Clone, Copy`.
+- **N-4:** equality classes use `HashMap<&[u8], u64>`; a multi-group test covers
+  groups of three, two, and one.
+- **N-5:** a crate-private `ByteSource` trait replaces the six repeated bounds.
+- **N-6:** CI adds `cargo deny check advisories` and a `cargo doc -D warnings`
+  step; the redundant serde `derive` request is removed; the two RustCrypto
+  generations are recorded as a dependency decision.
+- **O-1:** `datamodel` rejects integers outside ±(2^53 - 1) with
+  `DataModelError::IntegerOutOfRange`. Four reference vectors and unit/property
+  tests cover the boundary.
 
 ## Pass 2 comparison
 
@@ -102,12 +163,15 @@ Narrowed:
 
 Added: N-1 through N-6, and O-1.
 
-Cross-document: CONTEXT.md's recovery-shares row (line 114) says "Zeroizing the
-polynomial closes the last heap copy of split material." N-1 shows that is false
-for `split_with_rng`. This review does not edit CONTEXT.md; correct it in the N-1
-change. `plans/ROADMAP.md` (code-quality backlog) now matches this review.
+Cross-document: CONTEXT.md's recovery-shares row (line 114) said "Zeroizing the
+polynomial closes the last heap copy of split material." N-1 showed that was false
+for `split_with_rng`. The N-1 change corrected the row. `plans/ROADMAP.md`
+(code-quality backlog) matches this review.
 
 ## Detailed Findings
+
+The sections below record the pre-fix analysis. Line references may be stale
+after the fixes; Resolution lists what changed.
 
 ### N-1 — Secret share bytes survived reallocation in `split_with_rng` (Medium, new; fixed)
 
@@ -480,7 +544,16 @@ Recommendation:
 
 ## Open Questions
 
-### O-1 — Integers beyond the JS safe range (open)
+### O-1 — Integers beyond the JS safe range (open; closed 2026-11-05)
+
+**Resolution:** `@atproto/lex-json` and `@atproto/lex-cbor` 0.1.7 in strict mode
+reject 2^53 and -2^53 with `Invalid non-integer number`, and accept ±(2^53 - 1).
+`datamodel` now rejects magnitudes above 2^53 - 1 with
+`DataModelError::IntegerOutOfRange`. The pinned vectors `integer-safe-max`,
+`integer-safe-min`, `integer-unsafe`, and `integer-unsafe-negative` come from the
+regenerated script output, and unit plus property tests cover the boundary.
+`atproto-dasl`'s `int64_range_only` stays false because the data-model check runs
+before the encoder.
 
 `datamodel.rs:81-82` passes every JSON number that is not a float to the encoder.
 `serde_json` holds values up to `u64::MAX` and down to `i64::MIN`, so values beyond
@@ -494,60 +567,63 @@ accept those integers? Settle it before Phase 2 signs record CIDs. Then add
 vectors for the accepted boundary (2^53 - 1, 2^53, and `u64::MAX`) and for any
 rejection, and set `int64_range_only` or an explicit range check to match.
 
+Answered 2026-11-05; see Resolution.
+
 ## Rule Coverage
 
 | Area | Result |
 |---|---|
-| Ownership/borrowing | Good: slices and borrows in public APIs; no `&Vec<T>`/`&String`. `Share` is the only secret type that derives `Clone` (N-1). |
-| Error handling | Good: `thiserror`, `# Errors` sections, no `unwrap`/`expect`/`panic!` outside tests. Dead error branches (P2-2), named-constructor errors (P3-2), and coarse AEAD/HPKE errors (P3-3) noted. |
-| Memory | Good after N-1: `split_with_rng` writes each share in place, so no freed block holds share bytes. Deep JSON clones and per-chunk copies remain (P3-4, P3-6). |
-| Unsafe | Pass: `#![forbid(unsafe_code)]` plus workspace `unsafe_code = "forbid"`; no unsafe blocks. A manual `ZeroizeOnDrop` marker depends on a feature flag (N-2). |
-| API design | Good `must_use` and `#[non_exhaustive]` on error enums and `InspectionReport`. Newtype gaps (P2-1), input-struct gaps (P3-1), and surface wider than needed (N-3). |
+| Ownership/borrowing | Good: slices and borrows in public APIs; no `&Vec<T>`/`&String`. `Share` is the only secret type that derives `Clone`; each copy is `ZeroizeOnDrop`. |
+| Error handling | Good: `thiserror`, `# Errors` sections, no `unwrap`/`expect`/`panic!` outside tests. `TryFrom` at the boundary, sources where the backend implements `Error`, and deliberately coarse AEAD/HPKE errors. |
+| Memory | Good: shares are written in place; the data model borrows its input; the record is not cloned for content CIDs; sealing encrypts in place and opening reuses one scratch buffer. |
+| Unsafe | Pass: no unsafe blocks. Workspace `unsafe_code = "forbid"`. `x-wing`'s `zeroize` feature is pinned, so the manual `ZeroizeOnDrop` marker has a stated premise. |
+| API design | Good: `must_use`, `#[non_exhaustive]` on error enums, `InspectionReport`, and `BlobInput`; builders; typed context IDs. |
 | Async/concurrency | Not applicable: synchronous, single-threaded, pure crate. |
-| Numeric/arithmetic | Container arithmetic is correct today but implicit (P2-2). Integer range across the data model is open (O-1). |
-| Type safety | Newtypes for secrets and keys. Raw context IDs and DID strings remain (P2-1). `ZoneId` maps to its wire byte with `as` (P3-1). |
-| Trait/generics | No custom trait hierarchy. The entropy bound is repeated six times (N-5). |
-| Serde | Hard dependency justified by the public `serde_json::Value` API. keytog requests `derive` but uses no derive macros; `atproto-dasl` enables it anyway (N-6). |
-| Pattern matching | Good: `matches!`, `let ... else`, exhaustive matches. The `ZoneId` wire mapping uses `as` rather than an exhaustive match (P3-1). |
-| Collections | Good: `BTreeMap` for data-model maps, `Vec` for sequences. The CRC-bucketed equality count is more complex than needed (N-4). |
+| Numeric/arithmetic | Container invariants are explicit (`split_at` walk, final non-empty check, compile-time power-of-two assert, padded bound). The data model enforces ±(2^53 - 1). |
+| Type safety | Newtypes for secrets, keys, and context IDs. `ZoneId` maps to its wire byte with an exhaustive `match`. `repository` stays `&str` on purpose. |
+| Trait/generics | One crate-private `ByteSource` blanket trait replaces six repeated bounds. |
+| Serde | Hard dependency justified by the public `serde_json::Value` API. keytog no longer requests `derive`; `atproto-dasl` enables it. |
+| Pattern matching | Good: `matches!`, `let ... else`, exhaustive matches, including `ZoneId::wire_byte`. |
+| Collections | Good: `Vec` for data-model entries, `HashMap` for equality classes. |
 | Naming | Consistent with the skill's conventions. |
-| Testing | Strong KAT and adversarial coverage; property and benchmark tests missing (P3-8). The `ZeroizeOnDrop` test checks only that the impl exists (N-2). |
-| Documentation | Public items documented with `# Errors`. Stale nonce doc (N-3). No examples or Cargo metadata (P3-7). |
+| Testing | KATs, adversarial tests, property tests for chunk math and integer ranges, and criterion benchmarks. |
+| Documentation | Public items documented with `# Errors`; core flows have doctests. `publish = false` means package metadata is not required. |
 | Observability | Not applicable: no logging in the pure crate; secret `Debug`/`Display` redaction is good. |
-| Performance | Release profile tuned (`LTO`, `codegen-units = 1`). Per-chunk copies and allocations are the main cost (P3-6). Measure before changing (P3-8). |
-| Linting | Format, clippy, test, and check gates pass. Workspace lints exist; selective pedantic lints are not enabled (P3-7). |
-| Project structure | Workspace, MSRV, CI, and module layout are sound. Package metadata is incomplete (P3-7). CI lacks audit, deny, and doc gates (N-6). |
+| Performance | Release profile tuned (`LTO`, `codegen-units = 1`). Baseline: seal 1 MiB 5.04 ms, open 2.29 ms, record CID 70.1 us. |
+| Linting | Format, clippy, test, check, and doc gates pass. Selected lints are enabled at workspace level; duplicate crate attributes are gone. |
+| Project structure | Workspace, MSRV, CI, and module layout are sound. `publish = false`; CI has advisories and doc gates. |
 | Anti-patterns | No production `unwrap`/`expect`/`panic!`, no `&Vec`/`&String`, no over-abstraction, no type erasure. |
 
-## Recommended Order
+## Completed Order
 
-1. **N-1 first.** It is the only medium finding, the change is small and
-   self-contained, and it breaks a rule the repo says it meets. Land it with the
-   CONTEXT.md correction. It must land before Phase 4 creates real shares.
-2. **P2-1 and P2-2 before Phase 2**, together with **N-3 and P3-1**. All four
-   change public or near-public surface, which is cheapest to change before
-   callers exist.
-3. **N-2, N-5, and N-6.** Cheap hygiene: pin or drop the marker, one blanket-bound
-   trait, and the CI gates.
-4. **P3-2, P3-3, and N-4.** Constructors, error sources, and the adversary
-   simplification.
-5. **P3-5, P3-7, and P3-9.** Cheap; land opportunistically.
-6. **P3-8** alongside the Phase 2 test expansion, then **P3-4 and P3-6** against
-   the benchmark it provides.
-7. **O-1** before Phase 2 signs record CIDs.
+1. **N-1** (`015a445`) with the CONTEXT.md correction.
+2. **P2-1, P2-2, N-3, and P3-1**, before Phase 2 adds callers.
+3. **N-2, N-5, and N-6.**
+4. **P3-2, P3-3, and N-4.**
+5. **P3-5, P3-7, and P3-9.**
+6. **P3-8**, then **P3-4 and P3-6**.
+7. **O-1**, before Phase 2 signs record CIDs.
 
-Each fix should carry a regression test, or say why it cannot:
+Regression tests and guards:
 
-- N-1: the KAT pins (`share_encoding_v1_is_pinned`,
-  `any_three_of_five_reconstruct_the_seed`) guard output. Freed-memory wiping is
-  structural and not testable in safe Rust.
-- P2-1: a swapped-pair test that returns `Authentication`.
-- P2-2: a bound test that every accepted input pads to at most `MAX_CHUNKS`, and a
-  64-chunk seal and open round trip (mark it `#[ignore]` if the default run is
-  too slow).
-- P3-2: `TryFrom` and length-boundary tests at 31, 32, and 33 bytes.
-  `from_slice_accepts_only_thirty_two_bytes` moves to `TryFrom`.
-- P3-3: source-chain assertions wherever a source is kept.
-- N-4: a count test with groups of different sizes, as above.
-- O-1: vectors at the integer boundaries, once the reference behaviour is known.
-- P3-8: a property test for the data model and chunk math.
+- N-1: `share_encoding_v1_is_pinned` and `any_three_of_five_reconstruct_the_seed`
+  guard output. Freed-memory wiping is structural and not testable in safe Rust.
+- P2-1: `swapped_context_ids_are_rejected`.
+- P2-2: `every_valid_chunk_count_pads_within_the_limit` and the property test
+  `chunk_count_covers_every_supported_length`.
+- P3-2: `try_from_accepts_only_thirty_two_bytes` and the fixed-size decode paths.
+- P3-5: `Share`'s `Debug` output is covered by the existing redaction test.
+- N-4: `multiple_equality_classes_are_counted_once_per_group`.
+- O-1: `integers_outside_the_safe_range_are_rejected`,
+  `safe_integer_boundaries_encode`, the proptest integer properties, and four
+  reference vectors.
+
+## Follow-ups
+
+- **Duplicate RustCrypto generations (N-6):** upgrading or replacing `p256`
+  removes the `digest` 0.10/0.11, `sha2` 0.10/0.11, `rand_core` 0.6/0.10, and
+  `getrandom` 0.2/0.4 pairs. Revisit when a compatible `p256` release lands.
+- **`content_cid` metadata copy (P3-4):** the record is borrowed; the small
+  metadata object is still copied. Revisit only if metadata grows.
+- **Reference vectors (O-1):** regenerate with `scripts/lex_cbor_vectors.mjs`
+  when the pinned `@atproto/lex-*` version changes.

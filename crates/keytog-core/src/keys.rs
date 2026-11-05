@@ -21,6 +21,12 @@ pub enum KeyError {
     /// The encoded XWing public key is malformed.
     #[error("invalid XWing public key")]
     InvalidPublicKey,
+    /// A secret is not exactly 32 bytes.
+    #[error("secret must be 32 bytes")]
+    InvalidLength,
+    /// The operating-system CSPRNG failed.
+    #[error("operating-system entropy is unavailable")]
+    Entropy,
 }
 
 macro_rules! secret32_newtype {
@@ -30,22 +36,15 @@ macro_rules! secret32_newtype {
         pub struct $name(Zeroizing<[u8; 32]>);
 
         impl $name {
-            /// Wraps an existing 32-byte secret.
+            /// Copies a secret from a slice.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`KeyError::InvalidLength`] unless the slice is exactly
+            /// 32 bytes.
             #[must_use]
             pub fn from_bytes(bytes: [u8; 32]) -> Self {
                 Self(Zeroizing::new(bytes))
-            }
-
-            /// Copies a secret from a slice, or returns `None` unless the slice is
-            /// exactly 32 bytes.
-            #[must_use]
-            pub fn from_slice(bytes: &[u8]) -> Option<Self> {
-                let mut secret = Self(Zeroizing::new([0u8; 32]));
-                if bytes.len() != secret.0.len() {
-                    return None;
-                }
-                secret.0.copy_from_slice(bytes);
-                Some(secret)
             }
 
             /// Generates a new secret from the operating system CSPRNG.
@@ -55,10 +54,11 @@ macro_rules! secret32_newtype {
             ///
             /// # Errors
             ///
-            /// Returns an error when the operating system CSPRNG fails.
-            pub fn generate() -> Result<Self, getrandom::Error> {
+            /// Returns [`KeyError::Entropy`] when the operating system CSPRNG
+            /// fails.
+            pub fn generate() -> Result<Self, KeyError> {
                 let mut secret = Self(Zeroizing::new([0u8; 32]));
-                getrandom::fill(secret.0.as_mut_slice())?;
+                getrandom::fill(secret.0.as_mut_slice()).map_err(|_| KeyError::Entropy)?;
                 Ok(secret)
             }
 
@@ -75,6 +75,15 @@ macro_rules! secret32_newtype {
         impl fmt::Debug for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 write!(f, "{}([REDACTED])", stringify!($name))
+            }
+        }
+
+        impl TryFrom<&[u8]> for $name {
+            type Error = KeyError;
+
+            fn try_from(bytes: &[u8]) -> Result<Self, KeyError> {
+                let bytes: &[u8; 32] = bytes.try_into().map_err(|_| KeyError::InvalidLength)?;
+                Ok(Self::from_bytes(*bytes))
             }
         }
 
@@ -109,25 +118,26 @@ type XWingPublic = <XWing as Kem>::PublicKey;
 pub struct XWingPublicKey(XWingPublic);
 
 impl XWingPublicKey {
-    /// Parses an encoded XWing public key.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`KeyError::InvalidPublicKey`] when the encoding is malformed.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, KeyError> {
-        <XWingPublic as Deserializable>::from_bytes(bytes)
-            .map(Self)
-            .map_err(|_| KeyError::InvalidPublicKey)
-    }
-
     /// Encodes the public key.
     #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        self.0.to_bytes().to_vec()
+    pub fn to_bytes(&self) -> [u8; XWING_PUBLIC_KEY_LEN] {
+        let mut encoded = [0u8; XWING_PUBLIC_KEY_LEN];
+        self.0.write_exact(&mut encoded);
+        encoded
     }
 
     pub(crate) fn inner(&self) -> &XWingPublic {
         &self.0
+    }
+}
+
+impl TryFrom<&[u8]> for XWingPublicKey {
+    type Error = KeyError;
+
+    fn try_from(bytes: &[u8]) -> Result<Self, KeyError> {
+        <XWingPublic as Deserializable>::from_bytes(bytes)
+            .map(Self)
+            .map_err(|_| KeyError::InvalidPublicKey)
     }
 }
 
@@ -253,30 +263,39 @@ mod tests {
         let encoded = public.to_bytes();
 
         assert_eq!(encoded.len(), XWING_PUBLIC_KEY_LEN);
-        let decoded = XWingPublicKey::from_bytes(&encoded).expect("valid public key");
+        let decoded = XWingPublicKey::try_from(encoded.as_slice()).expect("valid public key");
         assert_eq!(decoded, public);
     }
 
     #[test]
     fn xwing_public_key_rejects_bad_length() {
         assert!(matches!(
-            XWingPublicKey::from_bytes(&[0u8; 32]),
+            XWingPublicKey::try_from([0u8; 32].as_slice()),
             Err(KeyError::InvalidPublicKey)
         ));
     }
 
     #[test]
-    fn from_slice_accepts_only_thirty_two_bytes() {
+    fn try_from_accepts_only_thirty_two_bytes() {
         let bytes = [0x5A; 32];
 
-        let secret = ObjectDek::from_slice(&bytes).expect("32 bytes");
+        let secret = ObjectDek::try_from(bytes.as_slice()).expect("32 bytes");
         assert_eq!(secret.expose_secret(), &bytes);
 
-        assert!(ObjectDek::from_slice(&bytes[..31]).is_none());
-        assert!(ObjectDek::from_slice(&[]).is_none());
+        assert!(matches!(
+            ObjectDek::try_from(&bytes[..31]),
+            Err(KeyError::InvalidLength)
+        ));
+        assert!(matches!(
+            ObjectDek::try_from(&[][..]),
+            Err(KeyError::InvalidLength)
+        ));
 
         let mut longer = bytes.to_vec();
         longer.push(0);
-        assert!(ObjectDek::from_slice(&longer).is_none());
+        assert!(matches!(
+            ObjectDek::try_from(longer.as_slice()),
+            Err(KeyError::InvalidLength)
+        ));
     }
 }

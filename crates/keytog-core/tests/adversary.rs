@@ -11,7 +11,9 @@
 use chacha20poly1305::XChaCha20Poly1305;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use keytog_core::adversary::{AdversaryError, AdversaryInspector, BlobInput};
-use keytog_core::container::{CHUNK_TOTAL_LEN, ObjectContext, ZoneId, seal_object};
+use keytog_core::container::{
+    CHUNK_TOTAL_LEN, ObjectContext, ObjectId, VaultId, ZoneId, seal_object,
+};
 use keytog_core::keys::ObjectDek;
 
 const KEY: [u8; 32] = [0x42; 32];
@@ -34,12 +36,7 @@ fn synthetic_sealed(plaintext: &[u8], nonce_byte: u8) -> Vec<u8> {
 
 /// Builds a `BlobInput` with stable, non-empty metadata.
 fn blob<'a>(bytes: &'a [u8], cid: &'a str) -> BlobInput<'a> {
-    BlobInput {
-        bytes,
-        cid,
-        declared_mime: None,
-        declared_plaintext_len: None,
-    }
+    BlobInput::new(bytes, cid)
 }
 
 /// A plaintext with obvious magic bytes, used as the sealed payload.
@@ -156,6 +153,25 @@ fn duplicate_blobs_form_one_equality_class() {
 }
 
 #[test]
+fn multiple_equality_classes_are_counted_once_per_group() {
+    let first = synthetic_sealed(SAMPLE_PLAINTEXT, 0x81);
+    let second = synthetic_sealed(SAMPLE_PLAINTEXT, 0x82);
+    let unique = synthetic_sealed(b"unique payload", 0x83);
+    let cids = ["cid-a1", "cid-a2", "cid-a3", "cid-b1", "cid-b2", "cid-c1"];
+    let inputs = [
+        blob(&first, cids[0]),
+        blob(&first, cids[1]),
+        blob(&first, cids[2]),
+        blob(&second, cids[3]),
+        blob(&second, cids[4]),
+        blob(&unique, cids[5]),
+    ];
+
+    let report = AdversaryInspector::analyze(&inputs, &[]).expect("analysis");
+    assert_eq!(report.equality_classes_found, 2);
+}
+
+#[test]
 fn distinct_blobs_form_no_equality_classes() {
     let first = synthetic_sealed(b"same bucket, one", 0x51);
     let second = synthetic_sealed(b"same bucket, two", 0x52);
@@ -169,10 +185,8 @@ fn distinct_blobs_form_no_equality_classes() {
 #[test]
 fn declared_generic_mime_is_not_a_leak() {
     let sealed = synthetic_sealed(SAMPLE_PLAINTEXT, 0x63);
-    let inputs = [BlobInput {
-        declared_mime: Some(" Application/Octet-Stream "),
-        ..blob(&sealed, "cid-generic-mime")
-    }];
+    let inputs =
+        [blob(&sealed, "cid-generic-mime").with_declared_mime(" Application/Octet-Stream ")];
 
     let report = AdversaryInspector::analyze(&inputs, &[]).expect("analysis");
     assert_eq!(report.mime_label_leaks, 0);
@@ -182,10 +196,7 @@ fn declared_generic_mime_is_not_a_leak() {
 #[test]
 fn declared_specific_mime_is_reported() {
     let sealed = synthetic_sealed(SAMPLE_PLAINTEXT, 0x64);
-    let inputs = [BlobInput {
-        declared_mime: Some("image/png"),
-        ..blob(&sealed, "cid-specific-mime")
-    }];
+    let inputs = [blob(&sealed, "cid-specific-mime").with_declared_mime("image/png")];
 
     let report = AdversaryInspector::analyze(&inputs, &[]).expect("analysis");
     assert_eq!(report.mime_label_leaks, 1);
@@ -197,10 +208,7 @@ fn exact_size_is_recovered_only_from_leaky_metadata() {
     let sealed = synthetic_sealed(SAMPLE_PLAINTEXT, 0x61);
     let leaky_cid = "cid-leaky-len";
     let clean_cid = "cid-clean-len";
-    let leaky = BlobInput {
-        declared_plaintext_len: Some(SAMPLE_PLAINTEXT.len() as u64),
-        ..blob(&sealed, leaky_cid)
-    };
+    let leaky = blob(&sealed, leaky_cid).with_declared_plaintext_len(SAMPLE_PLAINTEXT.len() as u64);
     let clean = blob(&sealed, clean_cid);
 
     let report = AdversaryInspector::analyze(&[leaky, clean], &[]).expect("analysis");
@@ -239,16 +247,13 @@ fn rejects_invalid_requests() {
         Err(AdversaryError::NoBlobs)
     ));
 
-    let empty_bytes = [BlobInput {
-        bytes: &[],
-        ..valid
-    }];
+    let empty_bytes = [BlobInput::new(&[], valid.cid)];
     assert!(matches!(
         AdversaryInspector::analyze(&empty_bytes, &[]),
         Err(AdversaryError::EmptyBlob { index: 0 })
     ));
 
-    let empty_cid = [BlobInput { cid: "", ..valid }];
+    let empty_cid = [BlobInput::new(valid.bytes, "")];
     assert!(matches!(
         AdversaryInspector::analyze(&empty_cid, &[]),
         Err(AdversaryError::EmptyCid { index: 0 })
@@ -299,10 +304,10 @@ fn real_sealed_objects_leak_no_plaintext_size_or_equality() {
     let plaintext = SAMPLE_PLAINTEXT.repeat(40_000);
     let dek = ObjectDek::from_bytes([0x42; 32]);
     let context = ObjectContext {
-        vault_id: [0x11; 16],
+        vault_id: VaultId::new([0x11; 16]),
         zone_id: ZoneId::Castle,
         epoch: 7,
-        object_id: [0x22; 16],
+        object_id: ObjectId::new([0x22; 16]),
     };
     let first = seal_object(&plaintext, &dek, &context).expect("seal");
     let second = seal_object(&plaintext, &dek, &context).expect("seal");

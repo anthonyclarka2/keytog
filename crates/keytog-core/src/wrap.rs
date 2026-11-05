@@ -10,7 +10,7 @@ use hpke::{
 };
 use zeroize::Zeroizing;
 
-use crate::entropy::{Entropy, OsEntropy};
+use crate::entropy::{ByteSource, Entropy, OsEntropy};
 use crate::keys::{ObjectDek, XWingPrivateKey, XWingPublicKey};
 
 /// Domain separator for key-wrap envelopes.
@@ -32,7 +32,7 @@ pub enum WrapError {
     /// The envelope could not be opened.
     #[error("key envelope opening failed")]
     Open,
-    /// The envelope fields have the wrong shape.
+    /// The encapsulated key is malformed or has the wrong length.
     #[error("invalid key envelope")]
     InvalidEnvelope,
     /// The operating-system CSPRNG failed.
@@ -43,39 +43,32 @@ pub enum WrapError {
 /// An XWing HPKE envelope containing a wrapped 32-byte object DEK.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyEnvelope {
-    encapsulated_key: Vec<u8>,
-    ciphertext: Vec<u8>,
+    encapsulated_key: [u8; XWING_ENCAPSULATED_KEY_LEN],
+    ciphertext: [u8; KEY_WRAP_CIPHERTEXT_LEN],
 }
 
 impl KeyEnvelope {
-    /// Builds an envelope from encoded fields.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WrapError::InvalidEnvelope`] when either field has the wrong
-    /// length.
-    pub fn from_parts(encapsulated_key: Vec<u8>, ciphertext: Vec<u8>) -> Result<Self, WrapError> {
-        if encapsulated_key.len() != XWING_ENCAPSULATED_KEY_LEN
-            || ciphertext.len() != KEY_WRAP_CIPHERTEXT_LEN
-        {
-            return Err(WrapError::InvalidEnvelope);
-        }
-
-        Ok(Self {
+    /// Builds an envelope from fixed-size encoded fields.
+    #[must_use]
+    pub fn from_parts(
+        encapsulated_key: [u8; XWING_ENCAPSULATED_KEY_LEN],
+        ciphertext: [u8; KEY_WRAP_CIPHERTEXT_LEN],
+    ) -> Self {
+        Self {
             encapsulated_key,
             ciphertext,
-        })
+        }
     }
 
     /// Returns the encoded XWing encapsulated key.
     #[must_use]
-    pub fn encapsulated_key(&self) -> &[u8] {
+    pub fn encapsulated_key(&self) -> &[u8; XWING_ENCAPSULATED_KEY_LEN] {
         &self.encapsulated_key
     }
 
     /// Returns the AEAD ciphertext and tag.
     #[must_use]
-    pub fn ciphertext(&self) -> &[u8] {
+    pub fn ciphertext(&self) -> &[u8; KEY_WRAP_CIPHERTEXT_LEN] {
         &self.ciphertext
     }
 }
@@ -101,7 +94,7 @@ fn seal_key_with_entropy<S>(
     entropy: Entropy<S>,
 ) -> Result<KeyEnvelope, WrapError>
 where
-    S: FnMut(&mut [u8]) -> Result<(), getrandom::Error>,
+    S: ByteSource,
 {
     entropy.run(
         |entropy| seal_key_with_rng(recipient, dek, aad, entropy),
@@ -132,12 +125,17 @@ pub(crate) fn seal_key_with_rng(
         )
         .map_err(|_| WrapError::Seal)?;
 
-    let ciphertext = sender
+    let ciphertext: [u8; KEY_WRAP_CIPHERTEXT_LEN] = sender
         .seal(dek.expose_secret(), aad)
+        .map_err(|_| WrapError::Seal)?
+        .try_into()
         .map_err(|_| WrapError::Seal)?;
 
+    let mut key_bytes = [0u8; XWING_ENCAPSULATED_KEY_LEN];
+    encapsulated_key.write_exact(&mut key_bytes);
+
     Ok(KeyEnvelope {
-        encapsulated_key: encapsulated_key.to_bytes().to_vec(),
+        encapsulated_key: key_bytes,
         ciphertext,
     })
 }
@@ -171,7 +169,7 @@ pub fn open_key(
             .map_err(|_| WrapError::Open)?,
     );
 
-    ObjectDek::from_slice(plaintext.as_slice()).ok_or(WrapError::Open)
+    ObjectDek::try_from(plaintext.as_slice()).map_err(|_| WrapError::Open)
 }
 
 #[cfg(test)]
@@ -237,8 +235,10 @@ mod tests {
 
         let mut ciphertext = envelope.ciphertext().to_vec();
         ciphertext[0] ^= 0x01;
-        let tampered = KeyEnvelope::from_parts(envelope.encapsulated_key().to_vec(), ciphertext)
-            .expect("valid envelope shape");
+        let tampered = KeyEnvelope::from_parts(
+            *envelope.encapsulated_key(),
+            ciphertext.try_into().expect("48-byte ciphertext"),
+        );
 
         assert!(matches!(
             open_key(&key, &tampered, AAD),
@@ -251,10 +251,9 @@ mod tests {
         let key = private_key();
         let envelope = seal_key_with_rng(&key.public_key(), &dek(), AAD, &mut rng()).expect("seal");
 
-        let mut encapsulated_key = envelope.encapsulated_key().to_vec();
+        let mut encapsulated_key = *envelope.encapsulated_key();
         encapsulated_key[0] ^= 0x01;
-        let tampered = KeyEnvelope::from_parts(encapsulated_key, envelope.ciphertext().to_vec())
-            .expect("valid envelope shape");
+        let tampered = KeyEnvelope::from_parts(encapsulated_key, *envelope.ciphertext());
 
         assert!(matches!(
             open_key(&key, &tampered, AAD),
@@ -275,21 +274,14 @@ mod tests {
     }
 
     #[test]
-    fn envelope_rejects_wrong_field_lengths() {
-        assert!(matches!(
-            KeyEnvelope::from_parts(
-                vec![0u8; XWING_ENCAPSULATED_KEY_LEN - 1],
-                vec![0u8; KEY_WRAP_CIPHERTEXT_LEN]
-            ),
-            Err(WrapError::InvalidEnvelope)
-        ));
-        assert!(matches!(
-            KeyEnvelope::from_parts(
-                vec![0u8; XWING_ENCAPSULATED_KEY_LEN],
-                vec![0u8; KEY_WRAP_CIPHERTEXT_LEN - 1]
-            ),
-            Err(WrapError::InvalidEnvelope)
-        ));
+    fn envelope_roundtrips_through_parts() {
+        let key = private_key();
+        let envelope = seal_key_with_rng(&key.public_key(), &dek(), AAD, &mut rng()).expect("seal");
+        let rebuilt = KeyEnvelope::from_parts(*envelope.encapsulated_key(), *envelope.ciphertext());
+
+        assert_eq!(rebuilt, envelope);
+        let opened = open_key(&key, &rebuilt, AAD).expect("open rebuilt envelope");
+        assert_eq!(opened.expose_secret(), dek().expose_secret());
     }
 
     #[test]

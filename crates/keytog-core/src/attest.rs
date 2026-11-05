@@ -2,9 +2,10 @@
 //!
 //! The content CID covers the record without its `signatures` field plus a
 //! `$sig` metadata object with `repository` bound in. The record is encoded
-//! under the ATProto data model (`datamodel`), so `$link` is CID tag 42 and
-//! floats are rejected. The reference `atproto-attestation` 0.14.5 encodes raw
-//! JSON, which agrees with us for records without `$link` and floats.
+//! under the ATProto data model (`datamodel`), so `$link` is CID tag 42,
+//! floats and out-of-range integers are rejected, and the serializer sorts map
+//! keys. The reference `atproto-attestation` 0.14.5 encodes raw JSON, which
+//! agrees with us for records without `$link`, floats, or unsafe integers.
 
 use atproto_dasl::CidCore;
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
@@ -56,38 +57,51 @@ pub enum AttestError {
 /// Returns [`AttestError::RecordMustBeObject`],
 /// [`AttestError::MetadataMustBeObject`], [`AttestError::RecordMissingType`],
 /// [`AttestError::MetadataMissingType`], or [`AttestError::DataModel`] for
-/// floats, unsupported `$bytes`, and malformed `$link` values.
+/// floats, out-of-range integers, unsupported `$bytes`, and malformed `$link`
+/// values.
+///
+/// # Examples
+///
+/// ```
+/// use keytog_core::attest::content_cid;
+/// use serde_json::json;
+///
+/// let record = json!({"$type": "dev.keytog.entry", "seq": 1});
+/// let metadata = json!({"$type": "dev.keytog.signature"});
+/// let cid = content_cid(&record, &metadata, "did:plc:example000000000000000")?;
+/// assert!(!cid.to_string().is_empty());
+/// # Ok::<(), keytog_core::attest::AttestError>(())
+/// ```
 pub fn content_cid(
     record: &Value,
     metadata: &Value,
     repository: &str,
 ) -> Result<CidCore, AttestError> {
-    let mut record_object = record
-        .as_object()
-        .cloned()
-        .ok_or(AttestError::RecordMustBeObject)?;
-    if !has_type(&record_object) {
+    let record_object = record.as_object().ok_or(AttestError::RecordMustBeObject)?;
+    if !has_type(record_object) {
         return Err(AttestError::RecordMissingType);
     }
 
-    let mut metadata_object = metadata
+    let metadata_object = metadata
         .as_object()
-        .cloned()
         .ok_or(AttestError::MetadataMustBeObject)?;
-    if !has_type(&metadata_object) {
+    if !has_type(metadata_object) {
         return Err(AttestError::MetadataMissingType);
     }
 
-    record_object.remove("signatures");
-    metadata_object.remove("cid");
-    metadata_object.remove("signature");
-    metadata_object.insert(
+    // Only the small metadata object is copied. The record is borrowed through
+    // an object view, so a large record is not cloned to strip `signatures`.
+    let mut sig = metadata_object.clone();
+    sig.remove("cid");
+    sig.remove("signature");
+    sig.insert(
         "repository".to_string(),
         Value::String(repository.to_string()),
     );
-    record_object.insert("$sig".to_string(), Value::Object(metadata_object));
+    let sig = Value::Object(sig);
 
-    datamodel::record_cid(&Value::Object(record_object)).map_err(AttestError::from)
+    datamodel::record_cid_from_object(record_object, &["signatures", "$sig"], Some(("$sig", &sig)))
+        .map_err(AttestError::from)
 }
 
 /// Verifies a P-256 signature and rejects high-S encodings.
@@ -196,6 +210,17 @@ mod tests {
         let without_signatures = content_cid(&unsigned, &metadata(), REPOSITORY).expect("cid");
 
         assert_eq!(with_signatures, without_signatures);
+    }
+
+    #[test]
+    fn content_cid_replaces_an_existing_sig_field() {
+        let mut with_sig = record();
+        with_sig["$sig"] = json!({"$type": "dev.keytog.signature", "stale": true});
+
+        let base = content_cid(&record(), &metadata(), REPOSITORY).expect("cid");
+        let replaced = content_cid(&with_sig, &metadata(), REPOSITORY).expect("cid");
+
+        assert_eq!(base, replaced);
     }
 
     #[test]
