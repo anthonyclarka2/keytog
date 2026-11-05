@@ -31,6 +31,9 @@ const FORMAT_VERSION: u8 = 1;
 /// Length of the random set identifier shared by every share of one split.
 const SET_ID_LEN: usize = 4;
 
+/// Length of the secret value in a share.
+const SHARE_VALUE_LEN: usize = 32;
+
 /// Encoded share length: version (1), threshold (1), count (1), set ID (4),
 /// participant ID (1), secret (32), and CRC32 (4).
 pub const SHARE_ENCODED_LEN: usize = 44;
@@ -101,7 +104,7 @@ pub struct Share {
     count: u8,
     set_id: [u8; SET_ID_LEN],
     id: u8,
-    value: Zeroizing<[u8; 32]>,
+    value: Zeroizing<[u8; SHARE_VALUE_LEN]>,
 }
 
 impl Share {
@@ -167,7 +170,7 @@ impl Share {
 
         let mut set_id = [0u8; SET_ID_LEN];
         set_id.copy_from_slice(&body[3..7]);
-        let mut value = Zeroizing::new([0u8; 32]);
+        let mut value = Zeroizing::new([0u8; SHARE_VALUE_LEN]);
         value.copy_from_slice(&body[8..40]);
 
         Ok(Self {
@@ -180,7 +183,7 @@ impl Share {
     }
 
     fn to_vsss_share(&self) -> Vec<u8> {
-        let mut raw = Vec::with_capacity(33);
+        let mut raw = Vec::with_capacity(1 + SHARE_VALUE_LEN);
         raw.push(self.id);
         raw.extend_from_slice(&*self.value);
         raw
@@ -252,15 +255,24 @@ pub(crate) fn split_with_rng(
     // `Gf256::split_bytes_with_participant_ids_iter`, which allocates the
     // secret-bearing polynomial and drops it without zeroizing. The algorithm
     // and RNG draw order are identical to the crate helper.
-    let mut raw = Zeroizing::new(Vec::with_capacity(usize::from(count)));
-    for id in 1..=count {
-        raw.push(vec![id]);
-    }
+    //
+    // Each share is written straight into its zeroizing value buffer. An
+    // intermediate buffer grown with `Vec::push` reallocates and frees blocks
+    // that still hold share bytes, and those blocks are never wiped.
+    let mut shares: Vec<Share> = (1..=count)
+        .map(|id| Share {
+            threshold,
+            count,
+            set_id,
+            id,
+            value: Zeroizing::new([0u8; SHARE_VALUE_LEN]),
+        })
+        .collect();
 
     let mut polynomial = Zeroizing::new(<Vec<GfShare> as Polynomial<GfShare>>::create(
         usize::from(threshold),
     ));
-    for byte in secret.expose_secret() {
+    for (index, byte) in secret.expose_secret().iter().enumerate() {
         polynomial
             .fill(
                 &IdentifierGf256(Gf256(*byte)),
@@ -269,33 +281,15 @@ pub(crate) fn split_with_rng(
             )
             .map_err(|_| ShamirError::Split)?;
 
-        for (index, share) in raw.iter_mut().enumerate() {
-            let participant_id = u8::try_from(index + 1).map_err(|_| ShamirError::Split)?;
+        for share in &mut shares {
             let mut value = Zeroizing::new(IdentifierGf256::default());
             polynomial.evaluate_in_place(
-                &IdentifierGf256(Gf256(participant_id)),
+                &IdentifierGf256(Gf256(share.id)),
                 usize::from(threshold),
                 &mut *value,
             );
-            share.push(value.0.0);
+            share.value[index] = value.0.0;
         }
-    }
-
-    let mut shares = Vec::with_capacity(raw.len());
-    for item in raw.iter() {
-        if item.len() != 33 || item[0] == 0 {
-            return Err(ShamirError::Split);
-        }
-
-        let mut value = Zeroizing::new([0u8; 32]);
-        value.copy_from_slice(&item[1..]);
-        shares.push(Share {
-            threshold,
-            count,
-            set_id,
-            id: item[0],
-            value,
-        });
     }
 
     Ok(shares)

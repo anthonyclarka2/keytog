@@ -112,11 +112,10 @@ review in `plans/RESEARCH-atproto-keybase.md` Revision 2.1 and from SPEC §9
 
 The `rust-skills` review in `plans/REVIEW-2026-11-04-RUST-SKILLS.md` (pass 2
 folded in 2026-11-05) records one medium and sixteen low findings, plus one open
-question. Fix N-1 (secret share buffers in `split_with_rng`) first: it is small,
-and it must land before Phase 4 creates real shares. Address P2-1 (typed context
-IDs) and P2-2 (container invariants) before Phase 2 hardens the storage API,
-together with N-3 and P3-1, which touch the same surface. The remaining items are
-opportunistic: dependency and CI gates, entropy-bound plumbing, `TryFrom`
-constructors, error source chains, JSON cloning, `Share` traits, per-chunk
-allocation, lint and metadata debt, property and benchmark tests, example
-panics, and the integer-range question (O-1).
+question. N-1 (secret share buffers in `split_with_rng`) is fixed. Address P2-1
+(typed context IDs) and P2-2 (container invariants) before Phase 2 hardens the
+storage API, together with N-3 and P3-1, which touch the same surface. The
+remaining items are opportunistic: dependency and CI gates, entropy-bound
+plumbing, `TryFrom` constructors, error source chains, JSON cloning, `Share`
+traits, per-chunk allocation, lint and metadata debt, property and benchmark
+tests, example panics, and the integer-range question (O-1).

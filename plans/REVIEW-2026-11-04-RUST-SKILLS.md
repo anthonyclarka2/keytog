@@ -15,9 +15,10 @@ security-aware, and well tested.
 
 Pass 2 adds one medium finding and downgrades the two pass-1 medium findings:
 
-- **N-1 (medium, new):** `split_with_rng` leaves secret share bytes in freed
-  heap blocks. This breaks the zeroizing rule in `AGENTS.md` and contradicts the
-  recovery-shares row in `CONTEXT.md`. Fix it first; the change is small.
+- **N-1 (medium, new; fixed 2026-11-05):** `split_with_rng` left secret share
+  bytes in freed heap blocks, breaking the zeroizing rule in `AGENTS.md` and the
+  recovery-shares row in `CONTEXT.md`. Each share now writes straight into its
+  zeroizing value buffer.
 - **P2-1 and P2-2 (low, was medium):** swapped context IDs fail closed, and the
   container arithmetic is safe today. Both fixes are still cheapest before
   Phase 2 adds callers.
@@ -51,7 +52,7 @@ resolve. `N-*` are new in pass 2. `O-1` is an open question. A severity marked
 
 | ID | Severity | Rule(s) | Location | Finding |
 |---|---|---|---|---|
-| N-1 | Medium (new) | `mem-with-capacity`; AGENTS.md zeroizing rule | `shamir.rs:98`, `:255-258`, `:280` | Secret share bytes survive in freed heap blocks during `split`; `Share` derives `Clone` |
+| N-1 | Fixed (was Medium, new) | `mem-with-capacity`; AGENTS.md zeroizing rule | `shamir.rs:101`, `:262-266`, `:291` | Secret share bytes survived in freed heap blocks during `split`; fixed by writing shares in place |
 | P2-1 | Low (was Medium) | `api-newtype-safety`, `type-newtype-ids`, `api-parse-dont-validate` | `container.rs:66-74`, `attest.rs:60-64`, `adversary.rs:40-44` | Raw context IDs and an unvalidated DID string |
 | P2-2 | Low (was Medium) | `num-overflow-explicit`, `err-result-over-panic`, `const-block` | `container.rs:24-40`, `:339-364`, `:416-430`, `:451-453`, `:490-492` | Container invariants are implicit: arithmetic, constants, dead error branches |
 | P3-1 | Low | `api-non-exhaustive`, `pat-exhaustive-enum` | `adversary.rs:39-56`, `container.rs:46-75`, `:225` | Public input structs lack constructors; AAD-bound types stay exhaustive |
@@ -108,41 +109,35 @@ change. `plans/ROADMAP.md` (code-quality backlog) now matches this review.
 
 ## Detailed Findings
 
-### N-1 — Secret share bytes survive reallocation in `split_with_rng` (Medium, new)
+### N-1 — Secret share bytes survived reallocation in `split_with_rng` (Medium, new; fixed)
 
-`split_with_rng` starts each share as `vec![id]` (capacity 1) and pushes its 32
-value bytes one at a time (`shamir.rs:257`, `:280`). A standalone check of this
-growth path reallocates at lengths 2, 9, 17, and 33 (capacities 8, 16, 32, 64).
-Each reallocation frees a block that holds partial share bytes, and nothing
-zeroes that memory. `Zeroizing<Vec<Vec<u8>>>` (`shamir.rs:255`) wipes only the
-final buffers. The freed 32-capacity block holds 31 of each share's 32 value
-bytes, so an attacker who reads freed heap after a split can recover 31 of the
-32 seed bytes from any three shares. Impact needs memory disclosure, but the
-break is direct: it violates AGENTS.md's rule to keep secret material in
-zeroizing types. Found by inspection; the freed-memory leak is not reproduced.
+**Status:** fixed 2026-11-05. `split_with_rng` creates the `Share` values first
+and writes each evaluated byte straight into `share.value[index]`, a
+`Zeroizing<[u8; 32]>`. No intermediate buffer exists, so nothing can reallocate
+and free a block holding share bytes. The share value length is the named
+constant `SHARE_VALUE_LEN`. `Share` keeps `Clone`: each copy is `ZeroizeOnDrop`,
+and `combine` takes `&[Share]`, so callers must be able to build a threshold
+subset. CONTEXT.md's recovery-shares row now says the same.
 
-`to_vsss_share` already reserves 33 bytes (`shamir.rs:183`); `split_with_rng`
-does not. The same class of problem was fixed for the vsss-rs polynomial in
-commit `1337657` (`plans/REVIEW-2026-11-04.md`, item 1). The share buffers were
-outside that fix. The polynomial itself is fine: `Polynomial::create` for `Vec`
-allocates exact size, and `fill` writes in place (`vsss-rs-6.0.1/src/polynomial.rs:119-122`,
-`:16-42`).
+Before the fix, `split_with_rng` started each share as `vec![id]` (capacity 1)
+and pushed its 32 value bytes one at a time. A standalone check of that growth
+path reallocates at lengths 2, 9, 17, and 33 (capacities 8, 16, 32, 64). Each
+reallocation freed a block holding partial share bytes, and nothing zeroed that
+memory. The `Zeroizing` wrapper on the outer `Vec` wiped only the final buffers. The freed 32-capacity block held 31 of each share's
+32 value bytes, so an attacker who read freed heap after a split could recover 31
+of the 32 seed bytes from any three shares. Impact needs memory disclosure, but
+the break was direct: it violated AGENTS.md's rule to keep secret material in
+zeroizing types. Found by inspection; the freed-memory leak was not reproduced.
 
-Recommendation:
+The related backend problem was fixed for the vsss-rs polynomial in commit
+`1337657` (`plans/REVIEW-2026-11-04.md`, item 1). The polynomial itself is fine:
+`Polynomial::create` for `Vec` allocates exact size, and `fill` writes in place
+(`vsss-rs-6.0.1/src/polynomial.rs:119-122`, `:16-42`).
 
-- Build each share in a buffer that never grows: `Vec::with_capacity(33)` per
-  share, or fixed `Zeroizing<[u8; 33]>` values (`mem-with-capacity`). The fixed
-  form also removes the length check at `shamir.rs:286` and the literal `33`.
-- Pin with the existing `share_encoding_v1_is_pinned` and
-  `any_three_of_five_reconstruct_the_seed`. They check output, not memory.
-  Wiping freed memory cannot be tested in safe Rust under `forbid(unsafe_code)`,
-  so the guard is the structural change plus a comment at the site.
-- `Share` derives `Clone` (`shamir.rs:98`). `RootSeed`, `EpochKey`, `ObjectDek`,
-  and `XWingPrivateKey` do not. Each clone is wiped on drop, so this limits
-  copies rather than leaking them. Dropping `Clone` means `combine` must borrow
-  shares (for example `impl Borrow<Share>`), because the tests clone shares to
-  build subsets. Decide before changing it.
-- Correct CONTEXT.md's recovery-shares row in the same change.
+Verification: `share_encoding_v1_is_pinned` and the 2-of-5 candidate tests still
+pass, so the RNG draw order and share bytes are unchanged. Wiping freed memory
+cannot be tested in safe Rust under `forbid(unsafe_code)`, so the guard is the
+structural change plus the comment at the site.
 
 ### P2-1 — Raw identifier primitives and an unvalidated DID (Low; was Medium)
 
@@ -505,7 +500,7 @@ rejection, and set `int64_range_only` or an explicit range check to match.
 |---|---|
 | Ownership/borrowing | Good: slices and borrows in public APIs; no `&Vec<T>`/`&String`. `Share` is the only secret type that derives `Clone` (N-1). |
 | Error handling | Good: `thiserror`, `# Errors` sections, no `unwrap`/`expect`/`panic!` outside tests. Dead error branches (P2-2), named-constructor errors (P3-2), and coarse AEAD/HPKE errors (P3-3) noted. |
-| Memory | One medium gap: `split_with_rng` does not reserve its share buffers, so freed blocks keep secret bytes (N-1). Deep JSON clones and per-chunk copies noted (P3-4, P3-6). |
+| Memory | Good after N-1: `split_with_rng` writes each share in place, so no freed block holds share bytes. Deep JSON clones and per-chunk copies remain (P3-4, P3-6). |
 | Unsafe | Pass: `#![forbid(unsafe_code)]` plus workspace `unsafe_code = "forbid"`; no unsafe blocks. A manual `ZeroizeOnDrop` marker depends on a feature flag (N-2). |
 | API design | Good `must_use` and `#[non_exhaustive]` on error enums and `InspectionReport`. Newtype gaps (P2-1), input-struct gaps (P3-1), and surface wider than needed (N-3). |
 | Async/concurrency | Not applicable: synchronous, single-threaded, pure crate. |
