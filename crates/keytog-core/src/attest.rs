@@ -126,7 +126,7 @@ pub fn verify_low_s(
 ) -> Result<(), AttestError> {
     let signature = Signature::from_slice(signature).map_err(|_| AttestError::InvalidSignature)?;
 
-    if signature.normalize_s().is_some() {
+    if signature.normalize_s() != signature {
         return Err(AttestError::HighS);
     }
 
@@ -368,6 +368,6 @@ mod tests {
     }
 
     fn normalize(signature: p256::ecdsa::Signature) -> p256::ecdsa::Signature {
-        signature.normalize_s().unwrap_or(signature)
+        signature.normalize_s()
     }
 }

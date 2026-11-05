@@ -114,6 +114,6 @@ The `rust-skills` review in `plans/REVIEW-2026-11-04-RUST-SKILLS.md` (pass 2
 folded in 2026-11-05) is closed: one medium and sixteen low findings are fixed,
 and O-1 is settled against the reference (integers outside ±(2^53 - 1) are
 rejected). N-1 landed in `015a445`; the pass-2 fixes landed with the review
-update. Follow-ups are the two RustCrypto generations (`p256` 0.13 against
-`hpke`/`chacha20poly1305`), which need an upgrade or replacement decision, and
-regenerating the reference vectors on a `@atproto/lex-*` bump.
+update. Follow-ups are keeping `p256 >= 0.14.0` (RUSTSEC-2026-0387; 0.14 removes
+the affected `crypto-bigint` 0.5 line) and regenerating the reference vectors on
+a `@atproto/lex-*` bump.

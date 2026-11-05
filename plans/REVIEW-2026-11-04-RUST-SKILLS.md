@@ -126,11 +126,25 @@ A severity marked `was` changed in pass 2.
   groups of three, two, and one.
 - **N-5:** a crate-private `ByteSource` trait replaces the six repeated bounds.
 - **N-6:** CI adds `cargo deny check advisories` and a `cargo doc -D warnings`
-  step; the redundant serde `derive` request is removed; the two RustCrypto
-  generations are recorded as a dependency decision.
+  step; the redundant serde `derive` request is removed. `p256` 0.14 removes the
+  duplicate RustCrypto generations and the affected `crypto-bigint 0.5` line
+  (RUSTSEC-2026-0387; see below).
 - **O-1:** `datamodel` rejects integers outside ±(2^53 - 1) with
   `DataModelError::IntegerOutOfRange`. Four reference vectors and unit/property
   tests cover the boundary.
+
+### RUSTSEC-2026-0387
+
+`cargo deny` flagged `crypto-bigint < 0.7.6` (secret-dependent timing variability
+in subtraction, zero counting, division, and Montgomery multiplication). The tree
+reached it only through `p256` 0.13. `p256` 0.14.0 uses `elliptic-curve` 0.14.3
+and `crypto-bigint` 0.7.10, so the affected line is gone and the tree resolves one
+RustCrypto generation.
+
+`ecdsa` 0.17 changed `Signature::normalize_s` to always return a normalized
+signature. `verify_low_s` now detects high-S by comparing the normalized value
+with the original instead of testing `Option::is_some`. The RFC 6979 and
+high-S tests pass unchanged. MSRV 1.90 still builds.
 
 ## Pass 2 comparison
 
@@ -620,9 +634,9 @@ Regression tests and guards:
 
 ## Follow-ups
 
-- **Duplicate RustCrypto generations (N-6):** upgrading or replacing `p256`
-  removes the `digest` 0.10/0.11, `sha2` 0.10/0.11, `rand_core` 0.6/0.10, and
-  `getrandom` 0.2/0.4 pairs. Revisit when a compatible `p256` release lands.
+- **`p256` floor (N-6, RUSTSEC-2026-0387):** keep `p256 >= 0.14.0`. It uses
+  `crypto-bigint 0.7.10`; 0.13 pulled the affected 0.5 line. CI's advisory gate
+  enforces this.
 - **`content_cid` metadata copy (P3-4):** the record is borrowed; the small
   metadata object is still copied. Revisit only if metadata grows.
 - **Reference vectors (O-1):** regenerate with `scripts/lex_cbor_vectors.mjs`
