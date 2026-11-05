@@ -41,12 +41,12 @@ jobs:
       - name: Check on the minimum supported Rust version
         run: cargo check --workspace --all-targets --locked
 
-  advisories:
-    name: Advisories
+  deny:
+    name: Dependency policy
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          command: check advisories
+          command: check

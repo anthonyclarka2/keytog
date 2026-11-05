@@ -1,0 +1,26 @@
+name: Advisories
+
+on:
+  schedule:
+    # Daily, off the hour. The RustSec database changes without our code.
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+  push:
+    paths:
+      - Cargo.lock
+      - deny.toml
+      - .github/workflows/advisories.yml
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    name: cargo deny advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories

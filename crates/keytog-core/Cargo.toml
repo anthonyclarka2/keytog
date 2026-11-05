@@ -34,5 +34,9 @@ sha2.workspace = true
 name = "keytog"
 harness = false
 
+[package.metadata.cargo-machete]
+# Direct edge pins x-wing's `zeroize` feature; no code references the crate.
+ignored = ["x-wing"]
+
 [lints]
 workspace = true

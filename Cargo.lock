@@ -1042,9 +1042,6 @@ version = "0.1.0"
 [[package]]
 name = "keytog-cli"
 version = "0.1.0"
-dependencies = [
- "keytog-core",
-]
 
 [[package]]
 name = "keytog-core"

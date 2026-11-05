@@ -9,7 +9,6 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
-keytog-core = { path = "../keytog-core" }
 
 [lints]
 workspace = true

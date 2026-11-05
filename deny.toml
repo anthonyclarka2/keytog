@@ -1,0 +1,39 @@
+# Dependency policy. Run with `just deny` or `cargo deny check`.
+#
+# The allowed license set covers every dependency in Cargo.lock. Expressions
+# with alternatives (for example r-efi's MIT OR Apache-2.0 OR LGPL-2.1-or-later)
+# pass because MIT and Apache-2.0 are allowed; LGPL is not.
+
+[advisories]
+# Ignore nothing. Fix an advisory, or add an entry here with a reason.
+ignore = []
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+]
+confidence-threshold = 0.9
+exceptions = []
+
+[bans]
+# `syn` 2 and 3 remain: proc-macro crates still use both. Warn, do not fail.
+multiple-versions = "warn"
+# Workspace path dependencies carry no version requirement.
+wildcards = "allow"
+
+[sources]
+# Only crates.io. A git or alternate-registry dependency needs an explicit
+# allow entry and a review.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

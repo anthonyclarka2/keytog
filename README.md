@@ -64,8 +64,12 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo check --workspace --all-targets --locked
+cargo deny check
 cargo +1.90.0 check --workspace --all-targets --locked   # MSRV
 ```
+
+`just check` runs the same gates locally, and `just deny` runs the dependency
+policy. `.github/workflows/advisories.yml` rechecks advisories daily.
 
 ## Open items
 

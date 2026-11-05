@@ -1,0 +1,54 @@
+# Local task runner. CI runs the same commands.
+# Run `just` for the default check set, `just --list` for all recipes.
+
+default: check
+
+# Format, clippy, tests, and docs: the CI gates.
+check: fmt clippy test doc
+
+fmt:
+    cargo fmt --all -- --check
+
+clippy:
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+
+test:
+    cargo test --workspace --locked
+
+doc:
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+
+# MSRV check. Requires the 1.90.0 toolchain.
+msrv:
+    cargo +1.90.0 check --workspace --all-targets --locked
+
+# Dependency policy: advisories, licenses, bans, and sources.
+deny:
+    cargo deny check
+
+# Advisories only. The scheduled workflow runs this daily.
+advisories:
+    cargo deny check advisories
+
+# Unused dependencies and spelling.
+hygiene: machete typos
+
+machete:
+    cargo machete
+
+typos:
+    typos
+
+# Dependency freshness. Informational; never a gate.
+outdated:
+    cargo outdated --root-deps-only
+
+bench:
+    cargo bench -p keytog-core --bench keytog
+
+coverage:
+    cargo llvm-cov nextest
+
+# Mutation testing. Slow; run on a schedule or before a release.
+mutants:
+    cargo mutants -p keytog-core

@@ -125,8 +125,9 @@ A severity marked `was` changed in pass 2.
 - **N-4:** equality classes use `HashMap<&[u8], u64>`; a multi-group test covers
   groups of three, two, and one.
 - **N-5:** a crate-private `ByteSource` trait replaces the six repeated bounds.
-- **N-6:** CI adds `cargo deny check advisories` and a `cargo doc -D warnings`
-  step; the redundant serde `derive` request is removed. `p256` 0.14 removes the
+- **N-6:** CI runs `cargo deny check` (advisories, licenses, bans, and sources)
+  and a `cargo doc -D warnings` step, and a daily workflow rechecks advisories;
+  the redundant serde `derive` request is removed. `p256` 0.14 removes the
   duplicate RustCrypto generations and the affected `crypto-bigint 0.5` line
   (RUSTSEC-2026-0387; see below).
 - **O-1:** `datamodel` rejects integers outside ±(2^53 - 1) with

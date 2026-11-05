@@ -1,0 +1,7 @@
+[default]
+# "mis-transcribed" is correct; ignore the mis- prefix, not the word "mis".
+extend-ignore-re = ['\bmis-']
+
+[default.extend-words]
+# Town Authority Key, not the verb "take".
+TAK = "TAK"
