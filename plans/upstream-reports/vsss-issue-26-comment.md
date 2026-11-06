@@ -1,3 +1,5 @@
+SUBMITTED https://github.com/mikelodder7/vsss-rs/issues/26#issuecomment-6680342549
+
 # Comment on `vsss-rs` issue #26
 
 **Target:** `mikelodder7/vsss-rs` issue #26

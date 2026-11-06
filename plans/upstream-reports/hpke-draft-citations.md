@@ -1,3 +1,5 @@
+SUBMITTED https://github.com/rozbb/rust-hpke/issues/126
+
 # X-Wing implementation cites conflicting draft revisions
 
 **Target:** `rozbb/rust-hpke`

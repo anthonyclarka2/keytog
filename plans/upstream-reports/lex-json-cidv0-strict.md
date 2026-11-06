@@ -1,3 +1,5 @@
+SUBMITTED https://github.com/bluesky-social/atproto/issues/5833
+
 # `jsonToLex` strict mode accepts CIDv0 `$link` values
 
 **Target:** `bluesky-social/atproto`

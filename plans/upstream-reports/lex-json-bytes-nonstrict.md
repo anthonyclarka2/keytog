@@ -1,3 +1,5 @@
+SUBMITTED https://github.com/bluesky-social/atproto/issues/5832
+
 # `jsonToLex` non-strict mode leaves malformed `$bytes` as a plain map
 
 **Target:** `bluesky-social/atproto`

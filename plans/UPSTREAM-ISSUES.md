@@ -1,13 +1,13 @@
 # Upstream issues found by keytog
 
 Defects in dependencies, found while building keytog. Each entry gives the
-component, the evidence, the impact, and a proposed fix. Ready-to-paste drafts
-live in `plans/upstream-reports/`.
+component, the evidence, the impact, and a proposed fix. Posted reports and
+their issue links live in `plans/upstream-reports/`.
 
-**Drafts only.** On 2026-11-06 the principal chose to submit the reports
-personally. Nothing here has been posted. The drafts contain no AI-assistance
-line; add one only if that is the chosen policy. Re-check each named version
-before posting.
+**Submitted.** On 2026-11-06 the principal posted all five reports. Each status
+below links the filed issue; `plans/upstream-reports/` keeps the posted bodies.
+The reports contain no AI-assistance line. Update these entries when upstream
+responds or a release fixes a finding.
 
 ## 1. `atproto-attestation` 0.14.5 hashes raw JSON, not the ATProto data model
 
@@ -38,8 +38,10 @@ before posting.
   yields a CID in strict mode. The data model blesses CIDv1 only. keytog rejects
   it (`links_must_be_supported_cidv1` in `datamodel.rs`).
 - **Proposed fix:** reject CIDv0 `$link` in strict mode.
-- **Status:** Present in `@atproto/lex-json` 0.1.9 and `main`; strict mode does
-  not forward its options to `parseLexLink`, and `parseCid` accepts CIDv0. Draft:
+- **Status:** Submitted as
+  [atproto#5833](https://github.com/bluesky-social/atproto/issues/5833). Present
+  in `@atproto/lex-json` 0.1.9 and `main`; strict mode does not forward its
+  options to `parseLexLink`, and `parseCid` accepts CIDv0. Body:
   `plans/upstream-reports/lex-json-cidv0-strict.md`.
 
 ## 3. `@atproto/lex-json` 0.1.9 parses malformed `$bytes` as a map in non-strict mode
@@ -51,10 +53,11 @@ before posting.
 - **Impact:** a record with a corrupt byte string gets a valid-looking CID by
   default, so the corruption is silent.
 - **Proposed fix:** throw in non-strict mode too, or make strict mode the default.
-- **Status:** Present in `@atproto/lex-json` 0.1.9 and `main`; the default
-  `jsonToLex` is non-strict, so a malformed `$bytes` object is left as a map.
-  This may be documented lenient behavior, so the draft asks for the intended
-  contract as well as a fix. Draft:
+- **Status:** Submitted as
+  [atproto#5832](https://github.com/bluesky-social/atproto/issues/5832).
+  Present in `@atproto/lex-json` 0.1.9 and `main`; the default `jsonToLex` is
+  non-strict, so a malformed `$bytes` object is left as a map. The report asks
+  for the intended contract as well as a fix. Body:
   `plans/upstream-reports/lex-json-bytes-nonstrict.md`.
 
 ## 4. `hpke` 0.15.1 panics on authenticated X-Wing encapsulation
@@ -66,8 +69,9 @@ before posting.
 - **Impact:** keytog uses Base mode only and never selects Auth mode, so keytog's
   API cannot reach this path. Other callers can crash the process.
 - **Proposed fix:** return `HpkeError` for `OpModeS::Auth` and `OpModeR::Auth`.
-- **Status:** Present in `hpke` 0.15.1 and `main`; `decap` and
-  `encap_with_rng` still assert. Draft:
+- **Status:** Submitted as
+  [rust-hpke#127](https://github.com/rozbb/rust-hpke/issues/127). Present in
+  `hpke` 0.15.1 and `main`; `decap` and `encap_with_rng` still assert. Body:
   `plans/upstream-reports/hpke-xwing-auth-panic.md`.
 
 ## 5. `hpke` 0.15.1 cites conflicting X-Wing drafts
@@ -78,8 +82,10 @@ before posting.
 - **Impact:** a KAT cannot be tied to one revision without the vector's note.
   keytog's vector is pq-03 (CONTEXT.md, XWing draft revisions row).
 - **Proposed fix:** name the implemented revision and keep the citations in step.
-- **Status:** Present in `hpke` 0.15.1 and `main`; `xwing.rs` cites pq-03 while
-  `README.md` and `kem.rs` cite pq-04. Draft:
+- **Status:** Submitted as
+  [rust-hpke#126](https://github.com/rozbb/rust-hpke/issues/126). Present in
+  `hpke` 0.15.1 and `main`; `xwing.rs` cites pq-03 while `README.md` and
+  `kem.rs` cite pq-04. Body:
   `plans/upstream-reports/hpke-draft-citations.md`.
 
 ## 6. `vsss-rs` 6.0.1 drops the split polynomial without zeroizing it
@@ -97,10 +103,10 @@ before posting.
   memory. keytog's own path no longer uses the helper.
 - **Proposed fix:** zeroize the polynomial before returning from every
   `split_bytes_*` helper, or expose a caller-owned polynomial API.
-- **Status:** Already tracked upstream as
-  [vsss-rs #26](https://github.com/mikelodder7/vsss-rs/issues/26), opened
-  2026-07-07. Present in 6.0.1 and `main`; the GF(256) `split_bytes_*` paths use
-  the same unwiped polynomial. Comment draft, not a new issue:
+- **Status:** Commented on
+  [vsss-rs #26](https://github.com/mikelodder7/vsss-rs/issues/26#issuecomment-6680342549),
+  opened 2026-07-07. Present in 6.0.1 and `main`; the GF(256) `split_bytes_*`
+  paths use the same unwiped polynomial. Body:
   `plans/upstream-reports/vsss-issue-26-comment.md`.
 
 ## 7. `atproto-attestation` 0.14.5 rejects P-384, which badge.blue §9 lists

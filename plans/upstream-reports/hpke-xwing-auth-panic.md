@@ -1,3 +1,5 @@
+SUBMITTED https://github.com/rozbb/rust-hpke/issues/127
+
 # XWing panics on authenticated mode instead of returning `HpkeError`
 
 **Target:** `rozbb/rust-hpke`
