@@ -41,7 +41,8 @@ chunked authenticated containers).
   use `TryFrom`, the data model borrows its input and enforces JavaScript-safe
   integers, fixed-size outputs use arrays, and CI adds advisory and doc gates.
   `p256` 0.14 removes the vulnerable `crypto-bigint` 0.5 line (RUSTSEC-2026-0387).
-  Phase 2 is next and starts with the blocking upload gate.
+  Phase 2 is planned in `plans/PHASE-2.md` and `plans/PHASE-2-SPLIT.md`;
+  execution is next and starts with the blocking upload gate.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key
@@ -125,6 +126,10 @@ chunked authenticated containers).
 | Public input types | `BlobInput` is `#[non_exhaustive]` with `new` and `with_*` builders. `ObjectContext` and `ZoneId` stay exhaustive because they are format-locked. `ObjectHeader` is crate-private; no public function exposes it. | Adding a field to `BlobInput` must not break callers. |
 | Error sources | `DataModelError::Encoding` keeps its `atproto_dasl::EncodeError` as `#[source]`. `ShamirError::Split`/`Combine`, `ContainerError`, and `WrapError` stay coarse: `vsss-rs::Error` implements `Display` but not `std::error::Error`, and AEAD/HPKE failures must not say which check failed. | Debuggability where it is free; no oracle where it is not. |
 | Dependency and publishing policy | The workspace sets `publish = false`; crates are not published. `x-wing` is a direct dependency with the `zeroize` feature so the `XWingPrivateKey` `ZeroizeOnDrop` marker cannot silently lose its premise. `proptest` and `criterion` are dev-only. `p256` is pinned at `>= 0.14.0`, which shares the `elliptic-curve` 0.14 / `crypto-bigint` 0.7 generation with `hpke` and `chacha20poly1305`; the tree resolves one RustCrypto generation. | Publishing was never decided; metadata is not required for unpublished crates. p256 0.14 also removes `crypto-bigint 0.5.5`, affected by RUSTSEC-2026-0387. |
+| Phase 2 PDS access | `PublicPdsAdapter` is a small `reqwest` XRPC client with app-password Bearer auth; no `atproto-client`, OAuth, or DPoP in Phase 2. Default tests use `HostilePdsAdapter` and a mock XRPC server; the live PDS smoke test is `#[ignore]` and reads `KEYTOG_TEST_PDS_URL`, `KEYTOG_TEST_PDS_IDENTIFIER`, and `KEYTOG_TEST_PDS_APP_PASSWORD` from the environment. The live account is dedicated and the app password is revocable. | `atproto-client` 0.14.5 lacks `uploadBlob` and `sync.*`, so using it would still leave raw XRPC to write while adding the OAuth/identity stack. A narrow client keeps secret handling and error mapping auditable. No default test performs network I/O. |
+| Phase 2 anchor | A signed local append-only anchor log behind an `AnchorPublisher` seam. The anchor pins `manifestCid`, `manifestSeq`, `entryHead`, and `entrySeq`; verification requires the anchored entry head to be an ancestor of the current chain. Rekor, RFC 3161, and witness repos are deferred. | Phase 2's truncation test needs a durable checkpoint, not an external service. A local anchor catches rollback relative to the last local checkpoint; it does not resist an attacker who can rewrite the anchor file. External anchoring is the Phase 5 hardening step. |
+| Phase 2 LocalReplicaAdapter | Local directory with JSON record files, content-addressed blob files, and CAR v1 export/import. S3 and multi-replica sync are Phase 5. | The phase needs an offline adapter and a testable backup format; cloud storage and sync are separate failure domains. |
+| Phase 2 runtime dependencies | `keytog-atproto` adds `reqwest` (rustls), `tokio`, and `async-trait`; `wiremock` is dev-only. No new `keytog-core` dependency. | The storage seam needs async I/O and HTTP; rustls avoids a system OpenSSL dependency, and `wiremock` keeps PDS tests offline. |
 | Security advisories | `p256` 0.14.0 is the minimum: it uses `crypto-bigint 0.7.10`, patched for RUSTSEC-2026-0387 (timing variability in `crypto-bigint < 0.7.6`). CI runs `cargo deny check advisories`. | `p256` verifies public-key signatures only, so the affected secret-integer paths were not reachable, but the dependency is removed rather than ignored. |
 | Frozen `tck-frame/v1` digest | `container::tests::sealed_bytes_match_the_frozen_digest` pins the SHA-256 of a seeded 3-chunk seal (padded to 4). No sibling implements `tck-frame/v1`, so this is a regression pin, not interop evidence. It changes only with a format version bump. `sha2` is a test-only dev-dependency, already in `Cargo.lock`. |
 | XWing draft revisions | The HPKE KAT is `draft-ietf-hpke-pq-03` Base mode (its `note`; suite IDs asserted in `kat_hpke.rs`). `hpke 0.15.1` cites pq-03 in `xwing.rs`, but cites draft-ietf-hpke-pq-04 and draft-connolly-cfrg-xwing-kem-10 in its README and `kem.rs`. The fixture is vendored from the crate's own repo (`rozbb/rust-hpke` `test-vectors/pq-6433c8f.json`), so it shows what `hpke` computes for pq-03, not agreement with another implementation. Re-check the KAT against the revision the release targets before any interop claim or `hpke` bump. |
@@ -137,7 +142,7 @@ chunked authenticated containers).
 | ID | Decision | Confirmed |
 | --- | --- | --- |
 | **D1** | Scope | ATProto-native Town/Castle/Keep CLI and library. No legacy Keybase server. Saltpack v2 is deferred, not part of the MVP. |
-| **D2** | NSID namespace | Placeholder `dev.keytog.*`, parameterized in config. Replace with the production reverse-DNS domain before publishing Town records in Phase 2. |
+| **D2** | NSID namespace | Placeholder `dev.keytog.*`, parameterized in config. Phase 2 uses it for local/mock tests and the dedicated live smoke account; production Town records remain blocked until it is replaced with the production reverse-DNS domain. |
 | **D3** | Keep independence | Strict R2: zero Castle-side wrap of Keep keys. Keep keys wrap only to principal devices and `pk_recovery`. |
 | **D4** | PQ KEM | `hpke::kem::XWing` (`MLKEM768-X25519`) + `ChaCha20Poly1305` as the default KEM from Day 1. |
 | **D5** | Town TAK | P-256 low-S signatures with `badge.blue` inline attestations. K-256 may be added later without changing the record shape. |
@@ -162,4 +167,6 @@ and any user-facing account-setup flow.
    1).~~ Completed 2026-11-03.
 3. ~~Execute `plans/PHASE-1.md` (`tck-frame/v1` chunk container + Adversary Byte
    Inspector at Seam 1).~~ Completed 2026-11-03.
-4. Plan and execute Phase 2 (`StorageAdapter` + Town authenticity). Next.
+4. ~~Plan Phase 2 (`StorageAdapter` + Town authenticity).~~ Completed
+   2026-11-06 in `plans/PHASE-2.md` and `plans/PHASE-2-SPLIT.md`. Execute Phase 2
+   next.

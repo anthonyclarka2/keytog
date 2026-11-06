@@ -10,9 +10,10 @@ authenticated containers.
 
 Phase 0 and Phase 1 complete: workspace scaffold, cryptographic known-answer
 harness, `tck-frame/v1` container, and adversary byte inspector. Phase 2
-(`StorageAdapter` + Town authenticity) is next. Pre-alpha: wire formats, record
-schemas, and command names may change. Principal decisions D1–D10 were
-confirmed on 2026-11-03 and are recorded in `CONTEXT.md`.
+(`StorageAdapter` + Town authenticity) is planned in `plans/PHASE-2.md`;
+execution is next. Pre-alpha: wire formats, record schemas, and command names may
+change. Principal decisions D1–D10 were confirmed on 2026-11-03 and are recorded
+in `CONTEXT.md`.
 
 ## Scope
 
@@ -87,7 +88,9 @@ policy. `.github/workflows/advisories.yml` rechecks advisories daily.
 - `plans/ROADMAP.md` — phased vertical slices.
 - `plans/UPSTREAM-ISSUES.md` — dependency defects and their filing status.
 - `plans/upstream-reports/` — filed upstream reports, links, and archived bodies.
-- `plans/PHASE-0.md`, `plans/PHASE-1.md` — current phase plans.
+- `plans/PHASE-0.md`, `plans/PHASE-1.md` — completed phase plans.
+- `plans/PHASE-2.md`, `plans/PHASE-2-SPLIT.md` — planned Phase 2 slices and the
+  two-track split.
 - `plans/SPEC-atproto-town-castle-keep-v0.1.md` — original input specification,
   with errata.
 
