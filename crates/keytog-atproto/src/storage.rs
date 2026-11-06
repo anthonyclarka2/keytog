@@ -586,12 +586,11 @@ pub fn validate_repository_did(did: &str) -> Result<(), StorageError> {
     let Some(rest) = did.strip_prefix("did:") else {
         return Err(StorageError::InvalidPath);
     };
-    let mut parts = rest.split(':');
-    let method = parts.next().unwrap_or_default();
-    let identifier = parts.next().unwrap_or_default();
+    let Some((method, identifier)) = rest.split_once(':') else {
+        return Err(StorageError::InvalidPath);
+    };
     if method.is_empty()
         || identifier.is_empty()
-        || parts.next().is_some()
         || !method
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())

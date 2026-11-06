@@ -360,6 +360,28 @@ impl PublicPdsAdapter {
         self.read_response(response, max_bytes).await
     }
 
+    async fn send_upload_with_access(
+        &self,
+        bytes: &[u8],
+        content_type: &str,
+        access: &str,
+    ) -> Result<Vec<u8>, StorageError> {
+        let mut header =
+            HeaderValue::from_str(&format!("Bearer {access}")).map_err(|_| StorageError::Auth)?;
+        header.set_sensitive(true);
+        let response = self
+            .client
+            .request(Method::POST, self.xrpc_url(UPLOAD_BLOB, &[])?)
+            .header(AUTHORIZATION, header)
+            .header(CONTENT_TYPE, content_type)
+            .body(bytes.to_vec())
+            .send()
+            .await
+            .map_err(|_| StorageError::Http)?;
+        self.read_response(response, self.limits.max_json_bytes)
+            .await
+    }
+
     async fn read_response(
         &self,
         response: Response,
@@ -593,21 +615,18 @@ impl StorageAdapter for PublicPdsAdapter {
         crate::storage::validate_mime_type(content_type)?;
         let uploaded_len = bytes.len() as u64;
         let access = self.session.lock().await.access_jwt.clone();
-        let mut header = HeaderValue::from_str(&format!("Bearer {}", access.as_str()))
-            .map_err(|_| StorageError::Auth)?;
-        header.set_sensitive(true);
-        let response = self
-            .client
-            .request(Method::POST, self.xrpc_url(UPLOAD_BLOB, &[])?)
-            .header(AUTHORIZATION, header)
-            .header(CONTENT_TYPE, content_type)
-            .body(bytes.to_vec())
-            .send()
+        let body = match self
+            .send_upload_with_access(bytes, content_type, &access)
             .await
-            .map_err(|_| StorageError::Http)?;
-        let body = self
-            .read_response(response, self.limits.max_json_bytes)
-            .await?;
+        {
+            Err(StorageError::Xrpc { status: 401, .. }) => {
+                self.refresh_if_needed(&access).await?;
+                let access = self.session.lock().await.access_jwt.clone();
+                self.send_upload_with_access(bytes, content_type, &access)
+                    .await?
+            }
+            other => other?,
+        };
         let response: UploadBlobResponse =
             serde_json::from_slice(&body).map_err(|_| StorageError::InvalidRecord)?;
         let reference = BlobRef::from_value(&response.blob)?;
@@ -762,6 +781,9 @@ fn validate_base_url(base_url: &str) -> Result<(), StorageError> {
     }
     if url.query().is_some() || url.fragment().is_some() {
         return Err(StorageError::Config("base URL must not contain a query"));
+    }
+    if url.path() != "/" && !url.path().is_empty() {
+        return Err(StorageError::Config("base URL must not contain a path"));
     }
     match url.scheme() {
         "https" => Ok(()),

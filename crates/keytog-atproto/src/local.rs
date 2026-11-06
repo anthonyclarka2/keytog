@@ -535,6 +535,7 @@ impl LocalReplicaAdapter {
             return Err(StorageError::MalformedArchive);
         }
         for operation in journal.operations {
+            validate_path(&operation.collection, &operation.rkey)?;
             let path = self.record_path(&operation.collection, &operation.rkey);
             match operation.old {
                 Some(old) => {
@@ -554,6 +555,7 @@ impl LocalReplicaAdapter {
 
     async fn rollback(&self, operations: &[JournalOperation]) -> Result<(), StorageError> {
         for operation in operations {
+            validate_path(&operation.collection, &operation.rkey)?;
             let path = self.record_path(&operation.collection, &operation.rkey);
             match &operation.old {
                 Some(old) => {
@@ -915,11 +917,13 @@ async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp = parent.join(format!(".{file_name}.tmp.{}.{counter}", std::process::id()));
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
-        .await?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp).await?;
     set_file_permissions(&temp).await?;
     file.write_all(bytes).await?;
     file.sync_all().await?;
