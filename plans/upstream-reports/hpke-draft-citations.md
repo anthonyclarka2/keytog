@@ -1,5 +1,7 @@
 SUBMITTED https://github.com/rozbb/rust-hpke/issues/126
 
+RESULT: Repository owner does not accept LLM reports.
+
 # X-Wing implementation cites conflicting draft revisions
 
 **Target:** `rozbb/rust-hpke`

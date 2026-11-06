@@ -1,5 +1,7 @@
 SUBMITTED https://github.com/rozbb/rust-hpke/issues/127
 
+RESULT: Repository owner does not accept LLM reports.
+
 # XWing panics on authenticated mode instead of returning `HpkeError`
 
 **Target:** `rozbb/rust-hpke`
