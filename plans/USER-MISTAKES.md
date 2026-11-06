@@ -566,6 +566,7 @@ complete the command. Record where they say "private", "revoke", "delete",
 
 ## Sources
 
+- `ONTOLOGY.md`: canonical term definitions and key hierarchy.
 - `CONTEXT.md`: scope, D1–D10, epoch and key decisions.
 - `SECURITY.md`: threat model, known limitations, reporting.
 - `plans/RESEARCH-atproto-keybase.md`: corrected key hierarchy, Spaces behavior,

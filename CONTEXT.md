@@ -8,6 +8,8 @@ chunked authenticated containers).
 
 ## Context pointers
 
+- **Terminology and the conceptual model:** read `ONTOLOGY.md` for actors,
+  zones, keys, records, formats, and terms that are easy to confuse.
 - **Adversarial review, protocol findings, corrected key hierarchy, and D1–D10
   principal decisions:** read `plans/RESEARCH-atproto-keybase.md` before
   changing cryptographic designs, record schemas, or scope.

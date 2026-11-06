@@ -11,6 +11,8 @@ python3 -m http.server 8765 --directory docs
 
 Then visit <http://localhost:8765/>.
 
+For the full terminology model, see [`../ONTOLOGY.md`](../ONTOLOGY.md).
+
 ## Pages
 
 | Page | Topic |

@@ -97,6 +97,8 @@ policy. `.github/workflows/advisories.yml` rechecks advisories daily.
 - `docs/index.html` — visual concept guide for the Town / Castle / Keep model,
   ATProto storage, encryption, and permissions, with six selected SVG diagrams
   and an archive of twelve treatments.
+- `ONTOLOGY.md` — canonical terminology for actors, zones, keys, records,
+  storage, formats, and commonly confused terms.
 - `CONTEXT.md` — scope, confirmed decisions, non-negotiables.
 - `plans/RESEARCH-atproto-keybase.md` — adversarial review, corrected
   architecture, and evidence.
