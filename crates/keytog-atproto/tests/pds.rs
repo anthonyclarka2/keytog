@@ -374,3 +374,140 @@ async fn get_blob_verifies_the_raw_cid() {
         Err(StorageError::CidMismatch)
     ));
 }
+
+#[tokio::test]
+async fn create_put_and_delete_send_expected_bodies() {
+    let server = MockServer::start().await;
+    let adapter = login(&server).await;
+    let value = json!({"$type": "dev.keytog.entry", "seq": 1});
+    let uri = format!("at://{DID}/{COLLECTION}/{RKEY}");
+    let cid = "bafyreiezfiv2kquv52fyefq2eqg7fwbybo2dfkkjbrho72mwh5mm44u7zq";
+
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.repo.createRecord"))
+        .and(body_json(json!({
+            "repo": DID,
+            "collection": COLLECTION,
+            "rkey": RKEY,
+            "record": value,
+            "validate": false,
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "uri": uri,
+            "cid": cid,
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.repo.putRecord"))
+        .and(body_json(json!({
+            "repo": DID,
+            "collection": COLLECTION,
+            "rkey": RKEY,
+            "record": value,
+            "swapRecord": cid,
+            "validate": false,
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "uri": uri,
+            "cid": cid,
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.repo.deleteRecord"))
+        .and(body_json(json!({
+            "repo": DID,
+            "collection": COLLECTION,
+            "rkey": RKEY,
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+
+    let created = adapter
+        .create_record(COLLECTION, RKEY, &value)
+        .await
+        .expect("create");
+    assert_eq!(created.cid, cid);
+    adapter
+        .put_record(COLLECTION, RKEY, &value, Some(cid))
+        .await
+        .expect("put");
+    adapter
+        .delete_record(COLLECTION, RKEY)
+        .await
+        .expect("delete");
+}
+
+#[tokio::test]
+async fn list_records_follows_two_cursor_pages() {
+    let server = MockServer::start().await;
+    let adapter = login(&server).await;
+    let cid = "bafyreiezfiv2kquv52fyefq2eqg7fwbybo2dfkkjbrho72mwh5mm44u7zq";
+    for (cursor, next, seq) in [(None, Some("cursor-2"), 1), (Some("cursor-2"), None, 2)] {
+        let mut mock = Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.repo.listRecords"))
+            .and(query_param("limit", "1"));
+        mock = match cursor {
+            Some(cursor) => mock.and(query_param("cursor", cursor)),
+            None => mock.and(wiremock::matchers::query_param_is_missing("cursor")),
+        };
+        let mut body = json!({
+            "records": [{
+                "uri": format!("at://{DID}/{COLLECTION}/{seq:012}"),
+                "cid": cid,
+                "value": {"$type": "dev.keytog.entry", "seq": seq},
+            }],
+        });
+        if let Some(next) = next {
+            body["cursor"] = json!(next);
+        }
+        mock.respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+    }
+
+    let first = adapter
+        .list_records(COLLECTION, None, 1)
+        .await
+        .expect("page 1");
+    assert_eq!(first.cursor.as_deref(), Some("cursor-2"));
+    let second = adapter
+        .list_records(COLLECTION, first.cursor.as_deref(), 1)
+        .await
+        .expect("page 2");
+    assert_eq!(second.cursor, None);
+    assert_eq!(second.records[0].value["seq"], 2);
+}
+
+#[tokio::test]
+async fn login_errors_redact_the_app_password() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.server.createSession"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": "AuthenticationRequired",
+            "message": "bad password app-password",
+        })))
+        .mount(&server)
+        .await;
+    let error = PublicPdsAdapter::login(
+        PdsConfig::new(
+            &server.uri(),
+            "alice.example",
+            "app-password",
+            DID,
+            limits(),
+            false,
+        )
+        .expect("config"),
+    )
+    .await
+    .expect_err("login must fail");
+    let StorageError::Xrpc { message, .. } = error else {
+        panic!("expected xrpc error");
+    };
+    assert!(!message.contains("app-password"));
+    assert!(message.contains("[redacted]"));
+}
