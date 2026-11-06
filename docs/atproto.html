@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ATProto storage: PDS, repos, blobs, Spaces | keytog concepts</title>
+  <meta name="description" content="Where keytog stores bytes on ATProto: the public repo, blobs, and permissioned Spaces, with three SVG diagram variants.">
+  <meta name="theme-color" content="#f3f4f1" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#101214" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/docs.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="site-header-inner">
+      <a class="brand" href="index.html" aria-label="keytog concepts home">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span class="brand-name">keytog</span>
+        <span class="brand-sub">concepts</span>
+      </a>
+      <nav class="site-nav" aria-label="Guide chapters">
+        <a href="index.html">Concepts</a>
+        <a href="zones.html">Zones</a>
+        <a href="atproto.html" aria-current="page">ATProto</a>
+        <a href="encryption.html">Encryption</a>
+        <a href="permissions.html">Permissions</a>
+        <a href="review.html">Review</a>
+      </nav>
+      <a class="status-badge" href="../SECURITY.md">pre-alpha / unaudited</a>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <p class="side-label">Concepts</p>
+      <nav class="side-nav" aria-label="Chapters">
+        <a href="index.html"><span class="n">00</span><span>Overview</span></a>
+        <a href="zones.html"><span class="n">01</span><span>Zones</span></a>
+        <a href="atproto.html" aria-current="page"><span class="n">02</span><span>ATProto</span></a>
+        <a href="encryption.html"><span class="n">03</span><span>Encryption</span></a>
+        <a href="permissions.html"><span class="n">04</span><span>Permissions</span></a>
+        <a href="review.html"><span class="n">05</span><span>Review</span></a>
+      </nav>
+      <div class="side-note">
+        <strong>Status</strong>
+        Public PDS storage is implemented. The Spaces adapter is a design target. ATProto Spaces is alpha.
+      </div>
+    </aside>
+
+    <main id="main" class="main">
+      <header class="chapter-head">
+        <p class="kicker">02 / atproto</p>
+        <h1>Where the bytes live.</h1>
+        <p class="deck">ATProto gives you a repo for records and a store for blobs. Spaces add a permissioned repo. keytog treats both as untrusted storage.</p>
+        <div class="status-row">
+          <span class="chip chip-town">PDS adapter implemented</span>
+          <span class="chip chip-castle">Spaces design target</span>
+          <span class="chip">Spaces alpha</span>
+        </div>
+      </header>
+
+      <aside class="note">
+        <p><strong>The one-line version.</strong> Town lives in the public repo. Castle and Keep can live there encrypted, or in a Space for metadata isolation. A Space is access control, not encryption.</p>
+      </aside>
+
+      <section class="section" id="variants">
+        <div class="section-head">
+          <h2>Three ways to draw the storage model</h2>
+          <p>A shows the overall layout. B compares the two access paths. C follows one blob from upload to read.</p>
+        </div>
+
+        <nav class="variant-jump" aria-label="Diagram variants">
+          <a href="#v-a" class="rec">A · One host, two repos</a>
+          <a href="#v-b">B · Public vs Space</a>
+          <a href="#v-c">C · Blob lifecycle</a>
+        </nav>
+
+        <figure class="plate" id="v-a">
+          <div class="plate-head">
+            <div>
+              <span class="plate-label">Variant A / figure 2A</span>
+              <h3>One host, two repos</h3>
+            </div>
+            <div class="plate-tags">
+              <span class="tag tag-rec">Recommended</span>
+              <span class="tag">Orientation</span>
+              <span class="tag">Architecture</span>
+            </div>
+          </div>
+          <p class="scroll-hint">Scroll the diagram sideways if labels are small.</p>
+          <div class="diagram-scroll">
+            <img src="diagrams/atproto-a.svg" width="1100" height="720" alt="A client holds keys and talks through a storage adapter to an untrusted ATProto host. The host contains a public repo with plaintext Town records and blobs, and a separate permissioned Space repo with encrypted Castle and Keep records and blobs. Public readers reach the public repo. Space members need a space credential.">
+          </div>
+          <figcaption>
+            <p><strong>What it shows.</strong> One client, one host, two storage areas. The public repo is open by default; the Space is a separate permissioned repo, not a folder.</p>
+            <p><strong>Trade-off.</strong> The best overall map, and the quickest way to see why a Space is not the same thing as encryption. The internal record/blob split is simplified; C fills that in.</p>
+            <div class="plate-links">
+              <a href="diagrams/atproto-a.svg" target="_blank" rel="noopener">Open full-size SVG</a>
+              <a href="#v-b">Next: public vs Space</a>
+            </div>
+            <details class="text-alt">
+              <summary>Text description</summary>
+              <p>On the left, the client holds the keys and uses a storage adapter. In the center, the ATProto host is marked untrusted and contains a public repo and a Space repo. The public repo has plaintext Town records and blobs, reachable by public readers and relays through sync.getBlob. The Space repo has Castle and Keep records and blobs, reachable by space members with a credential through space.getBlob. A blocked path marks no public getBlob for space-only blobs.</p>
+            </details>
+          </figcaption>
+        </figure>
+
+        <figure class="plate" id="v-b">
+          <div class="plate-head">
+            <div>
+              <span class="plate-label">Variant B / figure 2B</span>
+              <h3>Public repo vs Space</h3>
+            </div>
+            <div class="plate-tags">
+              <span class="tag">Comparison</span>
+              <span class="tag">Ops</span>
+              <span class="tag">Print</span>
+            </div>
+          </div>
+          <p class="scroll-hint">Scroll the diagram sideways if labels are small.</p>
+          <div class="diagram-scroll">
+            <img src="diagrams/atproto-b.svg" width="1100" height="720" alt="Two columns compare a public repo and a Space. The public repo is reachable by anyone with the DID or handle, serves blobs through public sync, and exposes Town plaintext. The Space is reachable by members with a credential, serves blobs through space.getBlob, and exposes only ciphertext and metadata for Castle and Keep.">
+          </div>
+          <figcaption>
+            <p><strong>What it shows.</strong> A side-by-side comparison of reachability, records, blobs, and what the host sees. The bottom strip maps each zone to a storage choice.</p>
+            <p><strong>Trade-off.</strong> Best for an operations or threat-model conversation. It is more table than map, so use A first if the reader is new to ATProto.</p>
+            <div class="plate-links">
+              <a href="diagrams/atproto-b.svg" target="_blank" rel="noopener">Open full-size SVG</a>
+              <a href="#v-c">Next: blob lifecycle</a>
+            </div>
+            <details class="text-alt">
+              <summary>Text description</summary>
+              <p>The public repo column says anyone with the DID or handle can reach it; records are signed and public; blobs use sync.getBlob and listBlobs; the host sees Town plaintext and Castle/Keep ciphertext. The Space column says members with a credential can reach it; records are space-scoped and not public; blobs use space.getBlob and not public sync; the host sees ciphertext plus metadata. The mapping strip says Town to public repo, Castle to Space or public plus encryption, Keep to Space or public plus encryption.</p>
+            </details>
+          </figcaption>
+        </figure>
+
+        <figure class="plate" id="v-c">
+          <div class="plate-head">
+            <div>
+              <span class="plate-label">Variant C / figure 2C</span>
+              <h3>Blob lifecycle</h3>
+            </div>
+            <div class="plate-tags">
+              <span class="tag">Implementers</span>
+              <span class="tag">Backup</span>
+            </div>
+          </div>
+          <p class="scroll-hint">Scroll the diagram sideways if labels are small.</p>
+          <div class="diagram-scroll">
+            <img src="diagrams/atproto-c.svg" width="1100" height="720" alt="A swimlane diagram shows the client uploading a blob to temporary storage, creating a record that references it, the host associating the blob with the public repo or Space, a reader fetching it through sync.getBlob or space.getBlob, and unreferenced temporary blobs being garbage-collected. A note says a repo CAR export is not a blob backup.">
+          </div>
+          <figcaption>
+            <p><strong>What it shows.</strong> The order that matters: upload the blob, then create the record that references it. The record is the index; the blob is the bytes.</p>
+            <p><strong>Trade-off.</strong> The most useful diagram for implementers and backup design. It is too procedural for a first explanation, so keep it after A.</p>
+            <div class="plate-links">
+              <a href="diagrams/atproto-c.svg" target="_blank" rel="noopener">Open full-size SVG</a>
+              <a href="encryption.html">Next chapter: encryption</a>
+            </div>
+            <details class="text-alt">
+              <summary>Text description</summary>
+              <p>Four swimlanes: client, PDS temporary storage, repo, and reader. Step one: uploadBlob moves a blob to temporary storage. Step two: createRecord writes a record with the blob CIDs. Step three: the host associates the blob with the record in the public repo or Space. Step four: a reader fetches it through sync.getBlob or space.getBlob. Step five: unreferenced temporary blobs are garbage-collected. The footer says CAR exports records, not blobs; back up blobs separately and verify CIDs.</p>
+            </details>
+          </figcaption>
+        </figure>
+      </section>
+
+      <section class="section prose">
+        <h2>What is a PDS?</h2>
+        <p>A Personal Data Server hosts your ATProto repo and your blobs. The repo is a signed collection of records in a Merkle search tree; blobs are content-addressed files. Your DID document points clients at the PDS. It can serve your data to anyone the protocol allows, but it is not your key holder.</p>
+        <p>For keytog, that makes the PDS a mailbox, not a vault. It can lose, withhold, reorder, or delete what it stores. Town signatures and anchors make tampering detectable. Castle and Keep encryption make the stored bytes useless to the host.</p>
+      </section>
+
+      <section class="section prose">
+        <h2>What is a Space?</h2>
+        <p>A Space is a separate permissioned repo with its own authority DID, members, and space credentials. It is not a folder inside your public repo. It can be hosted by the same PDS or by a separate Space Host. On compliant hosts, space-only blobs are excluded from public <code>sync.getBlob</code> and <code>sync.listBlobs</code>, and served only through <code>space.getBlob</code> after a credential check.</p>
+        <p>That buys metadata isolation, not confidentiality. The Space host still sees the bytes it serves. keytog encrypts Castle and Keep before upload regardless of where they live. Spaces is alpha, so the adapter is a design target, not shipped behavior.</p>
+      </section>
+
+      <section class="section prose">
+        <h2>What keytog chooses</h2>
+        <p>Town goes in the public repo. Castle can go in a Space for metadata isolation, or in the public repo as encrypted records. Keep can go in a personal Space, or in the public repo as encrypted records. The storage adapter hides the difference from the rest of the client.</p>
+        <p>The rule that does not change: the host never gets a zone key, and Castle/Keep plaintext never leaves the device unencrypted.</p>
+      </section>
+
+      <aside class="review-note">
+        <h2>Review notes</h2>
+        <p><strong>For the chapter opener, use A.</strong> It answers “where does it live?” in one view. Use B when the reader needs the access-control distinction, and C when the reader has to build or back up the thing.</p>
+        <ul>
+          <li><strong>A:</strong> the densest diagram in the guide. The client, host, public repo, Space, and two reader paths all fit, but the labels are small at 760px.</li>
+          <li><strong>B:</strong> the best print piece. It survives grayscale and holds up as a reference table.</li>
+          <li><strong>C:</strong> the best teaching sequence. It is the only variant that makes the “record is not a blob” point explicit.</li>
+        </ul>
+      </aside>
+
+      <footer class="chapter-footer">
+        <div>
+          <span class="label">Previous</span>
+          <a href="zones.html">&larr; Zones</a>
+        </div>
+        <div class="next">
+          <span class="label">Next</span>
+          <a href="encryption.html">What the server can see &rarr;</a>
+        </div>
+      </footer>
+
+      <section class="sources">
+        <h2>Sources</h2>
+        <ul>
+          <li><a href="../plans/RESEARCH-atproto-keybase.md">RESEARCH §1.9, §1.12, §2, §7.3</a></li>
+          <li><a href="../plans/PHASE-2.md">PHASE-2, storage adapters</a></li>
+          <li><a href="../CONTEXT.md">CONTEXT, Spaces and adapters</a></li>
+          <li><a href="../SECURITY.md">SECURITY.md</a></li>
+        </ul>
+      </section>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <div class="site-footer-inner">
+      <span>keytog concept guide. Static pages, no tracking, no build step.</span>
+      <span>Pre-alpha and unaudited. <a href="../SECURITY.md">Security policy</a>.</span>
+    </div>
+  </footer>
+</body>
+</html>

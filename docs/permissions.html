@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Permissions: roles, keys, grants, recovery | keytog concepts</title>
+  <meta name="description" content="How keytog permissions map onto Town, Castle, and Keep: read and write access, grants, revocation, and recovery, with three SVG diagram variants.">
+  <meta name="theme-color" content="#f3f4f1" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#101214" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/docs.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="site-header-inner">
+      <a class="brand" href="index.html" aria-label="keytog concepts home">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span class="brand-name">keytog</span>
+        <span class="brand-sub">concepts</span>
+      </a>
+      <nav class="site-nav" aria-label="Guide chapters">
+        <a href="index.html">Concepts</a>
+        <a href="zones.html">Zones</a>
+        <a href="atproto.html">ATProto</a>
+        <a href="encryption.html">Encryption</a>
+        <a href="permissions.html" aria-current="page">Permissions</a>
+        <a href="review.html">Review</a>
+      </nav>
+      <a class="status-badge" href="../SECURITY.md">pre-alpha / unaudited</a>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <p class="side-label">Concepts</p>
+      <nav class="side-nav" aria-label="Chapters">
+        <a href="index.html"><span class="n">00</span><span>Overview</span></a>
+        <a href="zones.html"><span class="n">01</span><span>Zones</span></a>
+        <a href="atproto.html"><span class="n">02</span><span>ATProto</span></a>
+        <a href="encryption.html"><span class="n">03</span><span>Encryption</span></a>
+        <a href="permissions.html" aria-current="page"><span class="n">04</span><span>Permissions</span></a>
+        <a href="review.html"><span class="n">05</span><span>Review</span></a>
+      </nav>
+      <div class="side-note">
+        <strong>Status</strong>
+        Town authority and delegation are implemented. Castle and Keep grants are design targets.
+      </div>
+    </aside>
+
+    <main id="main" class="main">
+      <header class="chapter-head">
+        <p class="kicker">04 / permissions</p>
+        <h1>Who can do what, and why.</h1>
+        <p class="deck">There are no server-side roles to trust. A permission is a key you hold, a signature you can make, or a grant someone gives you.</p>
+        <div class="status-row">
+          <span class="chip chip-town">Town authority implemented</span>
+          <span class="chip chip-castle">Castle/Keep grants design target</span>
+        </div>
+      </header>
+
+      <aside class="note">
+        <p><strong>The one-line version.</strong> Town is verified by signatures. Castle is opened by member keys. Keep is opened by principal devices or a 3-of-5 recovery quorum. The PDS gets ciphertext.</p>
+      </aside>
+
+      <section class="section" id="variants">
+        <div class="section-head">
+          <h2>Three ways to map permissions onto zones</h2>
+          <p>A is the reference matrix. B shows the keyring behind it. C shows the two Castle grant styles and the Keep wall.</p>
+        </div>
+
+        <nav class="variant-jump" aria-label="Diagram variants">
+          <a href="#v-a" class="rec">A · Permission matrix</a>
+          <a href="#v-b">B · Keyring</a>
+          <a href="#v-c">C · Grants and walls</a>
+        </nav>
+
+        <figure class="plate" id="v-a">
+          <div class="plate-head">
+            <div>
+              <span class="plate-label">Variant A / figure 4A</span>
+              <h3>Permission matrix</h3>
+            </div>
+            <div class="plate-tags">
+              <span class="tag tag-rec">Recommended reference</span>
+              <span class="tag">Matrix</span>
+              <span class="tag">Print</span>
+            </div>
+          </div>
+          <p class="scroll-hint">Scroll the diagram sideways if labels are small.</p>
+          <div class="diagram-scroll">
+            <img src="diagrams/permissions-a.svg" width="1100" height="760" alt="A permission matrix with roles as rows and Town, Castle, and Keep as columns. Anyone can read Town but not Castle or Keep. A counterparty can read one Castle object. Castle members can read and write Castle. Principal devices can read and write Castle and Keep. The Town Publisher writes entries. The offline Town Authority signs the manifest. A three-of-five recovery quorum can recover Keep. The PDS or Space host sees Town plaintext and Castle/Keep ciphertext.">
+          </div>
+          <figcaption>
+            <p><strong>What it shows.</strong> The complete role-to-zone map in one place. Color marks the zone; the slate cells are ciphertext-only; the dash is no access.</p>
+            <p><strong>Trade-off.</strong> The most precise reference and the easiest to audit. It is a table, not a story, so pair it with B or C on first read.</p>
+            <div class="plate-links">
+              <a href="diagrams/permissions-a.svg" target="_blank" rel="noopener">Open full-size SVG</a>
+              <a href="#v-b">Next: the keyring</a>
+            </div>
+            <details class="text-alt">
+              <summary>Text description</summary>
+              <p>Rows: anyone, counterparty, Castle member, principal device, Town Publisher, Town Authority, recovery quorum, PDS or Space host. Columns: Town, Castle, Keep. Anyone reads Town only. A counterparty reads Town and one Castle object. A Castle member reads Town and reads/writes Castle. A principal device reads Town and reads/writes Castle and Keep. The Town Publisher writes Town entries. The offline Town Authority signs the Town manifest. The recovery quorum recovers Keep only. The PDS or Space host sees Town plaintext and Castle/Keep ciphertext.</p>
+            </details>
+          </figcaption>
+        </figure>
+
+        <figure class="plate" id="v-b">
+          <div class="plate-head">
+            <div>
+              <span class="plate-label">Variant B / figure 4B</span>
+              <h3>The keyring</h3>
+            </div>
+            <div class="plate-tags">
+              <span class="tag">Why</span>
+              <span class="tag">Security review</span>
+            </div>
+          </div>
+          <p class="scroll-hint">Scroll the diagram sideways if labels are small.</p>
+          <div class="diagram-scroll">
+            <img src="diagrams/permissions-b.svg" width="1100" height="780" alt="Three key lanes. Town is verified with the offline TAK and delegated Publisher public keys. Castle opens with a member device key, then PUK, then Castle epoch key, then per-object DEK; a mousehole grant wraps one object key directly. A wall separates Castle from Keep. Keep opens with a principal device key or a three-of-five recovery quorum, then Keep epoch key, then per-object DEK.">
+          </div>
+          <figcaption>
+            <p><strong>What it shows.</strong> Why the matrix is true. Each zone has a different key path, and the Castle path stops at the Keep wall.</p>
+            <p><strong>Trade-off.</strong> The best diagram for a security reviewer or a skeptical reader. It is the most technical variant and assumes the reader is comfortable with key wrapping.</p>
+            <div class="plate-links">
+              <a href="diagrams/permissions-b.svg" target="_blank" rel="noopener">Open full-size SVG</a>
+              <a href="#v-c">Next: grants and walls</a>
+            </div>
+            <details class="text-alt">
+              <summary>Text description</summary>
+              <p>The Town lane shows the offline TAK signing the manifest and the delegated Publisher signing entries and the head; anyone verifies with public keys. The Castle lane shows a member device key unlocking a PUK, the PUK unlocking the Castle epoch key, and the epoch key wrapping per-object DEKs. A mousehole grant wraps one object key directly to one member. A thick R2 wall separates Castle from Keep. The Keep lane shows a principal device key or a three-of-five recovery quorum opening the Keep epoch key, which wraps per-object DEKs.</p>
+            </details>
+          </figcaption>
+        </figure>
+
+        <figure class="plate" id="v-c">
+          <div class="plate-head">
+            <div>
+              <span class="plate-label">Variant C / figure 4C</span>
+              <h3>Grants and walls</h3>
+            </div>
+            <div class="plate-tags">
+              <span class="tag">R1 porosity</span>
+              <span class="tag">R2 independence</span>
+            </div>
+          </div>
+          <p class="scroll-hint">Scroll the diagram sideways if labels are small.</p>
+          <div class="diagram-scroll">
+            <img src="diagrams/permissions-c.svg" width="1100" height="760" alt="Inside the Castle, Object A is readable by members A, B, and C because the Castle epoch key wraps its key. Object B is a mousehole, readable only by member B through a grant record. A rose wall separates the Castle from the Keep. Inside the Keep, Object C is readable only by principal devices through the Keep epoch key, with a three-of-five recovery path.">
+          </div>
+          <figcaption>
+            <p><strong>What it shows.</strong> The two ways to share inside Castle: whole-Castle wrapping and a per-object mousehole grant. It also shows the Keep with no Castle key path.</p>
+            <p><strong>Trade-off.</strong> The most intuitive diagram for R1 and R2. It is narrower than the matrix, so it does not cover Town or recovery roles in full.</p>
+            <div class="plate-links">
+              <a href="diagrams/permissions-c.svg" target="_blank" rel="noopener">Open full-size SVG</a>
+              <a href="review.html">Next: compare everything</a>
+            </div>
+            <details class="text-alt">
+              <summary>Text description</summary>
+              <p>Castle panel: members A, B, and C each hold a PUK. Object A is whole-Castle, wrapped by the Castle epoch key, so all three can read it. Object B is a mousehole, wrapped by a grant to PUK_B only, so only member B can read it. A thick R2 wall separates Castle from Keep. Keep panel: a principal device or a three-of-five recovery quorum opens the Keep epoch key, which wraps Object C. No Castle member, device, or epoch key appears in the Keep.</p>
+            </details>
+          </figcaption>
+        </figure>
+      </section>
+
+      <section class="section prose">
+        <h2>The four rules</h2>
+        <ul>
+          <li><strong>R1, adjustable porosity.</strong> A Castle object can be shared with one person through a mousehole grant, without opening the whole Castle or rotating the epoch.</li>
+          <li><strong>Forward-only revocation.</strong> Rotating the Castle epoch stops future reads. It cannot unshare objects a removed member already decrypted.</li>
+          <li><strong>R2, Keep independence.</strong> No Castle key wraps a Keep key. A compromised Castle does not open the Keep, and the Keep does not depend on Castle availability.</li>
+          <li><strong>Delegation, not shared authority.</strong> The offline TAK signs the manifest and publisher delegations. The online Publisher signs entries and the head. Neither delegation gives the Publisher Castle or Keep plaintext.</li>
+        </ul>
+      </section>
+
+      <section class="section prose">
+        <h2>What the PDS can still do</h2>
+        <p>The host can withhold, reorder, replay, or delete records and blobs. It can serve a stale snapshot. Town signatures and the local anchor make tampering and rollback detectable; they do not guarantee availability. A hostile Space host can also deny service, even though it cannot read Castle or Keep plaintext.</p>
+      </section>
+
+      <aside class="review-note">
+        <h2>Review notes</h2>
+        <p><strong>Use A as the reference and C as the explainer.</strong> A answers “who can read this?” quickly. C answers “how does a mousehole work?” B is for the reader who wants to see the key path and the R2 wall.</p>
+        <ul>
+          <li><strong>A:</strong> the most scannable plate. The row labels are short; the cell text is centered. It survives grayscale because the ciphertext cells are the only ones with a slate fill.</li>
+          <li><strong>B:</strong> the densest key diagram. The R2 wall is the focal point; the recovery lane is the detail most likely to be missed.</li>
+          <li><strong>C:</strong> the best teaching diagram for R1 and R2. The mousehole object and the Keep wall are immediately legible.</li>
+        </ul>
+      </aside>
+
+      <footer class="chapter-footer">
+        <div>
+          <span class="label">Previous</span>
+          <a href="encryption.html">&larr; Encryption</a>
+        </div>
+        <div class="next">
+          <span class="label">Next</span>
+          <a href="review.html">Compare all twelve &rarr;</a>
+        </div>
+      </footer>
+
+      <section class="sources">
+        <h2>Sources</h2>
+        <ul>
+          <li><a href="../plans/RESEARCH-atproto-keybase.md">RESEARCH §4.2, §4.3</a></li>
+          <li><a href="../plans/SPEC-atproto-town-castle-keep-v0.1.md">SPEC §4, §11, §12</a></li>
+          <li><a href="../CONTEXT.md">CONTEXT, D5, D8, D9</a></li>
+          <li><a href="../SECURITY.md">SECURITY.md</a></li>
+        </ul>
+      </section>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <div class="site-footer-inner">
+      <span>keytog concept guide. Static pages, no tracking, no build step.</span>
+      <span>Pre-alpha and unaudited. <a href="../SECURITY.md">Security policy</a>.</span>
+    </div>
+  </footer>
+</body>
+</html>

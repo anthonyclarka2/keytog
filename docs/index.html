@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>keytog concepts: three zones, one untrusted store</title>
+  <meta name="description" content="A visual guide to keytog's Town, Castle, and Keep model on ATProto: storage, encryption, and permissions.">
+  <meta name="theme-color" content="#f3f4f1" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#101214" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/docs.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="site-header-inner">
+      <a class="brand" href="index.html" aria-label="keytog concepts home">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span class="brand-name">keytog</span>
+        <span class="brand-sub">concepts</span>
+      </a>
+      <nav class="site-nav" aria-label="Guide chapters">
+        <a href="index.html" aria-current="page">Concepts</a>
+        <a href="zones.html">Zones</a>
+        <a href="atproto.html">ATProto</a>
+        <a href="encryption.html">Encryption</a>
+        <a href="permissions.html">Permissions</a>
+        <a href="review.html">Review</a>
+      </nav>
+      <a class="status-badge" href="../SECURITY.md">pre-alpha / unaudited</a>
+    </div>
+  </header>
+
+  <main id="main" class="home-main">
+    <header class="chapter-head index-head">
+      <p class="kicker">keytog / concept guide</p>
+      <h1>Three zones.<br>One untrusted store.</h1>
+      <p class="deck">keytog keeps public, shared, and private data in one ATProto account. The walls are cryptographic, so the server can hold the bytes without reading them.</p>
+      <div class="status-row">
+        <span class="chip chip-town">Town implemented</span>
+        <span class="chip chip-castle">Castle design target</span>
+        <span class="chip chip-keep">Keep design target</span>
+        <span class="chip">Spaces alpha</span>
+      </div>
+    </header>
+
+    <figure class="plate hero-plate">
+      <div class="plate-head">
+        <div>
+          <span class="plate-label">Figure 1A / the whole model</span>
+          <h2>Three rings of trust</h2>
+        </div>
+        <div class="plate-tags">
+          <span class="tag tag-rec">Recommended orientation</span>
+          <span class="tag">Zones</span>
+        </div>
+      </div>
+      <p class="scroll-hint">Scroll the diagram sideways if labels are small.</p>
+      <div class="diagram-scroll">
+        <img src="diagrams/zones-a.svg" width="1100" height="720" alt="Concentric zones: Town is the public outer ring, Castle is the shared middle ring, and Keep is the principal-only center. An untrusted PDS or Space host sits underneath all three and holds no usable zone keys.">
+      </div>
+      <figcaption>
+        <p><strong>The shape of the model.</strong> Town is public. Castle is shared with members. Keep is principal-only. The PDS or Space host sits under all three and holds no usable zone keys.</p>
+        <div class="plate-links">
+          <a href="diagrams/zones-a.svg" target="_blank" rel="noopener">Open full-size SVG</a>
+          <a href="zones.html">Compare three zone diagrams</a>
+        </div>
+      </figcaption>
+    </figure>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>Read the guide</h2>
+        <p>Four concepts, each with three diagram treatments. The pages are short by design; the diagrams carry the detail.</p>
+      </div>
+      <ol class="chapter-list">
+        <li>
+          <a href="zones.html">
+            <span class="num">01</span>
+            <span>
+              <span class="ct">Town, Castle, Keep</span>
+              <span class="cd">Public, shared, private. Why the rings are nested, and what each one promises.</span>
+            </span>
+            <span class="arrow" aria-hidden="true">&rarr;</span>
+          </a>
+        </li>
+        <li>
+          <a href="atproto.html">
+            <span class="num">02</span>
+            <span>
+              <span class="ct">Where the bytes live</span>
+              <span class="cd">Repos, blobs, and permissioned Spaces. What the host can see, and what it cannot.</span>
+            </span>
+            <span class="arrow" aria-hidden="true">&rarr;</span>
+          </a>
+        </li>
+        <li>
+          <a href="encryption.html">
+            <span class="num">03</span>
+            <span>
+              <span class="ct">What the server can see</span>
+              <span class="cd">Fixed-size chunks and wrapped keys. The file the host never gets.</span>
+            </span>
+            <span class="arrow" aria-hidden="true">&rarr;</span>
+          </a>
+        </li>
+        <li>
+          <a href="permissions.html">
+            <span class="num">04</span>
+            <span>
+              <span class="ct">Who can do what</span>
+              <span class="cd">Roles, keys, grants, and recovery mapped onto the three zones.</span>
+            </span>
+            <span class="arrow" aria-hidden="true">&rarr;</span>
+          </a>
+        </li>
+        <li>
+          <a href="review.html">
+            <span class="num">05</span>
+            <span>
+              <span class="ct">Compare all twelve</span>
+              <span class="cd">A contact sheet of every diagram variant, with notes on legibility and print.</span>
+            </span>
+            <span class="arrow" aria-hidden="true">&rarr;</span>
+          </a>
+        </li>
+      </ol>
+    </section>
+
+    <section class="section two-col">
+      <div>
+        <div class="section-head">
+          <h2>How to read the diagrams</h2>
+          <p>The same visual grammar is used on every page. Color and pattern carry the zone; line style carries the access path.</p>
+        </div>
+        <div class="legend-grid">
+          <div class="legend-item">
+            <span class="swatch swatch-town" aria-hidden="true"></span>
+            <span><strong>Town</strong>Public broadcast. Anyone can read.</span>
+          </div>
+          <div class="legend-item">
+            <span class="swatch swatch-castle" aria-hidden="true"></span>
+            <span><strong>Castle</strong>Shared with members. Read and write by key.</span>
+          </div>
+          <div class="legend-item">
+            <span class="swatch swatch-keep" aria-hidden="true"></span>
+            <span><strong>Keep</strong>Principal only. Independent key chain.</span>
+          </div>
+          <div class="legend-item">
+            <span class="swatch swatch-cipher" aria-hidden="true"></span>
+            <span><strong>Ciphertext</strong>The host holds bytes it cannot read.</span>
+          </div>
+          <div class="legend-item">
+            <span class="swatch swatch-line" aria-hidden="true"></span>
+            <span><strong>Solid path</strong>A working read or key path.</span>
+          </div>
+          <div class="legend-item">
+            <span class="swatch swatch-wall" aria-hidden="true"></span>
+            <span><strong>Wall</strong>A key boundary, not a network boundary.</span>
+          </div>
+        </div>
+      </div>
+
+      <aside class="callout" aria-labelledby="status-title">
+        <h3 id="status-title">Design guide, not a usage manual</h3>
+        <p>Town is implemented through Phase 2. Castle, Keep, and the Spaces adapter are design targets, not shipped behavior. ATProto Spaces is still alpha.</p>
+        <p>Nothing here is a production-readiness claim. The project is unaudited. Do not protect real secrets with it. Read <a href="../SECURITY.md">SECURITY.md</a> for the threat model and known limits.</p>
+        <p>Every diagram has a short text alternative in its caption or alt text. The SVGs also carry their own title and description for screen readers and print.</p>
+      </aside>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>Terms used in the diagrams</h2>
+        <p>Six words that do most of the work. Each is defined again where it first appears.</p>
+      </div>
+      <dl class="glossary">
+        <div>
+          <dt>PDS</dt>
+          <dd>Personal Data Server. Hosts your ATProto repo and blobs. Untrusted in this model.</dd>
+        </div>
+        <div>
+          <dt>Space</dt>
+          <dd>A separate permissioned repo with its own members and credentials. Access control, not encryption.</dd>
+        </div>
+        <div>
+          <dt>DEK</dt>
+          <dd>Data encryption key. One random key per object, used to seal its chunks.</dd>
+        </div>
+        <div>
+          <dt>Zone epoch key</dt>
+          <dd>The Castle or Keep key for one epoch. It wraps object DEKs. Rotating it is how revocation works.</dd>
+        </div>
+        <div>
+          <dt>PUK</dt>
+          <dd>Per-user key. A member device unlocks their PUK; the PUK unlocks the Castle epoch key.</dd>
+        </div>
+        <div>
+          <dt>TAK</dt>
+          <dd>Town Authority Key. Held offline, signs the Town manifest and publisher delegations.</dd>
+        </div>
+      </dl>
+    </section>
+
+    <footer class="sources">
+      <h2>Sources</h2>
+      <ul>
+        <li><a href="../CONTEXT.md">CONTEXT.md</a></li>
+        <li><a href="../plans/RESEARCH-atproto-keybase.md">RESEARCH-atproto-keybase.md</a></li>
+        <li><a href="../plans/SPEC-atproto-town-castle-keep-v0.1.md">SPEC v0.1</a></li>
+        <li><a href="../plans/PHASE-2.md">PHASE-2.md</a></li>
+        <li><a href="../SECURITY.md">SECURITY.md</a></li>
+      </ul>
+    </footer>
+  </main>
+
+  <footer class="site-footer">
+    <div class="site-footer-inner">
+      <span>keytog concept guide. Static pages, no tracking, no build step.</span>
+      <span>Pre-alpha and unaudited. <a href="../SECURITY.md">Security policy</a>.</span>
+    </div>
+  </footer>
+</body>
+</html>

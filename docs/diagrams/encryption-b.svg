@@ -1,0 +1,264 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 720" role="img" aria-labelledby="title desc">
+<title id="title">Encryption pipeline: file, chunk, seal, upload, record</title>
+<desc id="desc">A file is split into one-mebibyte chunks and padded to a power-of-two bucket. Each chunk is sealed with XChaCha20-Poly1305 using a random 24-byte nonce and a 16-byte tag. The sealed chunks are uploaded as blobs, then a record references them by CID and carries the object ID, epoch, and wrapped data encryption key. The per-object DEK encrypts bytes; the zone epoch key wraps the DEK, and the host cannot unwrap it without a member or device key.</desc>
+<style>
+  :root {
+    --ink: #1b1f24;
+    --muted: #5c6470;
+    --faint: #8b929c;
+    --hair: #d6dae0;
+    --surface: #ffffff;
+    --plate: #fbfbf9;
+    --town: #a16207;
+    --town-soft: #f6ecd8;
+    --castle: #0f766e;
+    --castle-soft: #e3f2ef;
+    --keep: #9f1239;
+    --keep-soft: #f9e5ea;
+    --slate: #475569;
+    --slate-soft: #eef0f3;
+    --key: #1d4ed8;
+    --key-soft: #e8eefc;
+    --ok: #166534;
+    --no: #991b1b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ink: #e8eaed;
+      --muted: #a5adb8;
+      --faint: #7f8791;
+      --hair: #343a43;
+      --surface: #171a1e;
+      --plate: #14171b;
+      --town: #e0aa4b;
+      --town-soft: #2a2113;
+      --castle: #5eead4;
+      --castle-soft: #102925;
+      --keep: #fb7185;
+      --keep-soft: #2c141a;
+      --slate: #94a3b8;
+      --slate-soft: #1b2028;
+      --key: #93c5fd;
+      --key-soft: #141f33;
+      --ok: #86efac;
+      --no: #fca5a5;
+    }
+  }
+  @media print {
+    :root {
+      --ink: #1b1f24;
+      --muted: #5c6470;
+      --faint: #8b929c;
+      --hair: #d6dae0;
+      --surface: #ffffff;
+      --plate: #ffffff;
+      --town: #a16207;
+      --town-soft: #f6ecd8;
+      --castle: #0f766e;
+      --castle-soft: #e3f2ef;
+      --keep: #9f1239;
+      --keep-soft: #f9e5ea;
+      --slate: #475569;
+      --slate-soft: #eef0f3;
+      --key: #1d4ed8;
+      --key-soft: #e8eefc;
+      --ok: #166534;
+      --no: #991b1b;
+    }
+  }
+  text {
+    font-family: "Avenir Next", "Segoe UI", ui-sans-serif, system-ui, -apple-system, sans-serif;
+    fill: var(--ink);
+  }
+  .mono {
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  .label {
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    fill: var(--muted);
+  }
+  .title { font-size: 25px; font-weight: 650; letter-spacing: -0.02em; }
+  .h { font-size: 17px; font-weight: 650; letter-spacing: -0.01em; }
+  .body { font-size: 14px; }
+  .small { font-size: 12px; fill: var(--muted); }
+  .mono-sm { font-size: 11.5px; }
+  .town { color: var(--town); }
+  .castle { color: var(--castle); }
+  .keep { color: var(--keep); }
+  .slate { color: var(--slate); }
+  .key { color: var(--key); }
+  .muted { color: var(--muted); }
+  .faint { color: var(--faint); }
+  .hairline { stroke: var(--hair); }
+  .dash { stroke-dasharray: 6 6; }
+  .fine-dash { stroke-dasharray: 3 5; }
+  .stroke { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+  .stroke-2 { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .wall { fill: none; stroke: currentColor; stroke-width: 5; stroke-linejoin: round; }
+  .wall-inner { fill: none; stroke: currentColor; stroke-width: 1.25; stroke-linejoin: round; opacity: 0.55; }
+</style>
+
+  <defs>
+    <pattern id="townDots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="4" cy="4" r="1.35" fill="var(--town)" opacity="0.28"/>
+      <circle cx="12" cy="12" r="0.9" fill="var(--town)" opacity="0.16"/>
+    </pattern>
+    <pattern id="castleHatch" width="11" height="11" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <line x1="0" y1="0" x2="0" y2="11" stroke="var(--castle)" stroke-width="1.1" opacity="0.2"/>
+    </pattern>
+    <pattern id="keepCross" width="12" height="12" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="12" y2="12" stroke="var(--keep)" stroke-width="1" opacity="0.2"/>
+      <line x1="12" y1="0" x2="0" y2="12" stroke="var(--keep)" stroke-width="1" opacity="0.13"/>
+    </pattern>
+    <pattern id="cipherDots" width="17" height="17" patternUnits="userSpaceOnUse">
+      <circle cx="3" cy="5" r="1.15" fill="var(--slate)" opacity="0.4"/>
+      <circle cx="11" cy="2" r="0.8" fill="var(--slate)" opacity="0.28"/>
+      <circle cx="14" cy="10" r="1" fill="var(--slate)" opacity="0.34"/>
+      <circle cx="6" cy="13" r="0.7" fill="var(--slate)" opacity="0.26"/>
+    </pattern>
+    <marker id="arrowInk" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--ink)"/>
+    </marker>
+    <marker id="arrowMuted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--muted)"/>
+    </marker>
+    <marker id="arrowTown" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--town)"/>
+    </marker>
+    <marker id="arrowCastle" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--castle)"/>
+    </marker>
+    <marker id="arrowKeep" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--keep)"/>
+    </marker>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--slate)"/>
+    </marker>
+    <marker id="arrowKey" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--key)"/>
+    </marker>
+  </defs>
+
+<rect width="1100" height="720" fill="var(--plate)"/>
+
+  <text x="40" y="42" class="label">FIG. 3B  /  ENCRYPTION</text>
+  <text x="40" y="78" class="title">From file to record</text>
+  <text x="40" y="102" class="body muted">Five steps. Each blob is sealed on its own; the record ties them together.</text>
+
+
+    <text x="130" y="142" fill="var(--muted)" text-anchor="middle" class="mono-sm">01</text>
+    <rect x="40" y="158" width="180" height="210" rx="14" fill="var(--surface)" stroke="var(--hair)" stroke-width="1.2"/>
+    <g stroke="var(--ink)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 121.04 186.24 h 11.76 l 6.16 6.16 v 17.36 h -17.92 z"/>
+      <path d="M 132.8 186.24 v 6.16 h 6.16"/>
+      <line x1="124.4" y1="198.56" x2="134.48" y2="198.56"/>
+      <line x1="124.4" y1="203.04" x2="131.68" y2="203.04"/>
+    </g>
+    <text x="130" y="248" font-size="18" font-weight="650" text-anchor="middle">File</text>
+    <text x="130" y="276" fill="var(--muted)" font-size="12" text-anchor="middle"><tspan x="130" dy="0">name + bytes</tspan><tspan x="130" dy="20">plaintext</tspan><tspan x="130" dy="20">2.7 MB</tspan></text>
+
+
+    <text x="330" y="142" fill="var(--muted)" text-anchor="middle" class="mono-sm">02</text>
+    <rect x="240" y="158" width="180" height="210" rx="14" fill="var(--surface)" stroke="var(--hair)" stroke-width="1.2"/>
+    <g stroke="var(--ink)" fill="none" stroke-width="1.6" stroke-linejoin="round">
+      <rect x="316" y="187.36" width="7.28" height="21.28" rx="1.4000000000000001"/>
+      <rect x="326.36" y="187.36" width="7.28" height="21.28" rx="1.4000000000000001"/>
+      <rect x="336.72" y="187.36" width="7.28" height="21.28" rx="1.4000000000000001"/>
+    </g>
+    <text x="330" y="248" font-size="18" font-weight="650" text-anchor="middle">Chunk</text>
+    <text x="330" y="276" fill="var(--muted)" font-size="12" text-anchor="middle"><tspan x="330" dy="0">exactly 1 MiB</tspan><tspan x="330" dy="20">bucket 1 / 2 / 4</tspan><tspan x="330" dy="20">true count hidden</tspan></text>
+
+
+    <text x="530" y="142" fill="var(--muted)" text-anchor="middle" class="mono-sm">03</text>
+    <rect x="440" y="158" width="180" height="210" rx="14" fill="var(--surface)" stroke="var(--hair)" stroke-width="1.2"/>
+    <g stroke="var(--key)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="519.36" y="196.88" width="21.28" height="13.44" rx="2.24"/>
+      <path d="M 523.84 196.88 v -4.48 a 6.16 6.16 0 0 1 12.32 0 v 4.48"/>
+      <circle cx="530" cy="203.6" r="1.26" fill="var(--key)" stroke="none"/>
+    </g>
+    <text x="530" y="248" font-size="18" font-weight="650" text-anchor="middle">Seal</text>
+    <text x="530" y="276" fill="var(--muted)" font-size="12" text-anchor="middle"><tspan x="530" dy="0">XChaCha20</tspan><tspan x="530" dy="20">24 B nonce</tspan><tspan x="530" dy="20">16 B tag</tspan></text>
+
+
+    <text x="730" y="142" fill="var(--muted)" text-anchor="middle" class="mono-sm">04</text>
+    <rect x="640" y="158" width="180" height="210" rx="14" fill="var(--surface)" stroke="var(--hair)" stroke-width="1.2"/>
+    <g stroke="var(--slate)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="718.8" y="186.8" width="22.400000000000002" height="7.840000000000001" rx="1.4000000000000001"/>
+      <rect x="718.8" y="196.88" width="22.400000000000002" height="7.840000000000001" rx="1.4000000000000001"/>
+      <circle cx="723.28" cy="190.72" r="0.9800000000000001" fill="var(--slate)" stroke="none"/>
+      <circle cx="723.28" cy="200.8" r="0.9800000000000001" fill="var(--slate)" stroke="none"/>
+    </g>
+    <text x="730" y="248" font-size="18" font-weight="650" text-anchor="middle">Upload</text>
+    <text x="730" y="276" fill="var(--muted)" font-size="12" text-anchor="middle"><tspan x="730" dy="0">uploadBlob</tspan><tspan x="730" dy="20">temp → repo</tspan><tspan x="730" dy="20">then reference</tspan></text>
+
+
+    <text x="930" y="142" fill="var(--muted)" text-anchor="middle" class="mono-sm">05</text>
+    <rect x="840" y="158" width="180" height="210" rx="14" fill="var(--surface)" stroke="var(--hair)" stroke-width="1.2"/>
+    <g stroke="var(--town)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 921.04 186.24 h 11.76 l 6.16 6.16 v 17.36 h -17.92 z"/>
+      <path d="M 932.8 186.24 v 6.16 h 6.16"/>
+      <line x1="924.4" y1="198.56" x2="934.48" y2="198.56"/>
+      <line x1="924.4" y1="203.04" x2="931.68" y2="203.04"/>
+    </g>
+    <text x="930" y="248" font-size="18" font-weight="650" text-anchor="middle">Record</text>
+    <text x="930" y="276" fill="var(--muted)" font-size="12" text-anchor="middle"><tspan x="930" dy="0">blobs[]</tspan><tspan x="930" dy="20">objectId + epoch</tspan><tspan x="930" dy="20">wrappedDek</tspan></text>
+
+
+  <line x1="220" y1="276" x2="240" y2="276" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#arrowInk)" stroke-linecap="round"/>
+  <line x1="420" y1="276" x2="440" y2="276" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#arrowInk)" stroke-linecap="round"/>
+  <line x1="620" y1="276" x2="640" y2="276" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#arrowInk)" stroke-linecap="round"/>
+  <line x1="820" y1="276" x2="840" y2="276" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#arrowInk)" stroke-linecap="round"/>
+
+  <!-- bucket detail under chunk -->
+  <text x="240" y="402" fill="var(--muted)" class="small mono">bucket</text>
+  <rect x="300" y="386" width="36" height="24" rx="12" fill="var(--surface)" stroke="var(--hair)"/>
+<text x="318" y="401.85" fill="var(--ink)" font-size="11" text-anchor="middle" class="mono">1</text>
+  <rect x="340" y="386" width="36" height="24" rx="12" fill="var(--surface)" stroke="var(--hair)"/>
+<text x="358" y="401.85" fill="var(--ink)" font-size="11" text-anchor="middle" class="mono">2</text>
+  <rect x="380" y="386" width="36" height="24" rx="12" fill="var(--surface)" stroke="var(--hair)"/>
+<text x="398" y="401.85" fill="var(--ink)" font-size="11" text-anchor="middle" class="mono">4</text>
+  <text x="240" y="426" class="small muted">true count stays inside chunk 0</text>
+
+  <!-- key path -->
+  <rect x="40" y="462" width="1020" height="142" rx="14" fill="var(--key-soft)" stroke="var(--key)"/>
+  <text x="60" y="488" fill="var(--key)" class="label">KEY PATH</text>
+  <text x="60" y="510" class="small">the DEK encrypts bytes. the zone key wraps the DEK.</text>
+
+  <g stroke="var(--key)" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="246.6" cy="525.7" r="4.4"/>
+      <line x1="249.9" y1="529" x2="259.8" y2="538.9"/>
+      <line x1="254.52" y1="533.62" x2="258.04" y2="530.1"/>
+      <line x1="257.16" y1="536.26" x2="260.68" y2="532.74"/>
+    </g>
+  <text x="270" y="534" fill="var(--key)" font-weight="650" class="mono-sm">DEK</text>
+  <text x="270" y="552" class="small muted">one per object</text>
+
+  <line x1="352" y1="532" x2="430" y2="532" stroke="var(--key)" stroke-width="1.5" marker-end="url(#arrowKey)" stroke-linecap="round"/>
+  <text x="391" y="516" fill="var(--key)" text-anchor="middle" class="small mono">wraps</text>
+
+  <g stroke="var(--key)" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="454.6" cy="525.7" r="4.4"/>
+      <line x1="457.9" y1="529" x2="467.8" y2="538.9"/>
+      <line x1="462.52" y1="533.62" x2="466.04" y2="530.1"/>
+      <line x1="465.16" y1="536.26" x2="468.68" y2="532.74"/>
+    </g>
+  <text x="478" y="534" fill="var(--key)" font-weight="650" class="mono-sm">zone epoch key</text>
+  <text x="478" y="552" class="small muted">K_castle or K_keep</text>
+
+  <line x1="642" y1="532" x2="720" y2="532" stroke="var(--key)" stroke-width="1.5" marker-end="url(#arrowKey)" stroke-linecap="round"/>
+
+  <g stroke="var(--key)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="740.64" y="528.12" width="16.72" height="10.559999999999999" rx="1.76"/>
+      <path d="M 744.16 528.12 v -3.52 a 4.84 4.84 0 0 1 9.68 0 v 3.52"/>
+      <circle cx="749" cy="533.4" r="0.99" fill="var(--key)" stroke="none"/>
+    </g>
+  <text x="768" y="534" fill="var(--key)" font-weight="650" class="mono-sm">wrappedDek</text>
+  <text x="768" y="552" class="small muted">stored in the record</text>
+
+  <text x="60" y="584" class="small muted">The host cannot unwrap the DEK without a member or device key.</text>
+
+  <text x="550" y="692" text-anchor="middle" class="small muted">Order matters: upload the blob, then create the record that references it.</text>
+
+</svg>

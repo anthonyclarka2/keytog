@@ -94,6 +94,8 @@ policy. `.github/workflows/advisories.yml` rechecks advisories daily.
 
 ## Documentation
 
+- `docs/index.html` — visual concept guide for the Town / Castle / Keep model,
+  ATProto storage, encryption, and permissions, with twelve SVG diagram variants.
 - `CONTEXT.md` — scope, confirmed decisions, non-negotiables.
 - `plans/RESEARCH-atproto-keybase.md` — adversarial review, corrected
   architecture, and evidence.

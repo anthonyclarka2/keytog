@@ -1,0 +1,210 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 720" role="img" aria-labelledby="title desc">
+<title id="title">Zone transect: public Town, shared Castle, private Keep</title>
+<desc id="desc">Three stacked bands narrow from Town, readable by anyone, through Castle, readable and writable by members, to Keep, readable only by the principal's devices. The PDS sees Town plaintext and Castle/Keep ciphertext plus metadata.</desc>
+<style>
+  :root {
+    --ink: #1b1f24;
+    --muted: #5c6470;
+    --faint: #8b929c;
+    --hair: #d6dae0;
+    --surface: #ffffff;
+    --plate: #fbfbf9;
+    --town: #a16207;
+    --town-soft: #f6ecd8;
+    --castle: #0f766e;
+    --castle-soft: #e3f2ef;
+    --keep: #9f1239;
+    --keep-soft: #f9e5ea;
+    --slate: #475569;
+    --slate-soft: #eef0f3;
+    --key: #1d4ed8;
+    --key-soft: #e8eefc;
+    --ok: #166534;
+    --no: #991b1b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ink: #e8eaed;
+      --muted: #a5adb8;
+      --faint: #7f8791;
+      --hair: #343a43;
+      --surface: #171a1e;
+      --plate: #14171b;
+      --town: #e0aa4b;
+      --town-soft: #2a2113;
+      --castle: #5eead4;
+      --castle-soft: #102925;
+      --keep: #fb7185;
+      --keep-soft: #2c141a;
+      --slate: #94a3b8;
+      --slate-soft: #1b2028;
+      --key: #93c5fd;
+      --key-soft: #141f33;
+      --ok: #86efac;
+      --no: #fca5a5;
+    }
+  }
+  @media print {
+    :root {
+      --ink: #1b1f24;
+      --muted: #5c6470;
+      --faint: #8b929c;
+      --hair: #d6dae0;
+      --surface: #ffffff;
+      --plate: #ffffff;
+      --town: #a16207;
+      --town-soft: #f6ecd8;
+      --castle: #0f766e;
+      --castle-soft: #e3f2ef;
+      --keep: #9f1239;
+      --keep-soft: #f9e5ea;
+      --slate: #475569;
+      --slate-soft: #eef0f3;
+      --key: #1d4ed8;
+      --key-soft: #e8eefc;
+      --ok: #166534;
+      --no: #991b1b;
+    }
+  }
+  text {
+    font-family: "Avenir Next", "Segoe UI", ui-sans-serif, system-ui, -apple-system, sans-serif;
+    fill: var(--ink);
+  }
+  .mono {
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  .label {
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    fill: var(--muted);
+  }
+  .title { font-size: 25px; font-weight: 650; letter-spacing: -0.02em; }
+  .h { font-size: 17px; font-weight: 650; letter-spacing: -0.01em; }
+  .body { font-size: 14px; }
+  .small { font-size: 12px; fill: var(--muted); }
+  .mono-sm { font-size: 11.5px; }
+  .town { color: var(--town); }
+  .castle { color: var(--castle); }
+  .keep { color: var(--keep); }
+  .slate { color: var(--slate); }
+  .key { color: var(--key); }
+  .muted { color: var(--muted); }
+  .faint { color: var(--faint); }
+  .hairline { stroke: var(--hair); }
+  .dash { stroke-dasharray: 6 6; }
+  .fine-dash { stroke-dasharray: 3 5; }
+  .stroke { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+  .stroke-2 { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .wall { fill: none; stroke: currentColor; stroke-width: 5; stroke-linejoin: round; }
+  .wall-inner { fill: none; stroke: currentColor; stroke-width: 1.25; stroke-linejoin: round; opacity: 0.55; }
+</style>
+
+  <defs>
+    <pattern id="townDots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="4" cy="4" r="1.35" fill="var(--town)" opacity="0.28"/>
+      <circle cx="12" cy="12" r="0.9" fill="var(--town)" opacity="0.16"/>
+    </pattern>
+    <pattern id="castleHatch" width="11" height="11" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <line x1="0" y1="0" x2="0" y2="11" stroke="var(--castle)" stroke-width="1.1" opacity="0.2"/>
+    </pattern>
+    <pattern id="keepCross" width="12" height="12" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="12" y2="12" stroke="var(--keep)" stroke-width="1" opacity="0.2"/>
+      <line x1="12" y1="0" x2="0" y2="12" stroke="var(--keep)" stroke-width="1" opacity="0.13"/>
+    </pattern>
+    <pattern id="cipherDots" width="17" height="17" patternUnits="userSpaceOnUse">
+      <circle cx="3" cy="5" r="1.15" fill="var(--slate)" opacity="0.4"/>
+      <circle cx="11" cy="2" r="0.8" fill="var(--slate)" opacity="0.28"/>
+      <circle cx="14" cy="10" r="1" fill="var(--slate)" opacity="0.34"/>
+      <circle cx="6" cy="13" r="0.7" fill="var(--slate)" opacity="0.26"/>
+    </pattern>
+    <marker id="arrowInk" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--ink)"/>
+    </marker>
+    <marker id="arrowMuted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--muted)"/>
+    </marker>
+    <marker id="arrowTown" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--town)"/>
+    </marker>
+    <marker id="arrowCastle" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--castle)"/>
+    </marker>
+    <marker id="arrowKeep" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--keep)"/>
+    </marker>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--slate)"/>
+    </marker>
+    <marker id="arrowKey" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--key)"/>
+    </marker>
+  </defs>
+
+<rect width="1100" height="720" fill="var(--plate)"/>
+
+  <text x="40" y="42" class="label">FIG. 1B  /  ZONES</text>
+  <text x="40" y="78" class="title">A transect through the trust boundary</text>
+  <text x="40" y="102" class="body muted">Depth, not distance: each step inward narrows the audience.</text>
+
+  <!-- axis -->
+  <text transform="translate(58 410) rotate(-90)" font-size="11" letter-spacing="0.14em" fill="var(--muted)" class="mono">NARROWER AUDIENCE</text>
+  <line x1="92" y1="148" x2="92" y2="628" stroke="var(--hair)" stroke-width="1.5" stroke-linecap="round"/>
+  <line x1="92" y1="148" x2="92" y2="620" stroke="var(--muted)" stroke-width="1.5" marker-end="url(#arrowMuted)" stroke-linecap="round"/>
+  <text x="92" y="136" text-anchor="middle" class="small mono">public</text>
+  <text x="92" y="650" text-anchor="middle" class="small mono">private</text>
+
+  <!-- Town band -->
+  <rect x="150" y="140" width="860" height="132" rx="18" fill="url(#townDots)" stroke="var(--town)" stroke-width="1.8"/>
+  <rect x="174" y="158" width="120.5" height="24" rx="12" fill="var(--surface)" stroke="var(--town)"/>
+<text x="234.25" y="173.85" fill="var(--town)" font-size="11" text-anchor="middle" class="mono">TOWN  /  PUBLIC</text>
+  <text x="174" y="208" font-size="22" font-weight="650">Public broadcast</text>
+  <text x="174" y="232" class="body muted">Anyone can read. Signed entries make tampering visible.</text>
+  <g stroke="var(--town)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="955" cy="169" r="9.24"/>
+      <ellipse cx="955" cy="169" rx="3.96" ry="9.24"/>
+      <line x1="945.76" y1="169" x2="964.24" y2="169"/>
+    </g>
+  <text x="932" y="196" text-anchor="end" class="small">anyone</text>
+  <text x="932" y="214" text-anchor="end" class="small muted">can read</text>
+  <text x="970" y="252" fill="var(--town)" text-anchor="end" class="small mono">server sees: plaintext</text>
+
+  <!-- Castle band -->
+  <rect x="190" y="292" width="780" height="150" rx="18" fill="url(#castleHatch)" stroke="var(--castle)" stroke-width="5"/>
+  <rect x="214" y="310" width="133.9" height="24" rx="12" fill="var(--surface)" stroke="var(--castle)"/>
+<text x="280.95" y="325.85" fill="var(--castle)" font-size="11" text-anchor="middle" class="mono">CASTLE  /  SHARED</text>
+  <text x="214" y="360" font-size="22" font-weight="650">Family and close members</text>
+  <text x="214" y="384" class="body muted">Members read and write. A mousehole shares one object at a time.</text>
+  <g stroke="var(--castle)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="954" cy="315.6" r="3.2"/>
+      <path d="M 947.6 328 q 0 -6.800000000000001 6.4 -6.800000000000001 q 6.4 0 6.4 6.800000000000001"/>
+    </g><g stroke="var(--castle)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="964" cy="316.64000000000004" r="2.88"/>
+      <path d="M 958.24 327.8 q 0 -6.12 5.76 -6.12 q 5.76 0 5.76 6.12"/>
+    </g>
+  <text x="932" y="348" text-anchor="end" class="small">members</text>
+  <text x="932" y="366" text-anchor="end" class="small muted">read + write</text>
+  <text x="944" y="422" fill="var(--castle)" text-anchor="end" class="small mono">server sees: ciphertext + metadata</text>
+
+  <!-- Keep band -->
+  <rect x="230" y="462" width="700" height="162" rx="18" fill="url(#keepCross)" stroke="var(--keep)" stroke-width="5"/>
+  <rect x="254" y="480" width="174.1" height="24" rx="12" fill="var(--surface)" stroke="var(--keep)"/>
+<text x="341.05" y="495.85" fill="var(--keep)" font-size="11" text-anchor="middle" class="mono">KEEP  /  PRINCIPAL ONLY</text>
+  <text x="254" y="530" font-size="22" font-weight="650">Your private refuge</text>
+  <text x="254" y="554" class="body muted">Only your devices can read it. The Castle has no key path in.</text>
+  <g stroke="var(--keep)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="886" y="492" width="22" height="27.5" rx="2.6399999999999997"/>
+      <line x1="890.4" y1="514.44" x2="903.6" y2="514.44"/>
+    </g>
+  <text x="874" y="530" text-anchor="end" class="small">your devices</text>
+  <text x="874" y="548" text-anchor="end" class="small muted">read + write</text>
+  <text x="904" y="604" fill="var(--keep)" text-anchor="end" class="small mono">server sees: ciphertext + metadata</text>
+
+  <!-- connecting ticks -->
+  <line x1="92" y1="206" x2="150" y2="206" stroke="var(--town)" stroke-width="1.5" stroke-dasharray="3 4" stroke-linecap="round"/>
+  <line x1="92" y1="367" x2="190" y2="367" stroke="var(--castle)" stroke-width="1.5" stroke-dasharray="3 4" stroke-linecap="round"/>
+  <line x1="92" y1="543" x2="230" y2="543" stroke="var(--keep)" stroke-width="1.5" stroke-dasharray="3 4" stroke-linecap="round"/>
+
+  <text x="550" y="674" text-anchor="middle" class="small muted">Each band is a key boundary. The PDS sits beneath all three.</text>
+
+</svg>

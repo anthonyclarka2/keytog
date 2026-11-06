@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zones: Town, Castle, Keep | keytog concepts</title>
+  <meta name="description" content="The three keytog zones: public Town, shared Castle, and principal-only Keep, with three SVG diagram variants.">
+  <meta name="theme-color" content="#f3f4f1" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#101214" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/docs.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="site-header-inner">
+      <a class="brand" href="index.html" aria-label="keytog concepts home">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span class="brand-name">keytog</span>
+        <span class="brand-sub">concepts</span>
+      </a>
+      <nav class="site-nav" aria-label="Guide chapters">
+        <a href="index.html">Concepts</a>
+        <a href="zones.html" aria-current="page">Zones</a>
+        <a href="atproto.html">ATProto</a>
+        <a href="encryption.html">Encryption</a>
+        <a href="permissions.html">Permissions</a>
+        <a href="review.html">Review</a>
+      </nav>
+      <a class="status-badge" href="../SECURITY.md">pre-alpha / unaudited</a>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <p class="side-label">Concepts</p>
+      <nav class="side-nav" aria-label="Chapters">
+        <a href="index.html"><span class="n">00</span><span>Overview</span></a>
+        <a href="zones.html" aria-current="page"><span class="n">01</span><span>Zones</span></a>
+        <a href="atproto.html"><span class="n">02</span><span>ATProto</span></a>
+        <a href="encryption.html"><span class="n">03</span><span>Encryption</span></a>
+        <a href="permissions.html"><span class="n">04</span><span>Permissions</span></a>
+        <a href="review.html"><span class="n">05</span><span>Review</span></a>
+      </nav>
+      <div class="side-note">
+        <strong>Status</strong>
+        Town is implemented. Castle and Keep are design targets. The diagrams show the target model.
+      </div>
+    </aside>
+
+    <main id="main" class="main">
+      <header class="chapter-head">
+        <p class="kicker">01 / zones</p>
+        <h1>Town, Castle, Keep.</h1>
+        <p class="deck">Three rings of trust. Town is public. Castle is shared. Keep is yours alone. Each ring is a key boundary, not a network boundary.</p>
+        <div class="status-row">
+          <span class="chip chip-town">Town implemented</span>
+          <span class="chip chip-castle">Castle design target</span>
+          <span class="chip chip-keep">Keep design target</span>
+        </div>
+      </header>
+
+      <aside class="note">
+        <p><strong>The one-line version.</strong> Anyone can read Town. Castle members can read Castle. Only your devices can read Keep. The PDS sits under all three and can read none of the private plaintext.</p>
+      </aside>
+
+      <section class="section" id="variants">
+        <div class="section-head">
+          <h2>Three ways to draw the same model</h2>
+          <p>Same zones, different emphasis. A is the orientation diagram. B is the print and narrow-screen version. C explains the access path.</p>
+        </div>
+
+        <nav class="variant-jump" aria-label="Diagram variants">
+          <a href="#v-a" class="rec">A · Concentric plan</a>
+          <a href="#v-b">B · Transect</a>
+          <a href="#v-c">C · Gate chain</a>
+        </nav>
+
+        <figure class="plate" id="v-a">
+          <div class="plate-head">
+            <div>
+              <span class="plate-label">Variant A / figure 1A</span>
+              <h3>Concentric plan</h3>
+            </div>
+            <div class="plate-tags">
+              <span class="tag tag-rec">Recommended</span>
+              <span class="tag">Orientation</span>
+              <span class="tag">Print</span>
+            </div>
+          </div>
+          <p class="scroll-hint">Scroll the diagram sideways if labels are small.</p>
+          <div class="diagram-scroll">
+            <img src="diagrams/zones-a.svg" width="1100" height="720" alt="Concentric plan: Town is the public outer ring, Castle is the shared middle ring with member keys, and Keep is the principal-only center with device keys and three-of-five recovery. The PDS or Space host is a strip underneath all three, marked no usable zone keys.">
+          </div>
+          <figcaption>
+            <p><strong>What it shows.</strong> The literal nesting: public outside, shared in the middle, private at the center. The PDS is drawn as a substrate, not as a zone.</p>
+            <p><strong>Trade-off.</strong> It gives the fastest orientation and prints well. It has room for only one key idea per ring, so pair it with C when the question is access.</p>
+            <div class="plate-links">
+              <a href="diagrams/zones-a.svg" target="_blank" rel="noopener">Open full-size SVG</a>
+              <a href="#v-b">Next: transect</a>
+            </div>
+            <details class="text-alt">
+              <summary>Text description</summary>
+              <p>Town is an outer frame with a dotted pattern, labelled public broadcast and readable by anyone. Inside it, Castle is a thick teal wall labelled family and close members, with member PUKs and a mousehole note. Inside Castle, Keep is a thick rose wall labelled principal only, with a device key and three-of-five recovery. A bottom strip labels the PDS or Space host as untrusted storage with no usable zone keys.</p>
+            </details>
+          </figcaption>
+        </figure>
+
+        <figure class="plate" id="v-b">
+          <div class="plate-head">
+            <div>
+              <span class="plate-label">Variant B / figure 1B</span>
+              <h3>Transect</h3>
+            </div>
+            <div class="plate-tags">
+              <span class="tag">Mobile</span>
+              <span class="tag">Print</span>
+              <span class="tag">Audience</span>
+            </div>
+          </div>
+          <p class="scroll-hint">Scroll the diagram sideways if labels are small.</p>
+          <div class="diagram-scroll">
+            <img src="diagrams/zones-b.svg" width="1100" height="720" alt="Three stacked bands narrow from Town through Castle to Keep. Town is public, Castle is shared with members, Keep is principal-only. A left axis marks narrower audience, and each band notes what the server sees: plaintext for Town, ciphertext for Castle and Keep.">
+          </div>
+          <figcaption>
+            <p><strong>What it shows.</strong> Depth rather than distance. The audience narrows as you move down, and the right edge states what the host sees at each level.</p>
+            <p><strong>Trade-off.</strong> The most legible at small sizes and the best fit for a narrow page. It loses the literal castle-plan metaphor, so use it when labels matter more than shape.</p>
+            <div class="plate-links">
+              <a href="diagrams/zones-b.svg" target="_blank" rel="noopener">Open full-size SVG</a>
+              <a href="#v-c">Next: gate chain</a>
+            </div>
+            <details class="text-alt">
+              <summary>Text description</summary>
+              <p>Three horizontal bands are stacked on a vertical axis labelled narrower audience. The Town band is public, readable by anyone, and the server sees plaintext. The Castle band is shared with members who read and write, and the server sees ciphertext plus metadata. The Keep band is principal-only, readable by the principal's devices, and the server sees ciphertext plus metadata.</p>
+            </details>
+          </figcaption>
+        </figure>
+
+        <figure class="plate" id="v-c">
+          <div class="plate-head">
+            <div>
+              <span class="plate-label">Variant C / figure 1C</span>
+              <h3>Gate chain</h3>
+            </div>
+            <div class="plate-tags">
+              <span class="tag">Access</span>
+              <span class="tag">Security review</span>
+            </div>
+          </div>
+          <p class="scroll-hint">Scroll the diagram sideways if labels are small.</p>
+          <div class="diagram-scroll">
+            <img src="diagrams/zones-c.svg" width="1100" height="720" alt="A path passes through three gates. The Town gate verifies a pinned TAK, manifest, and hash chain. The Castle gate unwraps with a member PUK and Castle epoch key. The Keep gate unwraps with a device key or three-of-five recovery. A blocked dashed path shows that a Castle member cannot reach the Keep.">
+          </div>
+          <figcaption>
+            <p><strong>What it shows.</strong> The order of checks, and the independence of the Keep. Town verification comes first; Castle and Keep use separate key paths.</p>
+            <p><strong>Trade-off.</strong> The clearest diagram for a security conversation, but it is not a map of zone shape. The gate metaphor makes the R2 block obvious; it hides the public read surface.</p>
+            <div class="plate-links">
+              <a href="diagrams/zones-c.svg" target="_blank" rel="noopener">Open full-size SVG</a>
+              <a href="permissions.html">Next chapter: permissions</a>
+            </div>
+            <details class="text-alt">
+              <summary>Text description</summary>
+              <p>A left-to-right path goes through three gates. Town gate: verify the pinned TAK, manifest, and hash chain. Castle gate: unwrap with a member PUK and the Castle epoch key. Keep gate: unwrap with a device key or a three-of-five recovery quorum. A dashed arrow from the Castle side stops at a wall before the Keep, labelled no Castle-side wrap of Keep keys, R2.</p>
+            </details>
+          </figcaption>
+        </figure>
+      </section>
+
+      <section class="section prose">
+        <h2>Why the rings are nested</h2>
+        <p><strong>Town is the trust root.</strong> Before opening any private record, a client verifies the pinned Town manifest. The PDS can withhold, reorder, or delete records, but it cannot forge the Town Authority key's signature. That is why the Town gate comes first even though Town is public.</p>
+        <p><strong>Castle is a shared context.</strong> A member device unwraps the member per-user key, which unwraps the Castle epoch key, which wraps each object's data key. Removing a member rotates the epoch. That stops future reads; it cannot unshare objects the member already decrypted.</p>
+        <p><strong>Keep is independent.</strong> No Castle key wraps a Keep key. A compromised Castle, including every member device, still leaves the Keep gate locked. Recovery is a three-of-five share quorum, not a Castle vote.</p>
+      </section>
+
+      <aside class="review-note">
+        <h2>Review notes</h2>
+        <p><strong>For the canonical diagram, use A.</strong> It reads at a glance and prints cleanly. Pair it with C wherever the question is who can pass which gate. B is the best fallback for a narrow page or a slide: it loses the nesting metaphor but wins on label size.</p>
+        <ul>
+          <li><strong>A:</strong> the largest labels are in the center; the outer notes are small. Works at full content width (about 900px).</li>
+          <li><strong>B:</strong> the most robust at mobile width and in grayscale. The left axis carries the model even if the colors disappear.</li>
+          <li><strong>C:</strong> the gate labels are short and mono; the blocked path is the key detail. Best for a security review, not a first look.</li>
+        </ul>
+      </aside>
+
+      <footer class="chapter-footer">
+        <div>
+          <span class="label">Previous</span>
+          <a href="index.html">&larr; Overview</a>
+        </div>
+        <div class="next">
+          <span class="label">Next</span>
+          <a href="atproto.html">Where the bytes live &rarr;</a>
+        </div>
+      </footer>
+
+      <section class="sources">
+        <h2>Sources</h2>
+        <ul>
+          <li><a href="../plans/RESEARCH-atproto-keybase.md">RESEARCH §4.1, §4.3</a></li>
+          <li><a href="../plans/SPEC-atproto-town-castle-keep-v0.1.md">SPEC §4, §5, §12</a></li>
+          <li><a href="../CONTEXT.md">CONTEXT, ecosystem terms</a></li>
+          <li><a href="../SECURITY.md">SECURITY.md</a></li>
+        </ul>
+      </section>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <div class="site-footer-inner">
+      <span>keytog concept guide. Static pages, no tracking, no build step.</span>
+      <span>Pre-alpha and unaudited. <a href="../SECURITY.md">Security policy</a>.</span>
+    </div>
+  </footer>
+</body>
+</html>

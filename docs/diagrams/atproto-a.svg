@@ -1,0 +1,269 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 720" role="img" aria-labelledby="title desc">
+<title id="title">ATProto PDS with a public repo and a permissioned Space</title>
+<desc id="desc">The client holds keys and talks to an untrusted ATProto host through a storage adapter. The host contains a public repo with plaintext Town records and blobs, and a separate permissioned Space repo with encrypted Castle and Keep records and blobs. Public readers can read the public repo but cannot use public blob endpoints for Space-only blobs; Space members need a Space credential.</desc>
+<style>
+  :root {
+    --ink: #1b1f24;
+    --muted: #5c6470;
+    --faint: #8b929c;
+    --hair: #d6dae0;
+    --surface: #ffffff;
+    --plate: #fbfbf9;
+    --town: #a16207;
+    --town-soft: #f6ecd8;
+    --castle: #0f766e;
+    --castle-soft: #e3f2ef;
+    --keep: #9f1239;
+    --keep-soft: #f9e5ea;
+    --slate: #475569;
+    --slate-soft: #eef0f3;
+    --key: #1d4ed8;
+    --key-soft: #e8eefc;
+    --ok: #166534;
+    --no: #991b1b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ink: #e8eaed;
+      --muted: #a5adb8;
+      --faint: #7f8791;
+      --hair: #343a43;
+      --surface: #171a1e;
+      --plate: #14171b;
+      --town: #e0aa4b;
+      --town-soft: #2a2113;
+      --castle: #5eead4;
+      --castle-soft: #102925;
+      --keep: #fb7185;
+      --keep-soft: #2c141a;
+      --slate: #94a3b8;
+      --slate-soft: #1b2028;
+      --key: #93c5fd;
+      --key-soft: #141f33;
+      --ok: #86efac;
+      --no: #fca5a5;
+    }
+  }
+  @media print {
+    :root {
+      --ink: #1b1f24;
+      --muted: #5c6470;
+      --faint: #8b929c;
+      --hair: #d6dae0;
+      --surface: #ffffff;
+      --plate: #ffffff;
+      --town: #a16207;
+      --town-soft: #f6ecd8;
+      --castle: #0f766e;
+      --castle-soft: #e3f2ef;
+      --keep: #9f1239;
+      --keep-soft: #f9e5ea;
+      --slate: #475569;
+      --slate-soft: #eef0f3;
+      --key: #1d4ed8;
+      --key-soft: #e8eefc;
+      --ok: #166534;
+      --no: #991b1b;
+    }
+  }
+  text {
+    font-family: "Avenir Next", "Segoe UI", ui-sans-serif, system-ui, -apple-system, sans-serif;
+    fill: var(--ink);
+  }
+  .mono {
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  .label {
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    fill: var(--muted);
+  }
+  .title { font-size: 25px; font-weight: 650; letter-spacing: -0.02em; }
+  .h { font-size: 17px; font-weight: 650; letter-spacing: -0.01em; }
+  .body { font-size: 14px; }
+  .small { font-size: 12px; fill: var(--muted); }
+  .mono-sm { font-size: 11.5px; }
+  .town { color: var(--town); }
+  .castle { color: var(--castle); }
+  .keep { color: var(--keep); }
+  .slate { color: var(--slate); }
+  .key { color: var(--key); }
+  .muted { color: var(--muted); }
+  .faint { color: var(--faint); }
+  .hairline { stroke: var(--hair); }
+  .dash { stroke-dasharray: 6 6; }
+  .fine-dash { stroke-dasharray: 3 5; }
+  .stroke { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+  .stroke-2 { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .wall { fill: none; stroke: currentColor; stroke-width: 5; stroke-linejoin: round; }
+  .wall-inner { fill: none; stroke: currentColor; stroke-width: 1.25; stroke-linejoin: round; opacity: 0.55; }
+</style>
+
+  <defs>
+    <pattern id="townDots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="4" cy="4" r="1.35" fill="var(--town)" opacity="0.28"/>
+      <circle cx="12" cy="12" r="0.9" fill="var(--town)" opacity="0.16"/>
+    </pattern>
+    <pattern id="castleHatch" width="11" height="11" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <line x1="0" y1="0" x2="0" y2="11" stroke="var(--castle)" stroke-width="1.1" opacity="0.2"/>
+    </pattern>
+    <pattern id="keepCross" width="12" height="12" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="12" y2="12" stroke="var(--keep)" stroke-width="1" opacity="0.2"/>
+      <line x1="12" y1="0" x2="0" y2="12" stroke="var(--keep)" stroke-width="1" opacity="0.13"/>
+    </pattern>
+    <pattern id="cipherDots" width="17" height="17" patternUnits="userSpaceOnUse">
+      <circle cx="3" cy="5" r="1.15" fill="var(--slate)" opacity="0.4"/>
+      <circle cx="11" cy="2" r="0.8" fill="var(--slate)" opacity="0.28"/>
+      <circle cx="14" cy="10" r="1" fill="var(--slate)" opacity="0.34"/>
+      <circle cx="6" cy="13" r="0.7" fill="var(--slate)" opacity="0.26"/>
+    </pattern>
+    <marker id="arrowInk" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--ink)"/>
+    </marker>
+    <marker id="arrowMuted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--muted)"/>
+    </marker>
+    <marker id="arrowTown" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--town)"/>
+    </marker>
+    <marker id="arrowCastle" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--castle)"/>
+    </marker>
+    <marker id="arrowKeep" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--keep)"/>
+    </marker>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--slate)"/>
+    </marker>
+    <marker id="arrowKey" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--key)"/>
+    </marker>
+  </defs>
+
+<rect width="1100" height="720" fill="var(--plate)"/>
+
+  <text x="40" y="42" class="label">FIG. 2A  /  ATPROTO</text>
+  <text x="40" y="78" class="title">One host, two kinds of repo</text>
+  <text x="40" y="102" class="body muted">A PDS can hold a public repo and a permissioned Space. Both are untrusted storage.</text>
+
+  <!-- client -->
+  <rect x="36" y="186" width="210" height="310" rx="16" fill="var(--surface)" stroke="var(--ink)" stroke-width="1.5"/>
+  <g stroke="var(--ink)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="58" y="210" width="26" height="32.5" rx="3.12"/>
+      <line x1="63.2" y1="236.52" x2="78.8" y2="236.52"/>
+    </g>
+  <text x="58" y="266" font-size="18" font-weight="650">Your client</text>
+  <text x="58" y="290" class="small">holds the keys</text>
+  <text x="58" y="308" class="small muted">seals and opens</text>
+  <text x="58" y="326" class="small muted">verifies Town</text>
+  <g stroke="var(--key)" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="64" cy="367" r="4"/>
+      <line x1="67" y1="370" x2="76" y2="379"/>
+      <line x1="71.2" y1="374.2" x2="74.4" y2="371"/>
+      <line x1="73.6" y1="376.6" x2="76.8" y2="373.4"/>
+    </g>
+  <text x="88" y="374" class="small mono">TAK + device keys</text>
+  <rect x="58" y="402" width="164" height="66" rx="10" fill="var(--key-soft)" stroke="var(--key)"/>
+  <text x="70" y="426" class="small">The host never</text>
+  <text x="70" y="444" class="small">gets these keys.</text>
+  <text x="70" y="462" fill="var(--key)" class="small mono">Ciphertext only.</text>
+
+  <!-- host -->
+  <rect x="280" y="120" width="560" height="520" rx="18" fill="var(--slate-soft)" stroke="var(--slate)" stroke-width="2" stroke-dasharray="8 5"/>
+  <g stroke="var(--slate)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="304" y="140" width="16" height="5.6000000000000005" rx="1"/>
+      <rect x="304" y="147.2" width="16" height="5.6000000000000005" rx="1"/>
+      <circle cx="307.2" cy="142.8" r="0.7000000000000001" fill="var(--slate)" stroke="none"/>
+      <circle cx="307.2" cy="150" r="0.7000000000000001" fill="var(--slate)" stroke="none"/>
+    </g>
+  <text x="332" y="154" font-size="16" font-weight="650">ATProto host  /  untrusted</text>
+  <text x="332" y="174" class="small muted">your DID + handle resolve here</text>
+  <text x="818" y="154" fill="var(--slate)" text-anchor="end" class="mono-sm">no usable keys</text>
+
+  <!-- public repo -->
+  <rect x="306" y="198" width="508" height="186" rx="14" fill="var(--surface)" stroke="var(--town)" stroke-width="1.5"/>
+  <rect x="326" y="212" width="93.7" height="24" rx="12" fill="var(--surface)" stroke="var(--town)"/>
+<text x="372.85" y="227.85" fill="var(--town)" font-size="11" text-anchor="middle" class="mono">PUBLIC REPO</text>
+  <text x="326" y="260" fill="var(--town)" class="small mono">records</text>
+  <text x="326" y="280" class="small">manifest, entry, profile</text>
+  <text x="326" y="298" class="small muted">plaintext in Town</text>
+  <line x1="326" y1="312" x2="526" y2="312" stroke="var(--hair)" stroke-width="1" stroke-linecap="round"/>
+  <text x="326" y="336" fill="var(--town)" class="small mono">blobs</text>
+  <text x="326" y="356" class="small">media + encrypted objects</text>
+  <g stroke="var(--town)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="762" cy="226" r="8.4"/>
+      <ellipse cx="762" cy="226" rx="3.5999999999999996" ry="8.4"/>
+      <line x1="753.6" y1="226" x2="770.4" y2="226"/>
+    </g>
+  <text x="736" y="230" text-anchor="end" class="small">public read</text>
+  <text x="736" y="248" fill="var(--muted)" text-anchor="end" class="small mono">sync.getBlob</text>
+
+  <!-- space repo -->
+  <rect x="306" y="414" width="508" height="190" rx="14" fill="var(--surface)" stroke="var(--castle)" stroke-width="1.8" stroke-dasharray="7 4"/>
+  <rect x="326" y="428" width="200.9" height="24" rx="12" fill="var(--surface)" stroke="var(--castle)"/>
+<text x="426.45" y="443.85" fill="var(--castle)" font-size="11" text-anchor="middle" class="mono">SPACE  /  PERMISSIONED REPO</text>
+  <text x="326" y="476" fill="var(--castle)" class="small mono">records</text>
+  <text x="326" y="496" class="small">Castle / Keep index</text>
+  <text x="326" y="514" class="small muted">space-scoped, not public</text>
+  <line x1="326" y1="528" x2="526" y2="528" stroke="var(--hair)" stroke-width="1" stroke-linecap="round"/>
+  <text x="326" y="552" fill="var(--castle)" class="small mono">blobs</text>
+  <text x="326" y="572" class="small">ciphertext only</text>
+  <g stroke="var(--castle)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="754" y="434" width="16" height="16" rx="2.4" stroke-dasharray="3 3"/>
+      <circle cx="762" cy="440.8" r="2.4"/>
+      <path d="M 762 443.2 v 3.5999999999999996"/>
+    </g>
+  <text x="736" y="446" text-anchor="end" class="small">space credential</text>
+  <text x="736" y="464" fill="var(--muted)" text-anchor="end" class="small mono">space.getBlob</text>
+
+  <!-- readers -->
+  <rect x="868" y="198" width="196" height="120" rx="12" fill="var(--surface)" stroke="var(--hair)"/>
+  <g stroke="var(--ink)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="896" cy="219.6" r="3.2"/>
+      <path d="M 889.6 232 q 0 -6.800000000000001 6.4 -6.800000000000001 q 6.4 0 6.4 6.800000000000001"/>
+    </g><g stroke="var(--ink)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="906" cy="220.64" r="2.88"/>
+      <path d="M 900.24 231.79999999999998 q 0 -6.12 5.76 -6.12 q 5.76 0 5.76 6.12"/>
+    </g>
+  <text x="916" y="228" font-weight="650" class="small">public readers</text>
+  <text x="886" y="260" class="small muted">anyone, relays,</text>
+  <text x="886" y="278" class="small muted">AppViews</text>
+  <text x="886" y="300" class="small mono">no credential</text>
+
+  <rect x="868" y="414" width="196" height="144" rx="12" fill="var(--surface)" stroke="var(--hair)"/>
+  <g stroke="var(--castle)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="896" cy="435.6" r="3.2"/>
+      <path d="M 889.6 448 q 0 -6.800000000000001 6.4 -6.800000000000001 q 6.4 0 6.4 6.800000000000001"/>
+    </g><g stroke="var(--castle)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="906" cy="436.64000000000004" r="2.88"/>
+      <path d="M 900.24 447.8 q 0 -6.12 5.76 -6.12 q 5.76 0 5.76 6.12"/>
+    </g>
+  <text x="916" y="444" font-weight="650" class="small">space members</text>
+  <text x="886" y="476" class="small muted">authority DID</text>
+  <text x="886" y="494" class="small muted">credential required</text>
+  <text x="886" y="520" class="small mono">member or guest</text>
+
+  <!-- arrows -->
+  <line x1="246" y1="340" x2="280" y2="340" stroke="var(--ink)" stroke-width="2" marker-end="url(#arrowInk)" stroke-linecap="round"/>
+  <rect x="250" y="300" width="113.8" height="24" rx="12" fill="var(--surface)" stroke="var(--hair)"/>
+<text x="306.9" y="315.85" fill="var(--ink)" font-size="11" text-anchor="middle" class="mono">StorageAdapter</text>
+
+  <line x1="814" y1="264" x2="868" y2="264" stroke="var(--town)" stroke-width="1.8" marker-end="url(#arrowTown)" stroke-linecap="round"/>
+  <text x="840" y="250" fill="var(--town)" text-anchor="middle" class="small mono">read</text>
+
+  <line x1="868" y1="480" x2="814" y2="480" stroke="var(--castle)" stroke-width="1.8" marker-end="url(#arrowCastle)" stroke-linecap="round"/>
+  <text x="842" y="466" fill="var(--castle)" text-anchor="middle" class="small mono">read</text>
+  <rect x="690" y="492" width="87" height="24" rx="12" fill="var(--surface)" stroke="var(--castle)"/>
+<text x="733.5" y="507.85" fill="var(--castle)" font-size="11" text-anchor="middle" class="mono">credential</text>
+
+  <!-- blocked public path to space -->
+  <line x1="966" y1="318" x2="966" y2="414" stroke="var(--slate)" stroke-width="1.5" stroke-dasharray="5 5" stroke-linecap="round"/>
+  <rect x="956" y="354" width="20" height="20" rx="3" fill="var(--surface)" stroke="var(--slate)" stroke-width="2"/>
+  <path d="M 956 364 L 976 364 M 966 354 L 966 374" fill="none" stroke="var(--slate)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="966" y="396" fill="var(--slate)" text-anchor="middle" class="small mono">no public getBlob</text>
+
+  <text x="550" y="668" text-anchor="middle" class="small muted">A Space is access control, not confidentiality. keytog encrypts Castle and Keep anyway.</text>
+  <text x="550" y="688" text-anchor="middle" class="small muted">It can be hosted by the same PDS or a separate Space Host.</text>
+
+</svg>

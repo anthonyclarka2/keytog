@@ -1,0 +1,242 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 720" role="img" aria-labelledby="title desc">
+<title id="title">Two views of an encrypted object: plaintext on the device, ciphertext chunks on the PDS</title>
+<desc id="desc">On the device, the file has a name, a MIME type, a true size, and readable plaintext, protected by a per-object data encryption key. On the PDS or Space, the same object is four one-mebibyte ciphertext blobs plus an index record containing object ID, epoch, blob CIDs, and a wrapped data encryption key. The host learns the padded bucket count, write time, CIDs, and record keys, but not the filename, plaintext, exact size, or MIME type.</desc>
+<style>
+  :root {
+    --ink: #1b1f24;
+    --muted: #5c6470;
+    --faint: #8b929c;
+    --hair: #d6dae0;
+    --surface: #ffffff;
+    --plate: #fbfbf9;
+    --town: #a16207;
+    --town-soft: #f6ecd8;
+    --castle: #0f766e;
+    --castle-soft: #e3f2ef;
+    --keep: #9f1239;
+    --keep-soft: #f9e5ea;
+    --slate: #475569;
+    --slate-soft: #eef0f3;
+    --key: #1d4ed8;
+    --key-soft: #e8eefc;
+    --ok: #166534;
+    --no: #991b1b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ink: #e8eaed;
+      --muted: #a5adb8;
+      --faint: #7f8791;
+      --hair: #343a43;
+      --surface: #171a1e;
+      --plate: #14171b;
+      --town: #e0aa4b;
+      --town-soft: #2a2113;
+      --castle: #5eead4;
+      --castle-soft: #102925;
+      --keep: #fb7185;
+      --keep-soft: #2c141a;
+      --slate: #94a3b8;
+      --slate-soft: #1b2028;
+      --key: #93c5fd;
+      --key-soft: #141f33;
+      --ok: #86efac;
+      --no: #fca5a5;
+    }
+  }
+  @media print {
+    :root {
+      --ink: #1b1f24;
+      --muted: #5c6470;
+      --faint: #8b929c;
+      --hair: #d6dae0;
+      --surface: #ffffff;
+      --plate: #ffffff;
+      --town: #a16207;
+      --town-soft: #f6ecd8;
+      --castle: #0f766e;
+      --castle-soft: #e3f2ef;
+      --keep: #9f1239;
+      --keep-soft: #f9e5ea;
+      --slate: #475569;
+      --slate-soft: #eef0f3;
+      --key: #1d4ed8;
+      --key-soft: #e8eefc;
+      --ok: #166534;
+      --no: #991b1b;
+    }
+  }
+  text {
+    font-family: "Avenir Next", "Segoe UI", ui-sans-serif, system-ui, -apple-system, sans-serif;
+    fill: var(--ink);
+  }
+  .mono {
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  .label {
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    fill: var(--muted);
+  }
+  .title { font-size: 25px; font-weight: 650; letter-spacing: -0.02em; }
+  .h { font-size: 17px; font-weight: 650; letter-spacing: -0.01em; }
+  .body { font-size: 14px; }
+  .small { font-size: 12px; fill: var(--muted); }
+  .mono-sm { font-size: 11.5px; }
+  .town { color: var(--town); }
+  .castle { color: var(--castle); }
+  .keep { color: var(--keep); }
+  .slate { color: var(--slate); }
+  .key { color: var(--key); }
+  .muted { color: var(--muted); }
+  .faint { color: var(--faint); }
+  .hairline { stroke: var(--hair); }
+  .dash { stroke-dasharray: 6 6; }
+  .fine-dash { stroke-dasharray: 3 5; }
+  .stroke { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+  .stroke-2 { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .wall { fill: none; stroke: currentColor; stroke-width: 5; stroke-linejoin: round; }
+  .wall-inner { fill: none; stroke: currentColor; stroke-width: 1.25; stroke-linejoin: round; opacity: 0.55; }
+</style>
+
+  <defs>
+    <pattern id="townDots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="4" cy="4" r="1.35" fill="var(--town)" opacity="0.28"/>
+      <circle cx="12" cy="12" r="0.9" fill="var(--town)" opacity="0.16"/>
+    </pattern>
+    <pattern id="castleHatch" width="11" height="11" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <line x1="0" y1="0" x2="0" y2="11" stroke="var(--castle)" stroke-width="1.1" opacity="0.2"/>
+    </pattern>
+    <pattern id="keepCross" width="12" height="12" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="12" y2="12" stroke="var(--keep)" stroke-width="1" opacity="0.2"/>
+      <line x1="12" y1="0" x2="0" y2="12" stroke="var(--keep)" stroke-width="1" opacity="0.13"/>
+    </pattern>
+    <pattern id="cipherDots" width="17" height="17" patternUnits="userSpaceOnUse">
+      <circle cx="3" cy="5" r="1.15" fill="var(--slate)" opacity="0.4"/>
+      <circle cx="11" cy="2" r="0.8" fill="var(--slate)" opacity="0.28"/>
+      <circle cx="14" cy="10" r="1" fill="var(--slate)" opacity="0.34"/>
+      <circle cx="6" cy="13" r="0.7" fill="var(--slate)" opacity="0.26"/>
+    </pattern>
+    <marker id="arrowInk" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--ink)"/>
+    </marker>
+    <marker id="arrowMuted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--muted)"/>
+    </marker>
+    <marker id="arrowTown" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--town)"/>
+    </marker>
+    <marker id="arrowCastle" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--castle)"/>
+    </marker>
+    <marker id="arrowKeep" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--keep)"/>
+    </marker>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--slate)"/>
+    </marker>
+    <marker id="arrowKey" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--key)"/>
+    </marker>
+  </defs>
+
+<rect width="1100" height="720" fill="var(--plate)"/>
+
+  <text x="40" y="42" class="label">FIG. 3A  /  ENCRYPTION</text>
+  <text x="40" y="78" class="title">The same object, two views</text>
+  <text x="40" y="102" class="body muted">You see a file. The host sees fixed-size chunks and an index record.</text>
+
+  <!-- left panel -->
+  <rect x="40" y="140" width="460" height="400" rx="16" fill="var(--surface)" stroke="var(--hair)" stroke-width="1.2"/>
+  <rect x="60" y="156" width="113.8" height="24" rx="12" fill="var(--surface)" stroke="var(--hair)"/>
+<text x="116.9" y="171.85" fill="var(--ink)" font-size="11" text-anchor="middle" class="mono">ON YOUR DEVICE</text>
+  <g stroke="var(--ink)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 71.56 193.36 h 17.64 l 9.24 9.24 v 26.04 h -26.88 z"/>
+      <path d="M 89.2 193.36 v 9.24 h 9.24"/>
+      <line x1="76.6" y1="211.84" x2="91.72" y2="211.84"/>
+      <line x1="76.6" y1="218.56" x2="87.52000000000001" y2="218.56"/>
+    </g>
+  <text x="64" y="270" font-size="21" font-weight="650">tax-2025.pdf</text>
+  <text x="64" y="294" class="small muted">2.7 MB  ·  plaintext  ·  readable</text>
+
+  <rect x="64" y="318" width="412" height="92" rx="10" fill="var(--plate)" stroke="var(--hair)"/>
+  <text x="78" y="342" fill="var(--muted)" class="small mono">name, type, bytes</text>
+  <line x1="78" y1="356" x2="350" y2="356" stroke="var(--hair)" stroke-width="1" stroke-linecap="round"/>
+  <line x1="78" y1="370" x2="430" y2="370" stroke="var(--hair)" stroke-width="1" stroke-linecap="round"/>
+  <line x1="78" y1="384" x2="390" y2="384" stroke="var(--hair)" stroke-width="1" stroke-linecap="round"/>
+  <line x1="78" y1="398" x2="300" y2="398" stroke="var(--hair)" stroke-width="1" stroke-linecap="round"/>
+
+  <g stroke="var(--key)" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="71.2" cy="446.4" r="4.800000000000001"/>
+      <line x1="74.8" y1="450" x2="85.6" y2="460.8"/>
+      <line x1="79.84" y1="455.04" x2="83.68" y2="451.2"/>
+      <line x1="82.72" y1="457.92" x2="86.56" y2="454.08"/>
+    </g>
+  <text x="96" y="454" fill="var(--key)" font-weight="650" class="mono-sm">DEK</text>
+  <text x="96" y="472" class="small muted">one random key per object</text>
+  <text x="64" y="506" class="small muted">you hold the key. the host never does.</text>
+
+  <!-- right panel -->
+  <rect x="600" y="140" width="460" height="400" rx="16" fill="var(--surface)" stroke="var(--hair)" stroke-width="1.2"/>
+  <rect x="620" y="156" width="140.60000000000002" height="24" rx="12" fill="var(--surface)" stroke="var(--slate)"/>
+<text x="690.3" y="171.85" fill="var(--slate)" font-size="11" text-anchor="middle" class="mono">ON THE PDS / SPACE</text>
+  <text x="620" y="202" font-size="18" font-weight="650">4 × 1 MiB blobs</text>
+  <text x="620" y="224" class="small muted">bucket 4: true count is 3, padded to 4</text>
+
+
+    <rect x="620" y="244" width="92" height="92" rx="10" fill="url(#cipherDots)" stroke="var(--slate)" stroke-width="1.2"/>
+    <text x="666" y="298" fill="var(--slate)" font-size="10.5" text-anchor="middle" class="mono">1 MiB</text>
+
+
+    <rect x="728" y="244" width="92" height="92" rx="10" fill="url(#cipherDots)" stroke="var(--slate)" stroke-width="1.2"/>
+    <text x="774" y="298" fill="var(--slate)" font-size="10.5" text-anchor="middle" class="mono">1 MiB</text>
+
+
+    <rect x="620" y="344" width="92" height="92" rx="10" fill="url(#cipherDots)" stroke="var(--slate)" stroke-width="1.2"/>
+    <text x="666" y="398" fill="var(--slate)" font-size="10.5" text-anchor="middle" class="mono">1 MiB</text>
+
+
+    <rect x="728" y="344" width="92" height="92" rx="10" fill="url(#cipherDots)" stroke="var(--slate)" stroke-width="1.2"/>
+    <text x="774" y="398" fill="var(--slate)" font-size="10.5" text-anchor="middle" class="mono">1 MiB</text>
+
+
+  <rect x="840" y="244" width="200" height="192" rx="10" fill="var(--plate)" stroke="var(--hair)"/>
+  <text x="854" y="268" fill="var(--muted)" class="mono-sm">index record</text>
+  <text x="854" y="292" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace"><tspan x="854" dy="0">objectId: 6f2a…</tspan><tspan x="854" dy="22">epoch: 7</tspan><tspan x="854" dy="22">blobs: [4 CIDs]</tspan><tspan x="854" dy="22">wrappedDek: 80 B</tspan></text>
+  <text x="1040" y="518" fill="var(--slate)" text-anchor="end" class="small mono">no filename  ·  no true size</text>
+
+  <!-- transform -->
+  <line x1="500" y1="312" x2="600" y2="312" stroke="var(--key)" stroke-width="1.8" marker-end="url(#arrowKey)" stroke-linecap="round"/>
+  <text x="550" y="296" fill="var(--key)" text-anchor="middle" class="small mono">seal</text>
+  <line x1="600" y1="382" x2="500" y2="382" stroke="var(--key)" stroke-width="1.8" marker-end="url(#arrowKey)" stroke-linecap="round"/>
+  <text x="550" y="402" fill="var(--key)" text-anchor="middle" class="small mono">open</text>
+  <g stroke="var(--key)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="540.88" y="341.04" width="18.240000000000002" height="11.52" rx="1.92"/>
+      <path d="M 544.72 341.04 v -3.84 a 5.28 5.28 0 0 1 10.56 0 v 3.84"/>
+      <circle cx="550" cy="346.8" r="1.08" fill="var(--key)" stroke="none"/>
+    </g>
+
+  <!-- what the host learns -->
+  <rect x="40" y="566" width="490" height="96" rx="12" fill="var(--slate-soft)" stroke="var(--hair)"/>
+  <g stroke="var(--slate)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 59.44 591 q 7.56 -6.84 15.12 0 q -7.56 6.84 -15.12 0 z"/>
+      <circle cx="67" cy="591" r="2.34"/>
+    </g>
+  <text x="86" y="596" font-size="13" font-weight="650">The host learns</text>
+  <text x="58" y="624" class="small">bucket count  ·  write time  ·  CIDs  ·  record keys</text>
+  <text x="58" y="644" class="small muted">enough to see that something was written; not what it says.</text>
+
+  <rect x="570" y="566" width="490" height="96" rx="12" fill="var(--key-soft)" stroke="var(--key)"/>
+  <g stroke="var(--key)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="590.16" y="590.28" width="13.68" height="8.64" rx="1.44"/>
+      <path d="M 593.04 590.28 v -2.88 a 3.96 3.96 0 0 1 7.92 0 v 2.88"/>
+      <circle cx="597" cy="594.6" r="0.8099999999999999" fill="var(--key)" stroke="none"/>
+    </g>
+  <text x="616" y="596" font-size="13" font-weight="650">The host does not learn</text>
+  <text x="588" y="624" class="small">filename  ·  plaintext  ·  exact size  ·  MIME type</text>
+  <text x="588" y="644" class="small muted">the bucket narrows the size range; it does not reveal the exact length.</text>
+
+  <text x="550" y="696" text-anchor="middle" class="small muted">The record is the index. The blobs are the bytes. Both sit on untrusted storage.</text>
+
+</svg>

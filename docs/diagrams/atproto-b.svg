@@ -1,0 +1,248 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 720" role="img" aria-labelledby="title desc">
+<title id="title">Public repo compared with an ATProto Space</title>
+<desc id="desc">A public repo is readable by anyone with the DID or handle and serves blobs through public sync endpoints. A Space is a separate permissioned repo with an authority DID, members, and space credentials; public sync endpoints do not serve space-only blobs. The host still sees the bytes it stores. keytog encrypts Castle and Keep before upload either way.</desc>
+<style>
+  :root {
+    --ink: #1b1f24;
+    --muted: #5c6470;
+    --faint: #8b929c;
+    --hair: #d6dae0;
+    --surface: #ffffff;
+    --plate: #fbfbf9;
+    --town: #a16207;
+    --town-soft: #f6ecd8;
+    --castle: #0f766e;
+    --castle-soft: #e3f2ef;
+    --keep: #9f1239;
+    --keep-soft: #f9e5ea;
+    --slate: #475569;
+    --slate-soft: #eef0f3;
+    --key: #1d4ed8;
+    --key-soft: #e8eefc;
+    --ok: #166534;
+    --no: #991b1b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ink: #e8eaed;
+      --muted: #a5adb8;
+      --faint: #7f8791;
+      --hair: #343a43;
+      --surface: #171a1e;
+      --plate: #14171b;
+      --town: #e0aa4b;
+      --town-soft: #2a2113;
+      --castle: #5eead4;
+      --castle-soft: #102925;
+      --keep: #fb7185;
+      --keep-soft: #2c141a;
+      --slate: #94a3b8;
+      --slate-soft: #1b2028;
+      --key: #93c5fd;
+      --key-soft: #141f33;
+      --ok: #86efac;
+      --no: #fca5a5;
+    }
+  }
+  @media print {
+    :root {
+      --ink: #1b1f24;
+      --muted: #5c6470;
+      --faint: #8b929c;
+      --hair: #d6dae0;
+      --surface: #ffffff;
+      --plate: #ffffff;
+      --town: #a16207;
+      --town-soft: #f6ecd8;
+      --castle: #0f766e;
+      --castle-soft: #e3f2ef;
+      --keep: #9f1239;
+      --keep-soft: #f9e5ea;
+      --slate: #475569;
+      --slate-soft: #eef0f3;
+      --key: #1d4ed8;
+      --key-soft: #e8eefc;
+      --ok: #166534;
+      --no: #991b1b;
+    }
+  }
+  text {
+    font-family: "Avenir Next", "Segoe UI", ui-sans-serif, system-ui, -apple-system, sans-serif;
+    fill: var(--ink);
+  }
+  .mono {
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  .label {
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    fill: var(--muted);
+  }
+  .title { font-size: 25px; font-weight: 650; letter-spacing: -0.02em; }
+  .h { font-size: 17px; font-weight: 650; letter-spacing: -0.01em; }
+  .body { font-size: 14px; }
+  .small { font-size: 12px; fill: var(--muted); }
+  .mono-sm { font-size: 11.5px; }
+  .town { color: var(--town); }
+  .castle { color: var(--castle); }
+  .keep { color: var(--keep); }
+  .slate { color: var(--slate); }
+  .key { color: var(--key); }
+  .muted { color: var(--muted); }
+  .faint { color: var(--faint); }
+  .hairline { stroke: var(--hair); }
+  .dash { stroke-dasharray: 6 6; }
+  .fine-dash { stroke-dasharray: 3 5; }
+  .stroke { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+  .stroke-2 { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .wall { fill: none; stroke: currentColor; stroke-width: 5; stroke-linejoin: round; }
+  .wall-inner { fill: none; stroke: currentColor; stroke-width: 1.25; stroke-linejoin: round; opacity: 0.55; }
+</style>
+
+  <defs>
+    <pattern id="townDots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="4" cy="4" r="1.35" fill="var(--town)" opacity="0.28"/>
+      <circle cx="12" cy="12" r="0.9" fill="var(--town)" opacity="0.16"/>
+    </pattern>
+    <pattern id="castleHatch" width="11" height="11" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <line x1="0" y1="0" x2="0" y2="11" stroke="var(--castle)" stroke-width="1.1" opacity="0.2"/>
+    </pattern>
+    <pattern id="keepCross" width="12" height="12" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="12" y2="12" stroke="var(--keep)" stroke-width="1" opacity="0.2"/>
+      <line x1="12" y1="0" x2="0" y2="12" stroke="var(--keep)" stroke-width="1" opacity="0.13"/>
+    </pattern>
+    <pattern id="cipherDots" width="17" height="17" patternUnits="userSpaceOnUse">
+      <circle cx="3" cy="5" r="1.15" fill="var(--slate)" opacity="0.4"/>
+      <circle cx="11" cy="2" r="0.8" fill="var(--slate)" opacity="0.28"/>
+      <circle cx="14" cy="10" r="1" fill="var(--slate)" opacity="0.34"/>
+      <circle cx="6" cy="13" r="0.7" fill="var(--slate)" opacity="0.26"/>
+    </pattern>
+    <marker id="arrowInk" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--ink)"/>
+    </marker>
+    <marker id="arrowMuted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--muted)"/>
+    </marker>
+    <marker id="arrowTown" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--town)"/>
+    </marker>
+    <marker id="arrowCastle" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--castle)"/>
+    </marker>
+    <marker id="arrowKeep" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--keep)"/>
+    </marker>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--slate)"/>
+    </marker>
+    <marker id="arrowKey" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--key)"/>
+    </marker>
+  </defs>
+
+<rect width="1100" height="720" fill="var(--plate)"/>
+
+  <text x="40" y="42" class="label">FIG. 2B  /  ATPROTO</text>
+  <text x="40" y="78" class="title">Public repo vs Space</text>
+  <text x="40" y="102" class="body muted">Same host, different access path. Neither one is a confidentiality boundary.</text>
+
+  <!-- public column -->
+  <rect x="40" y="138" width="470" height="462" rx="16" fill="var(--surface)" stroke="var(--town)" stroke-width="1.5"/>
+  <rect x="60" y="154" width="93.7" height="24" rx="12" fill="var(--surface)" stroke="var(--town)"/>
+<text x="106.85" y="169.85" fill="var(--town)" font-size="11" text-anchor="middle" class="mono">PUBLIC REPO</text>
+  <g stroke="var(--town)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="480" cy="164" r="8.4"/>
+      <ellipse cx="480" cy="164" rx="3.5999999999999996" ry="8.4"/>
+      <line x1="471.6" y1="164" x2="488.4" y2="164"/>
+    </g>
+  <text x="60" y="204" font-size="21" font-weight="650">Open by default</text>
+  <text x="60" y="228" class="small muted">The repo your DID points at, readable by anyone.</text>
+
+  <line x1="60" y1="248" x2="490" y2="248" stroke="var(--hair)" stroke-width="1" stroke-linecap="round"/>
+
+    <text x="60" y="278" class="label">WHO CAN REACH IT</text>
+    <text x="60" y="302" class="body">Anyone with the repo DID or handle</text>
+    <text x="60" y="322" class="small muted">public readers, relays, AppViews</text>
+
+  <line x1="60" y1="314" x2="490" y2="314" stroke="var(--hair)" stroke-width="1" stroke-linecap="round"/>
+
+    <text x="60" y="344" class="label">RECORDS</text>
+    <text x="60" y="368" class="body">Signed records, public read</text>
+    <text x="60" y="388" class="small muted">manifest, entry, profile</text>
+
+  <line x1="60" y1="380" x2="490" y2="380" stroke="var(--hair)" stroke-width="1" stroke-linecap="round"/>
+
+    <text x="60" y="410" class="label">BLOBS</text>
+    <text x="60" y="434" class="body">sync.getBlob / listBlobs</text>
+    <text x="60" y="454" class="small muted">public content-addressed bytes</text>
+
+  <line x1="60" y1="446" x2="490" y2="446" stroke="var(--hair)" stroke-width="1" stroke-linecap="round"/>
+
+    <text x="60" y="476" class="label">WHAT THE HOST SEES</text>
+    <text x="60" y="500" class="body">Town plaintext; Castle / Keep ciphertext</text>
+    <text x="60" y="520" class="small muted">the host can read Town by design</text>
+
+  <line x1="60" y1="512" x2="490" y2="512" stroke="var(--hair)" stroke-width="1" stroke-linecap="round"/>
+
+    <text x="60" y="542" class="label">KEYTOG USES IT FOR</text>
+    <text x="60" y="566" class="body">Town</text>
+    <text x="60" y="586" class="small muted">and optionally encrypted Castle / Keep</text>
+
+
+  <!-- space column -->
+  <rect x="590" y="138" width="470" height="462" rx="16" fill="var(--surface)" stroke="var(--castle)" stroke-width="1.8" stroke-dasharray="8 5"/>
+  <rect x="610" y="154" width="53.5" height="24" rx="12" fill="var(--surface)" stroke="var(--castle)"/>
+<text x="636.75" y="169.85" fill="var(--castle)" font-size="11" text-anchor="middle" class="mono">SPACE</text>
+  <g stroke="var(--castle)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="1022" y="156" width="16" height="16" rx="2.4" stroke-dasharray="3 3"/>
+      <circle cx="1030" cy="162.8" r="2.4"/>
+      <path d="M 1030 165.2 v 3.5999999999999996"/>
+    </g>
+  <text x="610" y="204" font-size="21" font-weight="650">Permissioned by default</text>
+  <text x="610" y="228" class="small muted">A separate repo with its own authority and members.</text>
+
+  <line x1="610" y1="248" x2="1040" y2="248" stroke="var(--hair)" stroke-width="1" stroke-linecap="round"/>
+
+    <text x="610" y="278" class="label">WHO CAN REACH IT</text>
+    <text x="610" y="302" class="body">Members with a Space credential</text>
+    <text x="610" y="322" class="small muted">authority DID controls access</text>
+
+  <line x1="610" y1="314" x2="1040" y2="314" stroke="var(--hair)" stroke-width="1" stroke-linecap="round"/>
+
+    <text x="610" y="344" class="label">RECORDS</text>
+    <text x="610" y="368" class="body">Space-scoped records, not public</text>
+    <text x="610" y="388" class="small muted">same record model, different access</text>
+
+  <line x1="610" y1="380" x2="1040" y2="380" stroke="var(--hair)" stroke-width="1" stroke-linecap="round"/>
+
+    <text x="610" y="410" class="label">BLOBS</text>
+    <text x="610" y="434" class="body">space.getBlob, not public sync</text>
+    <text x="610" y="454" class="small muted">excluded from public sync on compliant hosts</text>
+
+  <line x1="610" y1="446" x2="1040" y2="446" stroke="var(--hair)" stroke-width="1" stroke-linecap="round"/>
+
+    <text x="610" y="476" class="label">WHAT THE HOST SEES</text>
+    <text x="610" y="500" class="body">Ciphertext + metadata</text>
+    <text x="610" y="520" class="small muted">the host still serves the bytes</text>
+
+  <line x1="610" y1="512" x2="1040" y2="512" stroke="var(--hair)" stroke-width="1" stroke-linecap="round"/>
+
+    <text x="610" y="542" class="label">KEYTOG USES IT FOR</text>
+    <text x="610" y="566" class="body">Castle; optionally Keep</text>
+    <text x="610" y="586" class="small muted">metadata isolation, not encryption</text>
+
+
+  <!-- mapping strip -->
+  <text x="40" y="624" class="label">WHERE EACH ZONE LIVES</text>
+  <rect x="40" y="638" width="154" height="24" rx="12" fill="var(--town-soft)" stroke="var(--town)"/>
+<text x="117" y="653.85" fill="var(--town)" font-size="11" text-anchor="middle" class="mono">TOWN  →  PUBLIC REPO</text>
+  <rect x="300" y="638" width="274.6" height="24" rx="12" fill="var(--castle-soft)" stroke="var(--castle)"/>
+<text x="437.3" y="653.85" fill="var(--castle)" font-size="11" text-anchor="middle" class="mono">CASTLE  →  SPACE OR PUBLIC + ENCRYPTED</text>
+  <rect x="700" y="638" width="261.20000000000005" height="24" rx="12" fill="var(--keep-soft)" stroke="var(--keep)"/>
+<text x="830.6" y="653.85" fill="var(--keep)" font-size="11" text-anchor="middle" class="mono">KEEP  →  SPACE OR PUBLIC + ENCRYPTED</text>
+
+  <rect x="40" y="676" width="1020" height="30" rx="8" fill="var(--slate-soft)" stroke="var(--hair)"/>
+  <text x="56" y="696" class="small muted">Access control is not confidentiality. The host can read what it serves; keytog encrypts before upload.</text>
+
+</svg>

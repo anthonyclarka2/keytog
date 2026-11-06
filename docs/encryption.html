@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Encryption: what the server can see | keytog concepts</title>
+  <meta name="description" content="How keytog encrypts files into fixed-size chunks and stores an index record on the PDS or Space, with three SVG diagram variants.">
+  <meta name="theme-color" content="#f3f4f1" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#101214" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/docs.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="site-header-inner">
+      <a class="brand" href="index.html" aria-label="keytog concepts home">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span class="brand-name">keytog</span>
+        <span class="brand-sub">concepts</span>
+      </a>
+      <nav class="site-nav" aria-label="Guide chapters">
+        <a href="index.html">Concepts</a>
+        <a href="zones.html">Zones</a>
+        <a href="atproto.html">ATProto</a>
+        <a href="encryption.html" aria-current="page">Encryption</a>
+        <a href="permissions.html">Permissions</a>
+        <a href="review.html">Review</a>
+      </nav>
+      <a class="status-badge" href="../SECURITY.md">pre-alpha / unaudited</a>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <p class="side-label">Concepts</p>
+      <nav class="side-nav" aria-label="Chapters">
+        <a href="index.html"><span class="n">00</span><span>Overview</span></a>
+        <a href="zones.html"><span class="n">01</span><span>Zones</span></a>
+        <a href="atproto.html"><span class="n">02</span><span>ATProto</span></a>
+        <a href="encryption.html" aria-current="page"><span class="n">03</span><span>Encryption</span></a>
+        <a href="permissions.html"><span class="n">04</span><span>Permissions</span></a>
+        <a href="review.html"><span class="n">05</span><span>Review</span></a>
+      </nav>
+      <div class="side-note">
+        <strong>Status</strong>
+        The container format is implemented. Castle and Keep envelope wiring is a design target.
+      </div>
+    </aside>
+
+    <main id="main" class="main">
+      <header class="chapter-head">
+        <p class="kicker">03 / encryption</p>
+        <h1>What the server can see.</h1>
+        <p class="deck">A file is split into fixed-size chunks, each sealed with a per-object key. The PDS stores an index record and opaque 1 MiB blobs.</p>
+        <div class="status-row">
+          <span class="chip chip-town">tck-frame/v1 implemented</span>
+          <span class="chip chip-castle">Castle/Keep envelopes design target</span>
+        </div>
+      </header>
+
+      <aside class="note">
+        <p><strong>The one-line version.</strong> The server sees the bucket count, write time, CIDs, and record keys. It does not see the filename, the plaintext, the exact size, or the MIME type.</p>
+      </aside>
+
+      <section class="section" id="variants">
+        <div class="section-head">
+          <h2>Three ways to draw the encryption story</h2>
+          <p>A is the before-and-after view. B is the build pipeline. C is the byte-level anatomy for a crypto review.</p>
+        </div>
+
+        <nav class="variant-jump" aria-label="Diagram variants">
+          <a href="#v-a" class="rec">A · Two views</a>
+          <a href="#v-b">B · File to record</a>
+          <a href="#v-c">C · Blob anatomy</a>
+        </nav>
+
+        <figure class="plate" id="v-a">
+          <div class="plate-head">
+            <div>
+              <span class="plate-label">Variant A / figure 3A</span>
+              <h3>The same object, two views</h3>
+            </div>
+            <div class="plate-tags">
+              <span class="tag tag-rec">Recommended</span>
+              <span class="tag">Non-experts</span>
+              <span class="tag">Threat model</span>
+            </div>
+          </div>
+          <p class="scroll-hint">Scroll the diagram sideways if labels are small.</p>
+          <div class="diagram-scroll">
+            <img src="diagrams/encryption-a.svg" width="1100" height="720" alt="On the device, a PDF has a name, plaintext, true size, and a per-object key. On the PDS or Space, the same object is four 1 MiB ciphertext blobs and an index record with object ID, epoch, blob CIDs, and a wrapped key. The host learns the bucket count, write time, CIDs, and record keys, but not the filename, plaintext, exact size, or MIME type.">
+          </div>
+          <figcaption>
+            <p><strong>What it shows.</strong> The cleanest split between what you see and what the host sees. The left side is the plaintext object; the right side is its stored form. The bucket count is visible; the true count is not.</p>
+            <p><strong>Trade-off.</strong> The best first diagram for a non-specialist. It compresses the key hierarchy into one DEK line, so use C or the permissions chapter when the key path matters.</p>
+            <div class="plate-links">
+              <a href="diagrams/encryption-a.svg" target="_blank" rel="noopener">Open full-size SVG</a>
+              <a href="#v-b">Next: the pipeline</a>
+            </div>
+            <details class="text-alt">
+              <summary>Text description</summary>
+              <p>The left panel shows a plaintext PDF named tax-2025.pdf, 2.7 MB, with a preview of its bytes and a per-object data encryption key. The right panel shows four 1 MiB ciphertext blobs and an index record with objectId, epoch, four blob CIDs, and a wrapped data encryption key. The panel notes that the host learns the padded bucket count, write time, CIDs, and record keys, but not the filename, plaintext, exact size, or MIME type.</p>
+            </details>
+          </figcaption>
+        </figure>
+
+        <figure class="plate" id="v-b">
+          <div class="plate-head">
+            <div>
+              <span class="plate-label">Variant B / figure 3B</span>
+              <h3>From file to record</h3>
+            </div>
+            <div class="plate-tags">
+              <span class="tag">Pipeline</span>
+              <span class="tag">Implementers</span>
+            </div>
+          </div>
+          <p class="scroll-hint">Scroll the diagram sideways if labels are small.</p>
+          <div class="diagram-scroll">
+            <img src="diagrams/encryption-b.svg" width="1100" height="720" alt="Five stages take a plaintext file to a record: file, chunk into 1 MiB pieces, seal each chunk with XChaCha20-Poly1305, upload the blobs, and create a record with blob CIDs and a wrapped DEK. A key path shows the per-object DEK wrapped by the zone epoch key and stored as wrappedDek.">
+          </div>
+          <figcaption>
+            <p><strong>What it shows.</strong> The order of operations: chunk, pad, seal, upload, reference. The key lane makes the DEK/zone-key split explicit.</p>
+            <p><strong>Trade-off.</strong> The most actionable diagram for an implementer. It is process-heavy and assumes the reader already knows why the record and blobs are separate, so pair it with A or the ATProto chapter.</p>
+            <div class="plate-links">
+              <a href="diagrams/encryption-b.svg" target="_blank" rel="noopener">Open full-size SVG</a>
+              <a href="#v-c">Next: blob anatomy</a>
+            </div>
+            <details class="text-alt">
+              <summary>Text description</summary>
+              <p>Five numbered stages: File, Chunk, Seal, Upload, Record. File is split into exactly 1 MiB chunks and padded to a power-of-two bucket. Each chunk is sealed with XChaCha20-Poly1305 using a 24-byte nonce and a 16-byte tag. Sealed chunks are uploaded, then a record references them by CID. A key lane shows the per-object DEK wrapped by the Castle or Keep zone epoch key and stored as wrappedDek in the record.</p>
+            </details>
+          </figcaption>
+        </figure>
+
+        <figure class="plate" id="v-c">
+          <div class="plate-head">
+            <div>
+              <span class="plate-label">Variant C / figure 3C</span>
+              <h3>Inside one 1 MiB blob</h3>
+            </div>
+            <div class="plate-tags">
+              <span class="tag">Crypto review</span>
+              <span class="tag">Byte layout</span>
+            </div>
+          </div>
+          <p class="scroll-hint">Scroll the diagram sideways if labels are small.</p>
+          <div class="diagram-scroll">
+            <img src="diagrams/encryption-c.svg" width="1100" height="760" alt="A 1 MiB blob is a 24-byte nonce, 1,048,536 bytes of ciphertext, and a 16-byte tag. Chunk zero carries a 24-byte encrypted header with magic, true length, true chunk count, padded chunk count, and flags. The public record stores object ID, epoch, blob CIDs, and a wrapped DEK. Bucket padding adds dummy chunks, and the AAD binds vault, zone, epoch, object, chunk index, padded count, dummy flag, and nonce.">
+          </div>
+          <figcaption>
+            <p><strong>What it shows.</strong> The exact wire layout and the encrypted header. It is the diagram that answers “what does the PDS actually hold?” at byte level.</p>
+            <p><strong>Trade-off.</strong> The most precise variant and the best one for a crypto or format review. It is too dense for a first explanation; the byte counts will distract a general reader.</p>
+            <div class="plate-links">
+              <a href="diagrams/encryption-c.svg" target="_blank" rel="noopener">Open full-size SVG</a>
+              <a href="permissions.html">Next chapter: permissions</a>
+            </div>
+            <details class="text-alt">
+              <summary>Text description</summary>
+              <p>Each blob is exactly 1,048,576 bytes: a 24-byte nonce, 1,048,536 bytes of ciphertext, and a 16-byte authentication tag. Inside chunk zero's encrypted payload is a 24-byte header with magic, true plaintext length, true chunk count, padded chunk count, and flags. The public index record stores objectId, epoch, blob CIDs, and a wrapped DEK. Bucket padding adds dummy chunks encrypted under the same DEK. The AAD binds vault, zone, epoch, object, chunk index, padded count, dummy flag, and nonce.</p>
+            </details>
+          </figcaption>
+        </figure>
+      </section>
+
+      <section class="section prose">
+        <h2>The rules that matter</h2>
+        <ul>
+          <li><strong>Every blob is exactly 1 MiB.</strong> Fixed size removes the obvious length signal and makes upload limits predictable.</li>
+          <li><strong>The true length and true chunk count live inside the encrypted header.</strong> The host sees the padded bucket, not the exact object size.</li>
+          <li><strong>The record is the index.</strong> It holds the object ID, epoch, blob CIDs, and a wrapped key, never the plaintext.</li>
+          <li><strong>The AAD binds context.</strong> Vault, zone, epoch, object, chunk index, padded count, dummy flag, and nonce are authenticated. A moved or altered chunk fails to open.</li>
+          <li><strong>Per-object keys are independent.</strong> A zone-key compromise does not automatically expose every object ever written.</li>
+        </ul>
+      </section>
+
+      <section class="section prose">
+        <h2>What still leaks</h2>
+        <p>Encryption is not traffic analysis. The host still sees when you write, how many records you write, which blob CIDs exist, and the padded bucket for each object. A bucket of 4 means the true count is 3 or 4, not exactly 3. Write cadence and access patterns remain visible unless a later phase adds cover traffic.</p>
+        <p>The design goal is narrower and honest: the host learns no Castle or Keep plaintext and no zone key material from the stored records and blobs.</p>
+      </section>
+
+      <aside class="review-note">
+        <h2>Review notes</h2>
+        <p><strong>Use A as the main diagram, and C as the technical appendix.</strong> A gives a non-specialist the privacy story in one view. C gives a reviewer the details they will ask for next. B is the bridge for implementers.</p>
+        <ul>
+          <li><strong>A:</strong> the clearest “host sees / host does not see” split. The DEK line is simplified by design.</li>
+          <li><strong>B:</strong> the best sequence for a build or backup conversation. The five stages survive grayscale; the key lane needs color or the key icons.</li>
+          <li><strong>C:</strong> the most information-dense plate. The exact byte counts are correct; the 24-byte header strip is the part to check first.</li>
+        </ul>
+      </aside>
+
+      <footer class="chapter-footer">
+        <div>
+          <span class="label">Previous</span>
+          <a href="atproto.html">&larr; ATProto</a>
+        </div>
+        <div class="next">
+          <span class="label">Next</span>
+          <a href="permissions.html">Who can do what &rarr;</a>
+        </div>
+      </footer>
+
+      <section class="sources">
+        <h2>Sources</h2>
+        <ul>
+          <li><a href="../plans/RESEARCH-atproto-keybase.md">RESEARCH §5</a></li>
+          <li><a href="../plans/SPEC-atproto-town-castle-keep-v0.1.md">SPEC §6, §7, §9</a></li>
+          <li><a href="../plans/PHASE-1.md">PHASE-1, tck-frame/v1</a></li>
+          <li><a href="../CONTEXT.md">CONTEXT, container decisions</a></li>
+        </ul>
+      </section>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <div class="site-footer-inner">
+      <span>keytog concept guide. Static pages, no tracking, no build step.</span>
+      <span>Pre-alpha and unaudited. <a href="../SECURITY.md">Security policy</a>.</span>
+    </div>
+  </footer>
+</body>
+</html>

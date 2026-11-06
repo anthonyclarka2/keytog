@@ -1,0 +1,266 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 720" role="img" aria-labelledby="title desc">
+<title id="title">Blob lifecycle: upload, reference, associate, read, collect</title>
+<desc id="desc">The client uploads a blob to temporary storage, creates a record that references the blob CID, and the host associates the blob with the public repo or the Space. Readers fetch public blobs through sync.getBlob and Space blobs through space.getBlob with a credential. Unreferenced temporary blobs are garbage-collected. A repo CAR export contains records but not blobs, so blobs need a separate backup pass.</desc>
+<style>
+  :root {
+    --ink: #1b1f24;
+    --muted: #5c6470;
+    --faint: #8b929c;
+    --hair: #d6dae0;
+    --surface: #ffffff;
+    --plate: #fbfbf9;
+    --town: #a16207;
+    --town-soft: #f6ecd8;
+    --castle: #0f766e;
+    --castle-soft: #e3f2ef;
+    --keep: #9f1239;
+    --keep-soft: #f9e5ea;
+    --slate: #475569;
+    --slate-soft: #eef0f3;
+    --key: #1d4ed8;
+    --key-soft: #e8eefc;
+    --ok: #166534;
+    --no: #991b1b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ink: #e8eaed;
+      --muted: #a5adb8;
+      --faint: #7f8791;
+      --hair: #343a43;
+      --surface: #171a1e;
+      --plate: #14171b;
+      --town: #e0aa4b;
+      --town-soft: #2a2113;
+      --castle: #5eead4;
+      --castle-soft: #102925;
+      --keep: #fb7185;
+      --keep-soft: #2c141a;
+      --slate: #94a3b8;
+      --slate-soft: #1b2028;
+      --key: #93c5fd;
+      --key-soft: #141f33;
+      --ok: #86efac;
+      --no: #fca5a5;
+    }
+  }
+  @media print {
+    :root {
+      --ink: #1b1f24;
+      --muted: #5c6470;
+      --faint: #8b929c;
+      --hair: #d6dae0;
+      --surface: #ffffff;
+      --plate: #ffffff;
+      --town: #a16207;
+      --town-soft: #f6ecd8;
+      --castle: #0f766e;
+      --castle-soft: #e3f2ef;
+      --keep: #9f1239;
+      --keep-soft: #f9e5ea;
+      --slate: #475569;
+      --slate-soft: #eef0f3;
+      --key: #1d4ed8;
+      --key-soft: #e8eefc;
+      --ok: #166534;
+      --no: #991b1b;
+    }
+  }
+  text {
+    font-family: "Avenir Next", "Segoe UI", ui-sans-serif, system-ui, -apple-system, sans-serif;
+    fill: var(--ink);
+  }
+  .mono {
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  .label {
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    fill: var(--muted);
+  }
+  .title { font-size: 25px; font-weight: 650; letter-spacing: -0.02em; }
+  .h { font-size: 17px; font-weight: 650; letter-spacing: -0.01em; }
+  .body { font-size: 14px; }
+  .small { font-size: 12px; fill: var(--muted); }
+  .mono-sm { font-size: 11.5px; }
+  .town { color: var(--town); }
+  .castle { color: var(--castle); }
+  .keep { color: var(--keep); }
+  .slate { color: var(--slate); }
+  .key { color: var(--key); }
+  .muted { color: var(--muted); }
+  .faint { color: var(--faint); }
+  .hairline { stroke: var(--hair); }
+  .dash { stroke-dasharray: 6 6; }
+  .fine-dash { stroke-dasharray: 3 5; }
+  .stroke { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+  .stroke-2 { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .wall { fill: none; stroke: currentColor; stroke-width: 5; stroke-linejoin: round; }
+  .wall-inner { fill: none; stroke: currentColor; stroke-width: 1.25; stroke-linejoin: round; opacity: 0.55; }
+</style>
+
+  <defs>
+    <pattern id="townDots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="4" cy="4" r="1.35" fill="var(--town)" opacity="0.28"/>
+      <circle cx="12" cy="12" r="0.9" fill="var(--town)" opacity="0.16"/>
+    </pattern>
+    <pattern id="castleHatch" width="11" height="11" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <line x1="0" y1="0" x2="0" y2="11" stroke="var(--castle)" stroke-width="1.1" opacity="0.2"/>
+    </pattern>
+    <pattern id="keepCross" width="12" height="12" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="12" y2="12" stroke="var(--keep)" stroke-width="1" opacity="0.2"/>
+      <line x1="12" y1="0" x2="0" y2="12" stroke="var(--keep)" stroke-width="1" opacity="0.13"/>
+    </pattern>
+    <pattern id="cipherDots" width="17" height="17" patternUnits="userSpaceOnUse">
+      <circle cx="3" cy="5" r="1.15" fill="var(--slate)" opacity="0.4"/>
+      <circle cx="11" cy="2" r="0.8" fill="var(--slate)" opacity="0.28"/>
+      <circle cx="14" cy="10" r="1" fill="var(--slate)" opacity="0.34"/>
+      <circle cx="6" cy="13" r="0.7" fill="var(--slate)" opacity="0.26"/>
+    </pattern>
+    <marker id="arrowInk" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--ink)"/>
+    </marker>
+    <marker id="arrowMuted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--muted)"/>
+    </marker>
+    <marker id="arrowTown" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--town)"/>
+    </marker>
+    <marker id="arrowCastle" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--castle)"/>
+    </marker>
+    <marker id="arrowKeep" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--keep)"/>
+    </marker>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--slate)"/>
+    </marker>
+    <marker id="arrowKey" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--key)"/>
+    </marker>
+  </defs>
+
+<rect width="1100" height="720" fill="var(--plate)"/>
+
+  <text x="40" y="42" class="label">FIG. 2C  /  ATPROTO</text>
+  <text x="40" y="78" class="title">The blob lifecycle</text>
+  <text x="40" y="102" class="body muted">A record is the index. The blob is the bytes. They move separately.</text>
+
+  <text x="260" y="132" fill="var(--muted)" text-anchor="middle" class="mono-sm">1  UPLOAD</text><line x1="260" y1="144" x2="260" y2="610" stroke="var(--hair)" stroke-width="1" stroke-dasharray="2 6" stroke-linecap="round"/><text x="450" y="132" fill="var(--muted)" text-anchor="middle" class="mono-sm">2  REFERENCE</text><line x1="450" y1="144" x2="450" y2="610" stroke="var(--hair)" stroke-width="1" stroke-dasharray="2 6" stroke-linecap="round"/><text x="640" y="132" fill="var(--muted)" text-anchor="middle" class="mono-sm">3  ASSOCIATE</text><line x1="640" y1="144" x2="640" y2="610" stroke="var(--hair)" stroke-width="1" stroke-dasharray="2 6" stroke-linecap="round"/><text x="830" y="132" fill="var(--castle)" text-anchor="middle" class="mono-sm">4  READ</text><line x1="830" y1="144" x2="830" y2="610" stroke="var(--hair)" stroke-width="1" stroke-dasharray="2 6" stroke-linecap="round"/><text x="1000" y="132" fill="var(--muted)" text-anchor="middle" class="mono-sm">5  COLLECT</text><line x1="1000" y1="144" x2="1000" y2="610" stroke="var(--hair)" stroke-width="1" stroke-dasharray="2 6" stroke-linecap="round"/>
+
+
+    <line x1="40" y1="230" x2="1060" y2="230" stroke="var(--hair)" stroke-width="1" stroke-linecap="round"/>
+    <g stroke="var(--muted)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="40" y="172" width="18" height="22.5" rx="2.16"/>
+      <line x1="43.6" y1="190.36" x2="54.4" y2="190.36"/>
+    </g>
+    <text x="68" y="186" fill="var(--muted)" letter-spacing="0.12em" class="mono-sm">CLIENT</text>
+
+
+    <line x1="40" y1="350" x2="1060" y2="350" stroke="var(--hair)" stroke-width="1" stroke-linecap="round"/>
+    <g stroke="var(--muted)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="41.8" y="293.8" width="14.4" height="5.040000000000001" rx="0.9"/>
+      <rect x="41.8" y="300.28" width="14.4" height="5.040000000000001" rx="0.9"/>
+      <circle cx="44.68" cy="296.32" r="0.6300000000000001" fill="var(--muted)" stroke="none"/>
+      <circle cx="44.68" cy="302.8" r="0.6300000000000001" fill="var(--muted)" stroke="none"/>
+    </g>
+    <text x="68" y="306" fill="var(--muted)" letter-spacing="0.12em" class="mono-sm">PDS TEMP</text>
+
+
+    <line x1="40" y1="470" x2="1060" y2="470" stroke="var(--hair)" stroke-width="1" stroke-linecap="round"/>
+    <g stroke="var(--muted)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 43.24 413.44 h 7.56 l 3.96 3.96 v 11.16 h -11.52 z"/>
+      <path d="M 50.8 413.44 v 3.96 h 3.96"/>
+      <line x1="45.4" y1="421.36" x2="51.88" y2="421.36"/>
+      <line x1="45.4" y1="424.24" x2="50.08" y2="424.24"/>
+    </g>
+    <text x="68" y="426" fill="var(--muted)" letter-spacing="0.12em" class="mono-sm">REPO</text>
+
+
+    <line x1="40" y1="590" x2="1060" y2="590" stroke="var(--hair)" stroke-width="1" stroke-linecap="round"/>
+    <g stroke="var(--muted)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 41.44 541 q 7.56 -6.84 15.12 0 q -7.56 6.84 -15.12 0 z"/>
+      <circle cx="49" cy="541" r="2.34"/>
+    </g>
+    <text x="68" y="546" fill="var(--muted)" letter-spacing="0.12em" class="mono-sm">READER</text>
+
+
+  <!-- step 1 -->
+
+    <rect x="190" y="164" width="142" height="56" rx="9" fill="var(--surface)" stroke="var(--ink)" stroke-width="1.2"/>
+    <text x="202" y="188" font-size="13" font-weight="650">your client</text>
+    <text x="202" y="208" fill="var(--muted)" font-size="11.5">holds keys</text>
+
+
+    <rect x="190" y="284" width="142" height="56" rx="9" fill="var(--surface)" stroke="var(--slate)" stroke-width="1.2"/>
+    <text x="202" y="308" font-size="13" font-weight="650">temp blob</text>
+    <text x="202" y="328" fill="var(--muted)" font-size="11.5">hours only</text>
+
+  <line x1="261" y1="220" x2="261" y2="284" stroke="var(--ink)" stroke-width="1.6" marker-end="url(#arrowInk)" stroke-linecap="round"/>
+  <text x="270" y="256" class="small mono">uploadBlob</text>
+
+  <!-- step 2 -->
+
+    <rect x="380" y="164" width="142" height="56" rx="9" fill="var(--surface)" stroke="var(--ink)" stroke-width="1.2"/>
+    <text x="392" y="188" font-size="13" font-weight="650">createRecord</text>
+    <text x="392" y="208" fill="var(--muted)" font-size="11.5">blobs[] + CID</text>
+
+
+    <rect x="380" y="404" width="142" height="56" rx="9" fill="var(--surface)" stroke="var(--town)" stroke-width="1.2"/>
+    <text x="392" y="428" font-size="13" font-weight="650">record</text>
+    <text x="392" y="448" fill="var(--muted)" font-size="11.5">references blob</text>
+
+  <line x1="451" y1="220" x2="451" y2="404" stroke="var(--ink)" stroke-width="1.6" marker-end="url(#arrowInk)" stroke-linecap="round"/>
+  <text x="460" y="310" class="small mono">createRecord</text>
+  <text x="460" y="328" class="small muted">atomic reference</text>
+
+  <!-- step 3 -->
+
+    <rect x="570" y="284" width="142" height="56" rx="9" fill="var(--surface)" stroke="var(--slate)" stroke-width="1.2"/>
+    <text x="582" y="308" font-size="13" font-weight="650">temp blob</text>
+    <text x="582" y="328" fill="var(--muted)" font-size="11.5">still temporary</text>
+
+
+    <rect x="570" y="404" width="142" height="56" rx="9" fill="var(--surface)" stroke="var(--castle)" stroke-width="1.2"/>
+    <text x="582" y="428" font-size="13" font-weight="650">blob linked</text>
+    <text x="582" y="448" fill="var(--muted)" font-size="11.5">to the record</text>
+
+  <line x1="641" y1="340" x2="641" y2="404" stroke="var(--castle)" stroke-width="1.6" marker-end="url(#arrowCastle)" stroke-linecap="round"/>
+  <text x="650" y="376" class="small mono">associate</text>
+  <line x1="522" y1="432" x2="570" y2="432" stroke="var(--castle)" stroke-width="1.4" marker-end="url(#arrowCastle)" stroke-linecap="round"/>
+
+  <!-- step 4 -->
+
+    <rect x="760" y="404" width="142" height="56" rx="9" fill="var(--surface)" stroke="var(--castle)" stroke-width="1.2"/>
+    <text x="772" y="428" font-size="13" font-weight="650">public or Space</text>
+    <text x="772" y="448" fill="var(--muted)" font-size="11.5">reachable now</text>
+
+
+    <rect x="760" y="524" width="142" height="56" rx="9" fill="var(--surface)" stroke="var(--ink)" stroke-width="1.2"/>
+    <text x="772" y="548" font-size="13" font-weight="650">reader</text>
+    <text x="772" y="568" fill="var(--muted)" font-size="11.5">credential if Space</text>
+
+  <line x1="831" y1="460" x2="831" y2="524" stroke="var(--castle)" stroke-width="1.6" marker-end="url(#arrowCastle)" stroke-linecap="round"/>
+  <text x="840" y="488" class="small mono">getBlob</text>
+  <text x="840" y="506" class="small muted">public / space</text>
+
+  <!-- step 5 -->
+
+    <rect x="940" y="284" width="120" height="56" rx="9" fill="var(--surface)" stroke="var(--slate)" stroke-width="1.2"/>
+    <text x="952" y="308" font-size="13" font-weight="650">unreferenced</text>
+    <text x="952" y="328" fill="var(--muted)" font-size="11.5">GC after hours</text>
+
+  <text x="1000" y="368" text-anchor="middle" class="small muted">deleted from temp storage</text>
+
+  <rect x="40" y="642" width="1020" height="52" rx="10" fill="var(--slate-soft)" stroke="var(--hair)"/>
+  <g stroke="var(--slate)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 59.24 657.44 h 7.56 l 3.96 3.96 v 11.16 h -11.52 z"/>
+      <path d="M 66.8 657.44 v 3.96 h 3.96"/>
+      <line x1="61.4" y1="665.36" x2="67.88" y2="665.36"/>
+      <line x1="61.4" y1="668.24" x2="66.08" y2="668.24"/>
+    </g>
+  <text x="84" y="670" font-size="13" font-weight="650">A repo export is not a blob backup.</text>
+  <text x="84" y="688" class="small muted">CAR exports records. Fetch blobs separately; verify each CID by re-hashing.</text>
+
+</svg>

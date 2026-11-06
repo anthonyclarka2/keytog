@@ -1,0 +1,405 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 780" role="img" aria-labelledby="title desc">
+<title id="title">Keyring: which keys unlock Town, Castle, and Keep</title>
+<desc id="desc">Town is verified with public keys: the offline TAK signs the manifest and the delegated Publisher signs entries and the head. Castle opens with a member device key, then the member per-user key, then the Castle epoch key, which wraps per-object data encryption keys; a mousehole grant can wrap one object key directly to one member. A wall separates Castle from Keep. Keep opens with a principal device key or a three-of-five recovery quorum, then the Keep epoch key, then per-object keys. Revocation rotates the epoch and is forward-only.</desc>
+<style>
+  :root {
+    --ink: #1b1f24;
+    --muted: #5c6470;
+    --faint: #8b929c;
+    --hair: #d6dae0;
+    --surface: #ffffff;
+    --plate: #fbfbf9;
+    --town: #a16207;
+    --town-soft: #f6ecd8;
+    --castle: #0f766e;
+    --castle-soft: #e3f2ef;
+    --keep: #9f1239;
+    --keep-soft: #f9e5ea;
+    --slate: #475569;
+    --slate-soft: #eef0f3;
+    --key: #1d4ed8;
+    --key-soft: #e8eefc;
+    --ok: #166534;
+    --no: #991b1b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ink: #e8eaed;
+      --muted: #a5adb8;
+      --faint: #7f8791;
+      --hair: #343a43;
+      --surface: #171a1e;
+      --plate: #14171b;
+      --town: #e0aa4b;
+      --town-soft: #2a2113;
+      --castle: #5eead4;
+      --castle-soft: #102925;
+      --keep: #fb7185;
+      --keep-soft: #2c141a;
+      --slate: #94a3b8;
+      --slate-soft: #1b2028;
+      --key: #93c5fd;
+      --key-soft: #141f33;
+      --ok: #86efac;
+      --no: #fca5a5;
+    }
+  }
+  @media print {
+    :root {
+      --ink: #1b1f24;
+      --muted: #5c6470;
+      --faint: #8b929c;
+      --hair: #d6dae0;
+      --surface: #ffffff;
+      --plate: #ffffff;
+      --town: #a16207;
+      --town-soft: #f6ecd8;
+      --castle: #0f766e;
+      --castle-soft: #e3f2ef;
+      --keep: #9f1239;
+      --keep-soft: #f9e5ea;
+      --slate: #475569;
+      --slate-soft: #eef0f3;
+      --key: #1d4ed8;
+      --key-soft: #e8eefc;
+      --ok: #166534;
+      --no: #991b1b;
+    }
+  }
+  text {
+    font-family: "Avenir Next", "Segoe UI", ui-sans-serif, system-ui, -apple-system, sans-serif;
+    fill: var(--ink);
+  }
+  .mono {
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  .label {
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    fill: var(--muted);
+  }
+  .title { font-size: 25px; font-weight: 650; letter-spacing: -0.02em; }
+  .h { font-size: 17px; font-weight: 650; letter-spacing: -0.01em; }
+  .body { font-size: 14px; }
+  .small { font-size: 12px; fill: var(--muted); }
+  .mono-sm { font-size: 11.5px; }
+  .town { color: var(--town); }
+  .castle { color: var(--castle); }
+  .keep { color: var(--keep); }
+  .slate { color: var(--slate); }
+  .key { color: var(--key); }
+  .muted { color: var(--muted); }
+  .faint { color: var(--faint); }
+  .hairline { stroke: var(--hair); }
+  .dash { stroke-dasharray: 6 6; }
+  .fine-dash { stroke-dasharray: 3 5; }
+  .stroke { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+  .stroke-2 { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .wall { fill: none; stroke: currentColor; stroke-width: 5; stroke-linejoin: round; }
+  .wall-inner { fill: none; stroke: currentColor; stroke-width: 1.25; stroke-linejoin: round; opacity: 0.55; }
+</style>
+
+  <defs>
+    <pattern id="townDots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="4" cy="4" r="1.35" fill="var(--town)" opacity="0.28"/>
+      <circle cx="12" cy="12" r="0.9" fill="var(--town)" opacity="0.16"/>
+    </pattern>
+    <pattern id="castleHatch" width="11" height="11" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <line x1="0" y1="0" x2="0" y2="11" stroke="var(--castle)" stroke-width="1.1" opacity="0.2"/>
+    </pattern>
+    <pattern id="keepCross" width="12" height="12" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="12" y2="12" stroke="var(--keep)" stroke-width="1" opacity="0.2"/>
+      <line x1="12" y1="0" x2="0" y2="12" stroke="var(--keep)" stroke-width="1" opacity="0.13"/>
+    </pattern>
+    <pattern id="cipherDots" width="17" height="17" patternUnits="userSpaceOnUse">
+      <circle cx="3" cy="5" r="1.15" fill="var(--slate)" opacity="0.4"/>
+      <circle cx="11" cy="2" r="0.8" fill="var(--slate)" opacity="0.28"/>
+      <circle cx="14" cy="10" r="1" fill="var(--slate)" opacity="0.34"/>
+      <circle cx="6" cy="13" r="0.7" fill="var(--slate)" opacity="0.26"/>
+    </pattern>
+    <marker id="arrowInk" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--ink)"/>
+    </marker>
+    <marker id="arrowMuted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--muted)"/>
+    </marker>
+    <marker id="arrowTown" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--town)"/>
+    </marker>
+    <marker id="arrowCastle" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--castle)"/>
+    </marker>
+    <marker id="arrowKeep" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--keep)"/>
+    </marker>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--slate)"/>
+    </marker>
+    <marker id="arrowKey" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--key)"/>
+    </marker>
+  </defs>
+
+<rect width="1100" height="780" fill="var(--plate)"/>
+
+  <text x="40" y="42" class="label">FIG. 4B  /  PERMISSIONS</text>
+  <text x="40" y="78" class="title">The keyring behind the matrix</text>
+  <text x="40" y="102" class="body muted">Each zone opens with a different key. The Castle keyring never reaches the Keep.</text>
+
+  <!-- Town lane -->
+  <rect x="40" y="136" width="1020" height="118" rx="14" fill="var(--town-soft)" stroke="var(--town)" stroke-width="1.2"/>
+  <rect x="58" y="152" width="46.8" height="24" rx="12" fill="var(--surface)" stroke="var(--town)"/>
+<text x="81.4" y="167.85" fill="var(--town)" font-size="11" text-anchor="middle" class="mono">TOWN</text>
+  <text x="58" y="198" fill="var(--muted)" font-size="12">verify only</text>
+  <text x="58" y="218" fill="var(--muted)" font-size="11">no shared secret</text>
+
+
+    <rect x="180" y="154" width="148" height="42" rx="9" fill="var(--surface)" stroke="var(--town)" stroke-width="1.2"/>
+    <g stroke="var(--town)" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="198" cy="177" r="4"/>
+      <line x1="201" y1="180" x2="210" y2="189"/>
+      <line x1="205.2" y1="184.2" x2="208.4" y2="181"/>
+      <line x1="207.6" y1="186.6" x2="210.8" y2="183.4"/>
+    </g>
+    <text x="220" y="177" font-size="12.5" font-weight="650">TAK (offline)</text>
+    <text x="220" y="194" fill="var(--muted)" font-size="10.5">signs manifest</text>
+
+  <line x1="328" y1="175" x2="368" y2="175" stroke="var(--town)" stroke-width="1.4" marker-end="url(#arrowTown)" stroke-linecap="round"/>
+
+    <rect x="368" y="154" width="178" height="42" rx="9" fill="var(--surface)" stroke="var(--town)" stroke-width="1.2"/>
+    <g stroke="var(--town)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 383.6 171.6 h 8.4 l 4.4 4.4 v 12.4 h -12.8 z"/>
+      <path d="M 392 171.6 v 4.4 h 4.4"/>
+      <line x1="386" y1="180.4" x2="393.2" y2="180.4"/>
+      <line x1="386" y1="183.6" x2="391.2" y2="183.6"/>
+    </g>
+    <text x="408" y="177" font-size="12.5" font-weight="650">manifest + anchor</text>
+    <text x="408" y="194" fill="var(--muted)" font-size="10.5">pins authority</text>
+
+  <line x1="546" y1="175" x2="586" y2="175" stroke="var(--town)" stroke-width="1.4" marker-end="url(#arrowTown)" stroke-linecap="round"/>
+
+    <rect x="586" y="154" width="138" height="42" rx="9" fill="var(--surface)" stroke="var(--town)" stroke-width="1.2"/>
+    <g stroke="var(--town)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 599.6 180 q 8.4 -7.6 16.8 0 q -8.4 7.6 -16.8 0 z"/>
+      <circle cx="608" cy="180" r="2.6"/>
+    </g>
+    <text x="626" y="177" font-size="12.5" font-weight="650">anyone</text>
+    <text x="626" y="194" fill="var(--muted)" font-size="10.5">public verify</text>
+
+
+
+    <rect x="180" y="202" width="148" height="42" rx="9" fill="var(--surface)" stroke="var(--town)" stroke-width="1.2"/>
+    <g stroke="var(--town)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 195.6 234.4 l 2 -5.2 l 9.200000000000001 -9.200000000000001 l 3.2 3.2 l -9.200000000000001 9.200000000000001 z"/>
+      <line x1="197.6" y1="229.2" x2="200.8" y2="232.4"/>
+    </g>
+    <text x="220" y="225" font-size="12.5" font-weight="650">Publisher</text>
+    <text x="220" y="242" fill="var(--muted)" font-size="10.5">delegated town.write</text>
+
+  <line x1="328" y1="223" x2="368" y2="223" stroke="var(--town)" stroke-width="1.4" marker-end="url(#arrowTown)" stroke-linecap="round"/>
+
+    <rect x="368" y="202" width="178" height="42" rx="9" fill="var(--surface)" stroke="var(--town)" stroke-width="1.2"/>
+    <g stroke="var(--town)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 383.6 219.6 h 8.4 l 4.4 4.4 v 12.4 h -12.8 z"/>
+      <path d="M 392 219.6 v 4.4 h 4.4"/>
+      <line x1="386" y1="228.4" x2="393.2" y2="228.4"/>
+      <line x1="386" y1="231.6" x2="391.2" y2="231.6"/>
+    </g>
+    <text x="408" y="225" font-size="12.5" font-weight="650">entries + head</text>
+    <text x="408" y="242" fill="var(--muted)" font-size="10.5">signed, hash-chained</text>
+
+  <line x1="546" y1="223" x2="586" y2="223" stroke="var(--town)" stroke-width="1.4" marker-end="url(#arrowTown)" stroke-linecap="round"/>
+
+    <rect x="586" y="202" width="138" height="42" rx="9" fill="var(--surface)" stroke="var(--town)" stroke-width="1.2"/>
+    <g stroke="var(--town)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 599.6 228 q 8.4 -7.6 16.8 0 q -8.4 7.6 -16.8 0 z"/>
+      <circle cx="608" cy="228" r="2.6"/>
+    </g>
+    <text x="626" y="225" font-size="12.5" font-weight="650">anyone</text>
+    <text x="626" y="242" fill="var(--muted)" font-size="10.5">public verify</text>
+
+
+  <!-- Castle lane -->
+  <rect x="40" y="274" width="1020" height="154" rx="14" fill="var(--castle-soft)" stroke="var(--castle)" stroke-width="1.2"/>
+  <rect x="58" y="290" width="60.2" height="24" rx="12" fill="var(--surface)" stroke="var(--castle)"/>
+<text x="88.1" y="305.85" fill="var(--castle)" font-size="11" text-anchor="middle" class="mono">CASTLE</text>
+  <text x="58" y="338" fill="var(--muted)" font-size="12">member keys</text>
+  <text x="58" y="358" fill="var(--muted)" font-size="11">O(1) object writes</text>
+
+
+    <rect x="180" y="300" width="142" height="54" rx="9" fill="var(--surface)" stroke="var(--castle)" stroke-width="1.2"/>
+    <g stroke="var(--castle)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="192" y="316" width="20" height="25" rx="2.4"/>
+      <line x1="196" y1="336.4" x2="208" y2="336.4"/>
+    </g>
+    <text x="220" y="323" font-size="12.5" font-weight="650">member device</text>
+    <text x="220" y="340" fill="var(--muted)" font-size="10.5">unlocks PUK</text>
+
+  <line x1="322" y1="327" x2="350" y2="327" stroke="var(--castle)" stroke-width="1.4" marker-end="url(#arrowCastle)" stroke-linecap="round"/>
+
+    <rect x="350" y="300" width="120" height="54" rx="9" fill="var(--surface)" stroke="var(--castle)" stroke-width="1.2"/>
+    <g stroke="var(--castle)" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="368" cy="323" r="4"/>
+      <line x1="371" y1="326" x2="380" y2="335"/>
+      <line x1="375.2" y1="330.2" x2="378.4" y2="327"/>
+      <line x1="377.6" y1="332.6" x2="380.8" y2="329.4"/>
+    </g>
+    <text x="390" y="323" font-size="12.5" font-weight="650">PUK_m</text>
+    <text x="390" y="340" fill="var(--muted)" font-size="10.5">per member</text>
+
+  <line x1="470" y1="327" x2="498" y2="327" stroke="var(--castle)" stroke-width="1.4" marker-end="url(#arrowCastle)" stroke-linecap="round"/>
+
+    <rect x="498" y="300" width="154" height="54" rx="9" fill="var(--surface)" stroke="var(--castle)" stroke-width="1.2"/>
+    <g stroke="var(--castle)" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="516" cy="323" r="4"/>
+      <line x1="519" y1="326" x2="528" y2="335"/>
+      <line x1="523.2" y1="330.2" x2="526.4" y2="327"/>
+      <line x1="525.6" y1="332.6" x2="528.8" y2="329.4"/>
+    </g>
+    <text x="538" y="323" font-size="12.5" font-weight="650">K_castle_epoch</text>
+    <text x="538" y="340" fill="var(--muted)" font-size="10.5">one per epoch</text>
+
+  <line x1="652" y1="327" x2="680" y2="327" stroke="var(--castle)" stroke-width="1.4" marker-end="url(#arrowCastle)" stroke-linecap="round"/>
+
+    <rect x="680" y="300" width="126" height="54" rx="9" fill="var(--surface)" stroke="var(--castle)" stroke-width="1.2"/>
+    <g stroke="var(--castle)" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="698" cy="323" r="4"/>
+      <line x1="701" y1="326" x2="710" y2="335"/>
+      <line x1="705.2" y1="330.2" x2="708.4" y2="327"/>
+      <line x1="707.6" y1="332.6" x2="710.8" y2="329.4"/>
+    </g>
+    <text x="720" y="323" font-size="12.5" font-weight="650">object DEK</text>
+    <text x="720" y="340" fill="var(--muted)" font-size="10.5">one per object</text>
+
+  <line x1="806" y1="327" x2="834" y2="327" stroke="var(--castle)" stroke-width="1.4" marker-end="url(#arrowCastle)" stroke-linecap="round"/>
+
+    <rect x="834" y="300" width="100" height="54" rx="9" fill="var(--surface)" stroke="var(--castle)" stroke-width="1.2"/>
+    <g stroke="var(--castle)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="848.4" y="325.2" width="15.2" height="9.6" rx="1.6"/>
+      <path d="M 851.6 325.2 v -3.2 a 4.4 4.4 0 0 1 8.8 0 v 3.2"/>
+      <circle cx="856" cy="330" r="0.8999999999999999" fill="var(--castle)" stroke="none"/>
+    </g>
+    <text x="874" y="323" font-size="12.5" font-weight="650">object</text>
+    <text x="874" y="340" fill="var(--muted)" font-size="10.5">ciphertext</text>
+
+
+
+    <rect x="350" y="370" width="188" height="42" rx="9" fill="var(--surface)" stroke="var(--castle)" stroke-width="1.2"/>
+    <g stroke="var(--castle)" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="368" cy="393" r="4"/>
+      <line x1="371" y1="396" x2="380" y2="405"/>
+      <line x1="375.2" y1="400.2" x2="378.4" y2="397"/>
+      <line x1="377.6" y1="402.6" x2="380.8" y2="399.4"/>
+    </g>
+    <text x="390" y="393" font-size="12.5" font-weight="650">mousehole grant</text>
+    <text x="390" y="410" fill="var(--muted)" font-size="10.5">one object to one member</text>
+
+  <path d="M 538 391 L 604 391 L 604 354 L 680 354" fill="none" stroke="var(--castle)" stroke-width="1.4" stroke-dasharray="5 5" marker-end="url(#arrowCastle)" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="614" y="380" class="small muted">bypasses the epoch</text>
+
+  <!-- R2 wall -->
+  <line x1="180" y1="444" x2="1000" y2="444" stroke="var(--keep)" stroke-width="5" opacity="0.85" stroke-linecap="round"/>
+  <rect x="478" y="432" width="44" height="24" rx="5" fill="var(--plate)" stroke="var(--keep)" stroke-width="1.5"/>
+  <text x="500" y="449" fill="var(--keep)" font-size="11" font-weight="650" text-anchor="middle" class="mono">R2</text>
+  <rect x="536" y="435" width="286" height="20" fill="var(--plate)" stroke="none"/>
+  <text x="540" y="449" fill="var(--keep)" font-size="12">no Castle key path into the Keep</text>
+
+  <!-- Keep lane -->
+  <rect x="40" y="462" width="1020" height="158" rx="14" fill="var(--keep-soft)" stroke="var(--keep)" stroke-width="1.2"/>
+  <rect x="58" y="478" width="46.8" height="24" rx="12" fill="var(--surface)" stroke="var(--keep)"/>
+<text x="81.4" y="493.85" fill="var(--keep)" font-size="11" text-anchor="middle" class="mono">KEEP</text>
+  <text x="58" y="526" fill="var(--muted)" font-size="12">principal only</text>
+  <text x="58" y="546" fill="var(--muted)" font-size="11">independent chain</text>
+
+
+    <rect x="180" y="488" width="148" height="54" rx="9" fill="var(--surface)" stroke="var(--keep)" stroke-width="1.2"/>
+    <g stroke="var(--keep)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="192" y="504" width="20" height="25" rx="2.4"/>
+      <line x1="196" y1="524.4" x2="208" y2="524.4"/>
+    </g>
+    <text x="220" y="511" font-size="12.5" font-weight="650">principal device</text>
+    <text x="220" y="528" fill="var(--muted)" font-size="10.5">unlocks epoch</text>
+
+  <line x1="328" y1="515" x2="356" y2="515" stroke="var(--keep)" stroke-width="1.4" marker-end="url(#arrowKeep)" stroke-linecap="round"/>
+
+    <rect x="356" y="488" width="148" height="54" rx="9" fill="var(--surface)" stroke="var(--keep)" stroke-width="1.2"/>
+    <g stroke="var(--keep)" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="374" cy="511" r="4"/>
+      <line x1="377" y1="514" x2="386" y2="523"/>
+      <line x1="381.2" y1="518.2" x2="384.4" y2="515"/>
+      <line x1="383.6" y1="520.6" x2="386.8" y2="517.4"/>
+    </g>
+    <text x="396" y="511" font-size="12.5" font-weight="650">K_keep_epoch</text>
+    <text x="396" y="528" fill="var(--muted)" font-size="10.5">one per epoch</text>
+
+  <line x1="504" y1="515" x2="532" y2="515" stroke="var(--keep)" stroke-width="1.4" marker-end="url(#arrowKeep)" stroke-linecap="round"/>
+
+    <rect x="532" y="488" width="126" height="54" rx="9" fill="var(--surface)" stroke="var(--keep)" stroke-width="1.2"/>
+    <g stroke="var(--keep)" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="550" cy="511" r="4"/>
+      <line x1="553" y1="514" x2="562" y2="523"/>
+      <line x1="557.2" y1="518.2" x2="560.4" y2="515"/>
+      <line x1="559.6" y1="520.6" x2="562.8" y2="517.4"/>
+    </g>
+    <text x="572" y="511" font-size="12.5" font-weight="650">object DEK</text>
+    <text x="572" y="528" fill="var(--muted)" font-size="10.5">one per object</text>
+
+  <line x1="658" y1="515" x2="686" y2="515" stroke="var(--keep)" stroke-width="1.4" marker-end="url(#arrowKeep)" stroke-linecap="round"/>
+
+    <rect x="686" y="488" width="104" height="54" rx="9" fill="var(--surface)" stroke="var(--keep)" stroke-width="1.2"/>
+    <g stroke="var(--keep)" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="700.4" y="513.2" width="15.2" height="9.6" rx="1.6"/>
+      <path d="M 703.6 513.2 v -3.2 a 4.4 4.4 0 0 1 8.8 0 v 3.2"/>
+      <circle cx="708" cy="518" r="0.8999999999999999" fill="var(--keep)" stroke="none"/>
+    </g>
+    <text x="726" y="511" font-size="12.5" font-weight="650">object</text>
+    <text x="726" y="528" fill="var(--muted)" font-size="10.5">ciphertext</text>
+
+
+
+    <rect x="356" y="558" width="148" height="42" rx="9" fill="var(--surface)" stroke="var(--key)" stroke-width="1.2"/>
+    <g stroke="var(--key)" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="374" cy="581" r="4"/>
+      <line x1="377" y1="584" x2="386" y2="593"/>
+      <line x1="381.2" y1="588.2" x2="384.4" y2="585"/>
+      <line x1="383.6" y1="590.6" x2="386.8" y2="587.4"/>
+    </g>
+    <text x="396" y="581" font-size="12.5" font-weight="650">3-of-5 shares</text>
+    <text x="396" y="598" fill="var(--muted)" font-size="10.5">recovery quorum</text>
+
+  <line x1="504" y1="579" x2="532" y2="579" stroke="var(--key)" stroke-width="1.4" marker-end="url(#arrowKey)" stroke-linecap="round"/>
+
+    <rect x="532" y="558" width="104" height="42" rx="9" fill="var(--surface)" stroke="var(--key)" stroke-width="1.2"/>
+    <g stroke="var(--key)" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="550" cy="581" r="4"/>
+      <line x1="553" y1="584" x2="562" y2="593"/>
+      <line x1="557.2" y1="588.2" x2="560.4" y2="585"/>
+      <line x1="559.6" y1="590.6" x2="562.8" y2="587.4"/>
+    </g>
+    <text x="572" y="581" font-size="12.5" font-weight="650">K_root</text>
+    <text x="572" y="598" fill="var(--muted)" font-size="10.5">seed</text>
+
+  <line x1="636" y1="579" x2="664" y2="579" stroke="var(--key)" stroke-width="1.4" marker-end="url(#arrowKey)" stroke-linecap="round"/>
+
+    <rect x="664" y="558" width="136" height="42" rx="9" fill="var(--surface)" stroke="var(--key)" stroke-width="1.2"/>
+    <g stroke="var(--key)" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="682" cy="581" r="4"/>
+      <line x1="685" y1="584" x2="694" y2="593"/>
+      <line x1="689.2" y1="588.2" x2="692.4" y2="585"/>
+      <line x1="691.6" y1="590.6" x2="694.8" y2="587.4"/>
+    </g>
+    <text x="704" y="581" font-size="12.5" font-weight="650">pk_recovery</text>
+    <text x="704" y="598" fill="var(--muted)" font-size="10.5">XWing public key</text>
+
+  <path d="M 800 579 L 830 579 L 830 542" fill="none" stroke="var(--key)" stroke-width="1.4" stroke-dasharray="5 5" marker-end="url(#arrowKey)" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="842" y="566" class="small muted">opens the Keep epoch</text>
+
+  <!-- revocation -->
+  <rect x="40" y="644" width="1020" height="66" rx="12" fill="var(--slate-soft)" stroke="var(--hair)"/>
+  <text x="58" y="670" class="label">REVOCATION</text>
+  <text x="58" y="692" class="small muted">Rotate the zone epoch. New objects use the new key. Objects already decrypted stay decrypted: revocation is forward-only.</text>
+  <text x="1040" y="670" fill="var(--castle)" text-anchor="end" class="small mono">castle: O(N) re-wraps</text>
+  <text x="1040" y="688" fill="var(--keep)" text-anchor="end" class="small mono">keep: device + recovery only</text>
+
+</svg>
