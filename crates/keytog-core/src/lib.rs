@@ -11,4 +11,5 @@ mod entropy;
 pub mod keys;
 mod nonce;
 pub mod shamir;
+pub mod town;
 pub mod wrap;
