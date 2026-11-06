@@ -4,7 +4,8 @@
 are complete: scaffold and KAT harness, `tck-frame/v1` and adversary inspector,
 then the storage seam, MIME gate, Town gate, local anchor log, and
 `TownRepository`. Phase 2 is recorded in `plans/PHASE-2.md`; Phase 3 (Castle /
-Ramparts) is next. Phase 2 post-completion hardening (2026-11-06) adds upload CID
+Ramparts) is planned in `plans/PHASE-3.md` and `plans/PHASE-3-SPLIT.md`, with
+execution next. Phase 2 post-completion hardening (2026-11-06) adds upload CID
 verification, XRPC timeouts, error redaction, append/update verification, and
 anchor `O_NOFOLLOW`; `SECURITY.md` records the pre-alpha posture and known
 limitations. Post-review fixes (2026-11-03) are recorded in
@@ -36,7 +37,7 @@ Every phase writes failing tests first at one of two seams before writing implem
 | **Phase 0** | `plans/PHASE-0.md` | Workspace scaffold & cryptographic KAT harness (`hpke` `XWing`, `chacha20poly1305`, `vsss-rs`, `atproto-attestation` low-S & CID). | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` pass on all 4 KAT suites; zero secrets in `Debug`. |
 | **Phase 1** | `plans/PHASE-1.md` | `tck-frame/v1` 1 MiB chunk container, uniform 24-byte nonces, bucket padding, 90-byte binary AAD, and adversary byte inspector (incl. MPEG-TS sync and declared-MIME leaks). | Adversary inspector reports 0 plaintext bytes, 0 exact sizes, 0 equality classes, and 0 declared non-generic MIME labels on full 1 MiB blobs; deterministic fixtures assert 0 sniff matches; all tamper/reorder/truncation tests pass. MIME privacy on OS-entropy blobs is the Phase 2 upload/reseal gate, not a Phase 1 criterion. |
 | **Phase 2** | `plans/PHASE-2.md`, `plans/PHASE-2-SPLIT.md` | `StorageAdapter` (`LocalReplicaAdapter`, `HostilePdsAdapter`, `PublicPdsAdapter`), atomic entry/`TownHead` writes, blocking upload gate, TAK-signed manifest, delegated Publisher-signed entries and head, local anchor log, and verifier. Local record CARs are distinct from full PDS repo CARs. | Verifier rejects all 6 hostile mutations, including path-only `rkey` relocation and head rollback against a local anchor; entry/head batches are atomic; MIME gate writes only returned metadata; Town CIDs/signatures match independent ATProto/badge.blue vectors; local record archive round-trips; cursor pagination reaches the full collection; ignored live-PDS test verifies a valid Town. |
-| **Phase 3** | *(After Phase 2)* | Castle / Ramparts gate: Member `PUK` chain, `K_castle_epoch` `cenvelope`, inline `citem` DEK wrap, selective `grant` mouseholes, revocation, and Box/Epoch Auditor. | Member revocation writes $N-1$ `cenvelope` records (<10 KiB); compromised member device fails to open future epochs or ungranted mouseholes; Box Auditor catches stale-`PUK` injection. |
+| **Phase 3** | `plans/PHASE-3.md`, `plans/PHASE-3-SPLIT.md` | Castle / Ramparts gate: TAK-signed Castle head with bounded member/device history, Member `PUK` chain, `K_castle_epoch` `cenvelope`, inline `citem` DEK wrap, selective `grant` mouseholes, epoch rotation, revocation, verify-before-open sender authentication, Box/Epoch Auditor, local head checkpoint, encrypted logical metadata, and fixed cadence plus jitter. | Member revocation writes $N-1$ `cenvelope` records (<10 KiB) and one atomic head update; a compromised member device fails to open future epochs or ungranted mouseholes, while old objects remain readable (forward-only limit documented); the Box Auditor catches stale-`PUK`/stale-head injection, missing or revoked-recipient envelopes, duplicate keys, and rollback against the local checkpoint; every envelope signature is verified before `open_key`; a session writes the configured chunk/record counts with fresh nonces and bounded jitter; a relocated Castle record is rejected; no Castle record carries a plaintext `createdAt` or `issuedAt`, and all Castle rkeys are random 26-character base32. |
 | **Phase 4** | *(After Phase 3)* | Keep gate: Genesis `K_root` -> `XWing` `pk_recovery` + 3-of-5 Shamir split + zeroization; independent `K_keep_e` chain; encrypted Keep index; offline `LocalReplicaAdapter` access; crypto-shredding. | Full §17.2 Gate-Chain Truth Table passes; Castle + hostile PDS learn 0 bits of Keep plaintext and key material (session timing is the accepted leak below); offline Keep read/write works without PDS; 3-of-5 shares recover all Keep epochs, and recovery fails unless the seed matches `pk_recovery`; fewer than 3 shares alone leak 0 bits, while the public `pk_recovery` makes recovery security computational (~128-bit PQ), not information-theoretic. |
 | **Phase 5** | *(After Phase 4)* | Multi-replica sync (`R-1 / R-2 / R-3`), `SpacePdsAdapter`, end-to-end restore drill, and `keytog` CLI commands with exit-code contract. | Full account deletion + restore drill from `LocalReplicaAdapter` reproduces all record/blob CIDs and decrypts sample to matching hashes; CLI passes non-TTY/stdout/stderr/zeroize tests. |
 
@@ -67,38 +68,54 @@ review in `plans/RESEARCH-atproto-keybase.md` Revision 2.1 and from SPEC §9
 ### Phase 3 gates
 
 - **Sender authentication:** every key-wrap envelope carries a signature by the
-  sending device key, and the signature is verified before `open_key` runs.
+  sending device key, and the signature is verified before `open_key` runs. PUK
+  chain links are TAK-signed and verified before the previous seed is opened.
   `hpke 0.15.1` has no authenticated mode for X-Wing: it panics on
   `OpModeS::Auth`, and `xwing_panics_on_authenticated_encapsulation` pins that.
   HPKE alone never authenticates a sender.
-- **Freshness:** Castle membership and epoch state live in a signed head that
-  holds the epoch, a sequence number, and the hash of the previous head. A
-  reader accepts a head only if it is not older than the newest head it has
-  already verified. Without this, a hostile PDS can roll back a revocation.
+- **Freshness:** Castle membership and epoch state live in a TAK-signed head that
+  holds the epoch, a sequence number, and the previous head CID. The head retains
+  bounded member/device history. A reader accepts a head only if it is not older
+  than the newest head it has already verified; `FileCastleHeadStore` records that
+  checkpoint locally and rejects equal-sequence equivocation. Without this, a
+  hostile PDS can roll back a revocation.
+- **Castle authority:** the pinned offline TAK signs the Castle head, PUK
+  rotations, and membership/device/epoch changes. Removed members and devices
+  stay in the bounded head history so old envelopes remain sender-verifiable.
+  There is no CAK in Phase 3. Routine Castle object writes stay online; Castle
+  state changes require the TAK.
+- **Castle records and metadata:** `castleHead` is singleton `self`; per-object
+  records use random 26-character base32 rkeys and IDs. No Castle record carries
+  a plaintext `createdAt` or `issuedAt`; a timestamp-free `castleSignature`
+  covers public records, and a `CKP1` header inside ciphertext carries logical
+  timestamps, name, media type, and part links. Mousehole grants are the default;
+  whole-Castle sharing is explicit. The Box/Epoch Auditor checks current-epoch
+  coverage, stale PUK/head injection, duplicate keys, removed-recipient
+  envelopes, and sender authorization.
 - **Epoch semantics:** an object's AAD epoch is its creation epoch. Rotation
   re-wraps the object DEK under the new epoch key and never re-encrypts the body
   (CONTEXT.md, epoch row).
-- **Write cadence (SPEC §9):** a session writes a fixed number of chunks,
-  including no-op rewrites under fresh nonces.
+- **Write cadence (SPEC §9):** a session writes a fixed number of chunks and
+  records, including no-op rewrites under fresh nonces.
 - **Write timing (SPEC §9):** Castle upload times are jittered. Logical timestamps
   go inside the encrypted header, never in public records. Jitter blurs when in
   a window a session happened; it does not hide that one happened. Constant-rate
   cover traffic independent of user activity is not implemented, so commit `rev`
   and firehose `time` remain an accepted timing leak (CONTEXT.md).
-- **Record relocation (SPEC §3.7 limitation):** `tck-frame/v1` AAD binds
-  `object_id`, not `rkey` or the AT-URI. A hostile PDS can move an intact Castle
-  record to another key and it still decrypts. Castle clients treat `rkey` as an
-  opaque locator and `object_id` as identity. If Phase 3 adds an authenticated
-  `rkey` mapping, test that a relocated record is rejected; otherwise the
-  accepted limitation stands (CONTEXT.md).
+- **Record relocation (SPEC §3.7):** `tck-frame/v1` AAD binds `object_id`, not
+  `rkey` or the AT-URI. Phase 3 adds a signed `rkey` to every per-object Castle
+  record; the repository rejects an AT-URI/rkey mismatch, so a relocated Castle
+  record is rejected. The chunk AAD still treats `object_id` as identity. Keep
+  follows the same signed-rkey rule in Phase 4.
 - **Record keys (SPEC §9, decided 2026-11-03):** Castle per-object records use
   random keys, not TIDs (CONTEXT.md). The generator takes 16 bytes from the OS
   CSPRNG and encodes them as 26 lowercase base32 characters. Known-answer tests
   fix the encoding (16 zero bytes give 26 lowercase `a` characters), and a
   syntax test checks the ATProto record-key rule. Each Castle record lexicon
   declares `key: "any"`. A test rejects any Castle write that leaves `rkey`
-  unset. No Castle record carries a plaintext `createdAt`. Commit `rev` and the
-  firehose `time` stay visible, so the write-cadence gate still applies.
+  unset. No Castle record carries a plaintext `createdAt` or `issuedAt`. Commit
+  `rev` and the firehose `time` stay visible, so the write-cadence gate still
+  applies.
 
 ### Phase 4 gates
 
@@ -119,11 +136,10 @@ review in `plans/RESEARCH-atproto-keybase.md` Revision 2.1 and from SPEC §9
   jitter does not hide session existence; constant-rate cover traffic is not
   implemented, so commit `rev` and firehose `time` remain an accepted timing
   leak. The Phase 4 0-bit criterion excludes timing.
-- **Record relocation (SPEC §3.7 limitation):** the Castle rule applies to Keep:
-  AAD binds `object_id`, not `rkey`. A relocated intact Keep record still
-  decrypts; `rkey` is an opaque locator. Add a record-layer authenticated
-  mapping and a relocation test if Phase 4 chooses to close the gap; otherwise
-  the accepted limitation in CONTEXT.md applies.
+- **Record relocation (SPEC §3.7):** the Castle rule applies to Keep: the chunk
+  AAD binds `object_id`, not `rkey`, but per-object Keep records carry a signed
+  `rkey` and a relocated record is rejected. Test the Keep relocation case in
+  Phase 4.
 
 ## Code-quality backlog
 

@@ -19,10 +19,14 @@ chunked authenticated containers).
 - **Phased vertical-slice plan and seams under test:** read `plans/ROADMAP.md`,
   `plans/PHASE-0.md`, and `plans/PHASE-1.md` before scaffolding or writing code.
 - **Parallel work split and cross-track interfaces:** read
-  `plans/PHASE-1-SPLIT.md` before Phase 1 tracks and
-  `plans/PHASE-2-SPLIT.md` before Phase 2 tracks.
+  `plans/PHASE-1-SPLIT.md` before Phase 1 tracks,
+  `plans/PHASE-2-SPLIT.md` before Phase 2 tracks, and
+  `plans/PHASE-3-SPLIT.md` before Phase 3 tracks.
 - **Phase 2 behavior, wire formats, and acceptance tests:** read
   `plans/PHASE-2.md` before implementing storage, Town signing, or verification.
+- **Phase 3 behavior, wire formats, and acceptance tests:** read
+  `plans/PHASE-3.md` before implementing Castle state, envelopes, item writes,
+  grants, or the Box/Epoch Auditor.
 - **User mistake model and UX guardrails:** read `plans/USER-MISTAKES.md`
   before designing CLI commands, onboarding, destructive flows, recovery,
   backup/restore, or Space-versus-public choices.
@@ -72,16 +76,22 @@ chunked authenticated containers).
   the new entry and head signatures; and the anchor log opens with `O_NOFOLLOW`
   and caps reads. `SECURITY.md` records the pre-alpha status, threat model, and
   known limitations.
+- Phase 3 planned (2026-11-06) in `plans/PHASE-3.md` and
+  `plans/PHASE-3-SPLIT.md`: TAK-signed Castle head with bounded member/device
+  history, member PUK chain, `cenvelope` epoch rotation and revocation,
+  `citem`/`grant` records, verify-before-open sender authentication, Box/Epoch
+  Auditor with a local head checkpoint, encrypted per-object metadata, and fixed
+  chunk/record cadence with jitter. Implementation is next.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key
   hierarchy, `hpke 0.15.1` (`XWing` PQ KEM), `badge.blue` attestations, PDS
   MIME-sniffing (`file-type`), Spaces blob isolation, and Keybase server
   feasibility.
-- No open architectural questions block Phase 3. D2 remains the placeholder
-  `dev.keytog.*` NSID namespace; production Town records stay blocked until it
-  is replaced with the production reverse-DNS domain. See the
-  confirmed-decisions table below.
+- No open architectural questions block Phase 3 execution. D2 remains the
+  placeholder `dev.keytog.*` NSID namespace; production Town records stay blocked
+  until it is replaced with the production reverse-DNS domain. Phase 3 choices
+  are recorded in the decisions table below.
 
 ## Non-negotiables
 
@@ -141,7 +151,7 @@ chunked authenticated containers).
 | Keybase server replacement | **Rejected** (D1) | Full Keybase server requires reverse-engineering ~180 undocumented HTTP endpoints and ~505 Avro RPCs (`plans/RESEARCH-atproto-keybase.md` §3); building native ATProto `keytog` achieves the goal directly. |
 | Custom `keytog-server` | **Rejected** | Manifests, entries, items, and grants are standard ATProto records; verification is client-side. A required custom server violates the vendor-survival rule. |
 | Castle and Keep record keys | Castle and Keep per-object records use client-generated random keys: 16 bytes from the OS CSPRNG, encoded as 26 lowercase base32 characters (`[a-z2-7]`, no padding). Each Castle and Keep record lexicon declares `key: "any"`, not `"tid"`. Writes always send `rkey`: `com.atproto.repo.createRecord` makes it optional, so an omitted key leaves the choice to the PDS. Castle and Keep records carry no plaintext `createdAt`, and code orders them by fields inside the encrypted body, never by key. Singleton records may use `literal:self`. | A TID key reveals its creation time, and the record-key spec says so. The key appears in AT-URIs and repo paths, which public repos expose. Random keys remove that channel. The Phase 4 criterion is 0 bits of Keep plaintext and key material; session timing is the separate accepted leak below. Not removed: each commit's `rev` (a TID) and the firehose `time` still show when a commit was written. Phases 3 and 4 give Castle and Keep the same two gates, write cadence and write timing; the timing gate blurs but does not hide session existence (see the timing row). Cost: the spec says TIDs keep the MST local, so random keys may rewrite more tree nodes per commit. Accepted; not measured. Town keeps `seq` keys (RESEARCH §6.1). |
-| Castle/Keep record relocation | `tck-frame/v1` AAD binds `vault_id`, zone, epoch, `object_id`, chunk index, padded count, dummy flag, and nonce. It does not bind `rkey` or the AT-URI. A hostile PDS can move an intact Castle/Keep record to another `rkey` and it still decrypts. Accepted limitation: `rkey` is an opaque locator, and the encrypted `object_id` is object identity. Clients must not treat a relocated record as a new object. Detecting relocation requires a record-layer authenticated `rkey` mapping or a future `tck-frame` version; Phase 3/4 may add the mapping and must test it then. | Binding the record key would block the deliberate portability and migration choice. The confidentiality boundary is the DEK, not the record path; relocation is a replay/denial attack, not a key disclosure. The original SPEC §3.7 binding requirement is narrowed here explicitly rather than claimed as satisfied. |
+| Castle/Keep record relocation | `tck-frame/v1` AAD binds `vault_id`, zone, epoch, `object_id`, chunk index, padded count, dummy flag, and nonce. It does not bind `rkey` or the AT-URI. Phase 3 adds a signed `rkey` field to every per-object Castle record (`citem`, `grant`, `cenvelope`, `deviceEnvelope`, `pukRotation`); the repository rejects an AT-URI/rkey mismatch, so a relocated Castle record is detected. Keep follows the same signed-rkey rule in Phase 4. The AAD still binds `object_id`, not `rkey`; the signed record-layer `rkey` is the relocation defense, and clients treat `object_id` as identity. | Binding the record key in the AAD would block the deliberate portability and migration choice; a signed record-layer mapping detects relocation without changing the chunk format. The confidentiality boundary is the DEK, not the record path; the mapping closes the replay/relocation path for Castle records. |
 | Castle/Keep timing leakage | Fixed writes per session plus jitter blur when in a window a session happened; they do not hide that a session happened. Constant-rate cover traffic independent of user activity is not implemented. Accepted leak: commit `rev` and firehose `time` remain visible. The Phase 3/4 "0 bits" criteria cover plaintext and key material, not timing. | Jitter is probabilistic and cannot hide session existence. Claiming 0 bits of Keep while publishing session times would be false. Cover traffic is a future option, not a Phase 1–4 guarantee. |
 | CI | `.github/workflows/ci.yml` runs on pushes to `main` and on pull requests: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, `cargo check --workspace --all-targets --locked`, and `cargo doc --workspace --no-deps` with `-D warnings` on stable, plus the same `check` on Rust 1.90 (MSRV) and a `cargo deny check` job for advisories, licenses, bans, and sources. `.github/workflows/advisories.yml` rechecks advisories daily and on `Cargo.lock` or `deny.toml` changes. Actions are pinned to commit SHAs; `.github/dependabot.yml` updates them weekly. | The AGENTS.md gates become a merge check. `--locked` fails the build when `Cargo.lock` is stale instead of letting it change silently. A crypto repo gates advisories, and the daily run catches database changes without a code change. SHA pins remove the mutable-tag supply-chain path; Dependabot keeps them current. |
 | Scope authority | This file & `plans/RESEARCH-atproto-keybase.md` §9 | Agents must not invent commands or wire formats outside settled decisions. |
@@ -169,6 +179,9 @@ chunked authenticated containers).
 | Phase 2 LocalReplicaAdapter | Local directory stores format version, vault ID, and repository DID; validated collection/rkey path components; JSON record files; content-addressed blobs; journaled atomic batches; and `LocalRecordArchiveV1`. Missing records return `None`; missing blobs return `NotFound`. S3 and multi-replica sync are Phase 5. | AT-URIs require a repository DID; validate path components before filesystem access and keep `swap_cid` checks atomic under concurrent callers. |
 | Phase 2 runtime dependencies | `keytog-atproto` adds `reqwest` (rustls), `tokio`, and `async-trait`; `wiremock` is dev-only. `keytog-core` adds `time` (formatting/parsing/macros) for canonical UTC RFC 3339 timestamps with fixed millisecond precision and direct `multibase`/`unsigned-varint` dependencies for P-256 `did:key` encoding. No new cryptographic primitive. | These dependencies replace hand-written timestamp and multiformats codecs; rustls avoids a system OpenSSL dependency, and `wiremock` keeps PDS tests offline. |
 | Phase 2 metadata scope | Phase 2 has no media-specific ingestion or EXIF scrubber. Town payloads are public and caller-supplied; callers that include media must scrub EXIF/location data. Future media writers must enforce that gate. Castle/Keep upload jitter and fixed cadence are Phase 3/4 gates. Town `createdAt` and `issuedAt` are public by design. | Apply each metadata gate in the phase that adds the corresponding write path; do not imply Phase 2 implements media hygiene or private timing protection. |
+| Phase 3 Castle authority | The pinned offline TAK signs `dev.keytog.castleHead`, `pukRotation`, and all membership, device, and epoch changes. The head retains bounded member/device history with `addedAtSeq`/`removedAtSeq`, so old envelopes remain sender-verifiable after a device or member is removed. The head is the only signed membership/epoch source; envelopes never define membership. Routine Castle object writes stay online; membership/device/PUK/epoch changes require the TAK. There is no CAK in Phase 3, and the PUK is an XWing decryption key with no separate signing role. | Reusing the Town trust root avoids a second authority key, a Town manifest change, and CAK rotation. Membership changes are infrequent and high-stakes, so an offline-key ceremony is acceptable; object writes remain online. Retained history is required to verify the sender of an old envelope after removal. TAK-authorized PUK rotation removes the need for a PUK signing key in this phase. |
+| Phase 3 Castle records | `castleHead` is singleton `rkey = "self"`; `cenvelope`, `deviceEnvelope`, `pukRotation`, `citem`, and `grant` use random 26-character base32 rkeys. Member, device, PUK, and object IDs use 16 random bytes in the same encoding. Castle records carry no plaintext `createdAt` or `issuedAt`; `castleSignature` metadata omits time, and a `CKP1` header inside ciphertext carries logical timestamps, name, media type, and part links. `wrappedDek` is XChaCha20-Poly1305 under the Castle epoch key; mousehole items omit it and use a `grant`. A session writes fixed chunks and records, including no-op rewrites under fresh nonces; upload times are jittered. | Public record keys and timestamps would leak creation time and session timing. A timestamp-free signature keeps the sender-authentication gate without a public per-write time. The encrypted header gives logical ordering and labels without a separate index. Fixed cadence and jitter satisfy the SPEC §9 gates; they do not hide session existence. |
+| Phase 3 Castle revocation | Revoking a member or device increments the Castle epoch, generates a fresh random `K_castle_{e+1}`, writes one `cenvelope` per remaining active member, and updates the TAK-signed head in one atomic batch. Removed key holders keep old epoch keys and old objects (forward-only); they receive no new epoch key. PUK rotation is a TAK-signed chain link wrapping the old PUK seed to the new PUK. The Box/Epoch Auditor checks current-epoch coverage, stale PUK/head injection, duplicate keys, removed-recipient envelopes, and sender authorization. | Re-wrapping the epoch key is O(N) in members and independent of stored objects, satisfying R1. Old objects cannot be revoked without re-encryption, so the limit is explicit. The local signed-head checkpoint catches rollback relative to the newest head the client has verified. |
 | Open-source release posture | Pre-alpha and unaudited. `SECURITY.md` states the threat model, known limitations, and private reporting path; `README.md` carries the same warning and links to it. Crates stay `publish = false`, and production Town writes stay blocked on the `dev.keytog.*` placeholder NSIDs. | Publishing source is not a production-readiness claim. A crypto tool needs a user-facing warning and a private disclosure channel before it invites use, and the placeholder namespace must not become a de facto production namespace. |
 | Security advisories | `p256` 0.14.0 is the minimum: it uses `crypto-bigint 0.7.10`, patched for RUSTSEC-2026-0387 (timing variability in `crypto-bigint < 0.7.6`). CI runs `cargo deny check advisories`. | `p256` verifies public-key signatures only, so the affected secret-integer paths were not reachable, but the dependency is removed rather than ignored. |
 | Frozen `tck-frame/v1` digest | `container::tests::sealed_bytes_match_the_frozen_digest` pins the SHA-256 of a seeded 3-chunk seal (padded to 4). No sibling implements `tck-frame/v1`, so this is a regression pin, not interop evidence. It changes only with a format version bump. `sha2` is a test-only dev-dependency, already in `Cargo.lock`. |
@@ -214,4 +227,7 @@ and any user-facing account-setup flow.
 6. ~~Apply Phase 2 post-completion hardening (upload CID check, XRPC timeouts,
    error redaction, append/update verification, anchor `O_NOFOLLOW`, and
    `SECURITY.md`).~~ Completed 2026-11-06.
-7. Plan Phase 3 (Castle / Ramparts) next.
+7. ~~Plan Phase 3 (Castle / Ramparts).~~ Completed 2026-11-06 in
+   `plans/PHASE-3.md` and `plans/PHASE-3-SPLIT.md`.
+8. Execute `plans/PHASE-3.md` (Castle head, PUK chain, envelopes, epoch
+   rotation, item/grant, auditor, cadence, and storage integration) next.
