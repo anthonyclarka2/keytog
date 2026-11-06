@@ -16,6 +16,10 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "CC0-1.0",
+    # rustls, ring, and untrusted use ISC.
+    "ISC",
+    # webpki-roots ships the Mozilla root store under CDLA-Permissive-2.0.
+    "CDLA-Permissive-2.0",
     "MIT",
     "MIT-0",
     "Unicode-3.0",
