@@ -1,7 +1,10 @@
 //! Offline XRPC tests for `PublicPdsAdapter` using `wiremock`.
 
+use std::time::Duration;
+
 use keytog_atproto::{
-    PdsConfig, PublicPdsAdapter, RecordWrite, ResponseLimits, StorageAdapter, StorageError,
+    PdsConfig, PdsTimeouts, PublicPdsAdapter, RecordWrite, ResponseLimits, StorageAdapter,
+    StorageError,
 };
 use serde_json::json;
 use wiremock::matchers::{body_json, header, method, path, query_param};
@@ -73,6 +76,41 @@ async fn login_requires_the_configured_did() {
     )
     .await;
     assert!(matches!(result, Err(StorageError::Auth)));
+}
+
+#[tokio::test]
+async fn login_honours_the_request_timeout() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.server.createSession"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(2))
+                .set_body_json(json!({
+                    "accessJwt": ACCESS,
+                    "refreshJwt": REFRESH,
+                    "did": DID,
+                })),
+        )
+        .mount(&server)
+        .await;
+
+    let config = PdsConfig::new(
+        &server.uri(),
+        "alice.example",
+        "app-password",
+        DID,
+        limits(),
+        false,
+    )
+    .expect("config")
+    .with_timeouts(
+        PdsTimeouts::new(Duration::from_millis(50), Duration::from_millis(100)).expect("timeouts"),
+    );
+    assert!(matches!(
+        PublicPdsAdapter::login(config).await,
+        Err(StorageError::Http)
+    ));
 }
 
 #[tokio::test]
@@ -251,6 +289,31 @@ async fn upload_blob_uses_octet_stream_and_checks_size() {
         .expect("upload");
     assert_eq!(reference.cid, cid);
     assert_eq!(reference.size, bytes.len() as u64);
+}
+
+#[tokio::test]
+async fn upload_blob_rejects_a_different_cid() {
+    let server = MockServer::start().await;
+    let adapter = login(&server).await;
+    let bytes = b"sealed ciphertext";
+    let wrong_cid = atproto_dasl::compute_raw_cid(b"other bytes").to_string();
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.repo.uploadBlob"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "blob": {
+                "$type": "blob",
+                "ref": {"$link": wrong_cid},
+                "mimeType": "application/octet-stream",
+                "size": bytes.len(),
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    assert!(matches!(
+        adapter.upload_blob(bytes, "application/octet-stream").await,
+        Err(StorageError::CidMismatch)
+    ));
 }
 
 #[tokio::test]
@@ -520,7 +583,7 @@ async fn xrpc_errors_redact_the_bearer_token() {
         .and(path("/xrpc/com.atproto.repo.getRecord"))
         .respond_with(ResponseTemplate::new(400).set_body_json(json!({
             "error": "InvalidRequest",
-            "message": format!("echoed {ACCESS}"),
+            "message": format!("echoed {ACCESS}\u{1b}[31mred"),
         })))
         .mount(&server)
         .await;
@@ -532,5 +595,6 @@ async fn xrpc_errors_redact_the_bearer_token() {
         panic!("expected xrpc error");
     };
     assert!(!message.contains(ACCESS));
+    assert!(!message.chars().any(char::is_control));
     assert!(message.contains("[redacted]"));
 }

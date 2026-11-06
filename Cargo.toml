@@ -21,6 +21,7 @@ getrandom = { version = "0.4.3", features = ["sys_rng"] }
 hex = "0.4.3"
 hpke = "0.15.1"
 keytog-core = { path = "crates/keytog-core" }
+libc = "0.2.191"
 multibase = "0.9.3"
 # >= 0.14.0 for RUSTSEC-2026-0387: p256 0.13 pulled crypto-bigint 0.5.
 p256 = { version = "0.14.0", features = ["ecdsa"] }

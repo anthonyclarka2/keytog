@@ -398,7 +398,7 @@ impl StorageAdapter for MemoryAdapter {
     }
 
     async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError> {
-        parse_cid(cid)?;
+        parse_raw_cid(cid)?;
         self.blobs
             .read()
             .await
@@ -800,6 +800,19 @@ mod tests {
         assert!(BlobRef::from_value(&bad).is_ok());
         bad["ref"] = json!({});
         assert!(BlobRef::from_value(&bad).is_err());
+    }
+
+    #[tokio::test]
+    async fn memory_adapter_round_trips_blobs_by_raw_cid() {
+        let adapter = MemoryAdapter::new(REPOSITORY).expect("memory");
+        let blob = adapter
+            .upload_blob(b"ciphertext", "application/octet-stream")
+            .await
+            .expect("upload");
+        assert_eq!(
+            adapter.get_blob(&blob.cid).await.expect("get"),
+            b"ciphertext"
+        );
     }
 
     #[test]

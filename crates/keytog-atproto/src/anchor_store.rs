@@ -9,10 +9,13 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use keytog_core::town::TownAnchor;
 use tokio::fs::OpenOptions;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
 use crate::storage::StorageError;
+
+/// Maximum bytes read from the local anchor log.
+const MAX_ANCHOR_LOG_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Persistence seam for local Town anchors.
 #[async_trait]
@@ -36,8 +39,8 @@ impl FileAnchorPublisher {
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::InvalidPath`] when the parent or file is a
-    /// symlink, and the usual I/O errors otherwise.
+    /// Returns [`StorageError::InvalidPath`] when the immediate parent or file
+    /// is a symlink, and the usual I/O errors otherwise.
     pub async fn open(path: &Path) -> Result<Self, StorageError> {
         let parent = path
             .parent()
@@ -56,7 +59,7 @@ impl FileAnchorPublisher {
                 options.write(true).create_new(true);
                 #[cfg(unix)]
                 {
-                    options.mode(0o600);
+                    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
                 }
                 let file = options.open(path).await?;
                 file.sync_all().await?;
@@ -75,13 +78,27 @@ impl FileAnchorPublisher {
     /// # Errors
     ///
     /// Returns [`StorageError::MalformedArchive`] for a malformed line or a
-    /// sequence rollback, so a tampered log fails closed.
+    /// sequence rollback, [`StorageError::ResourceLimit`] above 16 MiB, so a
+    /// tampered or oversized log fails closed.
     pub async fn anchors(&self, vault_id: &str) -> Result<Vec<TownAnchor>, StorageError> {
-        let bytes = match tokio::fs::read(&self.path).await {
-            Ok(bytes) => bytes,
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = match options.open(&self.path).await {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),
         };
+        let mut bytes = Vec::new();
+        file.take(MAX_ANCHOR_LOG_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .await?;
+        if bytes.len() as u64 > MAX_ANCHOR_LOG_BYTES {
+            return Err(StorageError::ResourceLimit);
+        }
         let text = String::from_utf8(bytes).map_err(|_| StorageError::MalformedArchive)?;
         let mut anchors = Vec::new();
         let mut previous: Option<TownAnchor> = None;
@@ -117,7 +134,13 @@ impl AnchorPublisher for FileAnchorPublisher {
         }
         let mut line = serde_json::to_vec(anchor)?;
         line.push(b'\n');
-        let mut file = OpenOptions::new().append(true).open(&self.path).await?;
+        let mut options = OpenOptions::new();
+        options.append(true);
+        #[cfg(unix)]
+        {
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(&self.path).await?;
         file.write_all(&line).await?;
         file.sync_all().await?;
         Ok(())
@@ -153,7 +176,10 @@ async fn ensure_directory(path: &Path) -> Result<(), StorageError> {
 #[cfg(unix)]
 async fn set_owner_only(path: &Path) -> Result<(), StorageError> {
     use std::os::unix::fs::PermissionsExt;
-    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(libc::O_NOFOLLOW);
+    let file = options.open(path).await?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
         .await
         .map_err(StorageError::from)
 }
@@ -287,6 +313,23 @@ mod tests {
             publisher.latest("vault").await,
             Err(StorageError::MalformedArchive) | Err(StorageError::Json(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn append_does_not_follow_a_replaced_symlink() {
+        let dir = TestDir::new();
+        let path = dir.0.join("anchors.jsonl");
+        let target = dir.0.join("target.jsonl");
+        let publisher = FileAnchorPublisher::open(&path).await.expect("open");
+        tokio::fs::write(&target, b"").await.expect("target");
+        tokio::fs::remove_file(&path).await.expect("remove");
+        tokio::fs::symlink(&target, &path).await.expect("symlink");
+
+        let town = town();
+        let anchor = anchor_for(&town, &town.head, 1_700_000_001);
+        assert!(publisher.append(&anchor).await.is_err());
+        assert_eq!(tokio::fs::read(&target).await.expect("read target"), b"");
     }
 
     #[cfg(unix)]

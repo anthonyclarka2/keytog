@@ -3,6 +3,13 @@
 //! Every envelope uses `XWing` (`MLKEM768-X25519`) as the KEM,
 //! `HkdfSha256` as the KDF, and `ChaCha20Poly1305` as the AEAD. The `info`
 //! string is a fixed domain separator; contextual binding belongs in the AAD.
+//!
+//! # Security
+//!
+//! These functions use HPKE Base mode. Base mode does not authenticate the
+//! sender: anyone who knows the recipient public key can create an envelope
+//! that [`open_key`] accepts. Castle/Keep must verify a signature over the
+//! envelope before opening it (ROADMAP Phase 3).
 
 use hpke::{
     Deserializable, OpModeR, OpModeS, Serializable, aead::ChaCha20Poly1305, kdf::HkdfSha256,
@@ -75,6 +82,11 @@ impl KeyEnvelope {
 
 /// Seals a 32-byte object DEK to an XWing public key using the OS CSPRNG.
 ///
+/// # Security
+///
+/// HPKE Base mode does not authenticate the sender. A recipient must verify a
+/// signature over the envelope before accepting the DEK.
+///
 /// # Errors
 ///
 /// Returns [`WrapError::Entropy`] when the OS CSPRNG fails, or
@@ -141,6 +153,11 @@ pub(crate) fn seal_key_with_rng(
 }
 
 /// Opens a wrapped object DEK with an XWing private key.
+///
+/// # Security
+///
+/// HPKE Base mode does not authenticate the sender. Verify a signature over the
+/// envelope before treating the returned DEK as an authorized key grant.
 ///
 /// # Errors
 ///

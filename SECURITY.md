@@ -1,0 +1,78 @@
+# Security policy
+
+## Status
+
+`keytog` is a pre-alpha research prototype. It has not been independently
+audited. **Do not use it to protect real secrets, production accounts, or other
+people's data.**
+
+Phase 2 implements public Town records and local Town storage only. Castle and
+Keep (the private zones) are not implemented. Known-answer tests (KATs) show
+format compatibility with the named references; they do not prove the absence of
+implementation flaws.
+
+## Supported versions
+
+No released version is supported. Security fixes land on `main`. Report against
+the commit you tested and state whether the issue affects a published artifact.
+
+## Reporting a vulnerability
+
+Use GitHub's private vulnerability reporting on this repository: **Security** tab
+→ **Report a vulnerability**. If that is unavailable, open a minimal public issue
+asking for a private channel; do not put exploit details, credentials, or user
+data in a public issue.
+
+Include the affected crate and commit, the impact, reproduction steps, and any
+test vector. Do not send real app passwords, JWTs, recovery shares, or private
+keys. Use the test vectors in the repository or generate throwaway values.
+
+Reports are handled on a best-effort basis. We will acknowledge a complete report,
+investigate, and coordinate disclosure after a fix is available. There is no bug
+bounty.
+
+## Security model
+
+- The PDS is untrusted. It can read, withhold, reorder, replay, or delete public
+  records and ciphertext. It is never a key holder or a trust root.
+- Town authenticity is client-side: a pinned repository DID, vault ID, and TAK
+  P-256 `did:key`; TAK-signed manifests and Publisher delegations; Publisher
+  signatures over entries and `TownHead`; and an optional local anchor.
+- Without a local anchor, verification proves signatures and chain integrity,
+  not rollback resistance.
+- The local anchor log detects rollback relative to the last local checkpoint.
+  It does not resist an attacker who can rewrite the local file.
+- The PDS URL must use HTTPS outside loopback. Credential-bearing requests do not
+  follow redirects. Responses are byte-bounded, and XRPC calls have connect and
+  request timeouts.
+- Phase 2 uses app-password Bearer sessions. OAuth and DPoP are future work.
+
+## Known limitations
+
+- No external security audit, fuzzing campaign, or formal verification. Treat
+  every parser and network response as untrusted input.
+- No external anchoring (Rekor, RFC 3161, or witness repos). External anchoring
+  is a Phase 5 hardening step.
+- `tck-frame/v1` AAD binds `object_id`, not `rkey` or the AT-URI. A relocated
+  intact Castle/Keep record still decrypts; `rkey` is an opaque locator.
+- One Town writer process per repository. Manifest or delegation changes require
+  quiescing the writer.
+- PDS repo CAR commit/MST verification is deferred to Phase 5.
+  `PublicPdsAdapter::export_repo` returns untrusted bytes.
+- Castle/Keep sender authentication, fixed write cadence, and timing jitter are
+  Phases 3/4. Town timestamps are public by design.
+- Town payloads are public and caller-supplied. There is no EXIF or location
+  scrubber; a future media writer must add one.
+- `dev.keytog.*` NSIDs are placeholders. Production Town writes are blocked by
+  convention until the namespace is replaced; do not publish them.
+- `hpke 0.15.1` X-Wing is used in Base mode. HPKE alone does not authenticate the
+  sender; Castle/Keep must add a signature over the envelope before accepting a
+  key wrap.
+- `MemoryAdapter` and `HostilePdsAdapter` are test tools, not production stores.
+
+## Dependency policy
+
+Dependencies are vetted, locked, and checked with `cargo deny check` in CI; a
+daily job rechecks advisories. Report a dependency issue through the same private
+channel. The workspace keeps `publish = false` until the command surface and wire
+formats are stable.

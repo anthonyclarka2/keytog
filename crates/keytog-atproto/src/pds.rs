@@ -7,6 +7,7 @@
 use std::fmt;
 use std::net::IpAddr;
 use std::str::FromStr;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
@@ -34,6 +35,56 @@ const APPLY_WRITES: &str = "com.atproto.repo.applyWrites";
 const UPLOAD_BLOB: &str = "com.atproto.repo.uploadBlob";
 const GET_BLOB: &str = "com.atproto.sync.getBlob";
 const GET_REPO: &str = "com.atproto.sync.getRepo";
+
+/// Maximum characters retained from a server-supplied error message.
+const MAX_ERROR_MESSAGE_CHARS: usize = 1024;
+
+/// Connect and request timeouts applied to PDS XRPC calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PdsTimeouts {
+    connect: Duration,
+    request: Duration,
+}
+
+impl PdsTimeouts {
+    /// Default TCP/TLS connect timeout.
+    pub const DEFAULT_CONNECT: Duration = Duration::from_secs(10);
+    /// Default whole-request timeout.
+    pub const DEFAULT_REQUEST: Duration = Duration::from_secs(60);
+
+    /// Creates timeouts, requiring both values to be positive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] when either timeout is zero.
+    pub fn new(connect: Duration, request: Duration) -> Result<Self, StorageError> {
+        if connect.is_zero() || request.is_zero() {
+            return Err(StorageError::Config("timeouts must be positive"));
+        }
+        Ok(Self { connect, request })
+    }
+
+    /// Returns the connect timeout.
+    #[must_use]
+    pub fn connect(&self) -> Duration {
+        self.connect
+    }
+
+    /// Returns the whole-request timeout.
+    #[must_use]
+    pub fn request(&self) -> Duration {
+        self.request
+    }
+}
+
+impl Default for PdsTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: Self::DEFAULT_CONNECT,
+            request: Self::DEFAULT_REQUEST,
+        }
+    }
+}
 
 /// Byte caps applied before JSON or CAR parsing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +139,7 @@ pub struct PdsConfig {
     app_password: Zeroizing<String>,
     expected_did: String,
     response_limits: ResponseLimits,
+    timeouts: PdsTimeouts,
     validate_writes: bool,
 }
 
@@ -118,8 +170,16 @@ impl PdsConfig {
             app_password: Zeroizing::new(app_password.into()),
             expected_did: expected_did.to_string(),
             response_limits,
+            timeouts: PdsTimeouts::default(),
             validate_writes,
         })
+    }
+
+    /// Sets custom connect and request timeouts.
+    #[must_use]
+    pub fn with_timeouts(mut self, timeouts: PdsTimeouts) -> Self {
+        self.timeouts = timeouts;
+        self
     }
 }
 
@@ -132,6 +192,7 @@ impl fmt::Debug for PdsConfig {
             .field("app_password", &"[redacted]")
             .field("expected_did", &self.expected_did)
             .field("response_limits", &self.response_limits)
+            .field("timeouts", &self.timeouts)
             .field("validate_writes", &self.validate_writes)
             .finish()
     }
@@ -190,6 +251,8 @@ impl PublicPdsAdapter {
     pub async fn login(config: PdsConfig) -> Result<Self, StorageError> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(config.timeouts.connect())
+            .timeout(config.timeouts.request())
             .build()
             .map_err(|_| StorageError::Http)?;
 
@@ -234,8 +297,9 @@ impl PublicPdsAdapter {
             }
             Err(error) => return Err(error),
         };
+        let response = Zeroizing::new(response);
         let session: SessionResponse =
-            serde_json::from_slice(&response).map_err(|_| StorageError::Auth)?;
+            serde_json::from_slice(response.as_slice()).map_err(|_| StorageError::Auth)?;
         if session.did != adapter.repository_did {
             return Err(StorageError::Auth);
         }
@@ -418,9 +482,9 @@ impl PublicPdsAdapter {
             .request(Method::POST, self.xrpc_url(REFRESH_SESSION, &[])?)
             .header(AUTHORIZATION, header);
         let response = request.send().await.map_err(|_| StorageError::Http)?;
-        let bytes = read_bounded(response, self.limits.max_json_bytes).await?;
+        let bytes = Zeroizing::new(read_bounded(response, self.limits.max_json_bytes).await?);
         let session: SessionResponse =
-            serde_json::from_slice(&bytes).map_err(|_| StorageError::Auth)?;
+            serde_json::from_slice(bytes.as_slice()).map_err(|_| StorageError::Auth)?;
         if session.did != self.repository_did {
             return Err(StorageError::Auth);
         }
@@ -630,6 +694,9 @@ impl StorageAdapter for PublicPdsAdapter {
         if reference.size != uploaded_len {
             return Err(StorageError::SizeMismatch);
         }
+        if reference.cid != atproto_dasl::compute_raw_cid(bytes).to_string() {
+            return Err(StorageError::CidMismatch);
+        }
         Ok(reference)
     }
 
@@ -759,6 +826,8 @@ fn parse_xrpc_error(bytes: &[u8]) -> (String, String) {
     }
 }
 
+/// Redacts known secrets, strips terminal control characters, and bounds the
+/// length of a server-supplied error message.
 fn redact(message: &str, secrets: &[&str]) -> String {
     let mut message = message.to_string();
     for secret in secrets {
@@ -767,6 +836,10 @@ fn redact(message: &str, secrets: &[&str]) -> String {
         }
     }
     message
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_ERROR_MESSAGE_CHARS)
+        .collect()
 }
 
 fn redact_error(error: StorageError, secrets: &[&str]) -> StorageError {
@@ -825,6 +898,20 @@ mod tests {
         assert!(validate_base_url("http://example.com").is_err());
         assert!(validate_base_url("https://user:pass@example.com").is_err());
         assert!(validate_base_url("https://example.com/?x=1").is_err());
+    }
+
+    #[test]
+    fn timeouts_must_be_positive() {
+        assert!(PdsTimeouts::new(Duration::ZERO, Duration::from_secs(1)).is_err());
+        assert!(PdsTimeouts::new(Duration::from_secs(1), Duration::ZERO).is_err());
+        assert_eq!(
+            PdsTimeouts::default().connect(),
+            PdsTimeouts::DEFAULT_CONNECT
+        );
+        assert_eq!(
+            PdsTimeouts::default().request(),
+            PdsTimeouts::DEFAULT_REQUEST
+        );
     }
 
     #[test]

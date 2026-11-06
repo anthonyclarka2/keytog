@@ -11,7 +11,7 @@ use keytog_atproto::{
 use keytog_core::container::VaultId;
 use keytog_core::town::{
     ENTRY_TYPE, MANIFEST_TYPE, PublisherDelegation, PublisherSigningKey, TOWN_HEAD_TYPE,
-    TakSigningKey, TownAnchor, TownHead, TownManifest, TownTrustPin, TownWriter,
+    TakSigningKey, TownAnchor, TownEntry, TownHead, TownManifest, TownTrustPin, TownWriter,
 };
 use serde_json::{Value, json};
 
@@ -480,6 +480,84 @@ async fn load_limits_are_enforced() {
 }
 
 #[tokio::test]
+async fn append_rejects_an_invalid_entry_signature() {
+    let adapter = memory();
+    let fixture = fixture();
+    initialize(&adapter, &fixture).await;
+    let writer = TownWriter::with_publisher(
+        fixture.manifest.clone(),
+        fixture.pin.clone(),
+        &fixture.publisher,
+    )
+    .expect("writer");
+    let (entry, _) = writer
+        .append(
+            &fixture.genesis,
+            json!({"$type": "dev.keytog.test.note", "text": "x"}),
+            NOW + 1,
+        )
+        .expect("append");
+    let mut value = serde_json::to_value(&entry).expect("entry value");
+    value["signatures"][0]["signature"]["$bytes"] = json!("AAAA");
+    let tampered: TownEntry = serde_json::from_value(value).expect("tampered entry");
+    let tampered_cid = tampered.record_cid().expect("tampered cid").to_string();
+    let tampered_head = TownHead::for_manifest(
+        &fixture.manifest,
+        &fixture.pin,
+        Some(&tampered_cid),
+        tampered.seq(),
+        NOW + 1,
+        &fixture.tak,
+    )
+    .expect("tampered head");
+
+    assert!(matches!(
+        TownRepository::append(&adapter, &fixture.pin, &tampered, &tampered_head).await,
+        Err(StorageError::Town(_))
+    ));
+    let stored_head = adapter
+        .get_record(TOWN_HEAD_TYPE, "self")
+        .await
+        .expect("get")
+        .expect("head");
+    assert_eq!(stored_head.value["entrySeq"], 0);
+}
+
+#[tokio::test]
+async fn append_rejects_an_invalid_head_signature() {
+    let adapter = memory();
+    let fixture = fixture();
+    initialize(&adapter, &fixture).await;
+    let writer = TownWriter::with_publisher(
+        fixture.manifest.clone(),
+        fixture.pin.clone(),
+        &fixture.publisher,
+    )
+    .expect("writer");
+    let (entry, head) = writer
+        .append(
+            &fixture.genesis,
+            json!({"$type": "dev.keytog.test.note", "text": "x"}),
+            NOW + 1,
+        )
+        .expect("append");
+    let mut value = serde_json::to_value(&head).expect("head value");
+    value["signatures"][0]["signature"]["$bytes"] = json!("AAAA");
+    let tampered: TownHead = serde_json::from_value(value).expect("tampered head");
+
+    assert!(matches!(
+        TownRepository::append(&adapter, &fixture.pin, &entry, &tampered).await,
+        Err(StorageError::Town(_))
+    ));
+    let stored_head = adapter
+        .get_record(TOWN_HEAD_TYPE, "self")
+        .await
+        .expect("get")
+        .expect("head");
+    assert_eq!(stored_head.value["entrySeq"], 0);
+}
+
+#[tokio::test]
 async fn append_failure_leaves_neither_half_visible() {
     let adapter = memory();
     let fixture = fixture();
@@ -574,6 +652,36 @@ async fn manifest_update_preserves_the_entry_head() {
         .expect("load");
     assert_eq!(summary.manifest_seq, 2);
     assert_eq!(summary.entry_seq, 1);
+}
+
+#[tokio::test]
+async fn manifest_update_rejects_an_unverified_current_head() {
+    let (adapter, fixture, heads) = town_with_entries(1).await;
+    let head = heads.last().expect("head");
+    let mut forged = serde_json::to_value(head).expect("head value");
+    forged["signatures"] = json!([]);
+    adapter
+        .put_record(TOWN_HEAD_TYPE, "self", &forged, None)
+        .await
+        .expect("replace head with an unsigned copy");
+
+    let revised = fixture
+        .manifest
+        .revise(&fixture.pin, NOW + 50, &fixture.tak, Vec::new())
+        .expect("revise");
+    let updated_head = TownHead::for_manifest(
+        &revised,
+        &fixture.pin,
+        head.entry_head(),
+        head.entry_seq(),
+        NOW + 50,
+        &fixture.tak,
+    )
+    .expect("updated head");
+    assert!(matches!(
+        TownRepository::update_manifest(&adapter, &fixture.pin, &revised, &updated_head).await,
+        Err(StorageError::Town(_))
+    ));
 }
 
 #[tokio::test]

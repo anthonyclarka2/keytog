@@ -11,7 +11,8 @@ use serde_json::Value;
 use crate::datamodel;
 use crate::town::bytes::Bytes;
 use crate::town::sign::signature_content_cid;
-use crate::town::{SIGNATURE_TYPE, TownError};
+use crate::town::validate::{validate_entry_static, validate_head, validate_manifest};
+use crate::town::{SIGNATURE_TYPE, TownError, TownTrustPin};
 
 /// An embedded `dev.keytog.signature` attestation.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -348,6 +349,30 @@ impl TownEntry {
         record_cid_of(self)
     }
 
+    /// Verifies this entry's signatures and payload against `manifest`.
+    ///
+    /// The caller still checks the sequence, `prev`, and record key against the
+    /// chain; this checks the static record shape and every signature.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TownError`] for an invalid manifest, record type, zone, vault,
+    /// payload, timestamp, signer, content CID, or signature.
+    pub fn verify(
+        &self,
+        manifest: &TownManifest,
+        trust_pin: &TownTrustPin,
+    ) -> Result<(), TownError> {
+        let manifest_state = validate_manifest(manifest, trust_pin)?;
+        validate_entry_static(
+            self,
+            &manifest_state,
+            trust_pin.repository_did(),
+            trust_pin.vault_id_text(),
+        )?;
+        Ok(())
+    }
+
     /// Computes one signature's content CID with this entry's fields.
     ///
     /// The `signatures` field is excluded and the signature's own `$type`,
@@ -447,6 +472,27 @@ impl TownHead {
     /// record cannot be encoded.
     pub fn record_cid(&self) -> Result<CidCore, TownError> {
         record_cid_of(self)
+    }
+
+    /// Verifies this head against `manifest` and the trusted pin.
+    ///
+    /// This checks the head's manifest binding, record key format, and
+    /// signatures. The caller still checks that `entryHead` and `entrySeq`
+    /// match the verified entry chain.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TownError`] for an invalid manifest, record type, zone, vault,
+    /// manifest CID or sequence, entry head, timestamp, signer, content CID, or
+    /// signature.
+    pub fn verify(
+        &self,
+        manifest: &TownManifest,
+        trust_pin: &TownTrustPin,
+    ) -> Result<(), TownError> {
+        let manifest_state = validate_manifest(manifest, trust_pin)?;
+        validate_head(self, &manifest_state, trust_pin)?;
+        Ok(())
     }
 }
 

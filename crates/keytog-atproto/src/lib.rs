@@ -23,7 +23,7 @@ pub use local::{
 pub use mime::{
     DEFAULT_MIME_ATTEMPTS, GENERIC_MIME, create_record_with_sealed_blob, store_blob_with_mime_gate,
 };
-pub use pds::{PdsConfig, PublicPdsAdapter, ResponseLimits};
+pub use pds::{PdsConfig, PdsTimeouts, PublicPdsAdapter, ResponseLimits};
 pub use storage::{
     BlobRef, MAX_PAGE_SIZE, MemoryAdapter, RecordPage, RecordRef, RecordWrite, StorageAdapter,
     StorageError, StoredRecord, check_record_limits, json_depth, json_nodes, parse_at_uri,

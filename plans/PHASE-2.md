@@ -659,6 +659,25 @@ cargo deny check
 cargo +1.90.0 check --workspace --all-targets --locked
 ```
 
+## Post-completion hardening (2026-11-06)
+
+- `PublicPdsAdapter::upload_blob` rejects a returned blob CID that differs from
+  the raw CID computed over the uploaded bytes.
+- `PdsConfig` accepts `PdsTimeouts` (10 s connect / 60 s request defaults); a
+  stalled PDS now fails with `StorageError::Http` instead of hanging.
+- XRPC error messages redact the access token and app password, strip control
+  characters, and cap the retained length.
+- `MemoryAdapter::get_blob` validates raw blob CIDs, so it can read the blobs it
+  stores.
+- `TownRepository::update_manifest` verifies the current manifest/head before
+  using its sequence or entry head; `TownRepository::append` verifies the new
+  entry and `TownHead` signatures before writing.
+- `FileAnchorPublisher` opens the log and each append with `O_NOFOLLOW` and caps
+  reads at 16 MiB.
+- CI actions are pinned to commit SHAs; `.github/dependabot.yml` updates them.
+  `SECURITY.md` records the pre-alpha status, threat model, and limitations.
+- The default suite is 243 tests plus one ignored live-PDS test.
+
 ## Out of scope
 
 - Rekor, RFC 3161, and witness-repo anchoring.
@@ -697,10 +716,10 @@ cargo +1.90.0 check --workspace --all-targets --locked
   `MissingSignatures`.
 - Gates on the final `main`: `cargo fmt --all -- --check`; `cargo clippy
   --workspace --all-targets --locked -- -D warnings`; `cargo test --workspace
-  --locked` (235 passed, 1 ignored live test); `cargo check --workspace
-  --all-targets --locked`; `RUSTDOCFLAGS="-D warnings" cargo doc --workspace
-  --no-deps --locked`; `cargo deny check`; `cargo +1.90.0 check --workspace
-  --all-targets --locked`.
+  --locked` (235 passed, 1 ignored live test before post-completion hardening;
+  243 passed after); `cargo check --workspace --all-targets --locked`;
+  `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`;
+  `cargo deny check`; `cargo +1.90.0 check --workspace --all-targets --locked`.
 - `deny.toml` allows ISC (`ring`, `rustls-webpki`, `untrusted`) and
   CDLA-Permissive-2.0 (`webpki-roots`) for the rustls stack.
 - The live-PDS test was not run in this environment: it needs a dedicated

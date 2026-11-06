@@ -135,6 +135,10 @@ impl TownRepository {
     ) -> Result<(), StorageError> {
         let current_manifest = Self::read_manifest(adapter, trust_pin, None).await?;
         let current_head = Self::read_head(adapter, trust_pin, None).await?;
+        // The adapter is untrusted. Verify the state we are about to build on
+        // before using its manifest sequence or entry head.
+        TownVerifier::new(&current_manifest, &current_head, None, trust_pin)
+            .map_err(StorageError::Town)?;
         if manifest.manifest_seq() <= current_manifest.manifest_seq() {
             return Err(StorageError::InvalidRecord);
         }
@@ -336,6 +340,12 @@ impl TownRepository {
             ));
         }
         validate_rkey(entry.rkey())?;
+        entry
+            .verify(&manifest, trust_pin)
+            .map_err(StorageError::Town)?;
+        town_head
+            .verify(&manifest, trust_pin)
+            .map_err(StorageError::Town)?;
 
         adapter
             .apply_writes(&[

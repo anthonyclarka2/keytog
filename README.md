@@ -6,6 +6,10 @@ and sharing on ATProto. It is modelled on Tognazzini's **Town / Castle
 cryptographic patterns: per-user keys, per-zone keys, box auditing, and chunked
 authenticated containers.
 
+> **Security status:** pre-alpha and unaudited. Do not use `keytog` to protect
+> real secrets. See [`SECURITY.md`](SECURITY.md) for the threat model, known
+> limitations, and the private reporting path.
+
 ## Status
 
 Phases 0–2 complete: workspace scaffold, cryptographic known-answer harness,
@@ -13,7 +17,8 @@ Phases 0–2 complete: workspace scaffold, cryptographic known-answer harness,
 (memory, local replica, hostile PDS, public PDS), the blocking upload MIME/reseal
 gate, and the Town authenticity gate (TAK-signed manifest, delegated Publisher
 entries and `TownHead`, incremental verifier, local anchor log, and
-`TownRepository`). Phase 2 is recorded in `plans/PHASE-2.md`. Pre-alpha: wire
+`TownRepository`). Phase 2 handles public Town data only; Castle and Keep are
+not implemented. Phase 2 is recorded in `plans/PHASE-2.md`. Pre-alpha: wire
 formats, record schemas, and command names may change. Principal decisions
 D1–D10 were confirmed on 2026-11-03 and are recorded in `CONTEXT.md`.
 
@@ -36,6 +41,11 @@ PDS as a trusted rotation authority.
 
 This warning also applies to any account-setup flow, documentation, or
 onboarding material added later.
+
+The PDS is untrusted, Town data is public, verification is client-side, and the
+local anchor is the only rollback check in Phase 2. No external security audit
+has been performed. [`SECURITY.md`](SECURITY.md) lists the full threat model,
+known limitations, and reporting process.
 
 ## Cryptographic baseline
 
@@ -98,6 +108,7 @@ policy. `.github/workflows/advisories.yml` rechecks advisories daily.
   needs a dedicated account and reads the app password from a protected file.
 - `plans/SPEC-atproto-town-castle-keep-v0.1.md` — original input specification,
   with errata.
+- `SECURITY.md` — threat model, known limitations, and private reporting path.
 
 ## License
 
