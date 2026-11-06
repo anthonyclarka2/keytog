@@ -131,6 +131,14 @@ impl<A: StorageAdapter> HostilePdsAdapter<A> {
         &self.inner
     }
 
+    /// Seeds the head history used by [`HostileMutation::TruncateHead`].
+    ///
+    /// Tests that populate a backing adapter before wrapping it use this to
+    /// make an older signed head available to the mutation.
+    pub fn observe_head(&self, value: &Value) {
+        self.remember_head(HEAD_COLLECTION, value);
+    }
+
     fn record<T: serde::Serialize>(&self, value: &T) {
         let Ok(bytes) = serde_json::to_vec(value) else {
             return;
@@ -174,6 +182,7 @@ impl<A: StorageAdapter> HostilePdsAdapter<A> {
                 rkey: target_rkey,
             } if target_collection == collection && target_rkey == rkey => {
                 flip_payload(&mut record.value);
+                refresh_cid(&mut record);
             }
             HostileMutation::StripSignatures {
                 collection: target_collection,
@@ -182,10 +191,12 @@ impl<A: StorageAdapter> HostilePdsAdapter<A> {
                 if let Some(object) = record.value.as_object_mut() {
                     object.remove("signatures");
                 }
+                refresh_cid(&mut record);
             }
             HostileMutation::SwapManifest { value } => {
                 if record.value.get("$type").and_then(Value::as_str) == Some(MANIFEST_COLLECTION) {
                     record.value = value.clone();
+                    refresh_cid(&mut record);
                 }
             }
             HostileMutation::DeleteMiddleEntry { seq } => {
@@ -201,6 +212,7 @@ impl<A: StorageAdapter> HostilePdsAdapter<A> {
                     && let Some(head) = self.older_head(*seq)
                 {
                     record.value = head;
+                    refresh_cid(&mut record);
                 }
             }
             HostileMutation::RelocateRkey { from, to } if from.matches(collection, rkey) => {
@@ -214,6 +226,12 @@ impl<A: StorageAdapter> HostilePdsAdapter<A> {
             | HostileMutation::StripSignatures { .. } => {}
         }
         Some(record)
+    }
+}
+
+fn refresh_cid(record: &mut StoredRecord) {
+    if let Ok(cid) = keytog_core::datamodel::record_cid(&record.value) {
+        record.cid = cid.to_string();
     }
 }
 

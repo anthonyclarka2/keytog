@@ -87,6 +87,9 @@ pub enum StorageError {
     /// DRISL encoding failed.
     #[error("drisl encoding failed: {0}")]
     Encode(#[from] atproto_dasl::EncodeError),
+    /// Town record verification failed.
+    #[error(transparent)]
+    Town(#[from] keytog_core::town::TownError),
 }
 
 /// A record returned by an adapter.

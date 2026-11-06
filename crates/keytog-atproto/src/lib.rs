@@ -5,12 +5,15 @@
 //! fault-injecting hostile wrapper, a public PDS XRPC client, and the blocking
 //! upload MIME/reseal gate.
 
+pub mod anchor_store;
 pub mod hostile;
 pub mod local;
 pub mod mime;
 pub mod pds;
 pub mod storage;
+pub mod town_repo;
 
+pub use anchor_store::{AnchorPublisher, FileAnchorPublisher};
 pub use hostile::{HostileMutation, HostilePdsAdapter, RecordPath};
 pub use local::{
     LOCAL_RECORD_ARCHIVE_VERSION, LOCAL_RECORD_INDEX_NSID, LocalRecordArchive,
@@ -27,3 +30,4 @@ pub use storage::{
     parse_cid, parse_raw_cid, validate_collection, validate_limit, validate_mime_type,
     validate_path, validate_repository_did, validate_rkey,
 };
+pub use town_repo::{TownLoadLimits, TownRepository};

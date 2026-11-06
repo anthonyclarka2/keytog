@@ -103,6 +103,7 @@ pub struct TownManifest {
     pub(crate) tak: ManifestTak,
     pub(crate) publisher_delegations: Vec<PublisherDelegation>,
     pub(crate) created_at: String,
+    #[serde(default)]
     pub(crate) signatures: Vec<InlineSignature>,
 }
 
@@ -185,6 +186,7 @@ pub struct PublisherDelegation {
     pub(crate) not_after: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) revoked_at: Option<u64>,
+    #[serde(default)]
     pub(crate) signatures: Vec<InlineSignature>,
 }
 
@@ -277,6 +279,7 @@ pub struct TownEntry {
     pub(crate) prev: Option<String>,
     pub(crate) payload: Value,
     pub(crate) created_at: String,
+    #[serde(default)]
     pub(crate) signatures: Vec<InlineSignature>,
 }
 
@@ -377,6 +380,7 @@ pub struct TownHead {
     pub(crate) entry_head: Option<String>,
     pub(crate) entry_seq: u64,
     pub(crate) created_at: String,
+    #[serde(default)]
     pub(crate) signatures: Vec<InlineSignature>,
 }
 
@@ -458,6 +462,7 @@ pub struct TownAnchor {
     pub(crate) entry_head: Option<String>,
     pub(crate) entry_seq: u64,
     pub(crate) anchored_at: u64,
+    #[serde(default)]
     pub(crate) signatures: Vec<InlineSignature>,
 }
 
