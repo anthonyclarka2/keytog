@@ -73,10 +73,12 @@ policy. `.github/workflows/advisories.yml` rechecks advisories daily.
 
 ## Open items
 
-- **Upstream defects: on hold.** Six defects in `atproto-attestation`,
-  `@atproto/lex-json`, and `hpke` are recorded in `plans/UPSTREAM-ISSUES.md`.
-  None is filed. Filing waits until the principal decides whether upstream
-  projects accept reports written with model help.
+- **Upstream defects: drafts only.** Four open defects in `@atproto/lex-json`
+  and `hpke`, plus a comment on `vsss-rs` #26, are drafted in
+  `plans/upstream-reports/`; none is filed. `atproto-attestation`'s raw-JSON
+  hashing bug is fixed in the unreleased 0.15.0-rc.7 line. The principal submits
+  the drafts personally; add an AI-assistance note only if that is the chosen
+  policy.
 
 ## Documentation
 
@@ -84,6 +86,8 @@ policy. `.github/workflows/advisories.yml` rechecks advisories daily.
 - `plans/RESEARCH-atproto-keybase.md` — adversarial review, corrected
   architecture, and evidence.
 - `plans/ROADMAP.md` — phased vertical slices.
+- `plans/UPSTREAM-ISSUES.md` — dependency defects and their filing status.
+- `plans/upstream-reports/` — ready-to-paste upstream reports, none filed.
 - `plans/PHASE-0.md`, `plans/PHASE-1.md` — current phase plans.
 - `plans/SPEC-atproto-town-castle-keep-v0.1.md` — original input specification,
   with errata.

@@ -1,12 +1,13 @@
 # Upstream issues found by keytog
 
 Defects in dependencies, found while building keytog. Each entry gives the
-component, the evidence, the impact, and a proposed fix. Every entry is
-`not filed`. The principal decides whether an upstream project accepts reports
-written with model help. Until that decision is made, nothing here is sent.
+component, the evidence, the impact, and a proposed fix. Ready-to-paste drafts
+live in `plans/upstream-reports/`.
 
-**On hold.** On 2026-11-03 the principal asked to hold filing. `README.md` lists
-the hold under open items, so it is not forgotten.
+**Drafts only.** On 2026-11-06 the principal chose to submit the reports
+personally. Nothing here has been posted. The drafts contain no AI-assistance
+line; add one only if that is the chosen policy. Re-check each named version
+before posting.
 
 ## 1. `atproto-attestation` 0.14.5 hashes raw JSON, not the ATProto data model
 
@@ -25,25 +26,36 @@ the hold under open items, so it is not forgotten.
   on these records.
 - **Proposed fix:** encode the record with the data-model mapping before hashing,
   and add these records to the crate's tests.
-- **Status:** not filed.
+- **Status:** Fixed upstream on `main` in the 0.15.0-rc.7 line:
+  `create_attestation_cid` now uses `create_dagcbor_cid`, and the old structural
+  encoding is kept only to verify existing attestations. The published 0.14.5
+  still has the old behavior. No report drafted; keytog stays on its data-model
+  path and can move to 0.15 when it is released.
 
-## 2. `@atproto/lex-json` 0.1.7 accepts CIDv0 `$link` in strict mode
+## 2. `@atproto/lex-json` 0.1.9 accepts CIDv0 `$link` in strict mode
 
 - **Evidence:** `{"$link": "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG"}`
   yields a CID in strict mode. The data model blesses CIDv1 only. keytog rejects
   it (`links_must_be_supported_cidv1` in `datamodel.rs`).
 - **Proposed fix:** reject CIDv0 `$link` in strict mode.
-- **Status:** not filed.
+- **Status:** Present in `@atproto/lex-json` 0.1.9 and `main`; strict mode does
+  not forward its options to `parseLexLink`, and `parseCid` accepts CIDv0. Draft:
+  `plans/upstream-reports/lex-json-cidv0-strict.md`.
 
-## 3. `@atproto/lex-json` 0.1.7 hashes malformed `$bytes` in non-strict mode
+## 3. `@atproto/lex-json` 0.1.9 parses malformed `$bytes` as a map in non-strict mode
 
 - **Evidence:** in the default (non-strict) mode, `{"sig": {"$bytes": "AAEC!w=="}}`
-  and `{"sig": {"$bytes": "AAECAw="}}` both produce CIDs, hashed as ordinary
-  maps. Strict mode rejects both with `Invalid $bytes object`.
+  and `{"sig": {"$bytes": "AAECAw="}}` both parse as ordinary maps. A consumer
+  that encodes the result then hashes the literal map. Strict mode rejects both
+  with `Invalid $bytes object`.
 - **Impact:** a record with a corrupt byte string gets a valid-looking CID by
   default, so the corruption is silent.
 - **Proposed fix:** throw in non-strict mode too, or make strict mode the default.
-- **Status:** not filed.
+- **Status:** Present in `@atproto/lex-json` 0.1.9 and `main`; the default
+  `jsonToLex` is non-strict, so a malformed `$bytes` object is left as a map.
+  This may be documented lenient behavior, so the draft asks for the intended
+  contract as well as a fix. Draft:
+  `plans/upstream-reports/lex-json-bytes-nonstrict.md`.
 
 ## 4. `hpke` 0.15.1 panics on authenticated X-Wing encapsulation
 
@@ -54,7 +66,9 @@ the hold under open items, so it is not forgotten.
 - **Impact:** keytog uses Base mode only and never selects Auth mode, so keytog's
   API cannot reach this path. Other callers can crash the process.
 - **Proposed fix:** return `HpkeError` for `OpModeS::Auth` and `OpModeR::Auth`.
-- **Status:** not filed.
+- **Status:** Present in `hpke` 0.15.1 and `main`; `decap` and
+  `encap_with_rng` still assert. Draft:
+  `plans/upstream-reports/hpke-xwing-auth-panic.md`.
 
 ## 5. `hpke` 0.15.1 cites conflicting X-Wing drafts
 
@@ -64,7 +78,9 @@ the hold under open items, so it is not forgotten.
 - **Impact:** a KAT cannot be tied to one revision without the vector's note.
   keytog's vector is pq-03 (CONTEXT.md, XWing draft revisions row).
 - **Proposed fix:** name the implemented revision and keep the citations in step.
-- **Status:** not filed.
+- **Status:** Present in `hpke` 0.15.1 and `main`; `xwing.rs` cites pq-03 while
+  `README.md` and `kem.rs` cite pq-04. Draft:
+  `plans/upstream-reports/hpke-draft-citations.md`.
 
 ## 6. `vsss-rs` 6.0.1 drops the split polynomial without zeroizing it
 
@@ -81,7 +97,11 @@ the hold under open items, so it is not forgotten.
   memory. keytog's own path no longer uses the helper.
 - **Proposed fix:** zeroize the polynomial before returning from every
   `split_bytes_*` helper, or expose a caller-owned polynomial API.
-- **Status:** not filed.
+- **Status:** Already tracked upstream as
+  [vsss-rs #26](https://github.com/mikelodder7/vsss-rs/issues/26), opened
+  2026-07-07. Present in 6.0.1 and `main`; the GF(256) `split_bytes_*` paths use
+  the same unwiped polynomial. Comment draft, not a new issue:
+  `plans/upstream-reports/vsss-issue-26-comment.md`.
 
 ## 7. `atproto-attestation` 0.14.5 rejects P-384, which badge.blue §9 lists
 
@@ -92,4 +112,8 @@ the hold under open items, so it is not forgotten.
   this crate. keytog uses P-256 only, so its own records are not affected.
 - **Caveat:** this review did not re-check the badge.blue §9 wording. Check it
   before any filing.
-- **Status:** not filed.
+- **Status:** `atproto-attestation` on `main` intentionally supports only P-256
+  and K-256 and documents that subset in `signature.rs`. No report drafted. If
+  badge.blue §9 is confirmed to require P-384 acceptance from conforming
+  verifiers, file this as a spec-compliance issue with that citation; until
+  then it is a documented limitation, not a defect.
