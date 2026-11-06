@@ -8,12 +8,14 @@ authenticated containers.
 
 ## Status
 
-Phase 0 and Phase 1 complete: workspace scaffold, cryptographic known-answer
-harness, `tck-frame/v1` container, and adversary byte inspector. Phase 2
-(`StorageAdapter` + Town authenticity) is planned in `plans/PHASE-2.md`;
-execution is next. Pre-alpha: wire formats, record schemas, and command names may
-change. Principal decisions D1–D10 were confirmed on 2026-11-03 and are recorded
-in `CONTEXT.md`.
+Phases 0–2 complete: workspace scaffold, cryptographic known-answer harness,
+`tck-frame/v1` container, adversary byte inspector, `StorageAdapter` adapters
+(memory, local replica, hostile PDS, public PDS), the blocking upload MIME/reseal
+gate, and the Town authenticity gate (TAK-signed manifest, delegated Publisher
+entries and `TownHead`, incremental verifier, local anchor log, and
+`TownRepository`). Phase 2 is recorded in `plans/PHASE-2.md`. Pre-alpha: wire
+formats, record schemas, and command names may change. Principal decisions
+D1–D10 were confirmed on 2026-11-03 and are recorded in `CONTEXT.md`.
 
 ## Scope
 
@@ -88,9 +90,12 @@ policy. `.github/workflows/advisories.yml` rechecks advisories daily.
 - `plans/ROADMAP.md` — phased vertical slices.
 - `plans/UPSTREAM-ISSUES.md` — dependency defects and their filing status.
 - `plans/upstream-reports/` — filed upstream reports, links, and archived bodies.
-- `plans/PHASE-0.md`, `plans/PHASE-1.md` — completed phase plans.
-- `plans/PHASE-2.md`, `plans/PHASE-2-SPLIT.md` — planned Phase 2 slices and the
-  two-track split.
+- `plans/PHASE-0.md`, `plans/PHASE-1.md`, `plans/PHASE-2.md` — completed phase
+  plans.
+- `plans/PHASE-2-SPLIT.md` — the Phase 2 two-track split and cross-track
+  contracts.
+- `crates/keytog-atproto/tests/live_pds.rs` — ignored live-PDS smoke test; it
+  needs a dedicated account and reads the app password from a protected file.
 - `plans/SPEC-atproto-town-castle-keep-v0.1.md` — original input specification,
   with errata.
 

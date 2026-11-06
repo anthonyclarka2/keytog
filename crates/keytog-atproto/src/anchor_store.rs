@@ -39,7 +39,10 @@ impl FileAnchorPublisher {
     /// Returns [`StorageError::InvalidPath`] when the parent or file is a
     /// symlink, and the usual I/O errors otherwise.
     pub async fn open(path: &Path) -> Result<Self, StorageError> {
-        let parent = path.parent().ok_or(StorageError::InvalidPath)?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         ensure_directory(parent).await?;
         match tokio::fs::symlink_metadata(path).await {
             Ok(metadata) => {
@@ -57,6 +60,7 @@ impl FileAnchorPublisher {
                 }
                 let file = options.open(path).await?;
                 file.sync_all().await?;
+                sync_directory(parent).await;
             }
             Err(error) => return Err(error.into()),
         }
@@ -121,6 +125,12 @@ impl AnchorPublisher for FileAnchorPublisher {
 
     async fn latest(&self, vault_id: &str) -> Result<Option<TownAnchor>, StorageError> {
         Ok(self.anchors(vault_id).await?.pop())
+    }
+}
+
+async fn sync_directory(path: &Path) {
+    if let Ok(directory) = tokio::fs::File::open(path).await {
+        let _ = directory.sync_all().await;
     }
 }
 

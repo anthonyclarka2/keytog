@@ -44,18 +44,30 @@ chunked authenticated containers).
   use `TryFrom`, the data model borrows its input and enforces JavaScript-safe
   integers, fixed-size outputs use arrays, and CI adds advisory and doc gates.
   `p256` 0.14 removes the vulnerable `crypto-bigint` 0.5 line (RUSTSEC-2026-0387).
-  Phase 2 is planned in `plans/PHASE-2.md` and `plans/PHASE-2-SPLIT.md`;
-  execution is next and starts with the blocking upload gate. Town publishing
-  uses a separate Publisher-signed `TownHead`; the TAK-signed manifest does not
-  change for each entry.
+- Phase 2 complete (2026-11-06). `keytog-atproto` provides the async
+  `StorageAdapter` seam, `MemoryAdapter`, `LocalReplicaAdapter` with journaled
+  batches and `LocalRecordArchiveV1`, `HostilePdsAdapter` with the six Town
+  mutations, `PublicPdsAdapter` over reqwest/rustls with app-password sessions,
+  bounded responses, refresh-on-401, and `export_repo`, plus the blocking
+  MIME/reseal gate. `keytog-core::town` provides canonical record/content CIDs,
+  P-256 `did:key`, zeroizing TAK/Publisher keys, TAK-signed manifests and
+  delegations, Publisher-signed entries and `TownHead`, the incremental
+  verifier, and TAK-signed anchors. `FileAnchorPublisher` is the local
+  newline-delimited anchor log; `TownRepository` owns initialize, manifest
+  revision, atomic append, and paginated load. `plans/PHASE-2.md` and
+  `plans/PHASE-2-SPLIT.md` record the slices and the execution base (`1ee12c9`).
+  The default suite is 235 tests plus one ignored live-PDS test; all Phase 2
+  gates pass, including MSRV 1.90 and `cargo deny check`.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key
   hierarchy, `hpke 0.15.1` (`XWing` PQ KEM), `badge.blue` attestations, PDS
   MIME-sniffing (`file-type`), Spaces blob isolation, and Keybase server
   feasibility.
-- No open architectural questions block Phase 0. D2 remains a placeholder NSID
-  namespace until Phase 2; see the confirmed-decisions table below.
+- No open architectural questions block Phase 3. D2 remains the placeholder
+  `dev.keytog.*` NSID namespace; production Town records stay blocked until it
+  is replaced with the production reverse-DNS domain. See the
+  confirmed-decisions table below.
 
 ## Non-negotiables
 
@@ -137,7 +149,9 @@ chunked authenticated containers).
 | Phase 2 Town head | The TAK signs the manifest and Publisher delegation history. One delegated Publisher is active at a time, with one writer process per repository. A separate singleton `dev.keytog.townHead` points to the latest entry; the Publisher signs entries and head updates with `scope = "town.write"`. Entry/head writes are atomic. Manifest/delegation changes quiesce the writer. `manifestSeq` counts manifest revisions; `entrySeq` counts Town entries. Old delegations remain in the manifest for historical verification; TAK-signed `revokedAt` ends a key's write authority without invalidating earlier entries. This supersedes Research §6.1's mutable `manifest.town.head/seq`. | The TAK remains offline for routine publishing. A separate head record avoids requiring a TAK signature for every entry while preserving the manifest as the trust/delegation record. |
 | Phase 2 Town trust | `TownTrustPin` contains the expected repository DID, `vaultId`, and TAK P-256 `did:key`, from trusted enrollment or caller configuration, never from the PDS response. A verifier without a local anchor can validate signatures and chain integrity but cannot claim rollback resistance. | A self-described DID, vault ID, or key from the same hostile PDS is not a trust bootstrap. |
 | Phase 2 anchor | A signed local append-only anchor log behind an `AnchorPublisher` seam, never a PDS record. An explicit checkpoint operation stores anchors; Phase 2 has no background scheduler, so the caller chooses cadence. Each anchor pins `manifestCid`, `manifestSeq`, `entryHead`, and `entrySeq`; verification checks that the anchored entry is an ancestor of the current head. Equal sequences require equal CIDs. Rekor, RFC 3161, and witness repos are deferred. | Phase 2's truncation test needs a durable checkpoint, not an external service. A local anchor catches rollback relative to the last local checkpoint; it does not resist an attacker who can rewrite the anchor file. External anchoring is the Phase 5 hardening step. |
-| Phase 2 local archives | `PublicPdsAdapter::export_repo` is an inherent method returning a full ATProto repo CAR. `LocalReplicaAdapter` exports/imports a separate versioned `LocalRecordArchiveV1` CAR with a path-index root; it contains records, not blobs, and is not PDS-importable. Blob files remain separately content-addressed. | A local JSON-record store has no ATProto MST or signed repo commit. Calling both formats `RepoArchive` would claim interoperability they do not provide. |
+| Phase 2 anchor log | `FileAnchorPublisher` stores one TAK-signed `TownAnchor` per line as newline-delimited JSON. The file is created owner-only on Unix, each append is fsynced before success, and reading enforces monotonic manifest/entry sequences and equal-sequence CID equality. A malformed line fails closed. The repository verifies the latest anchor's TAK signature; the log itself has no pin. | Newline-delimited JSON is append-only without rewriting history, is inspectable, and needs no database. Sequence checks catch rollback/equivocation before the core verifier; the verifier remains the signature authority. |
+| Phase 2 local archives | `PublicPdsAdapter::export_repo` is an inherent method returning a full ATProto repo CAR. `LocalReplicaAdapter` exports/imports a separate versioned `LocalRecordArchiveV1` CAR rooted at a `dev.keytog.localReplicaIndex` block; it contains records, not blobs, and is not PDS-importable. Blob files remain separately content-addressed. | A local JSON-record store has no ATProto MST or signed repo commit. Calling both formats `RepoArchive` would claim interoperability they do not provide. |
+| Phase 2 Town verifier defaults | Missing `signatures` arrays deserialize as empty vectors on all Town records, so the verifier returns `MissingSignatures` instead of a generic JSON error. `TownHead::for_manifest` re-signs a head under a revised manifest while preserving an already-verified entry head/sequence; `TownRepository::update_manifest` uses it. `TownRepository` rejects AT-URI/rkey mismatches and PDS-reported CID mismatches before core parsing. | A hostile PDS can strip a field or relocate a record; both must be reported as verification failures, not parser accidents. A manifest revision must not force a new entry or a TAK-signed entry head rewrite. |
 | Phase 2 LocalReplicaAdapter | Local directory stores format version, vault ID, and repository DID; validated collection/rkey path components; JSON record files; content-addressed blobs; journaled atomic batches; and `LocalRecordArchiveV1`. Missing records return `None`; missing blobs return `NotFound`. S3 and multi-replica sync are Phase 5. | AT-URIs require a repository DID; validate path components before filesystem access and keep `swap_cid` checks atomic under concurrent callers. |
 | Phase 2 runtime dependencies | `keytog-atproto` adds `reqwest` (rustls), `tokio`, and `async-trait`; `wiremock` is dev-only. `keytog-core` adds `time` (formatting/parsing/macros) for canonical UTC RFC 3339 timestamps with fixed millisecond precision and direct `multibase`/`unsigned-varint` dependencies for P-256 `did:key` encoding. No new cryptographic primitive. | These dependencies replace hand-written timestamp and multiformats codecs; rustls avoids a system OpenSSL dependency, and `wiremock` keeps PDS tests offline. |
 | Phase 2 metadata scope | Phase 2 has no media-specific ingestion or EXIF scrubber. Town payloads are public and caller-supplied; callers that include media must scrub EXIF/location data. Future media writers must enforce that gate. Castle/Keep upload jitter and fixed cadence are Phase 3/4 gates. Town `createdAt` and `issuedAt` are public by design. | Apply each metadata gate in the phase that adds the corresponding write path; do not imply Phase 2 implements media hygiene or private timing protection. |
@@ -179,5 +193,7 @@ and any user-facing account-setup flow.
 3. ~~Execute `plans/PHASE-1.md` (`tck-frame/v1` chunk container + Adversary Byte
    Inspector at Seam 1).~~ Completed 2026-11-03.
 4. ~~Plan Phase 2 (`StorageAdapter` + Town authenticity).~~ Completed
-   2026-11-06 in `plans/PHASE-2.md` and `plans/PHASE-2-SPLIT.md`. Execute Phase 2
-   next.
+   2026-11-06 in `plans/PHASE-2.md` and `plans/PHASE-2-SPLIT.md`.
+5. ~~Execute `plans/PHASE-2.md` (storage seam, MIME gate, Town gate, local
+   anchor log, and `TownRepository`).~~ Completed 2026-11-06. Plan Phase 3
+   (Castle / Ramparts) next.

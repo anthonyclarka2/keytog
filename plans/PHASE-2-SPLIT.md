@@ -1,9 +1,7 @@
 # Phase 2 Parallel Split
 
-**Status:** Planned 2026-11-06. Not started.
-**Execution base:** the clean `main` HEAD after both phase-plan files are merged.
-Record that SHA in the Phase 2 work log before creating either worktree; both
-worktrees use the same commit.
+**Status:** Complete 2026-11-06. Both tracks merged; see the Phase 2 work log.
+**Execution base:** `1ee12c9`; both worktrees used the same commit.
 **Plan:** `plans/PHASE-2.md`.
 
 ## Tracks

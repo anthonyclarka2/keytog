@@ -357,7 +357,9 @@ impl PublicPdsAdapter {
             request
         };
         let response = request.send().await.map_err(|_| StorageError::Http)?;
-        self.read_response(response, max_bytes).await
+        self.read_response(response, max_bytes)
+            .await
+            .map_err(|error| redact_error(error, &[access]))
     }
 
     async fn send_upload_with_access(
@@ -380,6 +382,7 @@ impl PublicPdsAdapter {
             .map_err(|_| StorageError::Http)?;
         self.read_response(response, self.limits.max_json_bytes)
             .await
+            .map_err(|error| redact_error(error, &[access]))
     }
 
     async fn read_response(
@@ -396,7 +399,7 @@ impl PublicPdsAdapter {
         Err(StorageError::Xrpc {
             status: status.as_u16(),
             code,
-            message: self.sanitize(&message),
+            message,
         })
     }
 
@@ -426,12 +429,6 @@ impl PublicPdsAdapter {
             refresh_jwt: Zeroizing::new(session.refresh_jwt),
         };
         Ok(())
-    }
-
-    fn sanitize(&self, message: &str) -> String {
-        // Tokens are not available without an async lock. The message is
-        // server-controlled and bounded; request headers are never included.
-        redact(message, &[])
     }
 
     fn record_value(&self, value: &Value) -> Result<StoredRecord, StorageError> {
@@ -770,6 +767,21 @@ fn redact(message: &str, secrets: &[&str]) -> String {
         }
     }
     message
+}
+
+fn redact_error(error: StorageError, secrets: &[&str]) -> StorageError {
+    match error {
+        StorageError::Xrpc {
+            status,
+            code,
+            message,
+        } => StorageError::Xrpc {
+            status,
+            code,
+            message: redact(&message, secrets),
+        },
+        other => other,
+    }
 }
 
 fn validate_base_url(base_url: &str) -> Result<(), StorageError> {

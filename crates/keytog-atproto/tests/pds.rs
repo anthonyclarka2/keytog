@@ -511,3 +511,26 @@ async fn login_errors_redact_the_app_password() {
     assert!(!message.contains("app-password"));
     assert!(message.contains("[redacted]"));
 }
+
+#[tokio::test]
+async fn xrpc_errors_redact_the_bearer_token() {
+    let server = MockServer::start().await;
+    let adapter = login(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.repo.getRecord"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "InvalidRequest",
+            "message": format!("echoed {ACCESS}"),
+        })))
+        .mount(&server)
+        .await;
+    let error = adapter
+        .get_record(COLLECTION, RKEY)
+        .await
+        .expect_err("must fail");
+    let StorageError::Xrpc { message, .. } = error else {
+        panic!("expected xrpc error");
+    };
+    assert!(!message.contains(ACCESS));
+    assert!(message.contains("[redacted]"));
+}

@@ -1,12 +1,13 @@
 # Roadmap: `keytog` (ATProto Town / Castle / Keep)
 
-**Status:** Active. Principal decisions D1–D10 confirmed 2026-11-03. Phase 0
-(scaffold + KAT harness) and Phase 1 (`tck-frame/v1` + adversary inspector) are
-complete. Phase 2 is planned in `plans/PHASE-2.md`; execution is next and starts
-with the blocking upload gate. Post-review fixes (2026-11-03) are recorded in
+**Status:** Active. Principal decisions D1–D10 confirmed 2026-11-03. Phases 0–2
+are complete: scaffold and KAT harness, `tck-frame/v1` and adversary inspector,
+then the storage seam, MIME gate, Town gate, local anchor log, and
+`TownRepository`. Phase 2 is recorded in `plans/PHASE-2.md`; Phase 3 (Castle /
+Ramparts) is next. Post-review fixes (2026-11-03) are recorded in
 `plans/RESEARCH-atproto-keybase.md` Revision 2.1 and in each phase file. D2
-remains the `dev.keytog.*` placeholder for Phase 2; production Town records
-remain blocked until it is replaced.
+remains the `dev.keytog.*` placeholder; production Town records remain blocked
+until it is replaced.
 **Architecture & Evidence:** `plans/RESEARCH-atproto-keybase.md`.
 **Original Input Spec:** `plans/SPEC-atproto-town-castle-keep-v0.1.md`.
 

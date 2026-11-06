@@ -1,6 +1,7 @@
 [default]
 # "mis-transcribed" is correct; ignore the mis- prefix, not the word "mis".
-extend-ignore-re = ['\bmis-']
+# CIDs are base32; random substrings are not words.
+extend-ignore-re = ['\bmis-', '\bbaf[a-z2-7]{20,}\b']
 
 [default.extend-words]
 # Town Authority Key, not the verb "take".

@@ -1,9 +1,10 @@
 # Phase 2: Storage Seam and the Town Gate
 
-**Status:** Planned 2026-11-06. Not started.
-**Execution base:** the clean `main` HEAD after this plan is merged. Record that
-SHA in the Phase 2 work log before creating either worktree; both worktrees use
-the same commit.
+**Status:** Complete 2026-11-06.
+**Execution base:** `1ee12c9` (`docs: close Phase 2 plan gaps`); both worktrees
+started there. Track A merged as `7f73623`/`7f1cc2b`; Track B merged as
+`7399e3c`; A6 landed as `fb3b522`. Final verification ran on `main` after the
+A6 merge.
 **Seams under test:** Seam 1 (`keytog-core` Town model and verifier) and Seam 2
 (`keytog-atproto` `StorageAdapter` implementations).
 
@@ -673,11 +674,45 @@ cargo +1.90.0 check --workspace --all-targets --locked
 - The final `keytog` CLI command surface and exit-code contract.
 - Production `dev.keytog.*` replacement; the constant stays configurable.
 
+## Work log (2026-11-06)
+
+- Track A (`.worktrees/phase-2-storage`, branch `phase-2-storage`) implemented
+  2.A1–2.A5 and merged first: `StorageAdapter`, `MemoryAdapter`,
+  `LocalReplicaAdapter`/`LocalRecordArchiveV1`, `HostilePdsAdapter`, the MIME
+  gate, and `PublicPdsAdapter` with offline wiremock coverage.
+- Track B (`.worktrees/phase-2-town`, branch `phase-2-town`) implemented
+  2.B1–2.B5: Town wire records, canonical timestamps, P-256 `did:key`,
+  zeroizing role keys, TAK/Publisher signing, the writer, the incremental
+  verifier, and anchors. The independent `@atproto/lex-*` 0.1.7 vector harness
+  is `scripts/town_vectors.mjs`; its fixture is
+  `crates/keytog-core/tests/vectors/town_vectors.json`. No vector divergence.
+- Track A rebased and added 2.A6: `FileAnchorPublisher`, `TownRepository`,
+  `TownLoadLimits`, and the ignored live-PDS test.
+- Interface additions beyond the split contract: `TownHead::for_manifest`
+  (manifest revision preserving the entry head) and
+  `HostilePdsAdapter::observe_head` (seed an older signed head for the
+  `TruncateHead` test). `PublisherDelegation::new` takes an explicit
+  `repository_did` because its content CID binds the repository. Missing
+  `signatures` arrays deserialize as empty so the verifier returns
+  `MissingSignatures`.
+- Gates on the final `main`: `cargo fmt --all -- --check`; `cargo clippy
+  --workspace --all-targets --locked -- -D warnings`; `cargo test --workspace
+  --locked` (235 passed, 1 ignored live test); `cargo check --workspace
+  --all-targets --locked`; `RUSTDOCFLAGS="-D warnings" cargo doc --workspace
+  --no-deps --locked`; `cargo deny check`; `cargo +1.90.0 check --workspace
+  --all-targets --locked`.
+- `deny.toml` allows ISC (`ring`, `rustls-webpki`, `untrusted`) and
+  CDLA-Permissive-2.0 (`webpki-roots`) for the rustls stack.
+- The live-PDS test was not run in this environment: it needs a dedicated
+  account and a protected app-password file. Its default-test path is skipped
+  and CI performs no network I/O.
+
 ## Risks and follow-ups
 
 - `PublicPdsAdapter` against a real PDS depends on the operator's app-password
-  policy and blob limits. `describeServer` reports the limit; the test checks
-  that one 1 MiB chunk fits.
+  policy and blob limits. The live test uploads one 1 MiB chunk; a PDS with a
+  lower blob limit fails that upload. `describeServer` remains optional and is
+  not called.
 - A local anchor catches rollback relative to the last local checkpoint, not an
   attacker with read/write access to the local anchor file. External anchoring
   is the Phase 5 hardening step.
@@ -698,5 +733,5 @@ cargo +1.90.0 check --workspace --all-targets --locked
   Serialize appends and quiesce writes before manifest updates; a future
   multi-writer design needs repository-revision compare-and-swap semantics.
 - `@atproto/lex-json` and `hpke` issues filed on 2026-11-06 may change the
-  reference behavior before Phase 2 completes; re-check the links in
+  reference behavior before Phase 3 relies on it; re-check the links in
   `plans/upstream-reports/`.
