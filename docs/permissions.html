@@ -26,7 +26,7 @@
         <a href="atproto.html">ATProto</a>
         <a href="encryption.html">Encryption</a>
         <a href="permissions.html" aria-current="page">Permissions</a>
-        <a href="review.html">Review</a>
+        <a href="review.html">Archive</a>
       </nav>
       <a class="status-badge" href="../SECURITY.md">pre-alpha / unaudited</a>
     </div>
@@ -41,7 +41,7 @@
         <a href="atproto.html"><span class="n">02</span><span>ATProto</span></a>
         <a href="encryption.html"><span class="n">03</span><span>Encryption</span></a>
         <a href="permissions.html" aria-current="page"><span class="n">04</span><span>Permissions</span></a>
-        <a href="review.html"><span class="n">05</span><span>Review</span></a>
+        <a href="review.html"><span class="n">05</span><span>Archive</span></a>
       </nav>
       <div class="side-note">
         <strong>Status</strong>
@@ -66,14 +66,13 @@
 
       <section class="section" id="variants">
         <div class="section-head">
-          <h2>Three ways to map permissions onto zones</h2>
-          <p>A is the reference matrix. B shows the keyring behind it. C shows the two Castle grant styles and the Keep wall.</p>
+          <h2>The selected diagrams</h2>
+          <p>A is the reference matrix. C explains the two Castle grant styles and the Keep wall. The keyring is kept as an alternate below.</p>
         </div>
 
-        <nav class="variant-jump" aria-label="Diagram variants">
+        <nav class="variant-jump" aria-label="Selected diagrams">
           <a href="#v-a" class="rec">A · Permission matrix</a>
-          <a href="#v-b">B · Keyring</a>
-          <a href="#v-c">C · Grants and walls</a>
+          <a href="#v-c" class="rec">C · Grants and walls</a>
         </nav>
 
         <figure class="plate" id="v-a">
@@ -83,7 +82,7 @@
               <h3>Permission matrix</h3>
             </div>
             <div class="plate-tags">
-              <span class="tag tag-rec">Recommended reference</span>
+              <span class="tag tag-rec">Selected reference</span>
               <span class="tag">Matrix</span>
               <span class="tag">Print</span>
             </div>
@@ -94,43 +93,14 @@
           </div>
           <figcaption>
             <p><strong>What it shows.</strong> The complete role-to-zone map in one place. Color marks the zone; the slate cells are ciphertext-only; the dash is no access.</p>
-            <p><strong>Trade-off.</strong> The most precise reference and the easiest to audit. It is a table, not a story, so pair it with B or C on first read.</p>
+            <p><strong>Trade-off.</strong> The most precise reference and the easiest to audit. It is a table, not a story, so pair it with C on first read.</p>
             <div class="plate-links">
               <a href="diagrams/permissions-a.svg" target="_blank" rel="noopener">Open full-size SVG</a>
-              <a href="#v-b">Next: the keyring</a>
-            </div>
-            <details class="text-alt">
-              <summary>Text description</summary>
-              <p>Rows: anyone, counterparty, Castle member, principal device, Town Publisher, Town Authority, recovery quorum, PDS or Space host. Columns: Town, Castle, Keep. Anyone reads Town only. A counterparty reads Town and one Castle object. A Castle member reads Town and reads/writes Castle. A principal device reads Town and reads/writes Castle and Keep. The Town Publisher writes Town entries. The offline Town Authority signs the Town manifest. The recovery quorum recovers Keep only. The PDS or Space host sees Town plaintext and Castle/Keep ciphertext.</p>
-            </details>
-          </figcaption>
-        </figure>
-
-        <figure class="plate" id="v-b">
-          <div class="plate-head">
-            <div>
-              <span class="plate-label">Variant B / figure 4B</span>
-              <h3>The keyring</h3>
-            </div>
-            <div class="plate-tags">
-              <span class="tag">Why</span>
-              <span class="tag">Security review</span>
-            </div>
-          </div>
-          <p class="scroll-hint">Scroll the diagram sideways if labels are small.</p>
-          <div class="diagram-scroll">
-            <img src="diagrams/permissions-b.svg" width="1100" height="780" alt="Three key lanes. Town is verified with the offline TAK and delegated Publisher public keys. Castle opens with a member device key, then PUK, then Castle epoch key, then per-object DEK; a mousehole grant wraps one object key directly. A wall separates Castle from Keep. Keep opens with a principal device key or a three-of-five recovery quorum, then Keep epoch key, then per-object DEK.">
-          </div>
-          <figcaption>
-            <p><strong>What it shows.</strong> Why the matrix is true. Each zone has a different key path, and the Castle path stops at the Keep wall.</p>
-            <p><strong>Trade-off.</strong> The best diagram for a security reviewer or a skeptical reader. It is the most technical variant and assumes the reader is comfortable with key wrapping.</p>
-            <div class="plate-links">
-              <a href="diagrams/permissions-b.svg" target="_blank" rel="noopener">Open full-size SVG</a>
               <a href="#v-c">Next: grants and walls</a>
             </div>
             <details class="text-alt">
               <summary>Text description</summary>
-              <p>The Town lane shows the offline TAK signing the manifest and the delegated Publisher signing entries and the head; anyone verifies with public keys. The Castle lane shows a member device key unlocking a PUK, the PUK unlocking the Castle epoch key, and the epoch key wrapping per-object DEKs. A mousehole grant wraps one object key directly to one member. A thick R2 wall separates Castle from Keep. The Keep lane shows a principal device key or a three-of-five recovery quorum opening the Keep epoch key, which wraps per-object DEKs.</p>
+              <p>Rows: anyone, counterparty, Castle member, principal device, Town Publisher, Town Authority, recovery quorum, PDS or Space host. Columns: Town, Castle, Keep. Anyone reads Town only. A counterparty reads Town and one Castle object. A Castle member reads Town and reads/writes Castle. A principal device reads Town and reads/writes Castle and Keep. The Town Publisher writes Town entries. The offline Town Authority signs the Town manifest. The recovery quorum recovers Keep only. The PDS or Space host sees Town plaintext and Castle/Keep ciphertext.</p>
             </details>
           </figcaption>
         </figure>
@@ -142,6 +112,7 @@
               <h3>Grants and walls</h3>
             </div>
             <div class="plate-tags">
+              <span class="tag tag-rec">Selected</span>
               <span class="tag">R1 porosity</span>
               <span class="tag">R2 independence</span>
             </div>
@@ -155,7 +126,7 @@
             <p><strong>Trade-off.</strong> The most intuitive diagram for R1 and R2. It is narrower than the matrix, so it does not cover Town or recovery roles in full.</p>
             <div class="plate-links">
               <a href="diagrams/permissions-c.svg" target="_blank" rel="noopener">Open full-size SVG</a>
-              <a href="review.html">Next: compare everything</a>
+              <a href="review.html">Open the diagram archive</a>
             </div>
             <details class="text-alt">
               <summary>Text description</summary>
@@ -163,7 +134,42 @@
             </details>
           </figcaption>
         </figure>
+
+        <details class="alternates" id="alternates">
+          <summary>Alternate treatment (1)</summary>
+          <p class="alternate-note">The keyring shows the full key path and the R2 wall. It is kept for security reviews, not the selected set.</p>
+
+          <figure class="plate" id="v-b">
+            <div class="plate-head">
+              <div>
+                <span class="plate-label">Variant B / figure 4B</span>
+                <h3>The keyring</h3>
+              </div>
+              <div class="plate-tags">
+                <span class="tag tag-alt">Alternate</span>
+                <span class="tag">Why</span>
+                <span class="tag">Security review</span>
+              </div>
+            </div>
+            <p class="scroll-hint">Scroll the diagram sideways if labels are small.</p>
+            <div class="diagram-scroll">
+              <img src="diagrams/permissions-b.svg" width="1100" height="780" alt="Three key lanes. Town is verified with the offline TAK and delegated Publisher public keys. Castle opens with a member device key, then PUK, then Castle epoch key, then per-object DEK; a mousehole grant wraps one object key directly. A wall separates Castle from Keep. Keep opens with a principal device key or a three-of-five recovery quorum, then Keep epoch key, then per-object DEK.">
+            </div>
+            <figcaption>
+              <p><strong>What it shows.</strong> Why the matrix is true. Each zone has a different key path, and the Castle path stops at the Keep wall.</p>
+              <p><strong>Trade-off.</strong> The best diagram for a security reviewer or a skeptical reader. It is the most technical variant and assumes the reader is comfortable with key wrapping.</p>
+              <div class="plate-links">
+                <a href="diagrams/permissions-b.svg" target="_blank" rel="noopener">Open full-size SVG</a>
+              </div>
+              <details class="text-alt">
+                <summary>Text description</summary>
+                <p>The Town lane shows the offline TAK signing the manifest and the delegated Publisher signing entries and the head; anyone verifies with public keys. The Castle lane shows a member device key unlocking a PUK, the PUK unlocking the Castle epoch key, and the epoch key wrapping per-object DEKs. A mousehole grant wraps one object key directly to one member. A thick R2 wall separates Castle from Keep. The Keep lane shows a principal device key or a three-of-five recovery quorum opening the Keep epoch key, which wraps per-object DEKs.</p>
+              </details>
+            </figcaption>
+          </figure>
+        </details>
       </section>
+
 
       <section class="section prose">
         <h2>The four rules</h2>
@@ -181,12 +187,12 @@
       </section>
 
       <aside class="review-note">
-        <h2>Review notes</h2>
-        <p><strong>Use A as the reference and C as the explainer.</strong> A answers “who can read this?” quickly. C answers “how does a mousehole work?” B is for the reader who wants to see the key path and the R2 wall.</p>
+        <h2>Selection notes</h2>
+        <p><strong>Selected: A and C.</strong> A answers “who can read this?” quickly. C answers “how does a mousehole work?” The keyring is kept as a security-review alternate.</p>
         <ul>
           <li><strong>A:</strong> the most scannable plate. The row labels are short; the cell text is centered. It survives grayscale because the ciphertext cells are the only ones with a slate fill.</li>
-          <li><strong>B:</strong> the densest key diagram. The R2 wall is the focal point; the recovery lane is the detail most likely to be missed.</li>
           <li><strong>C:</strong> the best teaching diagram for R1 and R2. The mousehole object and the Keep wall are immediately legible.</li>
+          <li><strong>B, the keyring:</strong> retained as the densest key diagram. The R2 wall is the focal point; the recovery lane is the detail most likely to be missed.</li>
         </ul>
       </aside>
 
@@ -197,7 +203,7 @@
         </div>
         <div class="next">
           <span class="label">Next</span>
-          <a href="review.html">Compare all twelve &rarr;</a>
+          <a href="review.html">Diagram archive &rarr;</a>
         </div>
       </footer>
 

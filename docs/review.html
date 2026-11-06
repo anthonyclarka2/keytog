@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Diagram review: all twelve variants | keytog concepts</title>
-  <meta name="description" content="Contact sheet and legibility notes for all twelve keytog concept diagrams.">
+  <title>Diagram archive: selected set and alternates | keytog concepts</title>
+  <meta name="description" content="The selected keytog diagrams plus the alternate treatments kept for slides, appendices, and future revisions.">
   <meta name="theme-color" content="#f3f4f1" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#101214" media="(prefers-color-scheme: dark)">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
@@ -26,7 +26,7 @@
         <a href="atproto.html">ATProto</a>
         <a href="encryption.html">Encryption</a>
         <a href="permissions.html">Permissions</a>
-        <a href="review.html" aria-current="page">Review</a>
+        <a href="review.html" aria-current="page">Archive</a>
       </nav>
       <a class="status-badge" href="../SECURITY.md">pre-alpha / unaudited</a>
     </div>
@@ -41,7 +41,7 @@
         <a href="atproto.html"><span class="n">02</span><span>ATProto</span></a>
         <a href="encryption.html"><span class="n">03</span><span>Encryption</span></a>
         <a href="permissions.html"><span class="n">04</span><span>Permissions</span></a>
-        <a href="review.html" aria-current="page"><span class="n">05</span><span>Review</span></a>
+        <a href="review.html" aria-current="page"><span class="n">05</span><span>Archive</span></a>
       </nav>
       <div class="side-note">
         <strong>How to use this page</strong>
@@ -51,12 +51,13 @@
 
     <main id="main" class="main">
       <header class="chapter-head">
-        <p class="kicker">05 / review</p>
-        <h1>Compare all twelve.</h1>
-        <p class="deck">Every concept has three diagram treatments. This page is a contact sheet for choosing the clearest version at screen, slide, and print sizes.</p>
+        <p class="kicker">05 / archive</p>
+        <h1>Diagram archive.</h1>
+        <p class="deck">The chapters use the selected set. This page keeps every treatment as a reference for slides, appendices, and future revisions.</p>
         <div class="status-row">
           <span class="chip">4 concepts</span>
-          <span class="chip">3 variants each</span>
+          <span class="chip">6 selected diagrams</span>
+          <span class="chip">12 treatments archived</span>
           <span class="chip chip-town">SVG, no raster</span>
         </div>
       </header>
@@ -64,10 +65,10 @@
       <section class="section">
         <div class="section-head">
           <h2>At a glance</h2>
-          <p>The recommended set is deliberately mixed: a shape diagram for orientation, a key diagram for why, and a matrix for reference.</p>
+          <p>The selected set is deliberately mixed: a shape diagram for orientation, a matrix for reference, and byte-level detail where it earns its place.</p>
         </div>
 
-        <div class="table-scroll" role="region" aria-label="Diagram recommendations" tabindex="0">
+        <div class="table-scroll" role="region" aria-label="Diagram selection" tabindex="0">
         <table class="review-table">
           <thead>
             <tr>
@@ -75,7 +76,7 @@
               <th scope="col">A</th>
               <th scope="col">B</th>
               <th scope="col">C</th>
-              <th scope="col">Use</th>
+              <th scope="col">Selected</th>
             </tr>
           </thead>
           <tbody>
@@ -84,33 +85,33 @@
               <td class="rec">Concentric plan</td>
               <td>Transect</td>
               <td>Gate chain</td>
-              <td>A for orientation, C for access</td>
+              <td class="rec">A</td>
             </tr>
             <tr>
               <td>ATProto</td>
               <td class="rec">One host, two repos</td>
               <td>Public vs Space</td>
               <td>Blob lifecycle</td>
-              <td>A for overview, C for implementers</td>
+              <td class="rec">A</td>
             </tr>
             <tr>
               <td>Encryption</td>
               <td class="rec">Two views</td>
               <td>File to record</td>
-              <td>Blob anatomy</td>
-              <td>A for non-experts, C for review</td>
+              <td class="rec">Blob anatomy</td>
+              <td class="rec">A + C</td>
             </tr>
             <tr>
               <td>Permissions</td>
               <td class="rec">Permission matrix</td>
               <td>Keyring</td>
-              <td>Grants and walls</td>
-              <td>A for reference, C for teaching</td>
+              <td class="rec">Grants and walls</td>
+              <td class="rec">A + C</td>
             </tr>
           </tbody>
         </table>
         </div>
-        <p class="table-hint">Scroll the table sideways for the Use column.</p>
+        <p class="table-hint">Scroll the table sideways for the selected column.</p>
       </section>
 
       <section class="section">
@@ -149,102 +150,102 @@
       <section class="section">
         <div class="section-head">
           <h2>Contact sheet</h2>
-          <p>Open any card to jump to the full caption and text alternative. Each SVG also opens directly at full size.</p>
+          <p>Selected cards open their chapter and caption. Alternate cards open the SVG at full size.</p>
         </div>
 
         <div class="review-grid">
-          <a class="review-card" href="zones.html#v-a">
+          <a class="review-card selected" href="zones.html#v-a">
             <img src="diagrams/zones-a.svg" width="1100" height="720" alt="Zones variant A, concentric plan.">
             <div class="card-body">
-              <span class="card-label">Zones / A</span>
+              <span class="card-label">Zones / A / selected</span>
               <h3>Concentric plan</h3>
               <p>Nesting and the untrusted substrate.</p>
             </div>
           </a>
-          <a class="review-card" href="zones.html#v-b">
+          <a class="review-card" href="diagrams/zones-b.svg" target="_blank" rel="noopener">
             <img src="diagrams/zones-b.svg" width="1100" height="720" alt="Zones variant B, transect.">
             <div class="card-body">
-              <span class="card-label">Zones / B</span>
+              <span class="card-label">Zones / B / alternate</span>
               <h3>Transect</h3>
               <p>Audience narrows; server view at each level.</p>
             </div>
           </a>
-          <a class="review-card" href="zones.html#v-c">
+          <a class="review-card" href="diagrams/zones-c.svg" target="_blank" rel="noopener">
             <img src="diagrams/zones-c.svg" width="1100" height="720" alt="Zones variant C, gate chain.">
             <div class="card-body">
-              <span class="card-label">Zones / C</span>
+              <span class="card-label">Zones / C / alternate</span>
               <h3>Gate chain</h3>
               <p>Three checks and the R2 block.</p>
             </div>
           </a>
-          <a class="review-card" href="atproto.html#v-a">
+          <a class="review-card selected" href="atproto.html#v-a">
             <img src="diagrams/atproto-a.svg" width="1100" height="720" alt="ATProto variant A, one host with two repos.">
             <div class="card-body">
-              <span class="card-label">ATProto / A</span>
+              <span class="card-label">ATProto / A / selected</span>
               <h3>One host, two repos</h3>
               <p>Public repo and Space in one untrusted host.</p>
             </div>
           </a>
-          <a class="review-card" href="atproto.html#v-b">
+          <a class="review-card" href="diagrams/atproto-b.svg" target="_blank" rel="noopener">
             <img src="diagrams/atproto-b.svg" width="1100" height="720" alt="ATProto variant B, public repo compared with a Space.">
             <div class="card-body">
-              <span class="card-label">ATProto / B</span>
+              <span class="card-label">ATProto / B / alternate</span>
               <h3>Public vs Space</h3>
               <p>Access paths, records, blobs, server view.</p>
             </div>
           </a>
-          <a class="review-card" href="atproto.html#v-c">
+          <a class="review-card" href="diagrams/atproto-c.svg" target="_blank" rel="noopener">
             <img src="diagrams/atproto-c.svg" width="1100" height="720" alt="ATProto variant C, blob lifecycle.">
             <div class="card-body">
-              <span class="card-label">ATProto / C</span>
+              <span class="card-label">ATProto / C / alternate</span>
               <h3>Blob lifecycle</h3>
               <p>Upload, reference, associate, read, collect.</p>
             </div>
           </a>
-          <a class="review-card" href="encryption.html#v-a">
+          <a class="review-card selected" href="encryption.html#v-a">
             <img src="diagrams/encryption-a.svg" width="1100" height="720" alt="Encryption variant A, two views of the same object.">
             <div class="card-body">
-              <span class="card-label">Encryption / A</span>
+              <span class="card-label">Encryption / A / selected</span>
               <h3>Two views</h3>
               <p>What you see versus what the host sees.</p>
             </div>
           </a>
-          <a class="review-card" href="encryption.html#v-b">
+          <a class="review-card" href="diagrams/encryption-b.svg" target="_blank" rel="noopener">
             <img src="diagrams/encryption-b.svg" width="1100" height="720" alt="Encryption variant B, file to record pipeline.">
             <div class="card-body">
-              <span class="card-label">Encryption / B</span>
+              <span class="card-label">Encryption / B / alternate</span>
               <h3>File to record</h3>
               <p>Chunk, seal, upload, reference, wrap the key.</p>
             </div>
           </a>
-          <a class="review-card" href="encryption.html#v-c">
+          <a class="review-card selected" href="encryption.html#v-c">
             <img src="diagrams/encryption-c.svg" width="1100" height="760" alt="Encryption variant C, blob anatomy.">
             <div class="card-body">
-              <span class="card-label">Encryption / C</span>
+              <span class="card-label">Encryption / C / selected</span>
               <h3>Blob anatomy</h3>
               <p>Bytes, encrypted header, bucket padding, AAD.</p>
             </div>
           </a>
-          <a class="review-card" href="permissions.html#v-a">
+          <a class="review-card selected" href="permissions.html#v-a">
             <img src="diagrams/permissions-a.svg" width="1100" height="760" alt="Permissions variant A, role to zone matrix.">
             <div class="card-body">
-              <span class="card-label">Permissions / A</span>
+              <span class="card-label">Permissions / A / selected</span>
               <h3>Permission matrix</h3>
               <p>Every role against Town, Castle, Keep.</p>
             </div>
           </a>
-          <a class="review-card" href="permissions.html#v-b">
+          <a class="review-card" href="diagrams/permissions-b.svg" target="_blank" rel="noopener">
             <img src="diagrams/permissions-b.svg" width="1100" height="780" alt="Permissions variant B, keyring.">
             <div class="card-body">
-              <span class="card-label">Permissions / B</span>
+              <span class="card-label">Permissions / B / alternate</span>
               <h3>Keyring</h3>
               <p>Which key opens which zone, and where R2 blocks.</p>
             </div>
           </a>
-          <a class="review-card" href="permissions.html#v-c">
+          <a class="review-card selected" href="permissions.html#v-c">
             <img src="diagrams/permissions-c.svg" width="1100" height="760" alt="Permissions variant C, whole Castle, mousehole, Keep.">
             <div class="card-body">
-              <span class="card-label">Permissions / C</span>
+              <span class="card-label">Permissions / C / selected</span>
               <h3>Grants and walls</h3>
               <p>Whole Castle, one-object mousehole, Keep isolation.</p>
             </div>
@@ -253,12 +254,12 @@
       </section>
 
       <aside class="review-note">
-        <h2>Suggested final set</h2>
-        <p><strong>Zones A, ATProto A, Encryption A plus C, Permissions A plus C.</strong> That covers orientation, storage, privacy, and access without making a reader learn five visual metaphors. Use the other variants as appendix diagrams or slide alternates.</p>
+        <h2>Selected set</h2>
+        <p><strong>Zones A, ATProto A, Encryption A plus C, Permissions A plus C.</strong> That covers orientation, storage, privacy, and access without making a reader learn five visual metaphors. The chapters use this set; the other treatments stay here as alternates.</p>
         <ul>
-          <li>Keep B for print or narrow layouts where the wide plates would scroll.</li>
-          <li>Keep Encryption B and ATProto C for implementer or operations material.</li>
-          <li>Keep Permissions B for a security review; it is the only plate that shows the full key path and the R2 wall together.</li>
+          <li>The Zones B variant remains useful for print or narrow layouts where the wide plates would scroll.</li>
+          <li>The ATProto C and Encryption B variants remain useful for implementer or operations material.</li>
+          <li>The Permissions B variant remains useful for a security review; it is the only plate that shows the full key path and the R2 wall together.</li>
         </ul>
       </aside>
 

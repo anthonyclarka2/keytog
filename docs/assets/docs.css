@@ -649,6 +649,11 @@ samp {
   color: var(--bg);
 }
 
+.tag-alt {
+  border-style: dashed;
+  color: var(--faint);
+}
+
 .diagram-scroll {
   width: 100%;
   min-width: 0;
@@ -734,6 +739,39 @@ details.text-alt p {
 }
 
 /* ---------- review note ---------- */
+
+.alternates {
+  margin-top: 40px;
+  border: 1px solid var(--hair);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.alternates > summary {
+  cursor: pointer;
+  padding: 14px 16px;
+  list-style-position: inside;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ink);
+}
+
+.alternates[open] > summary {
+  border-bottom: 1px solid var(--hair);
+}
+
+.alternate-note {
+  max-width: 62ch;
+  margin: 14px 16px 0;
+  color: var(--muted);
+  font-size: 13.5px;
+}
+
+.alternates .plate {
+  margin: 16px;
+}
 
 .review-note {
   margin-top: 56px;
@@ -1131,6 +1169,15 @@ details.text-alt p {
   color: var(--ink);
 }
 
+.review-card.selected {
+  border-color: var(--ink);
+}
+
+.review-card.selected .card-label {
+  color: var(--ink);
+  font-weight: 650;
+}
+
 .review-card img {
   display: block;
   width: 100%;
@@ -1329,7 +1376,8 @@ details.text-alt p {
   .plate-links,
   .chapter-footer,
   .sources,
-  .skip-link {
+  .skip-link,
+  .alternates {
     display: none !important;
   }
 

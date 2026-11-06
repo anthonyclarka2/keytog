@@ -26,7 +26,7 @@
         <a href="atproto.html">ATProto</a>
         <a href="encryption.html">Encryption</a>
         <a href="permissions.html">Permissions</a>
-        <a href="review.html">Review</a>
+        <a href="review.html">Archive</a>
       </nav>
       <a class="status-badge" href="../SECURITY.md">pre-alpha / unaudited</a>
     </div>
@@ -41,7 +41,7 @@
         <a href="atproto.html"><span class="n">02</span><span>ATProto</span></a>
         <a href="encryption.html"><span class="n">03</span><span>Encryption</span></a>
         <a href="permissions.html"><span class="n">04</span><span>Permissions</span></a>
-        <a href="review.html"><span class="n">05</span><span>Review</span></a>
+        <a href="review.html"><span class="n">05</span><span>Archive</span></a>
       </nav>
       <div class="side-note">
         <strong>Status</strong>
@@ -67,15 +67,9 @@
 
       <section class="section" id="variants">
         <div class="section-head">
-          <h2>Three ways to draw the same model</h2>
-          <p>Same zones, different emphasis. A is the orientation diagram. B is the print and narrow-screen version. C explains the access path.</p>
+          <h2>The selected diagram</h2>
+          <p>The concentric plan is the canonical orientation view. The transect and gate chain are kept as alternate treatments below.</p>
         </div>
-
-        <nav class="variant-jump" aria-label="Diagram variants">
-          <a href="#v-a" class="rec">A · Concentric plan</a>
-          <a href="#v-b">B · Transect</a>
-          <a href="#v-c">C · Gate chain</a>
-        </nav>
 
         <figure class="plate" id="v-a">
           <div class="plate-head">
@@ -84,7 +78,7 @@
               <h3>Concentric plan</h3>
             </div>
             <div class="plate-tags">
-              <span class="tag tag-rec">Recommended</span>
+              <span class="tag tag-rec">Selected</span>
               <span class="tag">Orientation</span>
               <span class="tag">Print</span>
             </div>
@@ -95,10 +89,10 @@
           </div>
           <figcaption>
             <p><strong>What it shows.</strong> The literal nesting: public outside, shared in the middle, private at the center. The PDS is drawn as a substrate, not as a zone.</p>
-            <p><strong>Trade-off.</strong> It gives the fastest orientation and prints well. It has room for only one key idea per ring, so pair it with C when the question is access.</p>
+            <p><strong>Trade-off.</strong> It gives the fastest orientation and prints well. It has room for only one key idea per ring; the alternates go deeper on audience and access.</p>
             <div class="plate-links">
               <a href="diagrams/zones-a.svg" target="_blank" rel="noopener">Open full-size SVG</a>
-              <a href="#v-b">Next: transect</a>
+              <a href="review.html">Open the diagram archive</a>
             </div>
             <details class="text-alt">
               <summary>Text description</summary>
@@ -107,6 +101,10 @@
           </figcaption>
         </figure>
 
+        <details class="alternates" id="alternates">
+          <summary>Alternate treatments (2)</summary>
+          <p class="alternate-note">The transect is the print and narrow-screen version. The gate chain is the access-path version. Neither is part of the selected set.</p>
+
         <figure class="plate" id="v-b">
           <div class="plate-head">
             <div>
@@ -114,6 +112,7 @@
               <h3>Transect</h3>
             </div>
             <div class="plate-tags">
+              <span class="tag tag-alt">Alternate</span>
               <span class="tag">Mobile</span>
               <span class="tag">Print</span>
               <span class="tag">Audience</span>
@@ -128,7 +127,6 @@
             <p><strong>Trade-off.</strong> The most legible at small sizes and the best fit for a narrow page. It loses the literal castle-plan metaphor, so use it when labels matter more than shape.</p>
             <div class="plate-links">
               <a href="diagrams/zones-b.svg" target="_blank" rel="noopener">Open full-size SVG</a>
-              <a href="#v-c">Next: gate chain</a>
             </div>
             <details class="text-alt">
               <summary>Text description</summary>
@@ -144,6 +142,7 @@
               <h3>Gate chain</h3>
             </div>
             <div class="plate-tags">
+              <span class="tag tag-alt">Alternate</span>
               <span class="tag">Access</span>
               <span class="tag">Security review</span>
             </div>
@@ -157,7 +156,6 @@
             <p><strong>Trade-off.</strong> The clearest diagram for a security conversation, but it is not a map of zone shape. The gate metaphor makes the R2 block obvious; it hides the public read surface.</p>
             <div class="plate-links">
               <a href="diagrams/zones-c.svg" target="_blank" rel="noopener">Open full-size SVG</a>
-              <a href="permissions.html">Next chapter: permissions</a>
             </div>
             <details class="text-alt">
               <summary>Text description</summary>
@@ -165,6 +163,7 @@
             </details>
           </figcaption>
         </figure>
+        </details>
       </section>
 
       <section class="section prose">
@@ -175,12 +174,12 @@
       </section>
 
       <aside class="review-note">
-        <h2>Review notes</h2>
-        <p><strong>For the canonical diagram, use A.</strong> It reads at a glance and prints cleanly. Pair it with C wherever the question is who can pass which gate. B is the best fallback for a narrow page or a slide: it loses the nesting metaphor but wins on label size.</p>
+        <h2>Selection notes</h2>
+        <p><strong>Selected: A, the concentric plan.</strong> It is the clearest orientation diagram and prints cleanly. It has room for only one key idea per ring, so the deeper access story lives in the next chapter.</p>
         <ul>
-          <li><strong>A:</strong> the largest labels are in the center; the outer notes are small. Works at full content width (about 900px).</li>
-          <li><strong>B:</strong> the most robust at mobile width and in grayscale. The left axis carries the model even if the colors disappear.</li>
-          <li><strong>C:</strong> the gate labels are short and mono; the blocked path is the key detail. Best for a security review, not a first look.</li>
+          <li><strong>A:</strong> the largest labels are in the center; the outer notes are small. Works at full content width.</li>
+          <li><strong>B, transect:</strong> retained as an alternate for narrow pages and slides. It is the most robust in grayscale.</li>
+          <li><strong>C, gate chain:</strong> retained as a security-review alternate. The blocked Castle-to-Keep path is its key detail.</li>
         </ul>
       </aside>
 

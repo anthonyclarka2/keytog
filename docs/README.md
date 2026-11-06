@@ -20,18 +20,19 @@ Then visit <http://localhost:8765/>.
 | `atproto.html` | PDS, repos, blobs, and Spaces |
 | `encryption.html` | Chunking, sealing, and index records |
 | `permissions.html` | Roles, keys, grants, and recovery |
-| `review.html` | Contact sheet for all twelve diagram variants |
+| `review.html` | Diagram archive: selected set and alternates |
 
 ## Diagram variants
 
-Each topic has three SVG treatments:
+Each topic has three SVG treatments. The selected ones are in the chapters;
+alternates are collapsed at the bottom of each chapter and listed in the archive.
 
-| Concept | A | B | C |
-| --- | --- | --- | --- |
-| Zones | Concentric plan | Transect | Gate chain |
-| ATProto | One host, two repos | Public vs Space | Blob lifecycle |
-| Encryption | Two views | File to record | Blob anatomy |
-| Permissions | Permission matrix | Keyring | Grants and walls |
+| Concept | A | B | C | Selected |
+| --- | --- | --- | --- | --- |
+| Zones | Concentric plan | Transect | Gate chain | A |
+| ATProto | One host, two repos | Public vs Space | Blob lifecycle | A |
+| Encryption | Two views | File to record | Blob anatomy | A + C |
+| Permissions | Permission matrix | Keyring | Grants and walls | A + C |
 
 The SVGs are self-contained: palette, type, dark-mode and print media queries,
 markers, and patterns live inside each file. They render when opened directly,

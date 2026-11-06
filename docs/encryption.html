@@ -26,7 +26,7 @@
         <a href="atproto.html">ATProto</a>
         <a href="encryption.html" aria-current="page">Encryption</a>
         <a href="permissions.html">Permissions</a>
-        <a href="review.html">Review</a>
+        <a href="review.html">Archive</a>
       </nav>
       <a class="status-badge" href="../SECURITY.md">pre-alpha / unaudited</a>
     </div>
@@ -41,7 +41,7 @@
         <a href="atproto.html"><span class="n">02</span><span>ATProto</span></a>
         <a href="encryption.html" aria-current="page"><span class="n">03</span><span>Encryption</span></a>
         <a href="permissions.html"><span class="n">04</span><span>Permissions</span></a>
-        <a href="review.html"><span class="n">05</span><span>Review</span></a>
+        <a href="review.html"><span class="n">05</span><span>Archive</span></a>
       </nav>
       <div class="side-note">
         <strong>Status</strong>
@@ -66,14 +66,13 @@
 
       <section class="section" id="variants">
         <div class="section-head">
-          <h2>Three ways to draw the encryption story</h2>
-          <p>A is the before-and-after view. B is the build pipeline. C is the byte-level anatomy for a crypto review.</p>
+          <h2>The selected diagrams</h2>
+          <p>A explains the privacy story. C gives the byte-level detail. The build pipeline is kept as an alternate below.</p>
         </div>
 
-        <nav class="variant-jump" aria-label="Diagram variants">
+        <nav class="variant-jump" aria-label="Selected diagrams">
           <a href="#v-a" class="rec">A · Two views</a>
-          <a href="#v-b">B · File to record</a>
-          <a href="#v-c">C · Blob anatomy</a>
+          <a href="#v-c" class="rec">C · Blob anatomy</a>
         </nav>
 
         <figure class="plate" id="v-a">
@@ -83,7 +82,7 @@
               <h3>The same object, two views</h3>
             </div>
             <div class="plate-tags">
-              <span class="tag tag-rec">Recommended</span>
+              <span class="tag tag-rec">Selected</span>
               <span class="tag">Non-experts</span>
               <span class="tag">Threat model</span>
             </div>
@@ -94,43 +93,14 @@
           </div>
           <figcaption>
             <p><strong>What it shows.</strong> The cleanest split between what you see and what the host sees. The left side is the plaintext object; the right side is its stored form. The bucket count is visible; the true count is not.</p>
-            <p><strong>Trade-off.</strong> The best first diagram for a non-specialist. It compresses the key hierarchy into one DEK line, so use C or the permissions chapter when the key path matters.</p>
+            <p><strong>Trade-off.</strong> The best first diagram for a non-specialist. It compresses the key hierarchy into one DEK line, so C or the permissions chapter fills in the key path.</p>
             <div class="plate-links">
               <a href="diagrams/encryption-a.svg" target="_blank" rel="noopener">Open full-size SVG</a>
-              <a href="#v-b">Next: the pipeline</a>
-            </div>
-            <details class="text-alt">
-              <summary>Text description</summary>
-              <p>The left panel shows a plaintext PDF named tax-2025.pdf, 2.7 MB, with a preview of its bytes and a per-object data encryption key. The right panel shows four 1 MiB ciphertext blobs and an index record with objectId, epoch, four blob CIDs, and a wrapped data encryption key. The panel notes that the host learns the padded bucket count, write time, CIDs, and record keys, but not the filename, plaintext, exact size, or MIME type.</p>
-            </details>
-          </figcaption>
-        </figure>
-
-        <figure class="plate" id="v-b">
-          <div class="plate-head">
-            <div>
-              <span class="plate-label">Variant B / figure 3B</span>
-              <h3>From file to record</h3>
-            </div>
-            <div class="plate-tags">
-              <span class="tag">Pipeline</span>
-              <span class="tag">Implementers</span>
-            </div>
-          </div>
-          <p class="scroll-hint">Scroll the diagram sideways if labels are small.</p>
-          <div class="diagram-scroll">
-            <img src="diagrams/encryption-b.svg" width="1100" height="720" alt="Five stages take a plaintext file to a record: file, chunk into 1 MiB pieces, seal each chunk with XChaCha20-Poly1305, upload the blobs, and create a record with blob CIDs and a wrapped DEK. A key path shows the per-object DEK wrapped by the zone epoch key and stored as wrappedDek.">
-          </div>
-          <figcaption>
-            <p><strong>What it shows.</strong> The order of operations: chunk, pad, seal, upload, reference. The key lane makes the DEK/zone-key split explicit.</p>
-            <p><strong>Trade-off.</strong> The most actionable diagram for an implementer. It is process-heavy and assumes the reader already knows why the record and blobs are separate, so pair it with A or the ATProto chapter.</p>
-            <div class="plate-links">
-              <a href="diagrams/encryption-b.svg" target="_blank" rel="noopener">Open full-size SVG</a>
               <a href="#v-c">Next: blob anatomy</a>
             </div>
             <details class="text-alt">
               <summary>Text description</summary>
-              <p>Five numbered stages: File, Chunk, Seal, Upload, Record. File is split into exactly 1 MiB chunks and padded to a power-of-two bucket. Each chunk is sealed with XChaCha20-Poly1305 using a 24-byte nonce and a 16-byte tag. Sealed chunks are uploaded, then a record references them by CID. A key lane shows the per-object DEK wrapped by the Castle or Keep zone epoch key and stored as wrappedDek in the record.</p>
+              <p>The left panel shows a plaintext PDF named tax-2025.pdf, 2.7 MB, with a preview of its bytes and a per-object data encryption key. The right panel shows four 1 MiB ciphertext blobs and an index record with objectId, epoch, four blob CIDs, and a wrapped data encryption key. The panel notes that the host learns the padded bucket count, write time, CIDs, and record keys, but not the filename, plaintext, exact size, or MIME type.</p>
             </details>
           </figcaption>
         </figure>
@@ -142,6 +112,7 @@
               <h3>Inside one 1 MiB blob</h3>
             </div>
             <div class="plate-tags">
+              <span class="tag tag-rec">Selected</span>
               <span class="tag">Crypto review</span>
               <span class="tag">Byte layout</span>
             </div>
@@ -163,7 +134,42 @@
             </details>
           </figcaption>
         </figure>
+
+        <details class="alternates" id="alternates">
+          <summary>Alternate treatment (1)</summary>
+          <p class="alternate-note">The file-to-record pipeline is kept for implementers and backup design. It is not part of the selected set.</p>
+
+          <figure class="plate" id="v-b">
+            <div class="plate-head">
+              <div>
+                <span class="plate-label">Variant B / figure 3B</span>
+                <h3>From file to record</h3>
+              </div>
+              <div class="plate-tags">
+                <span class="tag tag-alt">Alternate</span>
+                <span class="tag">Pipeline</span>
+                <span class="tag">Implementers</span>
+              </div>
+            </div>
+            <p class="scroll-hint">Scroll the diagram sideways if labels are small.</p>
+            <div class="diagram-scroll">
+              <img src="diagrams/encryption-b.svg" width="1100" height="720" alt="Five stages take a plaintext file to a record: file, chunk into 1 MiB pieces, seal each chunk with XChaCha20-Poly1305, upload the blobs, and create a record with blob CIDs and a wrapped DEK. A key path shows the per-object DEK wrapped by the zone epoch key and stored as wrappedDek.">
+            </div>
+            <figcaption>
+              <p><strong>What it shows.</strong> The order of operations: chunk, pad, seal, upload, reference. The key lane makes the DEK/zone-key split explicit.</p>
+              <p><strong>Trade-off.</strong> The most actionable diagram for an implementer. It is process-heavy and assumes the reader already knows why the record and blobs are separate, so pair it with A or the ATProto chapter.</p>
+              <div class="plate-links">
+                <a href="diagrams/encryption-b.svg" target="_blank" rel="noopener">Open full-size SVG</a>
+              </div>
+              <details class="text-alt">
+                <summary>Text description</summary>
+                <p>Five numbered stages: File, Chunk, Seal, Upload, Record. File is split into exactly 1 MiB chunks and padded to a power-of-two bucket. Each chunk is sealed with XChaCha20-Poly1305 using a 24-byte nonce and a 16-byte tag. Sealed chunks are uploaded, then a record references them by CID. A key lane shows the per-object DEK wrapped by the Castle or Keep zone epoch key and stored as wrappedDek in the record.</p>
+              </details>
+            </figcaption>
+          </figure>
+        </details>
       </section>
+
 
       <section class="section prose">
         <h2>The rules that matter</h2>
@@ -183,12 +189,12 @@
       </section>
 
       <aside class="review-note">
-        <h2>Review notes</h2>
-        <p><strong>Use A as the main diagram, and C as the technical appendix.</strong> A gives a non-specialist the privacy story in one view. C gives a reviewer the details they will ask for next. B is the bridge for implementers.</p>
+        <h2>Selection notes</h2>
+        <p><strong>Selected: A and C.</strong> A gives a non-specialist the privacy story in one view. C gives a reviewer the byte-level detail they will ask for next.</p>
         <ul>
           <li><strong>A:</strong> the clearest “host sees / host does not see” split. The DEK line is simplified by design.</li>
-          <li><strong>B:</strong> the best sequence for a build or backup conversation. The five stages survive grayscale; the key lane needs color or the key icons.</li>
           <li><strong>C:</strong> the most information-dense plate. The exact byte counts are correct; the 24-byte header strip is the part to check first.</li>
+          <li><strong>B, from file to record:</strong> retained as an implementer alternate. The five stages survive grayscale; the key lane needs color or the key icons.</li>
         </ul>
       </aside>
 
