@@ -16,8 +16,11 @@ chunked authenticated containers).
   requirements (R1, R2, B1–B5, P1–P6).
 - **Phased vertical-slice plan and seams under test:** read `plans/ROADMAP.md`,
   `plans/PHASE-0.md`, and `plans/PHASE-1.md` before scaffolding or writing code.
-- **Phase 1 parallel work split, branch ownership, and cross-track interfaces:**
-  read `plans/PHASE-1-SPLIT.md` before starting either track.
+- **Parallel work split and cross-track interfaces:** read
+  `plans/PHASE-1-SPLIT.md` before Phase 1 tracks and
+  `plans/PHASE-2-SPLIT.md` before Phase 2 tracks.
+- **Phase 2 behavior, wire formats, and acceptance tests:** read
+  `plans/PHASE-2.md` before implementing storage, Town signing, or verification.
 - **Rust code-quality backlog (`rust-skills` review, 2026-11-04):** read
   `plans/REVIEW-2026-11-04-RUST-SKILLS.md` before changing public APIs,
   container arithmetic, or error constructors.
@@ -42,7 +45,9 @@ chunked authenticated containers).
   integers, fixed-size outputs use arrays, and CI adds advisory and doc gates.
   `p256` 0.14 removes the vulnerable `crypto-bigint` 0.5 line (RUSTSEC-2026-0387).
   Phase 2 is planned in `plans/PHASE-2.md` and `plans/PHASE-2-SPLIT.md`;
-  execution is next and starts with the blocking upload gate.
+  execution is next and starts with the blocking upload gate. Town publishing
+  uses a separate Publisher-signed `TownHead`; the TAK-signed manifest does not
+  change for each entry.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key
@@ -92,12 +97,13 @@ chunked authenticated containers).
 
 1. **`keytog-core` (Seam 1 — Pure Cryptographic & Gate Module):** maps bytes to
    bytes (`tck-frame/v1` seal/open, `XWing` HPKE wrap/unwrap, `PUK`/Keep/Castle
-   epoch chains, Shamir 3-of-5 recovery, `badge.blue` + Town hash-chain
+   epoch chains, Shamir 3-of-5 recovery, `badge.blue` + Town entry/`TownHead`
    verifier, Adversary Byte Inspector). Zero I/O, zero network, zero terminal.
 2. **`keytog-atproto` (Seam 2 — `StorageAdapter` Module):** abstracts repo and
    blob persistence across four adapters: `LocalReplicaAdapter` (offline Keep &
-   R-2/R-3 backups), `HostilePdsAdapter` (fault-injecting adversary simulator),
-   `PublicPdsAdapter`, and `SpacePdsAdapter`.
+   local record archives), `HostilePdsAdapter` (fault-injecting adversary
+   simulator), `PublicPdsAdapter`, and `SpacePdsAdapter`. A local
+   `AnchorPublisher` stores rollback checkpoints outside the PDS.
 3. **`keytog-cli` (Thin CLI Adapter):** parses args, reads inputs, invokes
    `keytog-core` and `StorageAdapter`, and formats output and exit codes.
 
@@ -126,10 +132,15 @@ chunked authenticated containers).
 | Public input types | `BlobInput` is `#[non_exhaustive]` with `new` and `with_*` builders. `ObjectContext` and `ZoneId` stay exhaustive because they are format-locked. `ObjectHeader` is crate-private; no public function exposes it. | Adding a field to `BlobInput` must not break callers. |
 | Error sources | `DataModelError::Encoding` keeps its `atproto_dasl::EncodeError` as `#[source]`. `ShamirError::Split`/`Combine`, `ContainerError`, and `WrapError` stay coarse: `vsss-rs::Error` implements `Display` but not `std::error::Error`, and AEAD/HPKE failures must not say which check failed. | Debuggability where it is free; no oracle where it is not. |
 | Dependency and publishing policy | The workspace sets `publish = false`; crates are not published. `x-wing` is a direct dependency with the `zeroize` feature so the `XWingPrivateKey` `ZeroizeOnDrop` marker cannot silently lose its premise. `proptest` and `criterion` are dev-only. `p256` is pinned at `>= 0.14.0`, which shares the `elliptic-curve` 0.14 / `crypto-bigint` 0.7 generation with `hpke` and `chacha20poly1305`; the tree resolves one RustCrypto generation. | Publishing was never decided; metadata is not required for unpublished crates. p256 0.14 also removes `crypto-bigint 0.5.5`, affected by RUSTSEC-2026-0387. |
-| Phase 2 PDS access | `PublicPdsAdapter` is a small `reqwest` XRPC client with app-password Bearer auth; no `atproto-client`, OAuth, or DPoP in Phase 2. Default tests use `HostilePdsAdapter` and a mock XRPC server; the live PDS smoke test is `#[ignore]` and reads `KEYTOG_TEST_PDS_URL`, `KEYTOG_TEST_PDS_IDENTIFIER`, and `KEYTOG_TEST_PDS_APP_PASSWORD` from the environment. The live account is dedicated and the app password is revocable. | `atproto-client` 0.14.5 lacks `uploadBlob` and `sync.*`, so using it would still leave raw XRPC to write while adding the OAuth/identity stack. A narrow client keeps secret handling and error mapping auditable. No default test performs network I/O. |
-| Phase 2 anchor | A signed local append-only anchor log behind an `AnchorPublisher` seam. The anchor pins `manifestCid`, `manifestSeq`, `entryHead`, and `entrySeq`; verification requires the anchored entry head to be an ancestor of the current chain. Rekor, RFC 3161, and witness repos are deferred. | Phase 2's truncation test needs a durable checkpoint, not an external service. A local anchor catches rollback relative to the last local checkpoint; it does not resist an attacker who can rewrite the anchor file. External anchoring is the Phase 5 hardening step. |
-| Phase 2 LocalReplicaAdapter | Local directory with JSON record files, content-addressed blob files, and CAR v1 export/import. S3 and multi-replica sync are Phase 5. | The phase needs an offline adapter and a testable backup format; cloud storage and sync are separate failure domains. |
-| Phase 2 runtime dependencies | `keytog-atproto` adds `reqwest` (rustls), `tokio`, and `async-trait`; `wiremock` is dev-only. No new `keytog-core` dependency. | The storage seam needs async I/O and HTTP; rustls avoids a system OpenSSL dependency, and `wiremock` keeps PDS tests offline. |
+| Phase 2 PDS access | `PublicPdsAdapter` is a small `reqwest` XRPC client with app-password Bearer auth; no `atproto-client`, OAuth, or DPoP in Phase 2. Require HTTPS except for loopback mocks; credential-bearing requests do not follow redirects. Store `accessJwt` and `refreshJwt` in zeroizing values and refresh the session. The ignored live test uses a dedicated account, checks `KEYTOG_TEST_PDS_EXPECTED_DID`, and reads the password from a protected file whose path is supplied by `KEYTOG_TEST_PDS_APP_PASSWORD_FILE`; the environment never contains the password itself. | `atproto-client` 0.14.5 lacks `uploadBlob` and `sync.*`, so using it would still leave raw XRPC to write while adding the OAuth/identity stack. A narrow client keeps secret handling and error mapping auditable. No default test performs network I/O. |
+| Phase 2 Town cardinality | One Town vault per ATProto repository. The manifest and `TownHead` use singleton `rkey = "self"`; entry rkeys are sequence numbers. Every record must match the repository's `vaultId`. | The chosen singleton collections and sequence keys do not namespace multiple Towns in one repository. |
+| Phase 2 Town head | The TAK signs the manifest and Publisher delegation history. One delegated Publisher is active at a time, with one writer process per repository. A separate singleton `dev.keytog.townHead` points to the latest entry; the Publisher signs entries and head updates with `scope = "town.write"`. Entry/head writes are atomic. Manifest/delegation changes quiesce the writer. `manifestSeq` counts manifest revisions; `entrySeq` counts Town entries. Old delegations remain in the manifest for historical verification; TAK-signed `revokedAt` ends a key's write authority without invalidating earlier entries. This supersedes Research §6.1's mutable `manifest.town.head/seq`. | The TAK remains offline for routine publishing. A separate head record avoids requiring a TAK signature for every entry while preserving the manifest as the trust/delegation record. |
+| Phase 2 Town trust | `TownTrustPin` contains the expected repository DID, `vaultId`, and TAK P-256 `did:key`, from trusted enrollment or caller configuration, never from the PDS response. A verifier without a local anchor can validate signatures and chain integrity but cannot claim rollback resistance. | A self-described DID, vault ID, or key from the same hostile PDS is not a trust bootstrap. |
+| Phase 2 anchor | A signed local append-only anchor log behind an `AnchorPublisher` seam, never a PDS record. An explicit checkpoint operation stores anchors; Phase 2 has no background scheduler, so the caller chooses cadence. Each anchor pins `manifestCid`, `manifestSeq`, `entryHead`, and `entrySeq`; verification checks that the anchored entry is an ancestor of the current head. Equal sequences require equal CIDs. Rekor, RFC 3161, and witness repos are deferred. | Phase 2's truncation test needs a durable checkpoint, not an external service. A local anchor catches rollback relative to the last local checkpoint; it does not resist an attacker who can rewrite the anchor file. External anchoring is the Phase 5 hardening step. |
+| Phase 2 local archives | `PublicPdsAdapter::export_repo` is an inherent method returning a full ATProto repo CAR. `LocalReplicaAdapter` exports/imports a separate versioned `LocalRecordArchiveV1` CAR with a path-index root; it contains records, not blobs, and is not PDS-importable. Blob files remain separately content-addressed. | A local JSON-record store has no ATProto MST or signed repo commit. Calling both formats `RepoArchive` would claim interoperability they do not provide. |
+| Phase 2 LocalReplicaAdapter | Local directory stores format version, vault ID, and repository DID; validated collection/rkey path components; JSON record files; content-addressed blobs; journaled atomic batches; and `LocalRecordArchiveV1`. Missing records return `None`; missing blobs return `NotFound`. S3 and multi-replica sync are Phase 5. | AT-URIs require a repository DID; validate path components before filesystem access and keep `swap_cid` checks atomic under concurrent callers. |
+| Phase 2 runtime dependencies | `keytog-atproto` adds `reqwest` (rustls), `tokio`, and `async-trait`; `wiremock` is dev-only. `keytog-core` adds `time` (formatting/parsing/macros) for canonical UTC RFC 3339 timestamps with fixed millisecond precision and direct `multibase`/`unsigned-varint` dependencies for P-256 `did:key` encoding. No new cryptographic primitive. | These dependencies replace hand-written timestamp and multiformats codecs; rustls avoids a system OpenSSL dependency, and `wiremock` keeps PDS tests offline. |
+| Phase 2 metadata scope | Phase 2 has no media-specific ingestion or EXIF scrubber. Town payloads are public and caller-supplied; callers that include media must scrub EXIF/location data. Future media writers must enforce that gate. Castle/Keep upload jitter and fixed cadence are Phase 3/4 gates. Town `createdAt` and `issuedAt` are public by design. | Apply each metadata gate in the phase that adds the corresponding write path; do not imply Phase 2 implements media hygiene or private timing protection. |
 | Security advisories | `p256` 0.14.0 is the minimum: it uses `crypto-bigint 0.7.10`, patched for RUSTSEC-2026-0387 (timing variability in `crypto-bigint < 0.7.6`). CI runs `cargo deny check advisories`. | `p256` verifies public-key signatures only, so the affected secret-integer paths were not reachable, but the dependency is removed rather than ignored. |
 | Frozen `tck-frame/v1` digest | `container::tests::sealed_bytes_match_the_frozen_digest` pins the SHA-256 of a seeded 3-chunk seal (padded to 4). No sibling implements `tck-frame/v1`, so this is a regression pin, not interop evidence. It changes only with a format version bump. `sha2` is a test-only dev-dependency, already in `Cargo.lock`. |
 | XWing draft revisions | The HPKE KAT is `draft-ietf-hpke-pq-03` Base mode (its `note`; suite IDs asserted in `kat_hpke.rs`). `hpke 0.15.1` cites pq-03 in `xwing.rs`, but cites draft-ietf-hpke-pq-04 and draft-connolly-cfrg-xwing-kem-10 in its README and `kem.rs`. The fixture is vendored from the crate's own repo (`rozbb/rust-hpke` `test-vectors/pq-6433c8f.json`), so it shows what `hpke` computes for pq-03, not agreement with another implementation. Re-check the KAT against the revision the release targets before any interop claim or `hpke` bump. |
@@ -149,7 +160,7 @@ chunked authenticated containers).
 | **D6** | `did:plc` rotation keys | Remove the PDS from `rotationKeys` after account creation. Hold rotation keys offline. See the security warning below. |
 | **D7** | Castle/Keep placement | Support both `PublicPdsAdapter` and `SpacePdsAdapter` behind `StorageAdapter`. |
 | **D8** | Shamir threshold | Default 3-of-5 over $GF(2^8)$ (`vsss-rs`); configurable at init with $2 \le k \le n \le 10$. `K_root` derives the public `XWing` `pk_recovery` and is zeroized. Fewer than k shares *alone* reveal 0 bits of `K_root`; because `pk_recovery` is public, recovery security is computational (about 128-bit PQ against XWing inversion), not information-theoretic. An unbounded adversary can test candidate seeds against `pk_recovery`. |
-| **D9** | Town write delegation | Principal TAK plus one TAK-signed online Publisher Key for the MVP. Multi-agent delegation certificates use the same structure later. |
+| **D9** | Town write delegation | Principal TAK signs the manifest and vault-bound `town.write` delegations for one active online Publisher Key. The Publisher signs entries and `TownHead` updates; the TAK remains necessary for manifest changes and local anchors. Retain expired/revoked delegation history for verification. Multi-agent delegation certificates use the same structure later. Phase 2 head/manifest split clarified 2026-11-06. |
 | **D10** | License & MSRV | `MIT OR Apache-2.0`, Rust 2024, MSRV 1.90 (corrected from 1.87 for `atproto-attestation` / `atproto-dasl` 0.14.5). |
 
 **D6 security warning:** after account creation, remove the PDS key from the

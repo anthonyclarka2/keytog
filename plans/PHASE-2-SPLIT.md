@@ -1,7 +1,9 @@
 # Phase 2 Parallel Split
 
 **Status:** Planned 2026-11-06. Not started.
-**Base commit:** `0eb5324`.
+**Execution base:** the clean `main` HEAD after both phase-plan files are merged.
+Record that SHA in the Phase 2 work log before creating either worktree; both
+worktrees use the same commit.
 **Plan:** `plans/PHASE-2.md`.
 
 ## Tracks
@@ -11,9 +13,10 @@
 | Town gate | `phase-2-town` | `.worktrees/phase-2-town` | `keytog-core` Town model, signing, verifier, anchor model |
 | Storage seam | `phase-2-storage` | `.worktrees/phase-2-storage` | `keytog-atproto` adapters, upload gate, XRPC, Town repository integration |
 
-Both tracks start from `0eb5324`. Track B merges first because Track A's
-integration slice consumes the Town types. Track A can implement and test its
-adapters and upload gate before that merge; only slice 2.A6 waits.
+Both worktrees start from the recorded execution base. Track A merges its
+independent storage work first. Track B then rebases and merges the Town types;
+Track A rebases again and completes the anchor store and Town repository
+integration, which depend on those types.
 
 ## Track B — Town gate
 
@@ -23,68 +26,90 @@ Owns:
 - `crates/keytog-core/src/attest.rs` (TAK signing helper, low-S normalization)
 - `crates/keytog-core/src/lib.rs` (module declaration)
 - `crates/keytog-core/tests/town.rs` (or unit tests under `town/`)
+- `crates/keytog-core/Cargo.toml` and the workspace dependency entries for
+  `time`, `multibase`, and `unsigned-varint`
+- `Cargo.lock` for those core dependency changes
 - `plans/PHASE-2.md` Town sections if the design changes
 
 Implements slices 2.B1–2.B5:
 
 1. Town record model and canonical CIDs.
-2. Zeroizing TAK signing key and low-S signatures.
-3. Town writer, publisher delegation, manifest construction.
-4. Town verifier and the six attack cases.
-5. Anchor model and verification.
+2. P-256 `did:key` encoding/decoding, zeroizing TAK signing key, and low-S
+   signatures.
+3. TAK-signed manifest/delegation plus Publisher-signed entries and `TownHead`.
+4. Town verifier and the six attack cases, with `TownHead` as current head.
+5. Anchor model and signature verification.
 
-No I/O, network, or terminal code. No new dependency.
+No I/O, network, or terminal code. No new cryptographic primitive.
 
 ## Track A — Storage seam
 
 Owns:
 
 - `crates/keytog-atproto/src/` (new modules: `storage`, `local`, `hostile`,
-  `pds`, `town_repo`, `anchor_store`)
+  `pds`, `town_repo`, `anchor_store`, `repo_export`)
 - `crates/keytog-atproto/Cargo.toml`
 - `crates/keytog-atproto/tests/` (mock PDS, live PDS, integration)
-- Root `Cargo.toml` workspace dependency lines
-- `Cargo.lock`
+- Root `Cargo.toml` workspace dependency lines for `reqwest`, `tokio`,
+  `async-trait`, and `wiremock`
+- `Cargo.lock` (Track A commits adapter dependencies first; Track B regenerates
+  it after rebasing with the complete graph)
 - `plans/PHASE-2.md` storage sections if the design changes
 
-Implements slices 2.A1–2.A6:
+Implements slices 2.A1–2.A5 before Track B merges, then 2.A6:
 
 1. `StorageAdapter`, errors, `MemoryAdapter`.
-2. Blocking upload/reseal gate.
-3. `LocalReplicaAdapter`, atomic local directory, CAR v1 export/import.
+2. Blocking upload/reseal and integrated record-write gate.
+3. `LocalReplicaAdapter`, atomic local directory, and `LocalRecordArchiveV1`.
 4. `HostilePdsAdapter` with the six mutations plus MIME override.
-5. `PublicPdsAdapter`, app-password login, XRPC, mock server tests.
-6. `TownRepository` load-and-verify integration.
+5. `PublicPdsAdapter`, app-password login/refresh, XRPC, and its inherent
+   `export_repo` method.
+6. `AnchorPublisher` local log and `TownRepository` load-and-verify integration
+   after Track B merges.
 
 Slice 2.A6 waits for Track B to merge.
 
 ## Agreed interfaces
 
-These are the only cross-track contracts. Change one by updating this file in
-the same commit as the code.
+These are the cross-track contracts. Change a contract in the same commit as
+its implementation and tests.
 
 ```rust
 // keytog-core::town (Track B)
-pub struct TownManifest { /* serde wire type; CIDs stay strings */ }
+pub struct TownManifest { /* serde wire type; publisherDelegations[] retain history */ }
+pub struct TownHead { /* vaultId, manifestCid, manifestSeq, entryHead, entrySeq */ }
 pub struct TownEntry { /* serde wire type; CIDs stay strings */ }
 pub struct InlineSignature { /* $type, key, issuedAt, cid, signature */ }
-pub struct PublisherDelegation { /* key, scope, notBefore, notAfter, signature */ }
+pub struct PublisherDelegation { /* vaultId, key, scope, notBefore, notAfter,
+                                    revokedAt?, signatures[] */ }
 pub struct TownAnchor { /* vaultId, manifestCid, manifestSeq, entryHead,
-                           entrySeq, anchoredAt, signature */ }
+                           entrySeq, anchoredAt, signatures[]; local-only */ }
 
-pub struct PinnedTak {
-    pub key: String,          // did:key
-    pub sec1: Vec<u8>,        // P-256 SEC1 public key
+pub struct TownTrustPin {
+    // Private expected repository DID, vault ID, and validated P-256 did:key.
+    // Never derive any of them from the PDS.
 }
 
-pub fn verify_town(
-    manifest: &TownManifest,
-    entries: &[TownEntry],
-    anchor: Option<&TownAnchor>,
-    repository: &str,        // account DID bound into every signature
-    now_unix: u64,           // deterministic delegation-window check
-    pinned_tak: &PinnedTak,
-) -> Result<TownSummary, TownError>;
+impl TownTrustPin {
+    pub fn new(
+        repository_did: &str,
+        vault_id: VaultId,
+        tak_did_key: &str,
+    ) -> Result<Self, TownError>;
+}
+
+pub struct TownVerifier { /* incremental chain and anchor state */ }
+
+impl TownVerifier {
+    pub fn new(
+        manifest: &TownManifest,
+        town_head: &TownHead,
+        anchor: Option<&TownAnchor>,
+        trust_pin: &TownTrustPin,
+    ) -> Result<Self, TownError>;
+    pub fn push_entry(&mut self, entry: &TownEntry) -> Result<(), TownError>;
+    pub fn finish(self) -> Result<TownSummary, TownError>;
+}
 ```
 
 ```rust
@@ -93,8 +118,12 @@ pub fn verify_town(
 pub trait StorageAdapter: Send + Sync {
     async fn get_record(&self, collection: &str, rkey: &str)
         -> Result<Option<StoredRecord>, StorageError>;
-    async fn list_records(&self, collection: &str)
-        -> Result<Vec<StoredRecord>, StorageError>;
+    async fn list_records(
+        &self,
+        collection: &str,
+        cursor: Option<&str>,
+        limit: u8, // 1..=100
+    ) -> Result<RecordPage, StorageError>;
     async fn create_record(&self, collection: &str, rkey: &str, value: &serde_json::Value)
         -> Result<RecordRef, StorageError>;
     async fn put_record(
@@ -109,7 +138,53 @@ pub trait StorageAdapter: Send + Sync {
     async fn upload_blob(&self, bytes: &[u8], content_type: &str)
         -> Result<BlobRef, StorageError>;
     async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError>;
-    async fn export_repo(&self) -> Result<RepoArchive, StorageError>;
+    async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError>;
+}
+
+pub struct RecordPage {
+    pub records: Vec<StoredRecord>, // sorted by rkey
+    pub cursor: Option<String>,
+}
+
+pub struct TownLoadLimits {
+    pub page_size: u8, // 1..=100
+    pub max_entries: usize,
+    pub max_encoded_bytes: usize,
+    pub max_record_depth: usize,
+    pub max_record_nodes: usize,
+}
+
+pub struct ResponseLimits {
+    pub max_json_bytes: usize,
+    pub max_blob_bytes: usize,
+    pub max_repo_car_bytes: usize,
+}
+
+pub struct LocalRecordArchiveLimits {
+    pub max_archive_bytes: usize,
+    pub max_records: usize,
+    pub max_record_depth: usize,
+    pub max_record_nodes: usize,
+}
+
+pub enum RecordWrite {
+    Create {
+        collection: String,
+        rkey: String,
+        value: serde_json::Value,
+    },
+    Put {
+        collection: String,
+        rkey: String,
+        value: serde_json::Value,
+    },
+    Delete { collection: String, rkey: String },
+}
+
+#[async_trait]
+pub trait AnchorPublisher: Send + Sync {
+    async fn append(&self, anchor: &TownAnchor) -> Result<(), StorageError>;
+    async fn latest(&self, vault_id: &str) -> Result<Option<TownAnchor>, StorageError>;
 }
 
 pub struct StoredRecord {
@@ -130,28 +205,75 @@ pub struct BlobRef {
 }
 
 pub struct RepoArchive {
-    pub format: RepoFormat, // CarV1 in Phase 2
+    pub format: RepoFormat, // AtprotoRepoCarV1
     pub bytes: Vec<u8>,
+}
+
+pub struct LocalRecordArchive {
+    pub format: LocalRecordArchiveFormat, // LocalRecordArchiveV1
+    pub bytes: Vec<u8>,                 // CARv1 with a path-index root
+}
+
+impl LocalReplicaAdapter {
+    pub async fn open(
+        root: &std::path::Path,
+        repository_did: &str,
+        vault_id: &str,
+    ) -> Result<Self, StorageError>;
+    pub async fn export_records(
+        &self,
+        limits: &LocalRecordArchiveLimits,
+    ) -> Result<LocalRecordArchive, StorageError>;
+    pub async fn import_records(
+        &self,
+        archive: &LocalRecordArchive,
+        limits: &LocalRecordArchiveLimits,
+    ) -> Result<(), StorageError>;
+}
+
+impl PublicPdsAdapter {
+    // Full com.atproto.sync.getRepo CAR; not a StorageAdapter requirement.
+    pub async fn export_repo(&self) -> Result<RepoArchive, StorageError>;
 }
 ```
 
-`keytog-core` never imports `keytog-atproto`. `TownRepository` converts
-`StoredRecord` values into `keytog_core::town` types and rejects a PDS-reported
-CID that differs from the recomputed Record CID before verification.
+`keytog-core` never imports `keytog-atproto`. `TownRepository` follows
+`listRecords` cursors, validates each AT-URI repository against
+`trust_pin.repository_did`, collection/rkey against the expected record, and
+`vaultId` against `trust_pin.vault_id`. It rejects a PDS-reported CID that
+differs from the recomputed Record CID, loads the newest local anchor, and feeds
+ordered entries one at a time to `TownVerifier`. Caller supplies `TownLoadLimits`
+for page size, record count, encoded bytes, depth, and node count. Caller supplies
+`TownTrustPin` from trusted enrollment; it never comes from the PDS.
+
+`StorageAdapter::apply_writes` commits a batch atomically. PublicPdsAdapter maps
+it to `com.atproto.repo.applyWrites`; LocalReplicaAdapter uses a journaled local
+transaction. `RepoArchive` is untrusted full-repo CAR bytes returned by
+`PublicPdsAdapter::export_repo`; Phase 2 does not verify its commit/MST. The
+local `LocalRecordArchiveV1` is record-only, carries a versioned
+`dev.keytog.localReplicaIndex` root with vault ID, repository DID, and
+`{uri, record: {$link: recordCid}}` entries. It excludes blob bytes, is bound to
+that repository DID, and is not PDS-importable. `TownLoadLimits`,
+`LocalRecordArchiveLimits`, and `ResponseLimits` are required inputs; the
+adapters never use an unbounded default.
 
 ## Shared files and merge order
 
-Both tracks may touch `plans/PHASE-2.md`. Keep plan edits in separate commits
-from code. Track B owns `keytog-core/src/lib.rs`; Track A owns the workspace
-`Cargo.toml` and `Cargo.lock`.
+Both tracks may touch `plans/PHASE-2.md`. Commit narrative-only plan edits
+separately; commit any wire/interface change with its plan contract and tests.
+Track A owns the workspace dependencies and lock entries for its adapters and
+merges that independent work first. Track B then adds the core dependencies and
+regenerates the lock after rebase from the combined manifests. Track A's final
+integration adds no dependency. Resolve lockfile conflicts by regeneration, not
+by hand-merging generated entries.
 
-1. Track B (`phase-2-town`) merges first. It has no new dependency and no
-   `keytog-atproto` dependency.
-2. Track A (`phase-2-storage`) rebases on the new `main`, adds the new
-   dependencies once, and regenerates `Cargo.lock` on one machine.
-3. Track A adds slice 2.A6 against the merged Town types.
+1. Track A (`phase-2-storage`) merges slices 2.A1–2.A5 and its dependencies.
+2. Track B (`phase-2-town`) rebases on the new `main`, adds core dependencies,
+   updates `Cargo.lock`, and merges the Town module.
+3. Track A rebases again and adds `anchor_store` and slice 2.A6 against the
+   merged Town types.
 4. Both tracks re-run the full gates on `main` before the phase is declared
-   complete.
+  complete.
 
 Run after every merge:
 
@@ -167,9 +289,11 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
 - Never run two agents in one worktree.
 - Do not sync `target/`; each worktree builds locally.
-- Regenerate `Cargo.lock` in Track A only, after both dependency edits are in
-  one commit.
+- Track A commits its adapter lock changes first. Track B regenerates the full
+  lock after rebase; resolve conflicts by regeneration, not manual edits.
 - The live PDS smoke test is `#[ignore]`; it never runs in CI and never reads
-  credentials from argv.
+  the app password from argv, environment, or shell history. The environment
+  supplies a path to a protected password file.
 - If a Town wire field changes, update `plans/PHASE-2.md`, the split contract,
-  and the affected tests in the same commit.
+  and the affected tests in the same commit. Update `CONTEXT.md` and
+  `plans/ROADMAP.md` when the settled behavior or phase scope changes.

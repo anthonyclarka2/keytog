@@ -28,12 +28,12 @@ Every phase writes failing tests first at one of two seams before writing implem
 |---|---|---|---|
 | **Phase 0** | `plans/PHASE-0.md` | Workspace scaffold & cryptographic KAT harness (`hpke` `XWing`, `chacha20poly1305`, `vsss-rs`, `atproto-attestation` low-S & CID). | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` pass on all 4 KAT suites; zero secrets in `Debug`. |
 | **Phase 1** | `plans/PHASE-1.md` | `tck-frame/v1` 1 MiB chunk container, uniform 24-byte nonces, bucket padding, 90-byte binary AAD, and adversary byte inspector (incl. MPEG-TS sync and declared-MIME leaks). | Adversary inspector reports 0 plaintext bytes, 0 exact sizes, 0 equality classes, and 0 declared non-generic MIME labels on full 1 MiB blobs; deterministic fixtures assert 0 sniff matches; all tamper/reorder/truncation tests pass. MIME privacy on OS-entropy blobs is the Phase 2 upload/reseal gate, not a Phase 1 criterion. |
-| **Phase 2** | `plans/PHASE-2.md`, `plans/PHASE-2-SPLIT.md` | `StorageAdapter` (`LocalReplicaAdapter`, `HostilePdsAdapter`, `PublicPdsAdapter`) + blocking upload gate (use the `mimeType` that `uploadBlob` returns; re-seal on mismatch; measured sniff rate about 4.2 in 10,000 uniform blobs) + Town `manifest`, hash-chained `entry`, TAK `badge.blue` signing, periodic local anchor, and verifier. | Verifier passes valid Town repo and rejects all 6 `HostilePdsAdapter` mutations (byte flip, PDS-forged commit without TAK, swapped manifest, deleted middle entry, truncated head, relocated `rkey`); a BDAV-positive blob causes exactly one re-seal and the record write then succeeds; attested records and Record CIDs hash under the ATProto data model (`datamodel.rs`, pinned to `@atproto/lex-cbor` by `tests/vectors/atproto_record_cids.json`); the ignored live-PDS smoke test passes with an app password. |
+| **Phase 2** | `plans/PHASE-2.md`, `plans/PHASE-2-SPLIT.md` | `StorageAdapter` (`LocalReplicaAdapter`, `HostilePdsAdapter`, `PublicPdsAdapter`), atomic entry/`TownHead` writes, blocking upload gate, TAK-signed manifest, delegated Publisher-signed entries and head, local anchor log, and verifier. Local record CARs are distinct from full PDS repo CARs. | Verifier rejects all 6 hostile mutations, including path-only `rkey` relocation and head rollback against a local anchor; entry/head batches are atomic; MIME gate writes only returned metadata; Town CIDs/signatures match independent ATProto/badge.blue vectors; local record archive round-trips; cursor pagination reaches the full collection; ignored live-PDS test verifies a valid Town. |
 | **Phase 3** | *(After Phase 2)* | Castle / Ramparts gate: Member `PUK` chain, `K_castle_epoch` `cenvelope`, inline `citem` DEK wrap, selective `grant` mouseholes, revocation, and Box/Epoch Auditor. | Member revocation writes $N-1$ `cenvelope` records (<10 KiB); compromised member device fails to open future epochs or ungranted mouseholes; Box Auditor catches stale-`PUK` injection. |
 | **Phase 4** | *(After Phase 3)* | Keep gate: Genesis `K_root` -> `XWing` `pk_recovery` + 3-of-5 Shamir split + zeroization; independent `K_keep_e` chain; encrypted Keep index; offline `LocalReplicaAdapter` access; crypto-shredding. | Full §17.2 Gate-Chain Truth Table passes; Castle + hostile PDS learn 0 bits of Keep plaintext and key material (session timing is the accepted leak below); offline Keep read/write works without PDS; 3-of-5 shares recover all Keep epochs, and recovery fails unless the seed matches `pk_recovery`; fewer than 3 shares alone leak 0 bits, while the public `pk_recovery` makes recovery security computational (~128-bit PQ), not information-theoretic. |
 | **Phase 5** | *(After Phase 4)* | Multi-replica sync (`R-1 / R-2 / R-3`), `SpacePdsAdapter`, end-to-end restore drill, and `keytog` CLI commands with exit-code contract. | Full account deletion + restore drill from `LocalReplicaAdapter` reproduces all record/blob CIDs and decrypts sample to matching hashes; CLI passes non-TTY/stdout/stderr/zeroize tests. |
 
-## Gates added by the 2026-11-03 review
+## Metadata and security gates
 
 Each gate must pass before the phase it names is complete. They come from the
 review in `plans/RESEARCH-atproto-keybase.md` Revision 2.1 and from SPEC §9
@@ -43,10 +43,19 @@ review in `plans/RESEARCH-atproto-keybase.md` Revision 2.1 and from SPEC §9
 
 - **Manifest contents (SPEC §9):** the public Town manifest never enumerates
   Castle or Keep objects, and never states their count or size.
-- **Plaintext media (SPEC §9):** any plaintext media written to the Town has its
-  EXIF and location metadata removed first.
-- **Upload timing (SPEC §9):** upload times are jittered. Logical timestamps go
-  inside the encrypted header, never in public records.
+- **Media scope:** Phase 2 has no media-specific ingestion or EXIF scrubber and
+  makes no media-hygiene claim for arbitrary caller-supplied Town payloads. The
+  EXIF gate is deferred to the phase that adds a media writer.
+- Town `createdAt` and signature `issuedAt` values are public by design. Phase 2
+  does not write Castle/Keep objects or claim private-upload timing protection.
+
+### Deferred metadata gates
+
+- **Plaintext Town media (SPEC §9):** the phase that adds plaintext media
+  ingestion must remove EXIF and location metadata before upload.
+- **Private upload timing (SPEC §9):** Phases 3/4 own jitter and fixed write
+  cadence for Castle/Keep objects. Logical timestamps stay inside encrypted
+  headers; Town's public timestamps are not private logical timestamps.
 
 ### Phase 3 gates
 
