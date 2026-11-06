@@ -21,6 +21,9 @@ chunked authenticated containers).
   `plans/PHASE-2-SPLIT.md` before Phase 2 tracks.
 - **Phase 2 behavior, wire formats, and acceptance tests:** read
   `plans/PHASE-2.md` before implementing storage, Town signing, or verification.
+- **User mistake model and UX guardrails:** read `plans/USER-MISTAKES.md`
+  before designing CLI commands, onboarding, destructive flows, recovery,
+  backup/restore, or Space-versus-public choices.
 - **Rust code-quality backlog (`rust-skills` review, 2026-11-04):** read
   `plans/REVIEW-2026-11-04-RUST-SKILLS.md` before changing public APIs,
   container arithmetic, or error constructors.

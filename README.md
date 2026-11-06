@@ -101,6 +101,8 @@ policy. `.github/workflows/advisories.yml` rechecks advisories daily.
 - `plans/RESEARCH-atproto-keybase.md` — adversarial review, corrected
   architecture, and evidence.
 - `plans/ROADMAP.md` — phased vertical slices.
+- `plans/USER-MISTAKES.md` — user mistake register and UX guardrails for the
+  CLI, recovery, backup, and destructive flows.
 - `plans/UPSTREAM-ISSUES.md` — dependency defects and their filing status.
 - `plans/upstream-reports/` — filed upstream reports, links, and archived bodies.
 - `plans/PHASE-0.md`, `plans/PHASE-1.md`, `plans/PHASE-2.md` — completed phase

@@ -12,6 +12,9 @@ limitations. Post-review fixes (2026-11-03) are recorded in
 remains the `dev.keytog.*` placeholder; production Town records remain blocked
 until it is replaced.
 **Architecture & Evidence:** `plans/RESEARCH-atproto-keybase.md`.
+**User Safety Input:** `plans/USER-MISTAKES.md`. Apply the CLI foundation
+guardrails before the first user-facing CLI flow, and the phase-specific
+guardrails in the matching phase.
 **Original Input Spec:** `plans/SPEC-atproto-town-castle-keep-v0.1.md`.
 
 ## Seams Under Test (`codebase-design` & `tdd`)
