@@ -1,5 +1,29 @@
 //! ATProto storage adapters and record handling (Seam 2).
 //!
-//! Phase 2 introduces `StorageAdapter`, `LocalReplicaAdapter`,
-//! `HostilePdsAdapter`, and `PublicPdsAdapter`. This crate currently contains
-//! no implementation.
+//! Phase 2 provides the object-safe [`StorageAdapter`] seam, an in-memory
+//! adapter, a local directory replica with a record-only CAR archive, a
+//! fault-injecting hostile wrapper, a public PDS XRPC client, and the blocking
+//! upload MIME/reseal gate.
+
+pub mod hostile;
+pub mod local;
+pub mod mime;
+pub mod pds;
+pub mod storage;
+
+pub use hostile::{HostileMutation, HostilePdsAdapter, RecordPath};
+pub use local::{
+    LOCAL_RECORD_ARCHIVE_VERSION, LOCAL_RECORD_INDEX_NSID, LocalRecordArchive,
+    LocalRecordArchiveFormat, LocalRecordArchiveLimits, LocalReplicaAdapter,
+    REPLICA_FORMAT_VERSION, RepoArchive, RepoFormat,
+};
+pub use mime::{
+    DEFAULT_MIME_ATTEMPTS, GENERIC_MIME, create_record_with_sealed_blob, store_blob_with_mime_gate,
+};
+pub use pds::{PdsConfig, PublicPdsAdapter, ResponseLimits};
+pub use storage::{
+    BlobRef, MAX_PAGE_SIZE, MemoryAdapter, RecordPage, RecordRef, RecordWrite, StorageAdapter,
+    StorageError, StoredRecord, check_record_limits, json_depth, json_nodes, parse_at_uri,
+    parse_cid, parse_raw_cid, validate_collection, validate_limit, validate_mime_type,
+    validate_path, validate_repository_did, validate_rkey,
+};

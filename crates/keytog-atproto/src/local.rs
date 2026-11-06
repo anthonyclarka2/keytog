@@ -1,0 +1,1392 @@
+//! Local directory replica and the record-only `LocalRecordArchiveV1`.
+//!
+//! The directory layout is:
+//!
+//! ```text
+//! <root>/
+//!   replica.json               # format version, vault ID, repository DID
+//!   records/<nsid>/<rkey>.json # {"cid": "...", "value": {...}}
+//!   blobs/<cid>                # raw bytes
+//!   journal.json               # only while a batch is in flight
+//! ```
+//!
+//! The archive is a CAR v1 whose root is a
+//! `dev.keytog.localReplicaIndex` block. It is record-only, excludes blob
+//! bytes, and is not an ATProto repository CAR.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use async_trait::async_trait;
+use atproto_dasl::{CarBlock, CarHeader, Cid, Ipld};
+use keytog_core::datamodel;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::fs::{File, OpenOptions};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::Mutex;
+
+use crate::storage::{
+    BlobRef, RecordPage, RecordRef, RecordWrite, StorageAdapter, StorageError, StoredRecord,
+    check_record_limits, parse_at_uri, parse_cid, parse_raw_cid, validate_path,
+    validate_repository_did, validate_rkey,
+};
+
+/// Current local replica format version.
+pub const REPLICA_FORMAT_VERSION: u64 = 1;
+
+/// Current local record archive format version.
+pub const LOCAL_RECORD_ARCHIVE_VERSION: u64 = 1;
+
+/// NSID of the local record archive root block.
+pub const LOCAL_RECORD_INDEX_NSID: &str = "dev.keytog.localReplicaIndex";
+
+const RECORDS_DIR: &str = "records";
+const BLOBS_DIR: &str = "blobs";
+const METADATA_FILE: &str = "replica.json";
+const JOURNAL_FILE: &str = "journal.json";
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Format tag for a full ATProto repository CAR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepoFormat {
+    /// Full `com.atproto.sync.getRepo` CAR v1: records, MST, signed commit.
+    AtprotoRepoCarV1,
+}
+
+/// Format tag for a local record archive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalRecordArchiveFormat {
+    /// Record-only CAR v1 with a `dev.keytog.localReplicaIndex` root.
+    LocalRecordArchiveV1,
+}
+
+/// Untrusted full-repository CAR bytes returned by a PDS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoArchive {
+    /// Archive format.
+    pub format: RepoFormat,
+    /// CAR bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// A record-only local archive, distinct from a PDS repo CAR.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalRecordArchive {
+    /// Archive format.
+    pub format: LocalRecordArchiveFormat,
+    /// CAR v1 bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// Limits applied before a local archive is written or read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalRecordArchiveLimits {
+    /// Maximum archive size in bytes.
+    pub max_archive_bytes: usize,
+    /// Maximum number of records.
+    pub max_records: usize,
+    /// Maximum JSON depth of the index or any record.
+    pub max_record_depth: usize,
+    /// Maximum JSON node count of the index or any record.
+    pub max_record_nodes: usize,
+}
+
+impl LocalRecordArchiveLimits {
+    /// Creates limits, requiring every cap to be positive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] when a cap is zero.
+    pub fn new(
+        max_archive_bytes: usize,
+        max_records: usize,
+        max_record_depth: usize,
+        max_record_nodes: usize,
+    ) -> Result<Self, StorageError> {
+        let limits = Self {
+            max_archive_bytes,
+            max_records,
+            max_record_depth,
+            max_record_nodes,
+        };
+        limits.validate()?;
+        Ok(limits)
+    }
+
+    /// Checks that every cap is positive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] when a cap is zero.
+    pub fn validate(&self) -> Result<(), StorageError> {
+        if self.max_archive_bytes == 0
+            || self.max_records == 0
+            || self.max_record_depth == 0
+            || self.max_record_nodes == 0
+        {
+            return Err(StorageError::Config("archive limits must be positive"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ReplicaMetadata {
+    #[serde(rename = "formatVersion")]
+    format_version: u64,
+    #[serde(rename = "vaultId")]
+    vault_id: String,
+    #[serde(rename = "repositoryDid")]
+    repository_did: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct RecordFile {
+    cid: String,
+    value: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Journal {
+    version: u64,
+    operations: Vec<JournalOperation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct JournalOperation {
+    collection: String,
+    rkey: String,
+    old: Option<RecordFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LocalIndex {
+    #[serde(rename = "$type")]
+    index_type: String,
+    version: u64,
+    #[serde(rename = "vaultId")]
+    vault_id: String,
+    #[serde(rename = "repositoryDid")]
+    repository_did: String,
+    records: Vec<LocalIndexEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LocalIndexEntry {
+    uri: String,
+    record: Cid,
+}
+
+/// A local directory replica bound to one repository DID and vault.
+#[derive(Debug)]
+pub struct LocalReplicaAdapter {
+    root: PathBuf,
+    repository_did: String,
+    vault_id: String,
+    lock: Mutex<()>,
+}
+
+impl LocalReplicaAdapter {
+    /// Opens or creates a local replica rooted at `root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidPath`] for a malformed DID or vault ID,
+    /// [`StorageError::MalformedArchive`] when the metadata or a recovery
+    /// journal is malformed, and [`StorageError::Config`] when the directory
+    /// belongs to another repository or vault.
+    pub async fn open(
+        root: &Path,
+        repository_did: &str,
+        vault_id: &str,
+    ) -> Result<Self, StorageError> {
+        validate_repository_did(repository_did)?;
+        validate_vault_id(vault_id)?;
+
+        match tokio::fs::symlink_metadata(root).await {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(StorageError::InvalidPath);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                tokio::fs::create_dir_all(root).await?;
+                set_dir_permissions(root).await?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+
+        let metadata_path = root.join(METADATA_FILE);
+        match tokio::fs::read(&metadata_path).await {
+            Ok(bytes) => {
+                let metadata: ReplicaMetadata =
+                    serde_json::from_slice(&bytes).map_err(|_| StorageError::MalformedArchive)?;
+                if metadata.format_version != REPLICA_FORMAT_VERSION {
+                    return Err(StorageError::MalformedArchive);
+                }
+                if metadata.repository_did != repository_did || metadata.vault_id != vault_id {
+                    return Err(StorageError::Config(
+                        "local replica belongs to another repository or vault",
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let metadata = ReplicaMetadata {
+                    format_version: REPLICA_FORMAT_VERSION,
+                    vault_id: vault_id.to_string(),
+                    repository_did: repository_did.to_string(),
+                };
+                let bytes = serde_json::to_vec(&metadata)?;
+                write_atomic(&metadata_path, &bytes).await?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+
+        ensure_dir(&root.join(RECORDS_DIR)).await?;
+        ensure_dir(&root.join(BLOBS_DIR)).await?;
+
+        let adapter = Self {
+            root: root.to_path_buf(),
+            repository_did: repository_did.to_string(),
+            vault_id: vault_id.to_string(),
+            lock: Mutex::new(()),
+        };
+        adapter.recover_journal().await?;
+        Ok(adapter)
+    }
+
+    /// Returns the repository DID this replica is bound to.
+    #[must_use]
+    pub fn repository_did(&self) -> &str {
+        &self.repository_did
+    }
+
+    /// Returns the vault ID this replica is bound to.
+    #[must_use]
+    pub fn vault_id(&self) -> &str {
+        &self.vault_id
+    }
+
+    /// Exports every record as a `LocalRecordArchiveV1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::ResourceLimit`] when a limit is exceeded,
+    /// [`StorageError::CidMismatch`] when a stored record does not hash to its
+    /// CID, or [`StorageError::MalformedArchive`] for an unreadable record.
+    pub async fn export_records(
+        &self,
+        limits: &LocalRecordArchiveLimits,
+    ) -> Result<LocalRecordArchive, StorageError> {
+        limits.validate()?;
+        let _guard = self.lock.lock().await;
+
+        let records = self.collect_records().await?;
+        if records.len() > limits.max_records {
+            return Err(StorageError::ResourceLimit);
+        }
+
+        let mut index_entries = Vec::with_capacity(records.len());
+        let mut index_values = Vec::with_capacity(records.len());
+        let mut blocks = Vec::with_capacity(records.len());
+        for record in &records {
+            check_record_limits(
+                &record.value,
+                limits.max_record_depth,
+                limits.max_record_nodes,
+            )?;
+            parse_at_uri(&record.uri, &self.repository_did)?;
+            let cid = parse_cid(&record.cid)?;
+            index_entries.push(LocalIndexEntry {
+                uri: record.uri.clone(),
+                record: Cid(cid),
+            });
+            index_values.push(serde_json::json!({
+                "uri": record.uri,
+                "record": { "$link": record.cid },
+            }));
+            let bytes = datamodel::drisl_bytes(&record.value)?;
+            blocks.push(CarBlock::new(cid, bytes));
+        }
+
+        let index = LocalIndex {
+            index_type: LOCAL_RECORD_INDEX_NSID.to_string(),
+            version: LOCAL_RECORD_ARCHIVE_VERSION,
+            vault_id: self.vault_id.clone(),
+            repository_did: self.repository_did.clone(),
+            records: index_entries,
+        };
+        let index_value = serde_json::json!({
+            "$type": LOCAL_RECORD_INDEX_NSID,
+            "version": LOCAL_RECORD_ARCHIVE_VERSION,
+            "vaultId": self.vault_id,
+            "repositoryDid": self.repository_did,
+            "records": index_values,
+        });
+        check_record_limits(
+            &index_value,
+            limits.max_record_depth,
+            limits.max_record_nodes,
+        )?;
+        let index_bytes = atproto_dasl::to_vec(&index)?;
+        let index_cid = atproto_dasl::compute_cid_for(&index)?;
+
+        let header = CarHeader::new(vec![Cid(index_cid)]).map_err(StorageError::Car)?;
+        let mut bytes = header.to_bytes().map_err(StorageError::Car)?;
+        check_archive_size(bytes.len(), limits.max_archive_bytes)?;
+
+        let mut writer = Vec::new();
+        let root_block = CarBlock::new(index_cid, index_bytes);
+        root_block.verify().map_err(StorageError::Car)?;
+        root_block
+            .write_to(&mut writer)
+            .map_err(StorageError::Car)?;
+        bytes.extend_from_slice(&writer);
+        check_archive_size(bytes.len(), limits.max_archive_bytes)?;
+
+        for block in blocks {
+            let mut writer = Vec::new();
+            block.write_to(&mut writer).map_err(StorageError::Car)?;
+            bytes.extend_from_slice(&writer);
+            check_archive_size(bytes.len(), limits.max_archive_bytes)?;
+        }
+
+        Ok(LocalRecordArchive {
+            format: LocalRecordArchiveFormat::LocalRecordArchiveV1,
+            bytes,
+        })
+    }
+
+    /// Imports a `LocalRecordArchiveV1` into this replica.
+    ///
+    /// The archive is validated in full before any record is written. Existing
+    /// paths make the import fail atomically with
+    /// [`StorageError::AlreadyExists`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::MalformedArchive`] or
+    /// [`StorageError::ResourceLimit`] for an invalid archive, and
+    /// [`StorageError::Config`] when it belongs to another repository or vault.
+    pub async fn import_records(
+        &self,
+        archive: &LocalRecordArchive,
+        limits: &LocalRecordArchiveLimits,
+    ) -> Result<(), StorageError> {
+        limits.validate()?;
+        if archive.format != LocalRecordArchiveFormat::LocalRecordArchiveV1 {
+            return Err(StorageError::MalformedArchive);
+        }
+        check_archive_size(archive.bytes.len(), limits.max_archive_bytes)?;
+
+        let mut cursor = std::io::Cursor::new(archive.bytes.as_slice());
+        let header = CarHeader::read_from(&mut cursor).map_err(StorageError::Car)?;
+        if header.version != 1 || header.roots.len() != 1 {
+            return Err(StorageError::MalformedArchive);
+        }
+        let root_cid = header.roots[0].to_string();
+
+        let mut blocks: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut block_count = 0usize;
+        loop {
+            let block = CarBlock::read_from(&mut cursor).map_err(StorageError::Car)?;
+            let Some(block) = block else {
+                break;
+            };
+            block_count += 1;
+            if block_count > limits.max_records.saturating_add(1) {
+                return Err(StorageError::ResourceLimit);
+            }
+            block.verify().map_err(|_| StorageError::CidMismatch)?;
+            let cid = block.cid.to_string();
+            if blocks.insert(cid, block.data).is_some() {
+                return Err(StorageError::MalformedArchive);
+            }
+        }
+
+        let root_bytes = blocks
+            .get(&root_cid)
+            .ok_or(StorageError::MalformedArchive)?;
+        let index: LocalIndex =
+            atproto_dasl::from_slice(root_bytes).map_err(|_| StorageError::MalformedArchive)?;
+        if index.index_type != LOCAL_RECORD_INDEX_NSID
+            || index.version != LOCAL_RECORD_ARCHIVE_VERSION
+            || index.repository_did != self.repository_did
+            || index.vault_id != self.vault_id
+        {
+            return Err(StorageError::MalformedArchive);
+        }
+        if index.records.len() > limits.max_records {
+            return Err(StorageError::ResourceLimit);
+        }
+
+        let mut writes = Vec::with_capacity(index.records.len());
+        let mut seen = BTreeSet::new();
+        for entry in &index.records {
+            let (collection, rkey) = parse_at_uri(&entry.uri, &self.repository_did)?;
+            if !seen.insert((collection.clone(), rkey.clone())) {
+                return Err(StorageError::MalformedArchive);
+            }
+            let cid = entry.record.to_string();
+            parse_cid(&cid)?;
+            let data = blocks.get(&cid).ok_or(StorageError::MalformedArchive)?;
+            let ipld: Ipld =
+                atproto_dasl::from_slice(data).map_err(|_| StorageError::MalformedArchive)?;
+            let value = ipld_to_value(ipld)?;
+            check_record_limits(&value, limits.max_record_depth, limits.max_record_nodes)?;
+            let computed = datamodel::record_cid(&value)?.to_string();
+            if computed != cid {
+                return Err(StorageError::CidMismatch);
+            }
+            writes.push(RecordWrite::Create {
+                collection,
+                rkey,
+                value,
+            });
+        }
+
+        self.apply_writes(&writes).await
+    }
+
+    fn uri(&self, collection: &str, rkey: &str) -> String {
+        format!("at://{}/{collection}/{rkey}", self.repository_did)
+    }
+
+    fn record_path(&self, collection: &str, rkey: &str) -> PathBuf {
+        self.root
+            .join(RECORDS_DIR)
+            .join(collection)
+            .join(format!("{rkey}.json"))
+    }
+
+    fn blob_path(&self, cid: &str) -> PathBuf {
+        self.root.join(BLOBS_DIR).join(cid)
+    }
+
+    fn journal_path(&self) -> PathBuf {
+        self.root.join(JOURNAL_FILE)
+    }
+
+    async fn read_record_file(&self, path: &Path) -> Result<Option<RecordFile>, StorageError> {
+        ensure_regular_file(path).await?;
+        let bytes = match tokio::fs::read(path).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let record: RecordFile =
+            serde_json::from_slice(&bytes).map_err(|_| StorageError::MalformedArchive)?;
+        let computed = datamodel::record_cid(&record.value)?.to_string();
+        if computed != record.cid {
+            return Err(StorageError::CidMismatch);
+        }
+        Ok(Some(record))
+    }
+
+    async fn collect_records(&self) -> Result<Vec<StoredRecord>, StorageError> {
+        let records_dir = self.root.join(RECORDS_DIR);
+        ensure_dir(&records_dir).await?;
+        let mut collections = Vec::new();
+        let mut entries = tokio::fs::read_dir(&records_dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let file_type = entry.file_type().await?;
+            if file_type.is_symlink() || !file_type.is_dir() {
+                return Err(StorageError::InvalidPath);
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            crate::storage::validate_collection(&name)?;
+            collections.push(name);
+        }
+        collections.sort();
+
+        let mut records = Vec::new();
+        for collection in collections {
+            let mut page_cursor: Option<String> = None;
+            loop {
+                let page = self
+                    .list_records(&collection, page_cursor.as_deref(), 100)
+                    .await?;
+                if page.records.is_empty() {
+                    break;
+                }
+                page_cursor = page.cursor.clone();
+                records.extend(page.records);
+                if page_cursor.is_none() {
+                    break;
+                }
+            }
+        }
+        Ok(records)
+    }
+
+    async fn recover_journal(&self) -> Result<(), StorageError> {
+        let path = self.journal_path();
+        let bytes = match tokio::fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let journal: Journal =
+            serde_json::from_slice(&bytes).map_err(|_| StorageError::MalformedArchive)?;
+        if journal.version != REPLICA_FORMAT_VERSION {
+            return Err(StorageError::MalformedArchive);
+        }
+        for operation in journal.operations {
+            let path = self.record_path(&operation.collection, &operation.rkey);
+            match operation.old {
+                Some(old) => {
+                    let bytes = serde_json::to_vec(&old)?;
+                    write_atomic(&path, &bytes).await?;
+                }
+                None => match tokio::fs::remove_file(&path).await {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                },
+            }
+        }
+        remove_file_durable(&path).await?;
+        Ok(())
+    }
+
+    async fn rollback(&self, operations: &[JournalOperation]) -> Result<(), StorageError> {
+        for operation in operations {
+            let path = self.record_path(&operation.collection, &operation.rkey);
+            match &operation.old {
+                Some(old) => {
+                    let bytes = serde_json::to_vec(old)?;
+                    write_atomic(&path, &bytes).await?;
+                }
+                None => match tokio::fs::remove_file(&path).await {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                },
+            }
+        }
+        Ok(())
+    }
+
+    async fn write_blob(&self, cid: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        let path = self.blob_path(cid);
+        match tokio::fs::read(&path).await {
+            Ok(existing) => {
+                if atproto_dasl::compute_raw_cid(&existing).to_string() != cid {
+                    return Err(StorageError::CidMismatch);
+                }
+                if existing != bytes {
+                    return Err(StorageError::Conflict);
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        write_atomic(&path, bytes).await
+    }
+}
+
+#[async_trait]
+impl StorageAdapter for LocalReplicaAdapter {
+    async fn get_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<Option<StoredRecord>, StorageError> {
+        validate_path(collection, rkey)?;
+        let path = self.record_path(collection, rkey);
+        Ok(self
+            .read_record_file(&path)
+            .await?
+            .map(|record| StoredRecord {
+                uri: self.uri(collection, rkey),
+                cid: record.cid,
+                value: record.value,
+            }))
+    }
+
+    async fn list_records(
+        &self,
+        collection: &str,
+        cursor: Option<&str>,
+        limit: u8,
+    ) -> Result<RecordPage, StorageError> {
+        crate::storage::validate_collection(collection)?;
+        crate::storage::validate_limit(limit)?;
+        if let Some(cursor) = cursor {
+            validate_rkey(cursor)?;
+        }
+        let directory = self.root.join(RECORDS_DIR).join(collection);
+        ensure_regular_directory(&directory).await?;
+        let mut keys = Vec::new();
+        let mut entries = match tokio::fs::read_dir(&directory).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(RecordPage {
+                    records: Vec::new(),
+                    cursor: None,
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
+        while let Some(entry) = entries.next_entry().await? {
+            let file_type = entry.file_type().await?;
+            if file_type.is_symlink() || !file_type.is_file() {
+                return Err(StorageError::InvalidPath);
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(rkey) = name.strip_suffix(".json") else {
+                return Err(StorageError::InvalidPath);
+            };
+            validate_rkey(rkey)?;
+            if cursor.is_some_and(|cursor| rkey <= cursor) {
+                continue;
+            }
+            keys.push(rkey.to_string());
+        }
+        keys.sort();
+
+        let take = usize::from(limit);
+        let has_more = keys.len() > take;
+        keys.truncate(take);
+        let mut records = Vec::with_capacity(keys.len());
+        for rkey in &keys {
+            let path = self.record_path(collection, rkey);
+            let record = self
+                .read_record_file(&path)
+                .await?
+                .ok_or(StorageError::NotFound)?;
+            records.push(StoredRecord {
+                uri: self.uri(collection, rkey),
+                cid: record.cid,
+                value: record.value,
+            });
+        }
+        Ok(RecordPage {
+            cursor: if has_more { keys.last().cloned() } else { None },
+            records,
+        })
+    }
+
+    async fn create_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &Value,
+    ) -> Result<RecordRef, StorageError> {
+        validate_path(collection, rkey)?;
+        let cid = datamodel::record_cid(value)?.to_string();
+        let record = RecordFile {
+            cid: cid.clone(),
+            value: value.clone(),
+        };
+        let bytes = serde_json::to_vec(&record)?;
+        let _guard = self.lock.lock().await;
+        let path = self.record_path(collection, rkey);
+        ensure_regular_file(&path).await?;
+        if tokio::fs::try_exists(&path).await? {
+            return Err(StorageError::AlreadyExists);
+        }
+        write_atomic(&path, &bytes).await?;
+        Ok(RecordRef {
+            uri: self.uri(collection, rkey),
+            cid,
+        })
+    }
+
+    async fn put_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &Value,
+        swap_cid: Option<&str>,
+    ) -> Result<RecordRef, StorageError> {
+        validate_path(collection, rkey)?;
+        let cid = datamodel::record_cid(value)?.to_string();
+        let record = RecordFile {
+            cid: cid.clone(),
+            value: value.clone(),
+        };
+        let bytes = serde_json::to_vec(&record)?;
+        let _guard = self.lock.lock().await;
+        let path = self.record_path(collection, rkey);
+        let current = self
+            .read_record_file(&path)
+            .await?
+            .ok_or(StorageError::NotFound)?;
+        if swap_cid.is_some_and(|expected| expected != current.cid) {
+            return Err(StorageError::Conflict);
+        }
+        write_atomic(&path, &bytes).await?;
+        Ok(RecordRef {
+            uri: self.uri(collection, rkey),
+            cid,
+        })
+    }
+
+    async fn delete_record(&self, collection: &str, rkey: &str) -> Result<(), StorageError> {
+        validate_path(collection, rkey)?;
+        let _guard = self.lock.lock().await;
+        let path = self.record_path(collection, rkey);
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(StorageError::NotFound)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn upload_blob(&self, bytes: &[u8], content_type: &str) -> Result<BlobRef, StorageError> {
+        crate::storage::validate_mime_type(content_type)?;
+        let cid = atproto_dasl::compute_raw_cid(bytes).to_string();
+        let _guard = self.lock.lock().await;
+        self.write_blob(&cid, bytes).await?;
+        Ok(BlobRef {
+            cid,
+            mime_type: content_type.to_string(),
+            size: bytes.len() as u64,
+        })
+    }
+
+    async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError> {
+        parse_raw_cid(cid)?;
+        let path = self.blob_path(cid);
+        let bytes = match tokio::fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StorageError::NotFound);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if atproto_dasl::compute_raw_cid(&bytes).to_string() != cid {
+            return Err(StorageError::CidMismatch);
+        }
+        Ok(bytes)
+    }
+
+    async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
+        for write in writes {
+            validate_path(write.collection(), write.rkey())?;
+        }
+        let _guard = self.lock.lock().await;
+
+        let mut seen = BTreeSet::new();
+        let mut operations = Vec::with_capacity(writes.len());
+        for write in writes {
+            if !seen.insert((write.collection().to_string(), write.rkey().to_string())) {
+                return Err(StorageError::InvalidRecord);
+            }
+            let path = self.record_path(write.collection(), write.rkey());
+            let current = self.read_record_file(&path).await?;
+            match write {
+                RecordWrite::Create { .. } => {
+                    if current.is_some() {
+                        return Err(StorageError::AlreadyExists);
+                    }
+                }
+                RecordWrite::Put { .. } | RecordWrite::Delete { .. } => {
+                    if current.is_none() {
+                        return Err(StorageError::NotFound);
+                    }
+                }
+            }
+            operations.push(JournalOperation {
+                collection: write.collection().to_string(),
+                rkey: write.rkey().to_string(),
+                old: current,
+            });
+        }
+
+        let journal = Journal {
+            version: REPLICA_FORMAT_VERSION,
+            operations: operations.clone(),
+        };
+        let journal_bytes = serde_json::to_vec(&journal)?;
+        write_atomic(&self.journal_path(), &journal_bytes).await?;
+
+        for write in writes {
+            let path = self.record_path(write.collection(), write.rkey());
+            match write {
+                RecordWrite::Create { value, .. } | RecordWrite::Put { value, .. } => {
+                    let record = RecordFile {
+                        cid: datamodel::record_cid(value)?.to_string(),
+                        value: value.clone(),
+                    };
+                    let bytes = serde_json::to_vec(&record)?;
+                    if let Err(error) = write_atomic(&path, &bytes).await {
+                        self.rollback(&operations).await?;
+                        remove_file_durable(&self.journal_path()).await?;
+                        return Err(error);
+                    }
+                }
+                RecordWrite::Delete { .. } => {
+                    if let Err(error) = tokio::fs::remove_file(&path).await
+                        && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        self.rollback(&operations).await?;
+                        remove_file_durable(&self.journal_path()).await?;
+                        return Err(error.into());
+                    }
+                }
+            }
+        }
+
+        remove_file_durable(&self.journal_path()).await?;
+        Ok(())
+    }
+}
+
+fn check_archive_size(len: usize, max: usize) -> Result<(), StorageError> {
+    if len > max {
+        return Err(StorageError::ResourceLimit);
+    }
+    Ok(())
+}
+
+fn validate_vault_id(vault_id: &str) -> Result<(), StorageError> {
+    if vault_id.is_empty()
+        || vault_id.len() > 128
+        || vault_id
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || matches!(byte, b'/' | b'\\' | b'?' | b'#'))
+    {
+        return Err(StorageError::InvalidPath);
+    }
+    Ok(())
+}
+
+async fn ensure_dir(path: &Path) -> Result<(), StorageError> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(StorageError::InvalidPath);
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match tokio::fs::create_dir(path).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+            set_dir_permissions(path).await
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn ensure_regular_directory(path: &Path) -> Result<(), StorageError> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(StorageError::InvalidPath);
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn ensure_regular_file(path: &Path) -> Result<(), StorageError> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(StorageError::InvalidPath);
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    let parent = path.parent().ok_or(StorageError::InvalidPath)?;
+    ensure_dir(parent).await?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(StorageError::InvalidPath)?;
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = parent.join(format!(".{file_name}.tmp.{}.{counter}", std::process::id()));
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .await?;
+    set_file_permissions(&temp).await?;
+    file.write_all(bytes).await?;
+    file.sync_all().await?;
+    drop(file);
+    tokio::fs::rename(&temp, path).await?;
+    sync_directory(parent).await;
+    Ok(())
+}
+
+async fn remove_file_durable(path: &Path) -> Result<(), StorageError> {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    if let Some(parent) = path.parent() {
+        sync_directory(parent).await;
+    }
+    Ok(())
+}
+
+async fn sync_directory(path: &Path) {
+    // Directory fsync is best-effort: some platforms refuse to open or sync a
+    // directory. The file itself is already synced.
+    if let Ok(file) = File::open(path).await {
+        let _ = file.sync_all().await;
+    }
+}
+
+#[cfg(unix)]
+async fn set_file_permissions(path: &Path) -> Result<(), StorageError> {
+    use std::os::unix::fs::PermissionsExt;
+    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .await
+        .map_err(StorageError::from)
+}
+
+#[cfg(not(unix))]
+async fn set_file_permissions(_path: &Path) -> Result<(), StorageError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn set_dir_permissions(path: &Path) -> Result<(), StorageError> {
+    use std::os::unix::fs::PermissionsExt;
+    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .await
+        .map_err(StorageError::from)
+}
+
+#[cfg(not(unix))]
+async fn set_dir_permissions(_path: &Path) -> Result<(), StorageError> {
+    Ok(())
+}
+
+fn ipld_to_value(ipld: Ipld) -> Result<Value, StorageError> {
+    match ipld {
+        Ipld::Null => Ok(Value::Null),
+        Ipld::Bool(value) => Ok(Value::Bool(value)),
+        Ipld::Integer(value) => {
+            if let Ok(value) = i64::try_from(value) {
+                Ok(Value::Number(value.into()))
+            } else if let Ok(value) = u64::try_from(value) {
+                Ok(Value::Number(value.into()))
+            } else {
+                Err(StorageError::MalformedArchive)
+            }
+        }
+        Ipld::Float(_) => Err(StorageError::MalformedArchive),
+        Ipld::String(value) => Ok(Value::String(value)),
+        Ipld::Bytes(bytes) => Ok(serde_json::json!({
+            "$bytes": data_encoding::BASE64.encode(&bytes),
+        })),
+        Ipld::List(items) => items
+            .into_iter()
+            .map(ipld_to_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array),
+        Ipld::Map(map) => map
+            .into_iter()
+            .map(|(key, value)| Ok((key, ipld_to_value(value)?)))
+            .collect::<Result<serde_json::Map<_, _>, StorageError>>()
+            .map(Value::Object),
+        Ipld::Link(cid) => Ok(serde_json::json!({ "$link": cid.to_string() })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    const REPOSITORY: &str = "did:plc:abcdefghijklmnopqrstuvwx";
+    const VAULT: &str = "0192f03a-7c8b-7000-8000-112233445566";
+    const COLLECTION: &str = "dev.keytog.entry";
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "keytog-local-{name}-{}-{}",
+                std::process::id(),
+                TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn open_adapter(dir: &TestDir) -> LocalReplicaAdapter {
+        LocalReplicaAdapter::open(&dir.0, REPOSITORY, VAULT)
+            .await
+            .expect("open")
+    }
+
+    #[tokio::test]
+    async fn records_and_blobs_survive_reopen() {
+        let dir = TestDir::new("reopen");
+        let adapter = open_adapter(&dir).await;
+        let value = json!({"$type": "dev.keytog.entry", "seq": 1});
+        adapter
+            .create_record(COLLECTION, "000000000001", &value)
+            .await
+            .expect("create");
+        let blob = adapter
+            .upload_blob(b"ciphertext", "application/octet-stream")
+            .await
+            .expect("upload");
+        drop(adapter);
+
+        let adapter = open_adapter(&dir).await;
+        assert_eq!(
+            adapter
+                .get_record(COLLECTION, "000000000001")
+                .await
+                .expect("get")
+                .expect("present")
+                .value,
+            value
+        );
+        assert_eq!(
+            adapter.get_blob(&blob.cid).await.expect("blob"),
+            b"ciphertext"
+        );
+    }
+
+    #[tokio::test]
+    async fn reopen_rejects_another_repository_or_vault() {
+        let dir = TestDir::new("mismatch");
+        let _adapter = open_adapter(&dir).await;
+        assert!(
+            LocalReplicaAdapter::open(&dir.0, "did:plc:otherrepository00000000", VAULT)
+                .await
+                .is_err()
+        );
+        assert!(
+            LocalReplicaAdapter::open(&dir.0, REPOSITORY, "other-vault")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn tampered_record_and_blob_are_rejected() {
+        let dir = TestDir::new("tamper");
+        let adapter = open_adapter(&dir).await;
+        adapter
+            .create_record(COLLECTION, "000000000001", &json!({"seq": 1}))
+            .await
+            .expect("create");
+        let path = dir
+            .0
+            .join("records")
+            .join(COLLECTION)
+            .join("000000000001.json");
+        let mut record: RecordFile =
+            serde_json::from_slice(&tokio::fs::read(&path).await.expect("read")).expect("json");
+        record.value = json!({"seq": 2});
+        tokio::fs::write(&path, serde_json::to_vec(&record).expect("json"))
+            .await
+            .expect("write");
+        assert!(matches!(
+            adapter.get_record(COLLECTION, "000000000001").await,
+            Err(StorageError::CidMismatch)
+        ));
+
+        let blob = adapter
+            .upload_blob(b"ciphertext", "application/octet-stream")
+            .await
+            .expect("upload");
+        tokio::fs::write(dir.0.join("blobs").join(&blob.cid), b"tampered")
+            .await
+            .expect("write");
+        assert!(matches!(
+            adapter.get_blob(&blob.cid).await,
+            Err(StorageError::CidMismatch)
+        ));
+    }
+
+    #[tokio::test]
+    async fn apply_writes_is_atomic() {
+        let dir = TestDir::new("batch");
+        let adapter = open_adapter(&dir).await;
+        adapter
+            .create_record(COLLECTION, "000000000001", &json!({"seq": 1}))
+            .await
+            .expect("create");
+        let writes = vec![
+            RecordWrite::Create {
+                collection: COLLECTION.to_string(),
+                rkey: "000000000002".to_string(),
+                value: json!({"seq": 2}),
+            },
+            RecordWrite::Put {
+                collection: COLLECTION.to_string(),
+                rkey: "000000000001".to_string(),
+                value: json!({"seq": 3}),
+            },
+        ];
+        adapter.apply_writes(&writes).await.expect("batch");
+        assert_eq!(
+            adapter
+                .get_record(COLLECTION, "000000000002")
+                .await
+                .expect("get")
+                .expect("present")
+                .value,
+            json!({"seq": 2})
+        );
+
+        let failing = vec![
+            RecordWrite::Create {
+                collection: COLLECTION.to_string(),
+                rkey: "000000000003".to_string(),
+                value: json!({"seq": 4}),
+            },
+            RecordWrite::Create {
+                collection: COLLECTION.to_string(),
+                rkey: "000000000001".to_string(),
+                value: json!({"seq": 5}),
+            },
+        ];
+        assert!(matches!(
+            adapter.apply_writes(&failing).await,
+            Err(StorageError::AlreadyExists)
+        ));
+        assert!(
+            adapter
+                .get_record(COLLECTION, "000000000003")
+                .await
+                .expect("get")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn journal_recovery_rolls_back_a_partial_batch() {
+        let dir = TestDir::new("journal");
+        let adapter = open_adapter(&dir).await;
+        adapter
+            .create_record(COLLECTION, "000000000001", &json!({"seq": 1}))
+            .await
+            .expect("create");
+        drop(adapter);
+
+        let old = RecordFile {
+            cid: datamodel::record_cid(&json!({"seq": 1}))
+                .expect("cid")
+                .to_string(),
+            value: json!({"seq": 1}),
+        };
+        let journal = Journal {
+            version: REPLICA_FORMAT_VERSION,
+            operations: vec![
+                JournalOperation {
+                    collection: COLLECTION.to_string(),
+                    rkey: "000000000001".to_string(),
+                    old: Some(old),
+                },
+                JournalOperation {
+                    collection: COLLECTION.to_string(),
+                    rkey: "000000000002".to_string(),
+                    old: None,
+                },
+            ],
+        };
+        tokio::fs::write(
+            dir.0.join(JOURNAL_FILE),
+            serde_json::to_vec(&journal).expect("json"),
+        )
+        .await
+        .expect("write journal");
+        tokio::fs::write(
+            dir.0
+                .join("records")
+                .join(COLLECTION)
+                .join("000000000002.json"),
+            serde_json::to_vec(&RecordFile {
+                cid: datamodel::record_cid(&json!({"seq": 2}))
+                    .expect("cid")
+                    .to_string(),
+                value: json!({"seq": 2}),
+            })
+            .expect("json"),
+        )
+        .await
+        .expect("write record");
+
+        let adapter = open_adapter(&dir).await;
+        assert!(
+            adapter
+                .get_record(COLLECTION, "000000000002")
+                .await
+                .expect("get")
+                .is_none()
+        );
+        assert_eq!(
+            adapter
+                .get_record(COLLECTION, "000000000001")
+                .await
+                .expect("get")
+                .expect("present")
+                .value,
+            json!({"seq": 1})
+        );
+        assert!(!dir.0.join(JOURNAL_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn archive_round_trips_records_only() {
+        let dir = TestDir::new("archive-src");
+        let adapter = open_adapter(&dir).await;
+        for seq in 1..=3 {
+            adapter
+                .create_record(
+                    COLLECTION,
+                    &format!("{seq:012}"),
+                    &json!({"$type": "dev.keytog.entry", "seq": seq}),
+                )
+                .await
+                .expect("create");
+        }
+        let limits = LocalRecordArchiveLimits::new(1_000_000, 10, 16, 1000).expect("limits");
+        let archive = adapter.export_records(&limits).await.expect("export");
+
+        let dir2 = TestDir::new("archive-dst");
+        let adapter2 = open_adapter(&dir2).await;
+        adapter2
+            .import_records(&archive, &limits)
+            .await
+            .expect("import");
+        for seq in 1..=3 {
+            assert_eq!(
+                adapter2
+                    .get_record(COLLECTION, &format!("{seq:012}"))
+                    .await
+                    .expect("get")
+                    .expect("present")
+                    .value,
+                json!({"$type": "dev.keytog.entry", "seq": seq})
+            );
+        }
+        assert!(adapter2.import_records(&archive, &limits).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn archive_rejects_tampering_and_limits() {
+        let dir = TestDir::new("archive-bad");
+        let adapter = open_adapter(&dir).await;
+        adapter
+            .create_record(COLLECTION, "000000000001", &json!({"seq": 1}))
+            .await
+            .expect("create");
+        let limits = LocalRecordArchiveLimits::new(1_000_000, 10, 16, 1000).expect("limits");
+        let mut archive = adapter.export_records(&limits).await.expect("export");
+        let last = archive.bytes.len() - 1;
+        archive.bytes[last] ^= 1;
+        let dir2 = TestDir::new("archive-bad-dst");
+        let adapter2 = open_adapter(&dir2).await;
+        assert!(adapter2.import_records(&archive, &limits).await.is_err());
+
+        let tight = LocalRecordArchiveLimits::new(16, 10, 16, 1000).expect("limits");
+        let archive = adapter.export_records(&limits).await.expect("export");
+        assert!(matches!(
+            adapter2.import_records(&archive, &tight).await,
+            Err(StorageError::ResourceLimit)
+        ));
+    }
+
+    #[tokio::test]
+    async fn concurrent_puts_honor_swap_cid() {
+        let dir = TestDir::new("swap");
+        let adapter = Arc::new(open_adapter(&dir).await);
+        let first = adapter
+            .create_record(COLLECTION, "000000000001", &json!({"seq": 1}))
+            .await
+            .expect("create");
+        let a = Arc::clone(&adapter);
+        let b = Arc::clone(&adapter);
+        let cid_a = first.cid.clone();
+        let cid_b = first.cid.clone();
+        let (result_a, result_b) = tokio::join!(
+            async move {
+                a.put_record(COLLECTION, "000000000001", &json!({"seq": 2}), Some(&cid_a))
+                    .await
+            },
+            async move {
+                b.put_record(COLLECTION, "000000000001", &json!({"seq": 3}), Some(&cid_b))
+                    .await
+            }
+        );
+        let successes = usize::from(result_a.is_ok()) + usize::from(result_b.is_ok());
+        assert_eq!(successes, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn files_and_directories_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new("perms");
+        let adapter = open_adapter(&dir).await;
+        adapter
+            .create_record(COLLECTION, "000000000001", &json!({"seq": 1}))
+            .await
+            .expect("create");
+        let file_mode = tokio::fs::metadata(
+            dir.0
+                .join("records")
+                .join(COLLECTION)
+                .join("000000000001.json"),
+        )
+        .await
+        .expect("metadata")
+        .permissions()
+        .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+        let dir_mode = tokio::fs::metadata(dir.0.join("records"))
+            .await
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_escapes_are_rejected() {
+        let dir = TestDir::new("symlink");
+        let adapter = open_adapter(&dir).await;
+        let outside = TestDir::new("symlink-outside");
+        tokio::fs::create_dir_all(&outside.0)
+            .await
+            .expect("outside");
+        std::os::unix::fs::symlink(&outside.0, dir.0.join("records").join(COLLECTION))
+            .expect("symlink");
+        assert!(matches!(
+            adapter.list_records(COLLECTION, None, 10).await,
+            Err(StorageError::InvalidPath)
+        ));
+    }
+}

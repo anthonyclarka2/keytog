@@ -1,0 +1,812 @@
+//! The `StorageAdapter` seam and in-memory adapter.
+//!
+//! Adapters return each page in ascending record-key order. The caller follows
+//! cursors and enforces its own record and byte limits. Missing records return
+//! `Ok(None)`; missing blobs return [`StorageError::NotFound`].
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use async_trait::async_trait;
+use atproto_dasl::CidCore;
+use keytog_core::datamodel;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::RwLock;
+
+/// Largest page size an adapter accepts.
+pub const MAX_PAGE_SIZE: u8 = 100;
+
+/// Errors returned by a storage adapter.
+///
+/// Error text never contains credentials, tokens, or record plaintext.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum StorageError {
+    /// The requested record or blob does not exist.
+    #[error("not found")]
+    NotFound,
+    /// A create collided with an existing record.
+    #[error("record already exists")]
+    AlreadyExists,
+    /// A compare-and-swap write saw a different current CID.
+    #[error("record conflict")]
+    Conflict,
+    /// A collection, record key, DID, or AT-URI is malformed.
+    #[error("invalid record path")]
+    InvalidPath,
+    /// A record value is not acceptable for this store.
+    #[error("invalid record value")]
+    InvalidRecord,
+    /// Stored bytes do not hash to their recorded CID.
+    #[error("content ID mismatch")]
+    CidMismatch,
+    /// A caller-configured size, count, or depth limit was exceeded.
+    #[error("resource limit exceeded")]
+    ResourceLimit,
+    /// The PDS reported a non-generic MIME type for a sealed ciphertext.
+    #[error("blob MIME type is not application/octet-stream")]
+    MimeNotGeneric,
+    /// The PDS reported a size that differs from the uploaded ciphertext.
+    #[error("blob size mismatch")]
+    SizeMismatch,
+    /// The configuration is invalid.
+    #[error("invalid configuration: {0}")]
+    Config(&'static str),
+    /// An XRPC request failed.
+    #[error("xrpc error {status}: {code}")]
+    Xrpc {
+        /// HTTP status code.
+        status: u16,
+        /// XRPC error code.
+        code: String,
+        /// Sanitized error message.
+        message: String,
+    },
+    /// A transport-level request failed.
+    #[error("http transport error")]
+    Http,
+    /// Authentication or session refresh failed.
+    #[error("authentication failed")]
+    Auth,
+    /// A CAR archive or record index is malformed.
+    #[error("malformed archive")]
+    MalformedArchive,
+    /// An I/O operation failed.
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    /// A JSON operation failed.
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    /// The ATProto data model rejected a record.
+    #[error("data model error: {0}")]
+    DataModel(#[from] keytog_core::datamodel::DataModelError),
+    /// A CAR operation failed.
+    #[error("car error: {0}")]
+    Car(#[from] atproto_dasl::CarError),
+    /// DRISL encoding failed.
+    #[error("drisl encoding failed: {0}")]
+    Encode(#[from] atproto_dasl::EncodeError),
+}
+
+/// A record returned by an adapter.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StoredRecord {
+    /// AT-URI of the record.
+    pub uri: String,
+    /// Record CID reported by the store.
+    pub cid: String,
+    /// Record value.
+    pub value: Value,
+}
+
+/// A record written by an adapter.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordRef {
+    /// AT-URI of the record.
+    pub uri: String,
+    /// CID of the written record.
+    pub cid: String,
+}
+
+/// An ATProto blob reference with the MIME type and size the store reported.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlobRef {
+    /// Raw-codec CID of the blob bytes.
+    pub cid: String,
+    /// MIME type returned by the store.
+    pub mime_type: String,
+    /// Exact blob size in bytes.
+    pub size: u64,
+}
+
+/// One page of records in ascending record-key order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecordPage {
+    /// Records in ascending rkey order.
+    pub records: Vec<StoredRecord>,
+    /// Cursor for the next page, if any.
+    pub cursor: Option<String>,
+}
+
+/// A closed set of atomic write operations.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum RecordWrite {
+    /// Create a record that must not already exist.
+    Create {
+        /// Collection NSID.
+        collection: String,
+        /// Record key.
+        rkey: String,
+        /// Record value.
+        value: Value,
+    },
+    /// Replace an existing record.
+    Put {
+        /// Collection NSID.
+        collection: String,
+        /// Record key.
+        rkey: String,
+        /// Record value.
+        value: Value,
+    },
+    /// Delete an existing record.
+    Delete {
+        /// Collection NSID.
+        collection: String,
+        /// Record key.
+        rkey: String,
+    },
+}
+
+impl RecordWrite {
+    /// Returns the collection this write targets.
+    #[must_use]
+    pub fn collection(&self) -> &str {
+        match self {
+            Self::Create { collection, .. }
+            | Self::Put { collection, .. }
+            | Self::Delete { collection, .. } => collection,
+        }
+    }
+
+    /// Returns the record key this write targets.
+    #[must_use]
+    pub fn rkey(&self) -> &str {
+        match self {
+            Self::Create { rkey, .. } | Self::Put { rkey, .. } | Self::Delete { rkey, .. } => rkey,
+        }
+    }
+}
+
+/// Persistence interface for records and blobs.
+///
+/// Implementations must make [`StorageAdapter::apply_writes`] atomic and must
+/// return each [`RecordPage`] ordered by record key. `limit` is `1..=100`.
+#[async_trait]
+pub trait StorageAdapter: Send + Sync {
+    /// Reads one record. Missing records return `Ok(None)`.
+    async fn get_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<Option<StoredRecord>, StorageError>;
+
+    /// Lists one page of records in ascending record-key order.
+    async fn list_records(
+        &self,
+        collection: &str,
+        cursor: Option<&str>,
+        limit: u8,
+    ) -> Result<RecordPage, StorageError>;
+
+    /// Creates a record. An existing record returns [`StorageError::AlreadyExists`].
+    async fn create_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &Value,
+    ) -> Result<RecordRef, StorageError>;
+
+    /// Replaces an existing record, optionally checking the current CID.
+    async fn put_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &Value,
+        swap_cid: Option<&str>,
+    ) -> Result<RecordRef, StorageError>;
+
+    /// Deletes an existing record.
+    async fn delete_record(&self, collection: &str, rkey: &str) -> Result<(), StorageError>;
+
+    /// Uploads bytes and returns the store-reported blob reference.
+    async fn upload_blob(&self, bytes: &[u8], content_type: &str) -> Result<BlobRef, StorageError>;
+
+    /// Reads blob bytes by CID.
+    async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError>;
+
+    /// Applies a batch of creates, updates, and deletes atomically.
+    async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError>;
+}
+
+/// An in-memory adapter for tests and pure integration paths.
+#[derive(Debug)]
+pub struct MemoryAdapter {
+    repository_did: String,
+    records: RwLock<BTreeMap<(String, String), (String, Value)>>,
+    blobs: RwLock<BTreeMap<String, Vec<u8>>>,
+}
+
+impl MemoryAdapter {
+    /// Creates an empty adapter bound to `repository_did`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidPath`] for a malformed DID.
+    pub fn new(repository_did: &str) -> Result<Self, StorageError> {
+        validate_repository_did(repository_did)?;
+        Ok(Self {
+            repository_did: repository_did.to_string(),
+            records: RwLock::new(BTreeMap::new()),
+            blobs: RwLock::new(BTreeMap::new()),
+        })
+    }
+
+    /// Returns the repository DID this adapter writes AT-URIs for.
+    #[must_use]
+    pub fn repository_did(&self) -> &str {
+        &self.repository_did
+    }
+
+    fn uri(&self, collection: &str, rkey: &str) -> String {
+        format!("at://{}/{collection}/{rkey}", self.repository_did)
+    }
+}
+
+#[async_trait]
+impl StorageAdapter for MemoryAdapter {
+    async fn get_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<Option<StoredRecord>, StorageError> {
+        validate_path(collection, rkey)?;
+        let records = self.records.read().await;
+        Ok(records
+            .get(&(collection.to_string(), rkey.to_string()))
+            .map(|(cid, value)| StoredRecord {
+                uri: self.uri(collection, rkey),
+                cid: cid.clone(),
+                value: value.clone(),
+            }))
+    }
+
+    async fn list_records(
+        &self,
+        collection: &str,
+        cursor: Option<&str>,
+        limit: u8,
+    ) -> Result<RecordPage, StorageError> {
+        validate_collection(collection)?;
+        validate_limit(limit)?;
+        let cursor = match cursor {
+            Some(cursor) => {
+                validate_rkey(cursor)?;
+                Some(cursor.to_string())
+            }
+            None => None,
+        };
+        let records = self.records.read().await;
+        let mut page = Vec::with_capacity(usize::from(limit));
+        let mut next = None;
+        for ((stored_collection, rkey), (cid, value)) in &*records {
+            if stored_collection != collection {
+                continue;
+            }
+            if cursor.as_ref().is_some_and(|cursor| rkey <= cursor) {
+                continue;
+            }
+            if page.len() == usize::from(limit) {
+                next = page.last().map(|record: &StoredRecord| {
+                    record
+                        .uri
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default()
+                        .to_string()
+                });
+                break;
+            }
+            page.push(StoredRecord {
+                uri: self.uri(collection, rkey),
+                cid: cid.clone(),
+                value: value.clone(),
+            });
+        }
+        Ok(RecordPage {
+            records: page,
+            cursor: next,
+        })
+    }
+
+    async fn create_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &Value,
+    ) -> Result<RecordRef, StorageError> {
+        validate_path(collection, rkey)?;
+        let cid = datamodel::record_cid(value)?.to_string();
+        let mut records = self.records.write().await;
+        let key = (collection.to_string(), rkey.to_string());
+        if records.contains_key(&key) {
+            return Err(StorageError::AlreadyExists);
+        }
+        records.insert(key, (cid.clone(), value.clone()));
+        Ok(RecordRef {
+            uri: self.uri(collection, rkey),
+            cid,
+        })
+    }
+
+    async fn put_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &Value,
+        swap_cid: Option<&str>,
+    ) -> Result<RecordRef, StorageError> {
+        validate_path(collection, rkey)?;
+        let cid = datamodel::record_cid(value)?.to_string();
+        let mut records = self.records.write().await;
+        let key = (collection.to_string(), rkey.to_string());
+        let Some((current, _)) = records.get(&key) else {
+            return Err(StorageError::NotFound);
+        };
+        if swap_cid.is_some_and(|expected| expected != current) {
+            return Err(StorageError::Conflict);
+        }
+        records.insert(key, (cid.clone(), value.clone()));
+        Ok(RecordRef {
+            uri: self.uri(collection, rkey),
+            cid,
+        })
+    }
+
+    async fn delete_record(&self, collection: &str, rkey: &str) -> Result<(), StorageError> {
+        validate_path(collection, rkey)?;
+        let mut records = self.records.write().await;
+        records
+            .remove(&(collection.to_string(), rkey.to_string()))
+            .map(|_| ())
+            .ok_or(StorageError::NotFound)
+    }
+
+    async fn upload_blob(&self, bytes: &[u8], content_type: &str) -> Result<BlobRef, StorageError> {
+        validate_mime_type(content_type)?;
+        let cid = atproto_dasl::compute_raw_cid(bytes).to_string();
+        self.blobs.write().await.insert(cid.clone(), bytes.to_vec());
+        Ok(BlobRef {
+            cid,
+            mime_type: content_type.to_string(),
+            size: bytes.len() as u64,
+        })
+    }
+
+    async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError> {
+        parse_cid(cid)?;
+        self.blobs
+            .read()
+            .await
+            .get(cid)
+            .cloned()
+            .ok_or(StorageError::NotFound)
+    }
+
+    async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
+        for write in writes {
+            validate_path(write.collection(), write.rkey())?;
+        }
+        let mut records = self.records.write().await.clone();
+        for write in writes {
+            let key = (write.collection().to_string(), write.rkey().to_string());
+            match write {
+                RecordWrite::Create { value, .. } => {
+                    if records.contains_key(&key) {
+                        return Err(StorageError::AlreadyExists);
+                    }
+                    records.insert(
+                        key,
+                        (datamodel::record_cid(value)?.to_string(), value.clone()),
+                    );
+                }
+                RecordWrite::Put { value, .. } => {
+                    if !records.contains_key(&key) {
+                        return Err(StorageError::NotFound);
+                    }
+                    records.insert(
+                        key,
+                        (datamodel::record_cid(value)?.to_string(), value.clone()),
+                    );
+                }
+                RecordWrite::Delete { .. } => {
+                    if records.remove(&key).is_none() {
+                        return Err(StorageError::NotFound);
+                    }
+                }
+            }
+        }
+        *self.records.write().await = records;
+        Ok(())
+    }
+}
+
+impl BlobRef {
+    /// Builds the ATProto blob object this reference serializes to.
+    #[must_use]
+    pub fn to_value(&self) -> Value {
+        serde_json::json!({
+            "$type": "blob",
+            "ref": { "$link": self.cid },
+            "mimeType": self.mime_type,
+            "size": self.size,
+        })
+    }
+
+    /// Parses the ATProto blob shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidRecord`] for a missing or malformed
+    /// `ref.$link`, MIME type, or size.
+    pub fn from_value(value: &Value) -> Result<Self, StorageError> {
+        let object = value.as_object().ok_or(StorageError::InvalidRecord)?;
+        if object.get("$type").and_then(Value::as_str) != Some("blob") {
+            return Err(StorageError::InvalidRecord);
+        }
+        let cid = object
+            .get("ref")
+            .and_then(Value::as_object)
+            .and_then(|reference| reference.get("$link"))
+            .and_then(Value::as_str)
+            .ok_or(StorageError::InvalidRecord)?;
+        parse_raw_cid(cid)?;
+        let mime_type = object
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .ok_or(StorageError::InvalidRecord)?;
+        validate_mime_type(mime_type)?;
+        let size = object
+            .get("size")
+            .and_then(Value::as_u64)
+            .ok_or(StorageError::InvalidRecord)?;
+        Ok(Self {
+            cid: cid.to_string(),
+            mime_type: mime_type.to_string(),
+            size,
+        })
+    }
+}
+
+impl Serialize for BlobRef {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_value().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for BlobRef {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        Self::from_value(&value).map_err(serde::de::Error::custom)
+    }
+}
+
+impl fmt::Display for BlobRef {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{} ({}, {} bytes)",
+            self.cid, self.mime_type, self.size
+        )
+    }
+}
+
+/// Validates an ATProto NSID collection name.
+///
+/// The final name segment starts with an ASCII letter and contains only ASCII
+/// letters and digits. Earlier authority segments are DNS labels.
+///
+/// # Errors
+///
+/// Returns [`StorageError::InvalidPath`] for a malformed NSID.
+pub fn validate_collection(collection: &str) -> Result<(), StorageError> {
+    if collection.is_empty() || collection.len() > 317 || collection.contains('/') {
+        return Err(StorageError::InvalidPath);
+    }
+    let mut segments = collection.split('.').peekable();
+    let mut count = 0;
+    while let Some(segment) = segments.next() {
+        count += 1;
+        if segments.peek().is_none() {
+            let mut bytes = segment.bytes();
+            if !bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+                || !bytes.all(|byte| byte.is_ascii_alphanumeric())
+            {
+                return Err(StorageError::InvalidPath);
+            }
+        } else if segment.is_empty()
+            || segment.len() > 63
+            || !segment
+                .bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_alphabetic())
+            || !segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            || segment.ends_with('-')
+        {
+            return Err(StorageError::InvalidPath);
+        }
+    }
+    if count < 3 {
+        return Err(StorageError::InvalidPath);
+    }
+    Ok(())
+}
+
+/// Validates an ATProto record key.
+///
+/// Record keys are 1–512 ASCII bytes from `[A-Za-z0-9._~:-]` and are not `.`
+/// or `..`.
+///
+/// # Errors
+///
+/// Returns [`StorageError::InvalidPath`] for a malformed record key.
+pub fn validate_rkey(rkey: &str) -> Result<(), StorageError> {
+    if rkey.is_empty()
+        || rkey.len() > 512
+        || rkey == "."
+        || rkey == ".."
+        || !rkey.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b':' | b'-')
+        })
+    {
+        return Err(StorageError::InvalidPath);
+    }
+    Ok(())
+}
+
+/// Validates a repository DID for path construction.
+///
+/// # Errors
+///
+/// Returns [`StorageError::InvalidPath`] for a malformed DID.
+pub fn validate_repository_did(did: &str) -> Result<(), StorageError> {
+    let Some(rest) = did.strip_prefix("did:") else {
+        return Err(StorageError::InvalidPath);
+    };
+    let mut parts = rest.split(':');
+    let method = parts.next().unwrap_or_default();
+    let identifier = parts.next().unwrap_or_default();
+    if method.is_empty()
+        || identifier.is_empty()
+        || parts.next().is_some()
+        || !method
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        || identifier
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || matches!(byte, b'/' | b'\\' | b'?' | b'#'))
+    {
+        return Err(StorageError::InvalidPath);
+    }
+    Ok(())
+}
+
+/// Validates an `at://` URI and returns its collection and record key.
+///
+/// # Errors
+///
+/// Returns [`StorageError::InvalidPath`] when the URI is malformed, belongs to
+/// another repository, or has too many path segments.
+pub fn parse_at_uri(uri: &str, repository_did: &str) -> Result<(String, String), StorageError> {
+    let path = uri.strip_prefix("at://").ok_or(StorageError::InvalidPath)?;
+    let mut parts = path.split('/');
+    let repository = parts.next().ok_or(StorageError::InvalidPath)?;
+    let collection = parts.next().ok_or(StorageError::InvalidPath)?;
+    let rkey = parts.next().ok_or(StorageError::InvalidPath)?;
+    if parts.next().is_some() || repository != repository_did {
+        return Err(StorageError::InvalidPath);
+    }
+    validate_path(collection, rkey)?;
+    Ok((collection.to_string(), rkey.to_string()))
+}
+
+/// Validates a collection and record key before path construction.
+///
+/// # Errors
+///
+/// Returns [`StorageError::InvalidPath`] for either malformed component.
+pub fn validate_path(collection: &str, rkey: &str) -> Result<(), StorageError> {
+    validate_collection(collection)?;
+    validate_rkey(rkey)
+}
+
+/// Validates a page size.
+///
+/// # Errors
+///
+/// Returns [`StorageError::Config`] outside `1..=100`.
+pub fn validate_limit(limit: u8) -> Result<(), StorageError> {
+    if limit == 0 || limit > MAX_PAGE_SIZE {
+        return Err(StorageError::Config("page size must be 1..=100"));
+    }
+    Ok(())
+}
+
+/// Parses a CID and requires CIDv1 with the DRISL codec and SHA-256.
+///
+/// # Errors
+///
+/// Returns [`StorageError::InvalidRecord`] for a malformed or unsupported CID.
+pub fn parse_cid(cid: &str) -> Result<CidCore, StorageError> {
+    let parsed: CidCore = cid.parse().map_err(|_| StorageError::InvalidRecord)?;
+    let bytes = parsed.to_bytes();
+    match bytes.as_slice() {
+        [0x01, 0x71, 0x12, 0x20, ..] if bytes.len() == 36 => Ok(parsed),
+        _ => Err(StorageError::InvalidRecord),
+    }
+}
+
+/// Parses a raw-codec CID used for blob references.
+///
+/// # Errors
+///
+/// Returns [`StorageError::InvalidRecord`] for a malformed or non-raw CID.
+pub fn parse_raw_cid(cid: &str) -> Result<CidCore, StorageError> {
+    let parsed: CidCore = cid.parse().map_err(|_| StorageError::InvalidRecord)?;
+    let bytes = parsed.to_bytes();
+    match bytes.as_slice() {
+        [0x01, 0x55, 0x12, 0x20, ..] if bytes.len() == 36 => Ok(parsed),
+        _ => Err(StorageError::InvalidRecord),
+    }
+}
+
+/// Validates a MIME type for a blob reference.
+///
+/// # Errors
+///
+/// Returns [`StorageError::InvalidRecord`] for an empty, oversized, or
+/// control-character-bearing MIME type.
+pub fn validate_mime_type(mime_type: &str) -> Result<(), StorageError> {
+    if mime_type.is_empty()
+        || mime_type.len() > 255
+        || mime_type
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte == b' ')
+    {
+        return Err(StorageError::InvalidRecord);
+    }
+    Ok(())
+}
+
+/// Returns the depth of a JSON value, counting the root as depth 1.
+#[must_use]
+pub fn json_depth(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => 1 + items.iter().map(json_depth).max().unwrap_or(0),
+        Value::Object(object) => 1 + object.values().map(json_depth).max().unwrap_or(0),
+        _ => 1,
+    }
+}
+
+/// Counts every node in a JSON value, including the root.
+#[must_use]
+pub fn json_nodes(value: &Value) -> usize {
+    1 + match value {
+        Value::Array(items) => items.iter().map(json_nodes).sum::<usize>(),
+        Value::Object(object) => object.values().map(json_nodes).sum::<usize>(),
+        _ => 0,
+    }
+}
+
+/// Checks a value against record depth and node limits.
+///
+/// # Errors
+///
+/// Returns [`StorageError::ResourceLimit`] when either limit is exceeded.
+pub fn check_record_limits(
+    value: &Value,
+    max_depth: usize,
+    max_nodes: usize,
+) -> Result<(), StorageError> {
+    if json_depth(value) > max_depth || json_nodes(value) > max_nodes {
+        return Err(StorageError::ResourceLimit);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const REPOSITORY: &str = "did:plc:abcdefghijklmnopqrstuvwx";
+    const COLLECTION: &str = "dev.keytog.entry";
+
+    #[test]
+    fn collection_and_rkey_validation() {
+        assert!(validate_collection("dev.keytog.entry").is_ok());
+        assert!(validate_collection("com.example.thing").is_ok());
+        for bad in [
+            "",
+            "dev.keytog",
+            "dev..entry",
+            "dev.keytog.entry/x",
+            "dev.keytog.ent-ry",
+            "1dev.keytog.entry",
+            "dev.keytog.entry\n",
+        ] {
+            assert!(
+                validate_collection(bad).is_err(),
+                "accepted collection {bad:?}"
+            );
+        }
+
+        assert!(validate_rkey("000000000042").is_ok());
+        assert!(validate_rkey("self").is_ok());
+        for bad in ["", ".", "..", "a/b", "a\\b", "a b", "a\n"] {
+            assert!(validate_rkey(bad).is_err(), "accepted rkey {bad:?}");
+        }
+    }
+
+    #[test]
+    fn at_uri_must_match_the_repository() {
+        assert_eq!(
+            parse_at_uri(
+                "at://did:plc:abcdefghijklmnopqrstuvwx/dev.keytog.entry/000000000001",
+                REPOSITORY
+            )
+            .expect("valid uri"),
+            (COLLECTION.to_string(), "000000000001".to_string())
+        );
+        assert!(
+            parse_at_uri(
+                "at://did:plc:otherrepository00000000/dev.keytog.entry/000000000001",
+                REPOSITORY
+            )
+            .is_err()
+        );
+        assert!(parse_at_uri("at://x/dev.keytog.entry", REPOSITORY).is_err());
+    }
+
+    #[test]
+    fn blob_ref_round_trips_the_atproto_shape() {
+        let reference = BlobRef {
+            cid: atproto_dasl::compute_raw_cid(b"blob").to_string(),
+            mime_type: "application/octet-stream".to_string(),
+            size: 4,
+        };
+        let value = reference.to_value();
+        assert_eq!(value["$type"], "blob");
+        assert_eq!(value["ref"]["$link"], reference.cid);
+        assert_eq!(BlobRef::from_value(&value).expect("parse"), reference);
+
+        let mut bad = value;
+        bad["size"] = json!(5);
+        assert!(BlobRef::from_value(&bad).is_ok());
+        bad["ref"] = json!({});
+        assert!(BlobRef::from_value(&bad).is_err());
+    }
+
+    #[test]
+    fn record_limits_count_depth_and_nodes() {
+        let value = json!({"a": [1, {"b": 2}]});
+        assert_eq!(json_depth(&value), 4);
+        assert_eq!(json_nodes(&value), 5);
+        assert!(check_record_limits(&value, 4, 5).is_ok());
+        assert!(check_record_limits(&value, 3, 5).is_err());
+        assert!(check_record_limits(&value, 4, 4).is_err());
+    }
+}

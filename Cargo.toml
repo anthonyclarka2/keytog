@@ -12,6 +12,7 @@ description = "Cryptographic personal data management and sharing on ATProto"
 publish = false
 
 [workspace.dependencies]
+async-trait = "0.1.92"
 atproto-dasl = { version = "0.14.5", default-features = false }
 chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
 crc32fast = "1.4.2"
@@ -19,13 +20,17 @@ data-encoding = "2.11.1"
 getrandom = { version = "0.4.3", features = ["sys_rng"] }
 hex = "0.4.3"
 hpke = "0.15.1"
+keytog-core = { path = "crates/keytog-core" }
 # >= 0.14.0 for RUSTSEC-2026-0387: p256 0.13 pulled crypto-bigint 0.5.
 p256 = { version = "0.14.0", features = ["ecdsa"] }
 rand_chacha = "0.10.0"
-serde = { version = "1.0.219" }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "json", "http2", "charset", "stream", "system-proxy"] }
+serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"
 sha2 = "0.11.1"
 thiserror = "2.0.12"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "fs", "sync", "time"] }
+wiremock = "0.6.5"
 vsss-rs = { version = "6.0.1", default-features = false, features = ["std", "zeroize", "random-participant-ids"] }
 x-wing = { version = "0.1.1", features = ["zeroize"] }
 zeroize = { version = "1.9.0", features = ["derive"] }

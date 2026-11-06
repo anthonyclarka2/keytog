@@ -1,0 +1,474 @@
+//! Fault-injecting `StorageAdapter` wrapper for hostile-PDS tests.
+//!
+//! The wrapper applies exactly one configured mutation and records every byte
+//! it returns to the caller. Tests assert that the verifier rejects the
+//! mutation, not that the wrapper silently repaired it.
+
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use serde_json::Value;
+
+use crate::storage::{
+    BlobRef, RecordPage, RecordRef, RecordWrite, StorageAdapter, StorageError, StoredRecord,
+    validate_rkey,
+};
+
+const ENTRY_COLLECTION: &str = "dev.keytog.entry";
+const MANIFEST_COLLECTION: &str = "dev.keytog.manifest";
+const HEAD_COLLECTION: &str = "dev.keytog.townHead";
+
+/// A record path inside a repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordPath {
+    /// Collection NSID.
+    pub collection: String,
+    /// Record key.
+    pub rkey: String,
+}
+
+impl RecordPath {
+    /// Builds a record path.
+    #[must_use]
+    pub fn new(collection: &str, rkey: &str) -> Self {
+        Self {
+            collection: collection.to_string(),
+            rkey: rkey.to_string(),
+        }
+    }
+
+    fn matches(&self, collection: &str, rkey: &str) -> bool {
+        self.collection == collection && self.rkey == rkey
+    }
+}
+
+/// One hostile mutation.
+#[derive(Clone, Debug)]
+pub enum HostileMutation {
+    /// Flip a payload byte after signing.
+    FlipPayload {
+        /// Target collection.
+        collection: String,
+        /// Target record key.
+        rkey: String,
+    },
+    /// Remove the `signatures` array.
+    StripSignatures {
+        /// Target collection.
+        collection: String,
+        /// Target record key.
+        rkey: String,
+    },
+    /// Replace the manifest with another value.
+    SwapManifest {
+        /// Replacement manifest value.
+        value: Value,
+    },
+    /// Hide the entry with this sequence number.
+    DeleteMiddleEntry {
+        /// Entry sequence to hide.
+        seq: u64,
+    },
+    /// Return an older signed `TownHead` with this entry sequence.
+    TruncateHead {
+        /// Older entry sequence to return.
+        seq: u64,
+    },
+    /// Change only the returned AT-URI record key.
+    RelocateRkey {
+        /// Original path.
+        from: RecordPath,
+        /// Replacement record key.
+        to: String,
+    },
+    /// Replace the MIME type returned by an upload.
+    MimeOverride {
+        /// Replacement MIME type.
+        mime_type: String,
+    },
+}
+
+/// A wrapper that applies one mutation to a backing adapter.
+#[derive(Debug)]
+pub struct HostilePdsAdapter<A: StorageAdapter> {
+    inner: A,
+    mutation: HostileMutation,
+    recorded: Mutex<Vec<u8>>,
+    heads: Mutex<Vec<Value>>,
+}
+
+impl<A: StorageAdapter> HostilePdsAdapter<A> {
+    /// Wraps `inner` with one mutation.
+    #[must_use]
+    pub fn new(inner: A, mutation: HostileMutation) -> Self {
+        Self {
+            inner,
+            mutation,
+            recorded: Mutex::new(Vec::new()),
+            heads: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Returns the bytes returned to callers so far, newline-delimited JSON.
+    #[must_use]
+    pub fn recorded_bytes(&self) -> Vec<u8> {
+        self.recorded
+            .lock()
+            .map(|recorded| recorded.clone())
+            .unwrap_or_default()
+    }
+
+    /// Clears the recorded byte log.
+    pub fn clear_recorded(&self) {
+        if let Ok(mut recorded) = self.recorded.lock() {
+            recorded.clear();
+        }
+    }
+
+    /// Returns the backing adapter.
+    #[must_use]
+    pub fn inner(&self) -> &A {
+        &self.inner
+    }
+
+    fn record<T: serde::Serialize>(&self, value: &T) {
+        let Ok(bytes) = serde_json::to_vec(value) else {
+            return;
+        };
+        if let Ok(mut recorded) = self.recorded.lock() {
+            recorded.extend_from_slice(&bytes);
+            recorded.push(b'\n');
+        }
+    }
+
+    fn remember_head(&self, collection: &str, value: &Value) {
+        if collection != HEAD_COLLECTION
+            || value.get("$type").and_then(Value::as_str) != Some("dev.keytog.townHead")
+        {
+            return;
+        }
+        if let Ok(mut heads) = self.heads.lock() {
+            heads.push(value.clone());
+        }
+    }
+
+    fn older_head(&self, seq: u64) -> Option<Value> {
+        self.heads.lock().ok().and_then(|heads| {
+            heads
+                .iter()
+                .rev()
+                .find(|head| head.get("entrySeq").and_then(Value::as_u64) == Some(seq))
+                .cloned()
+        })
+    }
+
+    fn mutate_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        mut record: StoredRecord,
+    ) -> Option<StoredRecord> {
+        match &self.mutation {
+            HostileMutation::FlipPayload {
+                collection: target_collection,
+                rkey: target_rkey,
+            } if target_collection == collection && target_rkey == rkey => {
+                flip_payload(&mut record.value);
+            }
+            HostileMutation::StripSignatures {
+                collection: target_collection,
+                rkey: target_rkey,
+            } if target_collection == collection && target_rkey == rkey => {
+                if let Some(object) = record.value.as_object_mut() {
+                    object.remove("signatures");
+                }
+            }
+            HostileMutation::SwapManifest { value } => {
+                if record.value.get("$type").and_then(Value::as_str) == Some(MANIFEST_COLLECTION) {
+                    record.value = value.clone();
+                }
+            }
+            HostileMutation::DeleteMiddleEntry { seq } => {
+                if record.value.get("$type").and_then(Value::as_str) == Some(ENTRY_COLLECTION)
+                    && record.value.get("seq").and_then(Value::as_u64) == Some(*seq)
+                {
+                    return None;
+                }
+            }
+            HostileMutation::TruncateHead { seq } => {
+                if record.value.get("$type").and_then(Value::as_str) == Some(HEAD_COLLECTION)
+                    && record.value.get("entrySeq").and_then(Value::as_u64) != Some(*seq)
+                    && let Some(head) = self.older_head(*seq)
+                {
+                    record.value = head;
+                }
+            }
+            HostileMutation::RelocateRkey { from, to } if from.matches(collection, rkey) => {
+                if let Some((repository, _)) = record.uri.strip_prefix("at://")?.split_once('/') {
+                    record.uri = format!("at://{repository}/{collection}/{to}");
+                }
+            }
+            HostileMutation::RelocateRkey { .. }
+            | HostileMutation::MimeOverride { .. }
+            | HostileMutation::FlipPayload { .. }
+            | HostileMutation::StripSignatures { .. } => {}
+        }
+        Some(record)
+    }
+}
+
+fn flip_payload(value: &mut Value) {
+    let Some(payload) = value.get_mut("payload") else {
+        return;
+    };
+    if !flip_first_string(payload)
+        && let Some(object) = payload.as_object_mut()
+    {
+        object.insert("tampered".to_string(), Value::Bool(true));
+    }
+}
+
+fn flip_first_string(value: &mut Value) -> bool {
+    match value {
+        Value::String(text) => {
+            let mut bytes = text.clone().into_bytes();
+            if let Some(first) = bytes.first_mut() {
+                *first ^= 0x01;
+                *text = String::from_utf8_lossy(&bytes).into_owned();
+                return true;
+            }
+            false
+        }
+        Value::Array(items) => items.iter_mut().any(flip_first_string),
+        Value::Object(object) => object.values_mut().any(flip_first_string),
+        _ => false,
+    }
+}
+
+#[async_trait]
+impl<A: StorageAdapter> StorageAdapter for HostilePdsAdapter<A> {
+    async fn get_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<Option<StoredRecord>, StorageError> {
+        let result = self
+            .inner
+            .get_record(collection, rkey)
+            .await?
+            .and_then(|record| self.mutate_record(collection, rkey, record));
+        self.record(&result);
+        Ok(result)
+    }
+
+    async fn list_records(
+        &self,
+        collection: &str,
+        cursor: Option<&str>,
+        limit: u8,
+    ) -> Result<RecordPage, StorageError> {
+        let page = self.inner.list_records(collection, cursor, limit).await?;
+        let mut records = Vec::with_capacity(page.records.len());
+        for record in page.records {
+            let rkey = record
+                .uri
+                .rsplit('/')
+                .next()
+                .ok_or(StorageError::InvalidPath)?
+                .to_string();
+            validate_rkey(&rkey)?;
+            if let Some(record) = self.mutate_record(collection, &rkey, record) {
+                records.push(record);
+            }
+        }
+        let page = RecordPage {
+            records,
+            cursor: page.cursor,
+        };
+        self.record(&page);
+        Ok(page)
+    }
+
+    async fn create_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &Value,
+    ) -> Result<RecordRef, StorageError> {
+        let result = self.inner.create_record(collection, rkey, value).await;
+        if result.is_ok() {
+            self.remember_head(collection, value);
+        }
+        self.record(&result.as_ref().map_err(|error| error.to_string()));
+        result
+    }
+
+    async fn put_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &Value,
+        swap_cid: Option<&str>,
+    ) -> Result<RecordRef, StorageError> {
+        let result = self
+            .inner
+            .put_record(collection, rkey, value, swap_cid)
+            .await;
+        if result.is_ok() {
+            self.remember_head(collection, value);
+        }
+        self.record(&result.as_ref().map_err(|error| error.to_string()));
+        result
+    }
+
+    async fn delete_record(&self, collection: &str, rkey: &str) -> Result<(), StorageError> {
+        let result = self.inner.delete_record(collection, rkey).await;
+        self.record(&result.as_ref().map_err(|error| error.to_string()));
+        result
+    }
+
+    async fn upload_blob(&self, bytes: &[u8], content_type: &str) -> Result<BlobRef, StorageError> {
+        let mut result = self.inner.upload_blob(bytes, content_type).await?;
+        if let HostileMutation::MimeOverride { mime_type } = &self.mutation {
+            result.mime_type.clone_from(mime_type);
+        }
+        self.record(&result);
+        Ok(result)
+    }
+
+    async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError> {
+        let result = self.inner.get_blob(cid).await;
+        if let Ok(bytes) = &result {
+            self.record(bytes);
+        }
+        result
+    }
+
+    async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
+        let result = self.inner.apply_writes(writes).await;
+        if result.is_ok() {
+            for write in writes {
+                match write {
+                    RecordWrite::Create {
+                        collection, value, ..
+                    }
+                    | RecordWrite::Put {
+                        collection, value, ..
+                    } => {
+                        self.remember_head(collection, value);
+                    }
+                    RecordWrite::Delete { .. } => {}
+                }
+            }
+        }
+        self.record(&result.as_ref().map_err(|error| error.to_string()));
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::MemoryAdapter;
+    use serde_json::json;
+
+    const REPOSITORY: &str = "did:plc:abcdefghijklmnopqrstuvwx";
+    const ENTRY: &str = "dev.keytog.entry";
+
+    #[tokio::test]
+    async fn flip_payload_changes_the_record_value_and_is_logged() {
+        let inner = MemoryAdapter::new(REPOSITORY).expect("memory");
+        inner
+            .create_record(
+                ENTRY,
+                "000000000001",
+                &json!({"$type": "dev.keytog.entry", "seq": 1, "payload": {"text": "hello"}}),
+            )
+            .await
+            .expect("create");
+        let hostile = HostilePdsAdapter::new(
+            inner,
+            HostileMutation::FlipPayload {
+                collection: ENTRY.to_string(),
+                rkey: "000000000001".to_string(),
+            },
+        );
+        let record = hostile
+            .get_record(ENTRY, "000000000001")
+            .await
+            .expect("get")
+            .expect("present");
+        assert_ne!(record.value["payload"]["text"], "hello");
+        assert!(!hostile.recorded_bytes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn truncate_head_returns_a_previously_written_head() {
+        let inner = MemoryAdapter::new(REPOSITORY).expect("memory");
+        let hostile = HostilePdsAdapter::new(inner, HostileMutation::TruncateHead { seq: 1 });
+        for seq in 1..=2 {
+            let value = json!({"$type": "dev.keytog.townHead", "entrySeq": seq});
+            if seq == 1 {
+                hostile
+                    .create_record("dev.keytog.townHead", "self", &value)
+                    .await
+                    .expect("create");
+            } else {
+                hostile
+                    .put_record("dev.keytog.townHead", "self", &value, None)
+                    .await
+                    .expect("put");
+            }
+        }
+        let head = hostile
+            .get_record("dev.keytog.townHead", "self")
+            .await
+            .expect("get")
+            .expect("present");
+        assert_eq!(head.value["entrySeq"], 1);
+    }
+
+    #[tokio::test]
+    async fn relocate_changes_only_the_uri() {
+        let inner = MemoryAdapter::new(REPOSITORY).expect("memory");
+        let value = json!({"$type": "dev.keytog.entry", "rkey": "000000000001"});
+        let created = inner
+            .create_record(ENTRY, "000000000001", &value)
+            .await
+            .expect("create");
+        let hostile = HostilePdsAdapter::new(
+            inner,
+            HostileMutation::RelocateRkey {
+                from: RecordPath::new(ENTRY, "000000000001"),
+                to: "000000000099".to_string(),
+            },
+        );
+        let record = hostile
+            .get_record(ENTRY, "000000000001")
+            .await
+            .expect("get")
+            .expect("present");
+        assert!(record.uri.ends_with("/000000000099"));
+        assert_eq!(record.cid, created.cid);
+        assert_eq!(record.value, value);
+    }
+
+    #[tokio::test]
+    async fn delete_middle_entry_filters_list_pages() {
+        let inner = MemoryAdapter::new(REPOSITORY).expect("memory");
+        for seq in 1..=3 {
+            inner
+                .create_record(
+                    ENTRY,
+                    &format!("{seq:012}"),
+                    &json!({"$type": "dev.keytog.entry", "seq": seq}),
+                )
+                .await
+                .expect("create");
+        }
+        let hostile = HostilePdsAdapter::new(inner, HostileMutation::DeleteMiddleEntry { seq: 2 });
+        let page = hostile.list_records(ENTRY, None, 10).await.expect("list");
+        assert_eq!(page.records.len(), 2);
+        assert!(page.records.iter().all(|record| record.value["seq"] != 2));
+    }
+}
