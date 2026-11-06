@@ -1,0 +1,395 @@
+//! Blocking upload MIME/reseal gate.
+//!
+//! A PDS `file-type` sniff can label an encrypted blob with a concrete media
+//! type. `tck-frame/v1` ciphertext is uniform random, so the only sound
+//! response is to re-seal under a fresh nonce and retry. Records are written
+//! only after the store reports `application/octet-stream` with the exact
+//! ciphertext size.
+
+use serde_json::Value;
+
+use crate::storage::{BlobRef, RecordRef, StorageAdapter, StorageError};
+
+/// MIME type a sealed ciphertext must be stored under.
+pub const GENERIC_MIME: &str = "application/octet-stream";
+
+/// Default number of upload attempts, including the first.
+pub const DEFAULT_MIME_ATTEMPTS: usize = 3;
+
+/// Uploads sealed bytes, re-sealing when the store reports a non-generic MIME.
+///
+/// The sealer must draw a fresh nonce on every call. Every attempt uploads with
+/// request content type [`GENERIC_MIME`]. A size mismatch is not retried.
+///
+/// # Errors
+///
+/// Returns [`StorageError::Config`] when `max_attempts` is zero,
+/// [`StorageError::MimeNotGeneric`] when every attempt is labeled with a
+/// non-generic type, [`StorageError::SizeMismatch`] when the store reports a
+/// size different from the ciphertext, or the sealer/adapter error.
+pub async fn store_blob_with_mime_gate<A: StorageAdapter>(
+    adapter: &A,
+    mut seal: impl FnMut() -> Result<Vec<u8>, StorageError>,
+    max_attempts: usize,
+) -> Result<BlobRef, StorageError> {
+    if max_attempts == 0 {
+        return Err(StorageError::Config("max_attempts must be positive"));
+    }
+
+    for attempt in 0..max_attempts {
+        let bytes = seal()?;
+        let reference = adapter.upload_blob(&bytes, GENERIC_MIME).await?;
+        if reference.size != bytes.len() as u64 {
+            return Err(StorageError::SizeMismatch);
+        }
+        if reference.mime_type == GENERIC_MIME {
+            return Ok(reference);
+        }
+        if attempt + 1 == max_attempts {
+            return Err(StorageError::MimeNotGeneric);
+        }
+    }
+
+    Err(StorageError::MimeNotGeneric)
+}
+
+/// Seals, uploads through the MIME gate, then creates a record using the
+/// returned blob reference.
+///
+/// The builder receives the store-reported [`BlobRef`]; callers must not supply
+/// MIME type or size independently. No record is written when the gate fails.
+///
+/// # Errors
+///
+/// Returns the same errors as [`store_blob_with_mime_gate`], plus any error
+/// from the builder or [`StorageAdapter::create_record`].
+pub async fn create_record_with_sealed_blob<A, S, B>(
+    adapter: &A,
+    collection: &str,
+    rkey: &str,
+    seal: S,
+    mut build: B,
+    max_attempts: usize,
+) -> Result<RecordRef, StorageError>
+where
+    A: StorageAdapter,
+    S: FnMut() -> Result<Vec<u8>, StorageError>,
+    B: FnMut(&BlobRef) -> Result<Value, StorageError>,
+{
+    let reference = store_blob_with_mime_gate(adapter, seal, max_attempts).await?;
+    let value = build(&reference)?;
+    adapter.create_record(collection, rkey, &value).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use serde_json::json;
+
+    use super::*;
+    use crate::storage::{MemoryAdapter, RecordPage, RecordWrite, StorageAdapter, StoredRecord};
+
+    const REPOSITORY: &str = "did:plc:abcdefghijklmnopqrstuvwx";
+    const COLLECTION: &str = "dev.keytog.entry";
+
+    struct FakeAdapter {
+        memory: MemoryAdapter,
+        responses: Mutex<std::collections::VecDeque<String>>,
+        uploads: Mutex<Vec<(Vec<u8>, String)>>,
+    }
+
+    impl FakeAdapter {
+        fn new(responses: &[&str]) -> Self {
+            Self {
+                memory: MemoryAdapter::new(REPOSITORY).expect("memory"),
+                responses: Mutex::new(responses.iter().map(|value| (*value).to_string()).collect()),
+                uploads: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn upload_count(&self) -> usize {
+            self.uploads
+                .lock()
+                .map(|uploads| uploads.len())
+                .unwrap_or(0)
+        }
+
+        fn uploads(&self) -> Vec<(Vec<u8>, String)> {
+            self.uploads
+                .lock()
+                .map(|uploads| uploads.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    #[async_trait]
+    impl StorageAdapter for FakeAdapter {
+        async fn get_record(
+            &self,
+            collection: &str,
+            rkey: &str,
+        ) -> Result<Option<StoredRecord>, StorageError> {
+            self.memory.get_record(collection, rkey).await
+        }
+
+        async fn list_records(
+            &self,
+            collection: &str,
+            cursor: Option<&str>,
+            limit: u8,
+        ) -> Result<RecordPage, StorageError> {
+            self.memory.list_records(collection, cursor, limit).await
+        }
+
+        async fn create_record(
+            &self,
+            collection: &str,
+            rkey: &str,
+            value: &Value,
+        ) -> Result<RecordRef, StorageError> {
+            self.memory.create_record(collection, rkey, value).await
+        }
+
+        async fn put_record(
+            &self,
+            collection: &str,
+            rkey: &str,
+            value: &Value,
+            swap_cid: Option<&str>,
+        ) -> Result<RecordRef, StorageError> {
+            self.memory
+                .put_record(collection, rkey, value, swap_cid)
+                .await
+        }
+
+        async fn delete_record(&self, collection: &str, rkey: &str) -> Result<(), StorageError> {
+            self.memory.delete_record(collection, rkey).await
+        }
+
+        async fn upload_blob(
+            &self,
+            bytes: &[u8],
+            content_type: &str,
+        ) -> Result<BlobRef, StorageError> {
+            self.uploads
+                .lock()
+                .map_err(|_| StorageError::Config("test lock poisoned"))?
+                .push((bytes.to_vec(), content_type.to_string()));
+            let mime_type = self
+                .responses
+                .lock()
+                .map_err(|_| StorageError::Config("test lock poisoned"))?
+                .pop_front()
+                .unwrap_or_else(|| GENERIC_MIME.to_string());
+            Ok(BlobRef {
+                cid: atproto_dasl::compute_raw_cid(bytes).to_string(),
+                mime_type,
+                size: bytes.len() as u64,
+            })
+        }
+
+        async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError> {
+            self.memory.get_blob(cid).await
+        }
+
+        async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
+            self.memory.apply_writes(writes).await
+        }
+    }
+
+    fn sealer() -> impl FnMut() -> Result<Vec<u8>, StorageError> {
+        let mut nonce = 0u8;
+        move || {
+            nonce = nonce.wrapping_add(1);
+            let mut bytes = vec![nonce; 24];
+            bytes.extend_from_slice(b"ciphertext");
+            Ok(bytes)
+        }
+    }
+
+    #[tokio::test]
+    async fn one_non_generic_response_causes_exactly_one_reseal() {
+        let adapter = FakeAdapter::new(&["video/mp2t", GENERIC_MIME]);
+        let reference = store_blob_with_mime_gate(&adapter, sealer(), 3)
+            .await
+            .expect("gate");
+        assert_eq!(reference.mime_type, GENERIC_MIME);
+        assert_eq!(adapter.upload_count(), 2);
+        let uploads = adapter.uploads();
+        assert!(
+            uploads
+                .iter()
+                .all(|(_, content_type)| content_type == GENERIC_MIME)
+        );
+        assert_ne!(uploads[0].0[..24], uploads[1].0[..24]);
+    }
+
+    #[tokio::test]
+    async fn persistent_non_generic_mime_stops_at_the_cap() {
+        let adapter = FakeAdapter::new(&["video/mp2t", "video/mp2t", "video/mp2t"]);
+        assert!(matches!(
+            store_blob_with_mime_gate(&adapter, sealer(), 3).await,
+            Err(StorageError::MimeNotGeneric)
+        ));
+        assert_eq!(adapter.upload_count(), 3);
+    }
+
+    #[tokio::test]
+    async fn mime_parameters_are_not_generic() {
+        let adapter = FakeAdapter::new(&["video/mp2t; charset=binary", GENERIC_MIME]);
+        let reference = store_blob_with_mime_gate(&adapter, sealer(), 3)
+            .await
+            .expect("gate");
+        assert_eq!(reference.mime_type, GENERIC_MIME);
+        assert_eq!(adapter.upload_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn zero_attempts_is_rejected_before_upload() {
+        let adapter = FakeAdapter::new(&[]);
+        assert!(matches!(
+            store_blob_with_mime_gate(&adapter, sealer(), 0).await,
+            Err(StorageError::Config(_))
+        ));
+        assert_eq!(adapter.upload_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn one_attempt_performs_exactly_one_upload() {
+        let adapter = FakeAdapter::new(&[GENERIC_MIME]);
+        store_blob_with_mime_gate(&adapter, sealer(), 1)
+            .await
+            .expect("gate");
+        assert_eq!(adapter.upload_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn size_mismatch_is_not_retried() {
+        struct WrongSize(FakeAdapter);
+
+        #[async_trait]
+        impl StorageAdapter for WrongSize {
+            async fn get_record(
+                &self,
+                collection: &str,
+                rkey: &str,
+            ) -> Result<Option<StoredRecord>, StorageError> {
+                self.0.get_record(collection, rkey).await
+            }
+
+            async fn list_records(
+                &self,
+                collection: &str,
+                cursor: Option<&str>,
+                limit: u8,
+            ) -> Result<RecordPage, StorageError> {
+                self.0.list_records(collection, cursor, limit).await
+            }
+
+            async fn create_record(
+                &self,
+                collection: &str,
+                rkey: &str,
+                value: &Value,
+            ) -> Result<RecordRef, StorageError> {
+                self.0.create_record(collection, rkey, value).await
+            }
+
+            async fn put_record(
+                &self,
+                collection: &str,
+                rkey: &str,
+                value: &Value,
+                swap_cid: Option<&str>,
+            ) -> Result<RecordRef, StorageError> {
+                self.0.put_record(collection, rkey, value, swap_cid).await
+            }
+
+            async fn delete_record(
+                &self,
+                collection: &str,
+                rkey: &str,
+            ) -> Result<(), StorageError> {
+                self.0.delete_record(collection, rkey).await
+            }
+
+            async fn upload_blob(
+                &self,
+                bytes: &[u8],
+                content_type: &str,
+            ) -> Result<BlobRef, StorageError> {
+                let mut reference = self.0.upload_blob(bytes, content_type).await?;
+                reference.size += 1;
+                Ok(reference)
+            }
+
+            async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError> {
+                self.0.get_blob(cid).await
+            }
+
+            async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
+                self.0.apply_writes(writes).await
+            }
+        }
+
+        let adapter = WrongSize(FakeAdapter::new(&[GENERIC_MIME]));
+        assert!(matches!(
+            store_blob_with_mime_gate(&adapter, sealer(), 3).await,
+            Err(StorageError::SizeMismatch)
+        ));
+        assert_eq!(adapter.0.upload_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn record_writer_uses_the_gate_result() {
+        let adapter = FakeAdapter::new(&["video/mp2t", GENERIC_MIME]);
+        let record = create_record_with_sealed_blob(
+            &adapter,
+            COLLECTION,
+            "000000000001",
+            sealer(),
+            |blob| {
+                Ok(json!({
+                    "$type": "dev.keytog.entry",
+                    "seq": 1,
+                    "blob": blob.to_value(),
+                }))
+            },
+            3,
+        )
+        .await
+        .expect("record");
+        let stored = adapter
+            .get_record(COLLECTION, "000000000001")
+            .await
+            .expect("get")
+            .expect("present");
+        assert_eq!(stored.value["blob"]["mimeType"], GENERIC_MIME);
+        assert_eq!(stored.value["blob"]["size"], 34);
+        assert_eq!(stored.cid, record.cid);
+    }
+
+    #[tokio::test]
+    async fn failed_gate_writes_no_record() {
+        let adapter = FakeAdapter::new(&["video/mp2t"]);
+        let result = create_record_with_sealed_blob(
+            &adapter,
+            COLLECTION,
+            "000000000001",
+            sealer(),
+            |_| Ok(json!({"$type": "dev.keytog.entry", "seq": 1})),
+            1,
+        )
+        .await;
+        assert!(matches!(result, Err(StorageError::MimeNotGeneric)));
+        assert!(
+            adapter
+                .get_record(COLLECTION, "000000000001")
+                .await
+                .expect("get")
+                .is_none()
+        );
+    }
+}
