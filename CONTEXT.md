@@ -30,6 +30,10 @@ chunked authenticated containers).
 - **User mistake model and UX guardrails:** read `plans/USER-MISTAKES.md`
   before designing CLI commands, onboarding, destructive flows, recovery,
   backup/restore, or Space-versus-public choices.
+- **Implicit state machines and commit points (2026-11-07 review):** read
+  `plans/REVIEW-2026-11-07-STATE-MACHINES.md` before changing storage batch
+  commits, Castle head verification, Town manifest/head updates, session
+  handling, journals, or checkpoints. `SM-*` IDs identify the known gaps.
 - **Rust code-quality backlog (`rust-skills` review, 2026-11-04):** read
   `plans/REVIEW-2026-11-04-RUST-SKILLS.md` before changing public APIs,
   container arithmetic, or error constructors.
