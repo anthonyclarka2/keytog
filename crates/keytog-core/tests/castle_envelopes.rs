@@ -2,7 +2,7 @@
 
 use keytog_core::castle::{
     CastleDevice, CastleError, CastleHead, CastleId, CastleMember, Cenvelope, DeviceEnvelope,
-    DeviceSigningKey, DeviceWrapKey, Puk,
+    DeviceSigningKey, DeviceWrapKey, Puk, PukRotation,
 };
 use keytog_core::container::VaultId;
 use keytog_core::keys::EpochKey;
@@ -147,4 +147,48 @@ fn only_principal_devices_may_create_cenvelopes() {
         .open_verified(&pin, &head, &second_puk)
         .expect("new member opens");
     assert_eq!(opened.expose_secret(), epoch_key.expose_secret());
+}
+
+#[test]
+fn puk_rotation_round_trips_on_a_generation_two_member() {
+    let tak = TakSigningKey::from_seed(&[1u8; 32]).expect("TAK");
+    let pin = pin_for(&tak);
+    let old_puk = Puk::from_seed(&[0x21; 32]);
+    let new_puk = Puk::from_seed(&[0x22; 32]);
+    let principal = CastleMember::new(
+        CastleId::from_bytes([1; 16]),
+        CastleId::from_bytes([2; 16]),
+        &new_puk.public_key(),
+        2,
+        1,
+    );
+    let (principal_device, _, _) = device(3, &principal, 1);
+    let head = CastleHead::genesis(&pin, &tak, principal.clone(), vec![principal_device])
+        .expect("genesis");
+
+    let rotation = PukRotation::seal(
+        &pin,
+        &head,
+        &tak,
+        principal.member_id(),
+        CastleId::from_bytes([9; 16]),
+        &old_puk,
+        &new_puk,
+    )
+    .expect("rotation");
+    rotation.verify(&pin, &head).expect("verify");
+    assert_eq!(rotation.generation(), 2);
+    assert_eq!(rotation.to_puk_id(), principal.puk_id());
+
+    let opened = rotation
+        .open_previous_verified(&pin, &head, &new_puk)
+        .expect("open previous PUK");
+    assert_eq!(
+        opened.public_key().to_bytes(),
+        old_puk.public_key().to_bytes()
+    );
+    assert!(matches!(
+        rotation.open_previous_verified(&pin, &head, &old_puk),
+        Err(CastleError::PukMismatch)
+    ));
 }

@@ -1,6 +1,6 @@
 # Phase 3: The Castle / Ramparts Gate
 
-**Status:** In progress. 3.A1–3.A3 landed 2026-11-07 (shared primitives, the TAK-signed head, envelopes, PUK chain, and epoch links).
+**Status:** In progress. 3.A1–3.A3 landed 2026-11-07 (shared primitives, the TAK-signed head, envelopes, PUK chain, and epoch links), with 3.A3's negative-path tests closed the same day.
 **Execution base:** the `main` commit containing this revised plan; both worktrees start there.
 **Seams under test:** Seam 1 (`keytog-core` Castle model, crypto, verifier, and
 auditor) and Seam 2 (`keytog-atproto` Castle repository, checkpoint, and session
@@ -691,6 +691,19 @@ happened; commit `rev` and firehose `time` remain accepted leaks.
 - Sender authorization from head history.
 - `open_verified_envelope` and epoch-link opening with signature-first ordering.
 - `wrap::seal_secret` / `open_secret` for 32-byte secrets.
+
+**Coverage note (2026-11-07):** the negative-path matrix lives in the
+`castle::envelope` unit tests: unauthorized and removed senders, bad epoch
+steps, stale heads, wrong-width wraps, signature-before-unwrap on the
+`cenvelope`, `deviceEnvelope`, `pukRotation`, and `castleEpochLink` paths,
+rotation seal binding, generation gaps, and chain branches. Epoch-link cases
+build their epoch-2/3 heads with a white-box re-signed fixture because
+`CastleHead::rotate_epoch` (3.A5) is the only public epoch transition; replace
+that fixture once 3.A5 lands. The `to_epoch > head.epoch()` filter in
+`resolve_epoch` and the `head_seq > head.head_seq()` filter in `resolve_puk`
+are redundant with per-record `verify`: the walk never retrieves such a record,
+or `verify` rejects it. They stay as defense-in-depth and are not separately
+testable.
 
 ### Slice 3.A4 — Items, zone DEK wrap, and grants
 

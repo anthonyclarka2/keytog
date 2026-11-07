@@ -1408,4 +1408,487 @@ mod tests {
             Err(CastleError::Wrap(crate::wrap::WrapError::InvalidEnvelope))
         ));
     }
+    #[test]
+    fn epoch_link_rejects_unauthorized_and_removed_senders() {
+        let tak = tak();
+        let pin = pin_for(&tak);
+        let (head1, principal, _, _, _, _) = genesis(&tak, &pin);
+        let (second, _) = member(4, 5, 2);
+        let (second_device, second_signing, _) = device(6, &second, 2);
+        let head2 = head1
+            .add_member(&pin, &tak, second, vec![second_device])
+            .expect("add member");
+        let key2 = EpochKey::from_bytes([2u8; 32]);
+        let key3 = EpochKey::from_bytes([3u8; 32]);
+
+        // A member device is not a principal device.
+        let head2 = successor_with_epoch(&head2, &tak, &pin, 2);
+        assert!(matches!(
+            CastleEpochLink::seal(&pin, &head2, &second_signing, &key2, &key3),
+            Err(CastleError::UnauthorizedSender)
+        ));
+
+        let (extra_device, extra_signing, _) = device(7, &principal, 4);
+        let head3 = head2
+            .add_device(&pin, &tak, extra_device.clone())
+            .expect("add device");
+        let head4 = head3
+            .with_device_removed(&pin, &tak, extra_device.device_id())
+            .expect("remove device");
+
+        // A removed principal device cannot seal against the later head.
+        assert!(matches!(
+            CastleEpochLink::seal(&pin, &head4, &extra_signing, &key2, &key3),
+            Err(CastleError::UnauthorizedSender)
+        ));
+
+        // A link signed before removal still verifies at its own sequence.
+        let mut link =
+            CastleEpochLink::seal(&pin, &head3, &extra_signing, &key2, &key3).expect("link");
+        link.verify(&pin, &head4)
+            .expect("historical sender stays verifiable");
+        assert_eq!(link.sender_head_seq(), 4);
+        assert_eq!(link.from_epoch(), 1);
+
+        // Re-signing the same device at a post-removal sequence is rejected.
+        link.sender_head_seq = head4.head_seq();
+        link.signatures.clear();
+        let value = record_value(&link).expect("serialize");
+        link.signatures
+            .push(sign_castle_record(&value, &extra_signing, REPOSITORY).expect("sign"));
+        assert!(matches!(
+            link.verify(&pin, &head4),
+            Err(CastleError::UnauthorizedSender)
+        ));
+    }
+
+    #[test]
+    fn epoch_link_rejects_bad_steps_stale_heads_and_long_wraps() {
+        let tak = tak();
+        let pin = pin_for(&tak);
+        let (head1, _, _, _, signing, _) = genesis(&tak, &pin);
+        let head2 = successor_with_epoch(&head1, &tak, &pin, 2);
+        let head3 = successor_with_epoch(&head2, &tak, &pin, 3);
+        let key1 = EpochKey::from_bytes([1u8; 32]);
+        let key2 = EpochKey::from_bytes([2u8; 32]);
+        let key3 = EpochKey::from_bytes([3u8; 32]);
+
+        let link = CastleEpochLink::seal(&pin, &head2, &signing, &key1, &key2).expect("link");
+        assert_eq!(link.to_epoch(), 2);
+        // A link for a future epoch does not verify against an older head.
+        assert!(matches!(
+            link.verify(&pin, &head1),
+            Err(CastleError::EpochMismatch)
+        ));
+        // The verified link opens with the wrapping key only.
+        assert!(matches!(
+            link.open_verified_previous(&pin, &head2, &key3),
+            Err(CastleError::Authentication)
+        ));
+
+        // A skipped epoch transition is rejected.
+        let mut gapped = link.clone();
+        gapped.to_epoch = 3;
+        gapped.signatures.clear();
+        let value = record_value(&gapped).expect("serialize");
+        gapped
+            .signatures
+            .push(sign_castle_record(&value, &signing, REPOSITORY).expect("sign"));
+        assert!(matches!(
+            gapped.verify(&pin, &head3),
+            Err(CastleError::EpochMismatch)
+        ));
+
+        // Epoch zero is not a valid source epoch.
+        let mut zero = link.clone();
+        zero.from_epoch = 0;
+        zero.signatures.clear();
+        let value = record_value(&zero).expect("serialize");
+        zero.signatures
+            .push(sign_castle_record(&value, &signing, REPOSITORY).expect("sign"));
+        assert!(matches!(
+            zero.verify(&pin, &head2),
+            Err(CastleError::EpochMismatch)
+        ));
+
+        // A wrap of the wrong width is rejected before the AEAD runs.
+        let mut short = link;
+        short.wrapped_previous = Bytes::new(vec![0u8; WRAPPED_KEY_LEN - 1]);
+        short.signatures.clear();
+        let value = record_value(&short).expect("serialize");
+        short
+            .signatures
+            .push(sign_castle_record(&value, &signing, REPOSITORY).expect("sign"));
+        assert!(matches!(
+            short.verify(&pin, &head2),
+            Err(CastleError::InvalidEnvelope)
+        ));
+    }
+
+    #[test]
+    fn resolve_epoch_checks_bounds_and_reports_broken_chains() {
+        let tak = tak();
+        let pin = pin_for(&tak);
+        let (head1, _, _, _, signing, _) = genesis(&tak, &pin);
+        let head2 = successor_with_epoch(&head1, &tak, &pin, 2);
+        let head3 = successor_with_epoch(&head2, &tak, &pin, 3);
+        let key1 = EpochKey::from_bytes([1u8; 32]);
+        let key2 = EpochKey::from_bytes([2u8; 32]);
+        let key3 = EpochKey::from_bytes([3u8; 32]);
+        let link1 = CastleEpochLink::seal(&pin, &head2, &signing, &key1, &key2).expect("link 1");
+        let link2 = CastleEpochLink::seal(&pin, &head3, &signing, &key2, &key3).expect("link 2");
+        let links = [link1, link2];
+
+        assert!(matches!(
+            resolve_epoch(&pin, &head3, &links, &key3, 0),
+            Err(CastleError::EpochMismatch)
+        ));
+        assert!(matches!(
+            resolve_epoch(&pin, &head3, &links, &key3, 4),
+            Err(CastleError::EpochMismatch)
+        ));
+        assert_eq!(
+            resolve_epoch(&pin, &head3, &[], &key3, 3)
+                .expect("current epoch")
+                .expose_secret(),
+            key3.expose_secret()
+        );
+        // A link from a later epoch sits unused instead of poisoning the walk.
+        assert_eq!(
+            resolve_epoch(&pin, &head2, &links, &key2, 1)
+                .expect("epoch 1")
+                .expose_secret(),
+            key1.expose_secret()
+        );
+        assert!(matches!(
+            resolve_epoch(&pin, &head2, &[links[1].clone()], &key2, 1),
+            Err(CastleError::ChainBroken)
+        ));
+    }
+
+    #[test]
+    fn puk_rotation_rejects_invalid_seals_and_bindings() {
+        let tak = tak();
+        let pin = pin_for(&tak);
+        let (head1, principal, _, puk1, _, _) = genesis(&tak, &pin);
+        let puk2 = Puk::from_seed(&[7u8; 32]);
+        let puk2_id = CastleId::from_bytes([8u8; 16]);
+        let head2 =
+            successor_with_puk(&head1, &tak, &pin, principal.member_id(), puk2_id, &puk2, 2);
+
+        // Only the pinned TAK may authorize a rotation.
+        let other_tak = TakSigningKey::from_seed(&[2u8; 32]).expect("other TAK");
+        assert!(matches!(
+            PukRotation::seal(
+                &pin,
+                &head2,
+                &other_tak,
+                principal.member_id(),
+                principal.puk_id(),
+                &puk1,
+                &puk2
+            ),
+            Err(CastleError::TakSignerMismatch)
+        ));
+
+        // A first-generation member has nothing to rotate; the previous PUK is
+        // distinct and the target matches the head, so only the generation rejects.
+        assert!(matches!(
+            PukRotation::seal(
+                &pin,
+                &head1,
+                &tak,
+                principal.member_id(),
+                CastleId::from_bytes([0x77; 16]),
+                &puk2,
+                &puk1
+            ),
+            Err(CastleError::RotationMismatch)
+        ));
+
+        // The previous PUK must differ from the head's current PUK.
+        assert!(matches!(
+            PukRotation::seal(
+                &pin,
+                &head2,
+                &tak,
+                principal.member_id(),
+                puk2_id,
+                &puk2,
+                &puk2
+            ),
+            Err(CastleError::RotationMismatch)
+        ));
+
+        // The new PUK must be the one the head names.
+        let stranger = Puk::from_seed(&[0x44; 32]);
+        assert!(matches!(
+            PukRotation::seal(
+                &pin,
+                &head2,
+                &tak,
+                principal.member_id(),
+                principal.puk_id(),
+                &puk1,
+                &stranger
+            ),
+            Err(CastleError::PukMismatch)
+        ));
+
+        let rotation = PukRotation::seal(
+            &pin,
+            &head2,
+            &tak,
+            principal.member_id(),
+            principal.puk_id(),
+            &puk1,
+            &puk2,
+        )
+        .expect("rotation");
+
+        // A rotation naming an unknown member is rejected even when TAK-signed.
+        let mut unknown = rotation.clone();
+        unknown.member_id = CastleId::from_bytes([0xaa; 16]);
+        unknown.signatures.clear();
+        let value = record_value(&unknown).expect("serialize");
+        unknown
+            .signatures
+            .push(sign_castle_record(&value, &tak, REPOSITORY).expect("sign"));
+        assert!(matches!(
+            unknown.verify(&pin, &head2),
+            Err(CastleError::UnknownMember)
+        ));
+
+        // A first-generation rotation cannot exist.
+        let mut first = rotation;
+        first.generation = 1;
+        first.signatures.clear();
+        let value = record_value(&first).expect("serialize");
+        first
+            .signatures
+            .push(sign_castle_record(&value, &tak, REPOSITORY).expect("sign"));
+        assert!(matches!(
+            first.verify(&pin, &head2),
+            Err(CastleError::HeadMismatch)
+        ));
+    }
+
+    #[test]
+    fn puk_rotation_verifies_before_unwrapping() {
+        let tak = tak();
+        let pin = pin_for(&tak);
+        let (head1, principal, _, puk1, _, _) = genesis(&tak, &pin);
+        let puk2 = Puk::from_seed(&[7u8; 32]);
+        let puk2_id = CastleId::from_bytes([8u8; 16]);
+        let head2 =
+            successor_with_puk(&head1, &tak, &pin, principal.member_id(), puk2_id, &puk2, 2);
+        let mut rotation = PukRotation::seal(
+            &pin,
+            &head2,
+            &tak,
+            principal.member_id(),
+            principal.puk_id(),
+            &puk1,
+            &puk2,
+        )
+        .expect("rotation");
+
+        let mut tampered = rotation.wrapped_previous.as_slice().to_vec();
+        tampered[0] ^= 0x01;
+        rotation.wrapped_previous = Bytes::new(tampered);
+        assert!(matches!(
+            rotation.open_previous_verified(&pin, &head2, &puk2),
+            Err(CastleError::SignatureCidMismatch)
+        ));
+
+        // A re-signed rotation with a corrupt tag reaches the AEAD and fails.
+        let mut corrupt = rotation.wrapped_previous.as_slice().to_vec();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0x01;
+        rotation.wrapped_previous = Bytes::new(corrupt);
+        rotation.signatures.clear();
+        let value = record_value(&rotation).expect("serialize");
+        rotation
+            .signatures
+            .push(sign_castle_record(&value, &tak, REPOSITORY).expect("sign"));
+        rotation
+            .verify(&pin, &head2)
+            .expect("re-signed rotation verifies");
+        assert!(matches!(
+            rotation.open_previous_verified(&pin, &head2, &puk2),
+            Err(CastleError::Wrap(crate::wrap::WrapError::Open))
+        ));
+
+        // A wrong-width wrap fails to parse before the AEAD runs.
+        let mut short = rotation.clone();
+        short.wrapped_previous = Bytes::new(vec![0u8; 96]);
+        short.signatures.clear();
+        let value = record_value(&short).expect("serialize");
+        short
+            .signatures
+            .push(sign_castle_record(&value, &tak, REPOSITORY).expect("sign"));
+        assert!(matches!(
+            short.open_previous_verified(&pin, &head2, &puk2),
+            Err(CastleError::Wrap(crate::wrap::WrapError::InvalidEnvelope))
+        ));
+
+        // A PUK that is not the head's current PUK is rejected before unwrap.
+        assert!(matches!(
+            rotation.open_previous_verified(&pin, &head2, &puk1),
+            Err(CastleError::PukMismatch)
+        ));
+    }
+
+    #[test]
+    fn puk_rotation_chain_opens_every_generation() {
+        let tak = tak();
+        let pin = pin_for(&tak);
+        let (head1, principal, _, puk1, _, _) = genesis(&tak, &pin);
+        let puk2 = Puk::from_seed(&[7u8; 32]);
+        let puk2_id = CastleId::from_bytes([8u8; 16]);
+        let head2 =
+            successor_with_puk(&head1, &tak, &pin, principal.member_id(), puk2_id, &puk2, 2);
+        let puk3 = Puk::from_seed(&[9u8; 32]);
+        let puk3_id = CastleId::from_bytes([0x0a; 16]);
+        let head3 =
+            successor_with_puk(&head2, &tak, &pin, principal.member_id(), puk3_id, &puk3, 3);
+        let first = PukRotation::seal(
+            &pin,
+            &head2,
+            &tak,
+            principal.member_id(),
+            principal.puk_id(),
+            &puk1,
+            &puk2,
+        )
+        .expect("rotation 1");
+        let second = PukRotation::seal(
+            &pin,
+            &head3,
+            &tak,
+            principal.member_id(),
+            puk2_id,
+            &puk2,
+            &puk3,
+        )
+        .expect("rotation 2");
+        let chain = [first.clone(), second.clone()];
+
+        let oldest = resolve_puk(
+            &pin,
+            &head3,
+            &chain,
+            principal.member_id(),
+            &puk3,
+            principal.puk_id(),
+        )
+        .expect("resolve oldest PUK");
+        assert_eq!(oldest.public_key().to_bytes(), puk1.public_key().to_bytes());
+
+        // A rotation sealed against a later head cannot satisfy an older one.
+        assert!(matches!(
+            resolve_puk(
+                &pin,
+                &head2,
+                std::slice::from_ref(&second),
+                principal.member_id(),
+                &puk2,
+                principal.puk_id()
+            ),
+            Err(CastleError::PukChainBroken)
+        ));
+
+        // The current PUK short-circuits without a rotation.
+        let current = resolve_puk(&pin, &head3, &[], principal.member_id(), &puk3, puk3_id)
+            .expect("current PUK");
+        assert_eq!(
+            current.public_key().to_bytes(),
+            puk3.public_key().to_bytes()
+        );
+
+        // Two rotations with the same target branch the chain.
+        assert!(matches!(
+            resolve_puk(
+                &pin,
+                &head3,
+                &[chain[0].clone(), chain[1].clone(), chain[1].clone()],
+                principal.member_id(),
+                &puk3,
+                principal.puk_id()
+            ),
+            Err(CastleError::ChainBranch)
+        ));
+
+        // A generation gap is not a chain.
+        let mut gapped = first.clone();
+        gapped.generation = 3;
+        gapped.signatures.clear();
+        let value = record_value(&gapped).expect("serialize");
+        gapped
+            .signatures
+            .push(sign_castle_record(&value, &tak, REPOSITORY).expect("sign"));
+        assert!(matches!(
+            resolve_puk(
+                &pin,
+                &head3,
+                &[gapped, chain[1].clone()],
+                principal.member_id(),
+                &puk3,
+                principal.puk_id()
+            ),
+            Err(CastleError::PukChainBroken)
+        ));
+
+        // A rotation for another member is ignored.
+        let mut other_member = second;
+        other_member.member_id = CastleId::from_bytes([0xbb; 16]);
+        other_member.signatures.clear();
+        let value = record_value(&other_member).expect("serialize");
+        other_member
+            .signatures
+            .push(sign_castle_record(&value, &tak, REPOSITORY).expect("sign"));
+        assert!(matches!(
+            resolve_puk(
+                &pin,
+                &head3,
+                &[first, other_member],
+                principal.member_id(),
+                &puk3,
+                principal.puk_id()
+            ),
+            Err(CastleError::PukChainBroken)
+        ));
+    }
+
+    #[test]
+    fn device_envelope_signature_is_checked_before_opening() {
+        let tak = tak();
+        let pin = pin_for(&tak);
+        let (head, _, principal_device, puk, signing, wrapping) = genesis(&tak, &pin);
+        let mut envelope =
+            DeviceEnvelope::seal(&pin, &head, &signing, principal_device.device_id(), &puk)
+                .expect("device envelope");
+
+        let mut tampered = envelope.wrapped.as_slice().to_vec();
+        tampered[0] ^= 0x01;
+        envelope.wrapped = Bytes::new(tampered);
+        assert!(matches!(
+            envelope.open_verified(&pin, &head, &wrapping),
+            Err(CastleError::SignatureCidMismatch)
+        ));
+
+        envelope.wrapped = Bytes::new(vec![0u8; 32]);
+        envelope.signatures.clear();
+        let value = record_value(&envelope).expect("serialize");
+        envelope
+            .signatures
+            .push(sign_castle_record(&value, &signing, REPOSITORY).expect("sign"));
+        envelope
+            .verify(&pin, &head)
+            .expect("re-signed envelope verifies");
+        assert!(matches!(
+            envelope.open_verified(&pin, &head, &wrapping),
+            Err(CastleError::Wrap(crate::wrap::WrapError::InvalidEnvelope))
+        ));
+    }
 }
