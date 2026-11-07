@@ -37,7 +37,7 @@ Every phase writes failing tests first at one of two seams before writing implem
 | **Phase 0** | `plans/PHASE-0.md` | Workspace scaffold & cryptographic KAT harness (`hpke` `XWing`, `chacha20poly1305`, `vsss-rs`, `atproto-attestation` low-S & CID). | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` pass on all 4 KAT suites; zero secrets in `Debug`. |
 | **Phase 1** | `plans/PHASE-1.md` | `tck-frame/v1` 1 MiB chunk container, uniform 24-byte nonces, bucket padding, 90-byte binary AAD, and adversary byte inspector (incl. MPEG-TS sync and declared-MIME leaks). | Adversary inspector reports 0 plaintext bytes, 0 exact sizes, 0 equality classes, and 0 declared non-generic MIME labels on full 1 MiB blobs; deterministic fixtures assert 0 sniff matches; all tamper/reorder/truncation tests pass. MIME privacy on OS-entropy blobs is the Phase 2 upload/reseal gate, not a Phase 1 criterion. |
 | **Phase 2** | `plans/PHASE-2.md`, `plans/PHASE-2-SPLIT.md` | `StorageAdapter` (`LocalReplicaAdapter`, `HostilePdsAdapter`, `PublicPdsAdapter`), atomic entry/`TownHead` writes, blocking upload gate, TAK-signed manifest, delegated Publisher-signed entries and head, local anchor log, and verifier. Local record CARs are distinct from full PDS repo CARs. | Verifier rejects all 6 hostile mutations, including path-only `rkey` relocation and head rollback against a local anchor; entry/head batches are atomic; MIME gate writes only returned metadata; Town CIDs/signatures match independent ATProto/badge.blue vectors; local record archive round-trips; cursor pagination reaches the full collection; ignored live-PDS test verifies a valid Town. |
-| **Phase 3** | `plans/PHASE-3.md`, `plans/PHASE-3-SPLIT.md` | Castle / Ramparts gate: TAK-signed Castle head with bounded member/device history, Member `PUK` chain, `K_castle_epoch` `cenvelope`, inline `citem` DEK wrap, selective `grant` mouseholes, epoch rotation, revocation, verify-before-open sender authentication, Box/Epoch Auditor, local head checkpoint, encrypted logical metadata, and fixed cadence plus jitter. | Member revocation writes $N-1$ `cenvelope` records (<10 KiB) and one atomic head update; a compromised member device fails to open future epochs or ungranted mouseholes, while old objects remain readable (forward-only limit documented); the Box Auditor catches stale-`PUK`/stale-head injection, missing or revoked-recipient envelopes, duplicate keys, and rollback against the local checkpoint; every envelope signature is verified before `open_key`; a session writes the configured chunk/record counts with fresh nonces and bounded jitter; a relocated Castle record is rejected; no Castle record carries a plaintext `createdAt` or `issuedAt`, and all Castle rkeys are random 26-character base32. |
+| **Phase 3** | `plans/PHASE-3.md`, `plans/PHASE-3-SPLIT.md` | Castle / Ramparts gate: TAK-signed Castle head with bounded member/device history, member PUK chain, `cenvelope`, backward `castleEpochLink` history, inline `citem` DEK wrap, member-only `grant` mouseholes with bounded lookup, device/member revocation, verify-before-open sender authentication, Box/Epoch Auditor, strict local head continuity, encrypted logical metadata, and fixed upload-attempt cadence plus jitter. | Member revocation stages $N-1$ `cenvelope` records plus one epoch link before one head CAS commit; device revocation rotates the member PUK and Castle epoch. Removed holders cannot open future epochs but retain previously accessible objects and grants. New members read historical whole-Castle items through epoch links; mouseholes still require a grant. The auditor rejects stale PUK injection, broken epoch/head continuity, missing or revoked-recipient envelopes, duplicate keys, and unknown senders. Every HPKE or symmetric unwrap follows signature verification. Each successful session emits exactly the configured blob-upload requests, including every MIME attempt, and citem writes; jitter is bounded. Relocated Castle records fail; no Castle record carries plaintext `createdAt` or `issuedAt`; rkeys are random 26-character base32. |
 | **Phase 4** | *(After Phase 3)* | Keep gate: Genesis `K_root` -> `XWing` `pk_recovery` + 3-of-5 Shamir split + zeroization; independent `K_keep_e` chain; encrypted Keep index; offline `LocalReplicaAdapter` access; crypto-shredding. | Full §17.2 Gate-Chain Truth Table passes; Castle + hostile PDS learn 0 bits of Keep plaintext and key material (session timing is the accepted leak below); offline Keep read/write works without PDS; 3-of-5 shares recover all Keep epochs, and recovery fails unless the seed matches `pk_recovery`; fewer than 3 shares alone leak 0 bits, while the public `pk_recovery` makes recovery security computational (~128-bit PQ), not information-theoretic. |
 | **Phase 5** | *(After Phase 4)* | Multi-replica sync (`R-1 / R-2 / R-3`), `SpacePdsAdapter`, end-to-end restore drill, and `keytog` CLI commands with exit-code contract. | Full account deletion + restore drill from `LocalReplicaAdapter` reproduces all record/blob CIDs and decrypts sample to matching hashes; CLI passes non-TTY/stdout/stderr/zeroize tests. |
 
@@ -68,35 +68,47 @@ review in `plans/RESEARCH-atproto-keybase.md` Revision 2.1 and from SPEC §9
 ### Phase 3 gates
 
 - **Sender authentication:** every key-wrap envelope carries a signature by the
-  sending device key, and the signature is verified before `open_key` runs. PUK
-  chain links are TAK-signed and verified before the previous seed is opened.
+  sending device key, and the signature is verified before `open_key` or
+  `open_secret` runs. PUK rotation links are TAK-signed and verified before the
+  previous seed is opened. `castleEpochLink` records are principal-device-signed
+  and verified before symmetric unwrap.
   `hpke 0.15.1` has no authenticated mode for X-Wing: it panics on
   `OpModeS::Auth`, and `xwing_panics_on_authenticated_encapsulation` pins that.
   HPKE alone never authenticates a sender.
 - **Freshness:** Castle membership and epoch state live in a TAK-signed head that
   holds the epoch, a sequence number, and the previous head CID. The head retains
   bounded member/device history. A reader accepts a head only if it is not older
-  than the newest head it has already verified; `FileCastleHeadStore` records that
-  checkpoint locally and rejects equal-sequence equivocation. Without this, a
-  hostile PDS can roll back a revocation.
+  than the newest head it has already verified. A direct successor must point to
+  the local checkpoint CID; a sequence gap is unchecked and does not advance the
+  checkpoint. Membership changes and grants require a checked checkpoint.
+  Without a checkpoint, a hostile PDS can roll back a revocation.
 - **Castle authority:** the pinned offline TAK signs the Castle head, PUK
-  rotations, and membership/device/epoch changes. Removed members and devices
-  stay in the bounded head history so old envelopes remain sender-verifiable.
-  There is no CAK in Phase 3. Routine Castle object writes stay online; Castle
-  state changes require the TAK.
+  rotations, and every head transition that changes membership, devices, PUK
+  generation, or current epoch. Principal devices sign `cenvelope` and
+  `castleEpochLink`; member devices sign their own envelopes and object writes.
+  Removed members and devices stay in bounded head history so old senders remain
+  verifiable. There is no CAK in Phase 3. Routine object writes stay online;
+  Castle state changes require the TAK.
 - **Castle records and metadata:** `castleHead` is singleton `self`; per-object
   records use random 26-character base32 rkeys and IDs. No Castle record carries
   a plaintext `createdAt` or `issuedAt`; a timestamp-free `castleSignature`
   covers public records, and a `CKP1` header inside ciphertext carries logical
-  timestamps, name, media type, and part links. Mousehole grants are the default;
-  whole-Castle sharing is explicit. The Box/Epoch Auditor checks current-epoch
-  coverage, stale PUK/head injection, duplicate keys, removed-recipient
-  envelopes, and sender authorization.
-- **Epoch semantics:** an object's AAD epoch is its creation epoch. Rotation
-  re-wraps the object DEK under the new epoch key and never re-encrypts the body
-  (CONTEXT.md, epoch row).
-- **Write cadence (SPEC §9):** a session writes a fixed number of chunks and
-  records, including no-op rewrites under fresh nonces.
+  timestamps, name, media type, and part links. Mousehole grants target active
+  Castle members only; external counterparty grants are deferred. New members
+  can read historical whole-Castle items through signed backward epoch links.
+  The auditor checks current-epoch coverage, epoch-link continuity, stale
+  PUK/head injection, duplicate keys, removed-recipient envelopes, and sender
+  authorization.
+- **Epoch semantics:** an object's AAD epoch and DEK wrap remain at its creation
+  epoch. Rotation wraps the previous epoch key under the new key in a signed
+  `castleEpochLink`; it does not rewrite citems or re-encrypt bodies (CONTEXT.md,
+  epoch row).
+- **Write cadence (SPEC §9):** `upload_chunks_per_session` counts actual blob
+  upload calls. Every object consumes its padded chunk count for a fixed number
+  of full MIME attempts, even after an earlier attempt passes. Each successful
+  session writes the configured upload and citem counts, including no-op
+  rewrites under fresh nonces. Failed transport or validation aborts the session
+  without a citem.
 - **Write timing (SPEC §9):** Castle upload times are jittered. Logical timestamps
   go inside the encrypted header, never in public records. Jitter blurs when in
   a window a session happened; it does not hide that one happened. Constant-rate

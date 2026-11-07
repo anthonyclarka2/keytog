@@ -62,7 +62,7 @@ A **zone** is a cryptographic trust boundary. A **repo**, **Space**, **PDS**, or
 | **Principal** | The person or entity that owns the vault. | Offline TAK, at least one device, and access to the recovery quorum. | Read/write Town, Castle, and Keep; grant and revoke; recover. | Be replaced by sharing a password; a person is not a key. |
 | **Device** | One enrolled endpoint with its own XWing and P-256 keypairs. | Device private keys. | Unlock the member PUK; unlock the Keep epoch; sign key-wrap envelopes. | Act as the principal without a device key. A device is not a person. |
 | **Castle member** | A person or entity with a member PUK at a generation. | Member PUK secret and their own devices. | Read/write Castle objects allowed to that PUK; receive mousehole grants. | Read Keep; sign the Town manifest. |
-| **Counterparty / Guild** | An external person or group that receives one Castle object or a scoped sub-zone. | A PUK or a per-object DEK grant. | Read only the granted object(s). | Read the whole Castle or Keep. "Guild" is a use case, not a fourth zone today. |
+| **Counterparty / Guild** | An external person or group intended for selective sharing. | A future external PUK or per-object DEK grant. | Read only explicitly granted object(s), once external grants are implemented. | Read the whole Castle or Keep. Phase 3 grants target active Castle members only. |
 | **Town Authority Key (TAK)** | Offline P-256 key that signs the Town trust root. | TAK private key, offline. | Sign the manifest, publisher delegations, and anchors; sign entries only when explicitly used as the writer. | Read Castle/Keep; act as the ATProto repo key. Routine publishing is delegated to a Publisher. |
 | **Publisher** | Online P-256 key delegated by the TAK for `town.write`. | Publisher private key. | Sign Town entries and `TownHead`. | Sign a manifest; read Castle/Keep. |
 | **Recovery share holder** | A person or offline location holding one Shamir share. | One share of `K_root`. | Contribute to the default 3-of-5 recovery quorum. | Read Keep without the other shares and the ciphertext. A holder is not automatically a Castle member. |
@@ -95,7 +95,7 @@ remaining keys offline.
 | **Town** | The public zone. Plaintext records, signed and hash-chained. | A private place; a server; the whole vault. |
 | **Castle** | The shared zone, also called **Ramparts**. Encrypted; member PUKs unwrap the Castle epoch key. | A Space. A Space is one place Castle records may live. |
 | **Keep** | The principal-only zone, also called **Castle Keep**. Encrypted; device keys or recovery unwrap the Keep epoch key. | A Castle subfolder; a backup; a server. |
-| **Guild / Scoped Grant** | Optional selective sharing with a counterparty. Implemented as a mousehole grant or a scoped sub-zone, not a fourth production zone today. | A Space ACL. |
+| **Guild / Scoped Grant** | Future selective sharing with an external counterparty. Phase 3 mousehole grants are restricted to active Castle members; external recipients are deferred. | A Space ACL. |
 | **Vault** | The logical keytog container: one `vaultId`, one Town manifest, one Castle, one Keep. Phase 2 allows one Town per repository. | A directory, PDS, repo, or Space. It can span storage locations. |
 | **`vaultId`** | A 16-byte stable identifier for one vault, bound into the AAD and pinned with the manifest. | The DID, repo, handle, or `objectId`. It survives DID/handle/PDS changes. |
 | **Object** | One logical encrypted item: plaintext plus metadata, split into sealed chunks. | A record or a blob; one object may span many blobs. |
@@ -116,7 +116,7 @@ remaining keys offline.
 | Ask Tog boundary (1999) | keytog term | Current shape |
 | --- | --- | --- |
 | Beyond the Town Wall (outside world) | **Town** | Fully public, not "sharply limited". |
-| The Town Wall (business / trusted outsiders) | **Guild / Scoped Grant** | Per-object mousehole or scoped sub-zone. |
+| The Town Wall (business / trusted outsiders) | **Guild / Scoped Grant** | Future external mousehole or scoped sub-zone; external grants are not in Phase 3. |
 | The Ramparts (family / close friends) | **Castle** | Shared member zone. |
 | The Castle Keep (owner alone) | **Keep** | Principal-only zone. |
 
@@ -136,9 +136,10 @@ TOWN
 CASTLE
   member device key ──unlocks──> PUK_m,g
   PUK_m,g ──unlocks──> K_castle_e
+  K_castle_e ──opens signed castleEpochLink──> K_castle_{e-1} ──…──> K_castle_1
   K_castle_e ──wraps──> object DEK
   object DEK ──seals──> 1 MiB chunks
-  mousehole: object DEK ──wrapped to one PUK──> grant record
+  mousehole: object DEK ──wrapped to one active member PUK──> grant record
 
 KEEP
   principal device key ──unlocks──> K_keep_e
@@ -158,9 +159,10 @@ R2: there is no arrow from any Castle key to any Keep key.
 | **TAK** | P-256 low-S signing keypair, per vault, offline. | Signs manifest, Publisher delegations, and anchors. | Offline; public key pinned in `TownTrustPin`. | The ATProto `#atproto` repo key; a Publisher; a zone key. |
 | **Publisher** | P-256 low-S signing keypair, online, delegated. | Signs entries and `TownHead` under `town.write`. | Online signer; public key in a TAK-signed delegation. | The TAK; a principal device; a Castle member. |
 | **Device key** | XWing keypair for HPKE + P-256 signing keypair, per device. | Unlocks the member PUK and/or Keep epoch; signs key-wrap envelopes. | On the device. | A PUK; a person; a member identity. |
-| **PUK / Per-User Key** | XWing keypair + P-256 signing keypair, per Castle member generation `g`. | Unlocks `K_castle_e`; receives mousehole grants. | Secret wrapped to each active member device. | A device key, a password, or a Castle epoch key. |
-| **PUK chain** | The previous PUK secret wrapped under the current PUK secret. | Lets a current PUK open older Castle envelopes. | With the member's PUK material. | A blockchain; a hash chain. |
-| **`K_castle_e` / Castle epoch key** | Random 256-bit symmetric key, per Castle epoch `e`. | Wraps whole-Castle object DEKs; is wrapped to member PUKs in `cenvelope` records. | Ciphertext in `cenvelope` records. | A PUK; a per-object DEK; a Keep epoch key. |
+| **PUK / Per-User Key** | XWing keypair, per Castle member generation `g`. | Unlocks the current `K_castle_e`; receives member-specific mousehole grants. | Secret wrapped to each active member device. | A device key, a password, a Castle epoch key, or a signing key. |
+| **PUK chain** | The previous PUK secret wrapped under the current PUK secret. | Lets a current PUK open envelopes addressed to older PUK generations. | With the member's PUK material. | A Castle epoch chain; a blockchain; a hash chain. |
+| **`K_castle_e` / Castle epoch key** | Random 256-bit symmetric key, per Castle epoch `e`. | Wraps whole-Castle object DEKs; is wrapped to member PUKs in `cenvelope` records; opens the signed link to the previous epoch key. | Ciphertext in `cenvelope` and `castleEpochLink` records. | A PUK; a per-object DEK; a Keep epoch key. |
+| **`castleEpochLink`** | Signed record wrapping `K_castle_{e-1}` under `K_castle_e`. | Lets current members and new members read earlier whole-Castle objects. | Castle records. | A `pukRotation`; it never derives a future epoch key. |
 | **`K_keep_e` / Keep epoch key** | Random 256-bit symmetric key, per Keep epoch `e`. | Wraps object DEKs; is wrapped to principal devices and `pk_recovery` in `kenvelope` records. | Ciphertext in `kenvelope` records. | A Castle epoch key; a recovery share; a device key. |
 | **DEK / ObjectDek** | Random 256-bit symmetric key, per object. | Seals all chunks of one object. | Inline in the item record (whole-Castle) or in a `grant` record (mousehole). | An epoch key; a PUK; a file. |
 | **`wrappedDek`** | Ciphertext of a DEK under an epoch key or PUK. | Lets an authorized holder recover the DEK. | Inline in a `citem`/`kitem`, or in a `grant` record. | The DEK itself; a signature. |
@@ -170,7 +172,7 @@ R2: there is no arrow from any Castle key to any Keep key.
 | **KeyEnvelope** | Raw HPKE ciphertext of a key to a recipient public key. | Carries a wrapped PUK or epoch key. | Inside `cenvelope`/`kenvelope` records. | A signed record; an item. |
 | **`cenvelope`** | Castle record wrapping `K_castle_e` to one member PUK. | Grants Castle epoch access to one member. | Castle records. | A `grant` (per-object). |
 | **`kenvelope`** | Keep record wrapping `K_keep_e` to one device key or `pk_recovery`. | Grants Keep epoch access to one device or the recovery quorum. | Keep records. | A `cenvelope`. |
-| **`grant`** | Castle record wrapping one object DEK to a selected PUK. | Implements a mousehole. | Castle records. | A whole-Castle wrap; a Space ACL. |
+| **`grant`** | Phase 3 Castle record wrapping one object DEK to an active Castle member PUK. | Implements a member-specific mousehole. | Castle records. | An external counterparty grant, a whole-Castle wrap, or a Space ACL. |
 
 **PUK is per member, not per device.** Adding a device wraps the same member PUK
 to the new device. **TAK is not an admin password.** It is an offline signing
@@ -185,6 +187,7 @@ key with a narrow job.
 | **`TownHead`** (`dev.keytog.townHead`) | Pointer to the latest entry plus manifest CID/sequence. Singleton `rkey=self`. | Publisher. | The manifest; the full history; an anchor. |
 | **PublisherDelegation** | TAK-signed authorization for a Publisher key, scope `town.write`, validity interval, optional `revokedAt`. | TAK. | A Space credential; a capability token; a permanent appointment. |
 | **TownAnchor** | TAK-signed local checkpoint of manifest and entry head. | TAK. | A PDS record; an external witness; a backup. |
+| **`castleEpochLink`** | One backward Castle epoch-key link; the current head supplies the terminal epoch. | Principal device. | A membership change; a `cenvelope`; a forward key derivation. |
 | **InlineSignature** | `key`, `issuedAt`, content CID, 64-byte P-256 signature. | The named key. | A certificate; an account DID. |
 | **`citem` / `kitem`** | Planned Castle/Keep encrypted item record: `blobs[]`, `objectId`, epoch, key material, signatures. | The item's authorized writer. | A plaintext record; a blob; a PDS commit. |
 | **CID** | Content identifier. A record CID hashes DAG-CBOR; a blob CID hashes raw bytes. | Nobody; it is a hash. | A signature; an rkey; an identity. |
@@ -257,10 +260,10 @@ metadata. That is not the same value as the ATProto **Record CID** used in
 | --- | --- | --- |
 | **Enrollment** | Establish the DID, PDS, `vaultId`, TAK pin, and first device. | "Login" is not enrollment; the pin must not come from the PDS. |
 | **Device enrollment** | Generate a device key; wrap the member PUK or Keep epoch to it; sign the envelope. | Adding a device is not the same as adding a member. |
-| **Member invite** | Create a PUK generation; wrap `K_castle_e` to it; record the membership. | A Castle member is not a Keep device. |
+| **Member invite** | Create a PUK generation; wrap current `K_castle_e` to it; record membership. The member can follow epoch links to earlier whole-Castle keys. | A Castle member is not a Keep device. |
 | **Whole-Castle write** | Seal chunks with a DEK; wrap the DEK under `K_castle_e`; write the item. | One wrap covers all members; this is the default O(1) path. |
-| **Mousehole grant** | Wrap one object DEK to selected PUKs; write a grant record. | Not a new zone; not a Space ACL. |
-| **Castle revoke** | Rotate `K_castle_e`; wrap the new epoch to remaining members; leave old objects. | Forward-only: old decrypted objects stay readable. |
+| **Mousehole grant** | Wrap one object DEK to a selected active Castle member PUK; write a grant record. External counterparties are deferred. | Not a new zone; not a Space ACL. |
+| **Castle revoke** | Rotate `K_castle_e`; wrap the prior epoch key under the new key; send the new key to remaining members; leave old objects. | Forward-only: removed holders keep old keys; epoch links only go backward. |
 | **Keep rotate** | Generate a new `K_keep_e`; wrap it to active devices and `pk_recovery`; chain old epochs. | Does not revoke a leaked recovery share. |
 | **Recovery** | Combine exactly `k` shares; derive `K_root`; check `pk_recovery`; unwrap Keep epochs. | Shares are not passwords; more than `k` shares is an error in the current API. |
 | **Crypto-shredding** | Destroy `K_root`, shares, and/or epoch keys. | Irreversible. Not the same as deleting a record. |

@@ -1,7 +1,7 @@
 # Phase 3 Parallel Split
 
 **Status:** Planned 2026-11-06. Implementation not started.
-**Execution base:** `7958089`; both worktrees start there.
+**Execution base:** the `main` commit containing this revised plan; both worktrees start there.
 **Plan:** `plans/PHASE-3.md`.
 
 ## Tracks
@@ -13,14 +13,16 @@
 
 Track A lands the shared primitives and head model first. Track B may start the
 MIME object gate and the hostile-record scaffolding in parallel, then rebases for
-the checkpoint and repository once Track A's model and envelope types merge.
+the checkpoint and repository once Track A's head, envelope, and epoch-link
+contracts merge.
 
 ## Track A — Castle core
 
 Owns:
 
 - `crates/keytog-core/src/castle/` (new module tree: identifiers, head, keys,
-  envelopes, items, grants, payload header, zone wrap, auditor, cadence, errors)
+  envelopes, epoch links, items, grants, payload header, zone wrap, auditor,
+  cadence, errors)
 - `crates/keytog-core/src/wire.rs` (moved `BlobRef`)
 - `crates/keytog-core/src/wrap.rs` (`seal_secret` / `open_secret`, envelope wire
   bytes)
@@ -29,7 +31,7 @@ Owns:
 - `crates/keytog-core/src/town/keys.rs` or the extracted private P-256 module
   (shared wrappers; Town's public API unchanged)
 - `crates/keytog-core/tests/castle.rs`, `castle_audit.rs`, `castle_cadence.rs`,
-  `castle_gates.rs`
+  `castle_gates.rs`, `castle_epoch_links.rs`
 - `crates/keytog-core/tests/vectors/castle_vectors.json`
 - `scripts/castle_vectors.mjs` (or an extension of `scripts/town_vectors.mjs`)
 - `plans/PHASE-3.md` core sections if the design changes
@@ -39,10 +41,11 @@ Implements slices 3.A1–3.A7:
 1. Shared identifiers, random rkeys, `BlobRef`, envelope wire bytes, Castle
    signatures, device/PUK key types.
 2. TAK-signed Castle head with bounded member/device history.
-3. `cenvelope`, `deviceEnvelope`, PUK rotation chain, and verify-before-open
-   sender authentication.
+3. `cenvelope`, `deviceEnvelope`, `pukRotation`, `castleEpochLink`, and
+   verify-before-open sender authentication.
 4. `citem`, zone DEK wrap, encrypted payload header, and mousehole grants.
-5. Epoch rotation, revocation, Box/Epoch Auditor, and checkpoint comparison.
+5. Backward epoch-key chain, device/member revocation, Box/Epoch Auditor, and
+   strict checkpoint continuity.
 6. Cadence planner, jitter policy, and minimum bucket padding.
 7. ATProto data-model vectors and the gate-chain test subset.
 
@@ -65,13 +68,14 @@ Owns:
 
 Implements slices 3.B1–3.B6:
 
-1. Whole-object MIME gate with full re-seal on a non-generic type.
+1. Whole-object fixed-attempt MIME gate; every full-object attempt counts toward
+   the upload budget.
 2. `FileCastleHeadStore` with monotonic sequence, equal-sequence CID equality,
    `O_NOFOLLOW`, fsync, and cap.
 3. Hostile Castle mutations and recorded bytes.
 4. `CastleRepository`, `CastleLoadLimits`, compare-and-swap head updates,
-   current-state envelope loading, on-demand historical envelopes, and
-   URI/rkey/value validation. New envelopes are written first; the singleton head
+   current-state envelope and epoch-link loading, bounded grant lookup, and
+   URI/rkey/value validation. New records are written first; the singleton head
    is the commit point.
 5. Whole-Castle and mousehole object read/write paths, blob verification, and
    encrypted-header parsing.
@@ -102,11 +106,14 @@ pub struct Cenvelope { /* vaultId, zone, rkey, epoch, memberId, pukId,
                            pukGeneration, wrapped, senderDeviceId,
                            senderHeadSeq, signatures[] */ }
 pub struct DeviceEnvelope { /* vaultId, zone, rkey, memberId, deviceId, pukId,
-                               pukGeneration, wrapped, senderDeviceId,
-                               senderHeadSeq, signatures[] */ }
+                                pukGeneration, wrapped, senderDeviceId,
+                                senderHeadSeq, signatures[] */ }
+pub struct CastleEpochLink { /* vaultId, zone, rkey, fromEpoch, toEpoch,
+                                wrappedPrevious, senderDeviceId,
+                                senderHeadSeq, signatures[] */ }
 pub struct PukRotation { /* vaultId, zone, rkey, memberId, fromPukId, toPukId,
-                            toPukKey, generation, wrappedPrevious,
-                            headSeq, signatures[] */ }
+                             toPukKey, generation, wrappedPrevious,
+                             headSeq, signatures[] */ }
 pub struct Citem { /* vaultId, zone, rkey, objectId, epoch, blobs[],
                       wrappedDek, senderDeviceId, senderHeadSeq,
                       signatures[] */ }
@@ -117,9 +124,14 @@ pub struct CastleSignature { /* $type, key, cid, signature */ }
 
 pub struct CastleAuditReport { /* rollback_checked, members[], stale,
                                   missing, counts */ }
-pub struct CastleCadence { /* chunks_per_session, records_per_session,
-                              jitter */ }
+pub struct CastleCadence { /* upload_chunks_per_session,
+                              records_per_session,
+                              mime_attempts_per_object, jitter */ }
 pub struct SessionPlan { /* real and no-op writes */ }
+pub struct CastleRotation { /* next epoch key, cenvelopes, epoch link,
+                               updated head */ }
+pub struct DeviceRevocationPlan { /* updated head, PUK rotation, envelopes
+                                     only for surviving devices, and CastleRotation */ }
 
 impl CastleHead {
     pub fn genesis(
@@ -132,14 +144,15 @@ impl CastleHead {
     pub fn add_member(/* … */) -> Result<Self, CastleError>;
     pub fn remove_member(/* … */) -> Result<CastleRotation, CastleError>;
     pub fn add_device(/* … */) -> Result<Self, CastleError>;
-    pub fn remove_device(/* … */) -> Result<CastleRotation, CastleError>;
+    pub fn remove_device(/* … */) -> Result<DeviceRevocationPlan, CastleError>;
     pub fn rotate_puk(/* … */) -> Result<PukRotationPlan, CastleError>;
     pub fn verify(&self, trust_pin: &TownTrustPin) -> Result<(), CastleError>;
 }
 
 impl CastleAuditor {
     pub fn audit(/* head, checkpoint, envelopes, device envelopes,
-                     rotations, limits */) -> Result<CastleAuditReport, CastleError>;
+                     rotations, epoch links, limits */)
+        -> Result<CastleAuditReport, CastleError>;
 }
 
 impl CastleCadence {
@@ -147,10 +160,22 @@ impl CastleCadence {
 }
 ```
 
+`upload_chunks_per_session` counts actual `StorageAdapter::upload_blob` calls.
+Each citem consumes its padded chunk count multiplied by
+`mime_attempts_per_object`; the executor performs every attempt even after an
+all-generic candidate succeeds. `records_per_session` counts citem creates or
+updates in a successful session. The attempt count is fixed for the session.
+The upload budget must be divisible by the attempt count, yield `1..=64`
+logical chunk slots, and equal a satisfiable sum of real and no-op object costs.
+`plans/PHASE-3.md` freezes the shared versioned binary AAD layouts; both tracks
+use the same encoder and vectors.
+
 ```rust
 // keytog-atproto::castle_checkpoint
+pub struct StoredCastleHead { /* verified head, Record CID */ }
+
 pub trait CastleHeadStore: Send + Sync {
-    async fn append(&self, head: &CastleHead) -> Result<(), StorageError>;
+    async fn append(&self, head: &StoredCastleHead) -> Result<(), StorageError>;
     async fn latest(&self, vault_id: &str) -> Result<Option<StoredCastleHead>, StorageError>;
 }
 
@@ -164,6 +189,8 @@ pub struct CastleLoadLimits {
     pub max_devices: usize,
     pub max_envelopes: usize,
     pub max_puk_rotations: usize,
+    pub max_epoch_links: usize,
+    pub max_grants: usize,
     pub max_items: usize,
     pub max_record_bytes: usize,
     pub max_object_bytes: usize,
@@ -174,57 +201,60 @@ pub struct CastleLoadLimits {
 pub struct CastleRepository;
 
 impl CastleRepository {
-    pub async fn initialize<A: StorageAdapter>(
+    pub async fn initialize<A: StorageAdapter, H: CastleHeadStore>(
         adapter: &A,
         trust_pin: &TownTrustPin,
+        head_store: &H,
         head: &CastleHead,
         cenvelopes: &[Cenvelope],
         device_envelopes: &[DeviceEnvelope],
         rotations: &[PukRotation],
     ) -> Result<(), StorageError>;
 
-    pub async fn load_state<A: StorageAdapter>(
+    pub async fn load_state<A: StorageAdapter, H: CastleHeadStore>(
         adapter: &A,
         trust_pin: &TownTrustPin,
-        checkpoint: Option<&StoredCastleHead>,
+        head_store: &H,
         limits: &CastleLoadLimits,
     ) -> Result<CastleState, StorageError>;
 
-    pub async fn update_head<A: StorageAdapter>(
+    pub async fn update_head<A: StorageAdapter, H: CastleHeadStore>(
         adapter: &A,
         trust_pin: &TownTrustPin,
+        head_store: &H,
         old_head: &StoredCastleHead,
         new_head: &CastleHead,
         new_cenvelopes: &[Cenvelope],
         new_device_envelopes: &[DeviceEnvelope],
         new_rotations: &[PukRotation],
+        new_epoch_links: &[CastleEpochLink],
     ) -> Result<(), StorageError>;
 
     pub async fn append_item<A: StorageAdapter>(
         adapter: &A,
         trust_pin: &TownTrustPin,
-        head: &CastleHead,
+        state: &CastleState,
         item: &Citem,
     ) -> Result<RecordRef, StorageError>;
 
     pub async fn append_grant<A: StorageAdapter>(
         adapter: &A,
         trust_pin: &TownTrustPin,
-        head: &CastleHead,
+        state: &CastleState,
         grant: &Grant,
     ) -> Result<RecordRef, StorageError>;
 
     pub async fn list_items<A: StorageAdapter>(
         adapter: &A,
         trust_pin: &TownTrustPin,
-        head: &CastleHead,
+        state: &CastleState,
         limits: &CastleLoadLimits,
     ) -> Result<Vec<StoredCitem>, StorageError>;
 
     pub async fn load_object<A: StorageAdapter>(
         adapter: &A,
         trust_pin: &TownTrustPin,
-        head: &CastleHead,
+        state: &CastleState,
         item_rkey: &str,
         key_source: &CastleKeySource<'_>,
         limits: &CastleLoadLimits,
@@ -238,11 +268,40 @@ AT-URI must match the pinned repository DID, and every in-record `rkey` must
 match the returned path. Every per-object Castle record carries a signed `rkey`;
 the repository rejects an AT-URI/rkey mismatch before verification or
 decryption. The head is the only signed source of membership and epoch state;
-envelopes never define membership. New envelopes are written first, and the
-singleton head is updated last with `put_record` and `swap_cid`; the head is the
-commit point. A failure before the head leaves only future-epoch or
-unknown-member envelopes, which readers ignore. A partial revocation must never
-change the current epoch.
+envelopes and epoch links never define membership or the current epoch. New
+envelopes, PUK rotations, and epoch links are written first; the singleton head
+is updated last with `put_record` and `swap_cid`. The head CAS is the commit
+point. These are staged record writes, not one atomic multi-record batch. A
+failure before the head leaves only future-epoch or unknown-member records, which
+readers ignore. A partial revocation must never change the current epoch.
+
+`initialize` appends the created head to the local checkpoint after the PDS
+create succeeds. If that local append fails, initialization returns an error but
+the PDS head remains visible; a subsequent load may verify and establish the
+local baseline.
+
+`CastleRepository::load_state` reads the latest local checkpoint from
+`CastleHeadStore`. A head exactly one sequence newer must link to the checkpoint
+CID through `prev`; the repository fsyncs the accepted head before returning
+`rollback_checked = true`. A sequence gap returns a valid but unchecked state
+and leaves the checkpoint unchanged. Membership changes, item/grant writes, and
+head updates require `rollback_checked = true`. Read-only list/open calls may
+use an unchecked state but must not claim a stronger status; the caller retains
+and propagates the `CastleState.rollback_checked` value. With no
+checkpoint, the first valid head is appended and fsynced as the baseline after
+full validation, but returns `rollback_checked = false`.
+
+`append_grant` accepts only an active Castle-member recipient. External
+counterparty grants are out of scope. Grant lookup paginates the whole grant
+collection and must stop at `max_grants`; reaching the cap returns
+`ResourceLimit`, never `NotGranted`. Device revocation rotates the affected
+member's PUK and Castle epoch together. Removing the last device fails unless
+the same transition removes that member.
+
+Each epoch transition creates one principal-device-signed
+`castleEpochLink` wrapping the previous epoch key under the new key. A new
+member receives the current epoch envelope and can follow these links to epoch
+1 for whole-Castle history; mousehole grants are not inherited.
 
 ## Shared files and merge order
 
@@ -276,8 +335,9 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 - Do not sync `target/`; each worktree builds locally.
 - Track A lands the `BlobRef` move and shared P-256 extraction before Track B
   changes storage imports.
-- Track B waits for 3.A2 before the checkpoint and for 3.A3–3.A4 before the
-  repository integration. MIME and hostile scaffolding may proceed in parallel.
+- Track B waits for 3.A2 before the checkpoint and for 3.A3–3.A5 before the
+  repository integration, including epoch-link types and revocation contracts.
+  MIME and hostile scaffolding may proceed in parallel.
 - The live PDS smoke test is `#[ignore]`; it never runs in CI and never reads the
   app password from argv, environment, or shell history. The environment
   supplies a path to a protected password file.

@@ -1,7 +1,7 @@
 # Phase 3: The Castle / Ramparts Gate
 
 **Status:** Planned 2026-11-06. Implementation not started.
-**Execution base:** `7958089` (`docs: add ONTOLOGY.md term reference`).
+**Execution base:** the `main` commit containing this revised plan; both worktrees start there.
 **Seams under test:** Seam 1 (`keytog-core` Castle model, crypto, verifier, and
 auditor) and Seam 2 (`keytog-atproto` Castle repository, checkpoint, and session
 executor).
@@ -13,15 +13,15 @@ Implement the shared, encrypted Castle zone against an untrusted PDS:
 - A TAK-signed Castle head with bounded member and device history.
 - Member PUKs, device keys, TAK-authorized PUK rotation, and `deviceEnvelope`
   records.
-- Castle epoch keys, `cenvelope` records, epoch rotation, and member/device
-  revocation.
+- Castle epoch keys, `cenvelope` records, backward epoch links for full history,
+  epoch rotation, and member/device revocation.
 - Inline whole-Castle object DEK wraps in `citem` records.
 - Selective `grant` mouseholes, with mousehole as the default share.
-- Sender authentication for every key-wrap envelope before `open_key` runs.
+- Sender authentication before every HPKE or symmetric unwrap.
 - A Box/Epoch Auditor and local head checkpoint that detect stale PUK injection,
-  missing envelopes, and rollback.
-- Encrypted per-object logical metadata, random record keys, fixed write cadence,
-  and upload jitter.
+  missing envelopes, and rollback when head continuity is proven.
+- Encrypted per-object logical metadata, random record keys, fixed upload-attempt
+  cadence, and upload jitter.
 
 No Keep code, server component, or new cryptographic primitive is introduced.
 
@@ -29,10 +29,14 @@ No Keep code, server component, or new cryptographic primitive is introduced.
 
 | Choice | Decision |
 | --- | --- |
-| Castle authority | The pinned offline **TAK** signs the Castle head, PUK rotations, and all membership/device/epoch changes. Object writes stay online. No CAK and no Town manifest change. Routine Castle object writes do not need the TAK. |
+| Castle authority | The pinned offline **TAK** signs the Castle head, PUK rotations, and every head transition that changes membership, devices, PUK generation, or current epoch. Principal devices sign `cenvelope` and `castleEpochLink`; member devices sign their own envelopes and object writes. No CAK and no Town manifest change. Routine Castle object writes do not need the TAK. |
 | Head history | The head retains **bounded member and device history** with `addedAtSeq` / `removedAtSeq`, so old envelopes remain sender-verifiable after removal. History is capped by `CastleLoadLimits`. |
 | PUK rotation | A **TAK-authorized `pukRotation` chain** ships in Phase 3. Old epoch objects remain readable after a PUK rotation; new epochs use the new PUK. |
-| Write cadence | An **executable session**: exactly the configured chunks and records per session, no-op rewrites under fresh nonces, injectable jitter, and the MIME gate. |
+| Epoch history | Each `castleEpochLink` wraps `K_castle_{e-1}` under `K_castle_e`. A current member key opens every earlier epoch; a new member can read pre-join whole-Castle objects. |
+| Device revocation | Removing a device rotates that member's PUK and the Castle epoch in one TAK-authorized head transition. New PUK envelopes go only to surviving devices. Removing a member's last device requires removing the member too. |
+| Mousehole scope | Phase 3 grants target active Castle members only. External counterparty grants are deferred. |
+| Write cadence | An **executable session**: exactly the configured upload requests and citem writes per successful session. Every object uses a fixed MIME-attempt count, even after an attempt passes; no-op rewrites use fresh nonces, and jitter is injectable. |
+| AAD encoding | Castle HPKE and symmetric-wrap AAD use versioned, type-specific fixed-width binary layouts. Field order and encoding are frozen below and pinned by vectors. |
 | Logical metadata | A **per-object encrypted header** inside the ciphertext carries logical timestamps, name, media type, and part links. No separate Castle index record in Phase 3. |
 | Work split | **Two tracks**: Track A core (`keytog-core`) and Track B storage/integration (`keytog-atproto`). See `plans/PHASE-3-SPLIT.md`. |
 
@@ -41,13 +45,14 @@ No Keep code, server component, or new cryptographic primitive is introduced.
 ### In scope
 
 - Castle head genesis, membership, device directory, PUK envelopes, PUK chain.
-- Castle epoch keys, `cenvelope`, epoch rotation, member/device revocation.
+- Castle epoch keys, `cenvelope`, `castleEpochLink`, epoch rotation, and
+  member/device revocation.
 - Whole-Castle `citem` with an inline wrapped DEK.
-- Mousehole `grant` records and the read path.
-- Sender authentication for every key-wrap envelope.
+- Mousehole `grant` records to active Castle members and the read path.
+- Sender authentication before every HPKE or symmetric unwrap.
 - Box/Epoch Auditor and signed-head freshness with a local checkpoint.
-- Random Castle record keys, encrypted logical metadata, fixed write cadence,
-  and jitter.
+- Random Castle record keys, encrypted logical metadata, fixed upload-attempt
+  cadence, and jitter.
 - `CastleRepository` over `StorageAdapter`, hostile-PDS Castle mutations, and an
   offline local-replica Castle test.
 
@@ -58,6 +63,7 @@ No Keep code, server component, or new cryptographic primitive is introduced.
 - CAK, TAK rotation, and multi-writer Castle head updates.
 - A dedicated Castle index; clients derive an index by decrypting headers.
 - External timestamping or anchoring of Castle heads.
+- External counterparty/Guild mousehole grants.
 - The CLI, EXIF scrubbing, backup/restore, and multi-replica sync.
 - Media-specific ingestion or plaintext Castle payloads.
 
@@ -80,8 +86,9 @@ No new Cargo dependency and no new cryptographic primitive.
   (`1,120`-byte encapsulated key followed by the `48`-byte ciphertext).
 - Add `container::seal_object_with_min_padding`. The `tck-frame/v1` wire format
   does not change; the caller selects a larger power-of-two bucket.
-- Add `castle::zone::wrap_dek` / `unwrap_dek` over `XChaCha20Poly1305` with a
-  fixed binary AAD. This is composition of a vetted AEAD, not a new primitive.
+- Add `castle::zone::wrap_dek` / `unwrap_dek` and epoch-link wrapping over
+  `XChaCha20Poly1305` with the versioned binary AAD below. This composes a vetted
+  AEAD; it adds no primitive.
 
 ## Castle wire shapes
 
@@ -163,18 +170,39 @@ not match. This closes record relocation for Castle records at the record layer.
 }
 ```
 
-`wrapped` is an XWing HPKE envelope carrying the 32-byte Castle epoch key. The
-AAD binds `vaultId`, `zone`, `epoch`, `memberId`, `pukId`, `pukGeneration`, and
-`senderDeviceId`. The sender must be an active principal device at
-`senderHeadSeq`.
+`wrapped` is an XWing HPKE envelope carrying the 32-byte Castle epoch key. Its
+AAD is `CenvelopeAad` below, including `senderHeadSeq`. The sender must be an
+active principal device at `senderHeadSeq`.
+
+### `dev.keytog.castleEpochLink` — random rkey
+
+```json
+{
+  "$type": "dev.keytog.castleEpochLink",
+  "vaultId": "…",
+  "zone": "castle",
+  "rkey": "…",
+  "fromEpoch": 2,
+  "toEpoch": 3,
+  "wrappedPrevious": { "$bytes": "<24-byte nonce || 32-byte ct || 16-byte tag>" },
+  "senderDeviceId": "…",
+  "senderHeadSeq": 7,
+  "signatures": [CastleSignature]
+}
+```
+
+`wrappedPrevious` is XChaCha20-Poly1305 under `K_castle_toEpoch` and contains
+`K_castle_fromEpoch`. Require `toEpoch = fromEpoch + 1`. The principal device
+signs the link; it must be active at `senderHeadSeq`. A reader verifies that
+signature before opening the previous key. There is exactly one accepted link
+per epoch transition.
 
 ### `dev.keytog.deviceEnvelope` — random rkey
 
 Wraps a member's PUK seed to one device's XWing key. The shape mirrors
 `cenvelope`, with `deviceId` replacing `epoch` and its own random `rkey` field.
-The AAD binds `vaultId`, `zone`, `memberId`, `deviceId`, `pukId`,
-`pukGeneration`, and `senderDeviceId`. The sender is an active device of the same
-member; a member's first device self-wraps.
+Its AAD is `DeviceEnvelopeAad` below, including `senderHeadSeq`. The sender is
+an active device of the same member; a member's first device self-wraps.
 
 ### `dev.keytog.pukRotation` — random rkey
 
@@ -189,17 +217,17 @@ member; a member's first device self-wraps.
   "toPukId": "…",
   "toPukKey": { "$bytes": "<XWing public key>" },
   "generation": 2,
-  "wrappedPrevious": { "$bytes": "<HPKE envelope>" },
+  "wrappedPrevious": { "$bytes": "<1,120-byte enc || 48-byte ciphertext>" },
   "headSeq": 8,
   "signatures": [TAK CastleSignature]
 }
 ```
 
-`wrappedPrevious` HPKE-wraps the old PUK seed to the new PUK. The head's member
-entry must name `toPukId` at `headSeq >= 8`. A reader follows TAK-signed links
-backward to open old-epoch `cenvelope` records. The TAK signature is the
-authentication for the chain link and is verified before the wrapped previous
-seed is opened.
+`wrappedPrevious` HPKE-wraps the old PUK seed to the new PUK with
+`PukRotationAad` below. The head's member entry must name `toPukId` at
+`headSeq >= 8`. The TAK signature authenticates the link and is verified before
+the previous seed is opened. The PUK chain recovers older PUKs; `castleEpochLink`
+records separately recover older Castle epoch keys.
 
 ### `dev.keytog.citem` — random rkey
 
@@ -226,8 +254,8 @@ seed is opened.
 
 - `blobs` has 1–64 entries. Each blob is exactly 1 MiB, has the generic MIME
   type, and uses a blessed CIDv1.
-- `wrappedDek` is XChaCha20-Poly1305 under the Castle epoch key. Its AAD binds
-  vault, zone, epoch, and object ID. Its wire length is exactly 72 bytes.
+- `wrappedDek` is XChaCha20-Poly1305 under the object's creation-epoch key. Its
+  AAD is `CastleDekAad` below. Its wire length is exactly 72 bytes.
 - `wrappedDek = null` means a mousehole item; the DEK is in a `grant`.
 - The container header's padded chunk count must equal `blobs.len()` after
   opening chunk 0.
@@ -255,22 +283,23 @@ millisecond precision. A length cap rejects oversized headers.
   "memberId": "…",
   "pukId": "…",
   "pukGeneration": 2,
-  "wrappedDek": { "$bytes": "<HPKE envelope>" },
+  "wrappedDek": { "$bytes": "<1,120-byte enc || 48-byte ciphertext>" },
   "senderDeviceId": "…",
   "senderHeadSeq": 7,
   "signatures": [CastleSignature]
 }
 ```
 
-The grant HPKE-wraps the object DEK to the recipient member's PUK, with a
-fixed-length AAD binding object ID, epoch, member, PUK, generation, and sender.
+The grant HPKE-wraps the object DEK to an active Castle member's PUK. Its AAD is
+`GrantAad` below.
 Only the citem's sender member, or the principal, may create a grant. The
 recipient must be active at the grant's `senderHeadSeq`, and the grant's
 `pukGeneration` must be the recipient's generation in effect at that sequence; a
 grant to a member removed at or before that sequence or to a superseded PUK
 generation is rejected. A grant to a removed member is rejected at creation.
-Existing grants survive revocation; the old object remains readable to that
-member (forward-only limitation).
+Existing grants survive revocation. A device that already held the recipient's
+PUK can retain access to those grants; grants to a new PUK generation are not
+available to a device excluded from that generation.
 
 ### `dev.keytog.castleSignature`
 
@@ -289,15 +318,56 @@ timestamp. The verifier recomputes the CID with the existing
 `attest::content_cid` and verifies strict low-S P-256. This keeps public Castle
 records free of a per-write signing time.
 
+### Cryptographic AAD encoding
+
+`vaultId` must equal the pinned canonical lowercase hyphenated hex value; the
+AAD encoder takes its 16 raw bytes from `TownTrustPin::vault_id()`. Castle
+`memberId`, `deviceId`, `pukId`, and `objectId` are decoded from canonical
+26-character base32 to 16 raw bytes. `zone` is one byte (`0x01` for Castle).
+Every integer is an unsigned 64-bit big-endian value and must also fit the
+ATProto safe-integer range. Each domain label below is its ASCII bytes followed
+by one `0x00` byte. Concatenate the listed fixed-width fields with no additional
+separators or length prefixes. The labels and field order are format-locked.
+
+```text
+CenvelopeAad = "keytog/v1/castle/cenvelope\0"
+  || vaultId[16] || zone[1] || epoch[8] || memberId[16] || pukId[16]
+  || pukGeneration[8] || senderDeviceId[16] || senderHeadSeq[8]
+
+DeviceEnvelopeAad = "keytog/v1/castle/device-envelope\0"
+  || vaultId[16] || zone[1] || memberId[16] || deviceId[16] || pukId[16]
+  || pukGeneration[8] || senderDeviceId[16] || senderHeadSeq[8]
+
+PukRotationAad = "keytog/v1/castle/puk-rotation\0"
+  || vaultId[16] || zone[1] || memberId[16] || fromPukId[16] || toPukId[16]
+  || generation[8] || headSeq[8]
+
+CastleEpochLinkAad = "keytog/v1/castle/epoch-link\0"
+  || vaultId[16] || zone[1] || fromEpoch[8] || toEpoch[8]
+  || senderDeviceId[16] || senderHeadSeq[8]
+
+GrantAad = "keytog/v1/castle/grant\0"
+  || vaultId[16] || zone[1] || objectId[16] || epoch[8] || memberId[16]
+  || pukId[16] || pukGeneration[8] || senderDeviceId[16] || senderHeadSeq[8]
+
+CastleDekAad = "keytog/v1/castle/dek-wrap\0"
+  || vaultId[16] || zone[1] || epoch[8] || objectId[16]
+```
+
+Tests pin exact AAD bytes for every wrap context and deterministic HPKE/AEAD
+outputs for each wrap type. The implementation must use shared encoders; it
+must not reconstruct AAD independently at call sites.
+
 ## Key hierarchy
 
 ```text
 CASTLE
   TAK (offline) ──signs──> castleHead, pukRotation
-  principal device ──signs──> cenvelope
+  principal device ──signs──> cenvelope, castleEpochLink
   member device ──signs──> deviceEnvelope, citem, grant
   device XWing key ──unlocks──> PUK seed (deviceEnvelope)
   member PUK (XWing) ──unlocks──> K_castle_e (cenvelope)
+  K_castle_e ──opens signed link──> K_castle_{e-1} ──…──> K_castle_1
   K_castle_e ──wraps──> object DEK (citem.wrappedDek)
   mousehole: object DEK ──HPKE to PUK──> grant.wrappedDek
 ```
@@ -329,6 +399,10 @@ PUK signing key without changing the current record shapes.
 4. Write both envelopes first, then update the head with `swap_cid` equal to the
    old head CID. A failure before the head leaves only envelopes for an unknown
    member, which readers ignore.
+5. The new member opens older whole-Castle objects by following the signed
+   `castleEpochLink` chain from the current epoch. Mousehole objects still
+   require a grant to that member; grants created before admission are not
+   retroactively extended to the new member.
 
 ### Add device
 
@@ -338,22 +412,47 @@ PUK signing key without changing the current record shapes.
 3. Write the `deviceEnvelope` first, then update the head with `swap_cid` equal
    to the old head CID. A failure before the head leaves an envelope for an
    unknown device, which readers ignore. The new device opens the existing epoch
-   `cenvelope` through the member PUK.
+   `cenvelope` through the member PUK, then follows `castleEpochLink` records to
+   access older whole-Castle objects.
 
-### Revoke member or device
+### Revoke member
 
-1. Verify the current head and local checkpoint.
+1. Verify the current head with `rollback_checked = true`.
 2. Generate a random `K_castle_{e+1}`.
-3. For each remaining active member, create one `cenvelope` for the current PUK,
+3. Create one `castleEpochLink` wrapping `K_castle_e` under
+   `K_castle_{e+1}`, signed by a principal device.
+4. For each remaining active member, create one `cenvelope` for the current PUK,
    signed by a principal device.
-4. The TAK signs head `headSeq + 1` with `epoch + 1`; the removed member or
-   device gets `removedAtSeq = newSeq`.
-5. Write the `N-1` new envelopes first, then update the head with
+5. The TAK signs head `headSeq + 1` with `epoch + 1`; the removed member gets
+   `removedAtSeq = newSeq`.
+6. Write the epoch link and `N-1` new envelopes first, then update the head with
    `swap_cid = oldHeadCid`. The head is the commit point. A failure before the
-   head leaves only future-epoch envelopes, which readers ignore while the old
-   epoch is current.
-6. Removed key holders keep old epochs and old objects. They receive no new epoch
-   key, so future objects are unreadable.
+   head leaves future-epoch records that readers ignore while the old epoch is
+   current. These records are not an atomic multi-record batch.
+7. The removed member keeps old epoch keys and old objects but receives no new
+   epoch key. Future objects are unreadable; earlier whole-Castle objects remain
+   readable through the epoch links.
+
+### Revoke device
+
+1. Verify the current head with `rollback_checked = true`. Reject removal of a
+   member's last active device unless the same transition also removes that
+   member.
+2. Generate a new PUK seed and ID for the affected member. Create a TAK-signed
+   `pukRotation` wrapping the old seed to the new PUK.
+3. Wrap the new PUK only to the member's remaining active devices. Never create a
+   `deviceEnvelope` for the removed device. The head advances the member's PUK
+   generation and sets the removed device's `removedAtSeq`.
+4. Generate `K_castle_{e+1}`, create the signed `castleEpochLink` from epoch `e`
+   to `e+1`, and create one `cenvelope` per remaining active member. The affected
+   member's envelope targets the new PUK.
+5. The TAK signs the new head with `headSeq + 1` and `epoch + 1`.
+6. Write the PUK rotation, surviving-device envelopes, epoch link, and new
+   `cenvelope` records first. Update the singleton head last with `swap_cid`.
+   The head is the commit point, not an atomic batch of all records.
+7. The removed device keeps its old PUK and old epoch keys. It cannot open the
+   new PUK, the new epoch, or future grants addressed to the new PUK. It retains
+   access to old objects and grants it could already open.
 
 ### Rotate PUK
 
@@ -367,8 +466,10 @@ PUK signing key without changing the current record shapes.
    before it leaves a chain that does not start at the current head and envelopes
    for a PUK the head does not name, both ignored.
 6. Old epochs remain readable through the chain. New epochs use the new PUK.
-   PUK rotation alone does not revoke a device that already holds the current
-   epoch key; pair it with an epoch rotation when a device is compromised.
+   PUK rotation alone does not revoke any device: it sends the new PUK to every
+   active device, and existing devices retain the current epoch key. To revoke a
+   compromised device, use `Revoke device`, which excludes it from the new PUK
+   and rotates the Castle epoch.
 
 ### Whole-Castle write
 
@@ -376,14 +477,15 @@ PUK signing key without changing the current record shapes.
 2. Build the `CKP1` header and content.
 3. Seal with `tck-frame/v1`, `ZoneId::Castle`, and the head's current epoch.
 4. Wrap the DEK under the epoch key (`wrappedDek`).
-5. Upload all chunks through the MIME gate; re-seal the whole object on a
-   non-generic MIME.
+5. Upload every chunk through the fixed-attempt MIME gate. Each attempt re-seals
+   the whole object with fresh nonces; all configured attempts run even if an
+   earlier attempt passes.
 6. Sign the `citem` and create it only after every upload passes.
 
 ### Mousehole write and read
 
 1. Write the `citem` with `wrappedDek = null`.
-2. Create a `grant` for each selected member PUK.
+2. Create a `grant` for each selected active Castle member PUK.
 3. The reader verifies the citem sender and signature, finds a grant for its
    member/PUK/generation, verifies the grant sender and signature **before**
    `open_key`, unwraps the DEK, and opens the chunks.
@@ -397,29 +499,44 @@ PUK signing key without changing the current record shapes.
 2. Load and verify the Castle head; check the local checkpoint.
 3. Run the Box/Epoch Auditor on the head and envelope set.
 4. Resolve the sender device from head history and verify the signature.
-5. For whole-Castle items, unwrap `wrappedDek` with the epoch key; for
-   mouseholes, use a grant.
+5. For whole-Castle items, obtain the item's creation-epoch key by opening
+   `castleEpochLink` records backward from the current epoch. Verify each link
+   signature before unwrapping. For mouseholes, use a grant.
 6. Verify blob CIDs, exact sizes, `tck-frame` AAD, padded chunk count, and
    `objectId`.
 7. Parse and return the encrypted logical header.
 
 ## Freshness and the Box / Epoch Auditor
 
-`FileCastleHeadStore` is a local append-only JSONL log of TAK-signed heads. It is
-never a PDS record.
+`FileCastleHeadStore` is a local append-only JSONL log of verified TAK-signed
+heads and their Record CIDs. It is never a PDS record.
 
 - Owner-only on Unix, `O_NOFOLLOW`, fsync before success, and a 16 MiB read cap.
-- Rejects malformed lines, wrong TAK signatures, non-monotonic `headSeq`, and
+- Rejects malformed lines, wrong TAK signatures, non-contiguous `headSeq`, a
+  `prev` that does not equal the preceding stored CID, epoch regression, and
   equal-sequence CID disagreement.
 - `latest(vaultId)` returns the newest verified head and its Record CID.
 
-`CastleRepository::load_state` compares the PDS head with the checkpoint:
+`CastleRepository::load_state` reads and advances the checkpoint only after
+verifying the PDS head and its records:
 
-- No checkpoint: valid but `rollback_checked = false`; no rollback claim.
-- Checkpoint exists: `headSeq >= checkpoint.headSeq`; equal sequences require
-  equal CIDs.
-- `prev` is carried for chain auditing; the TAK signature is the authority for
-  higher sequences.
+- No checkpoint: after full signature and audit validation, append and fsync the
+  head as the local baseline. Return `rollback_checked = false` because no prior
+  state was pinned.
+- Equal sequence: require equal Record CIDs and epochs; report
+  `rollback_checked = true`.
+- Exactly one sequence newer: require `prev == checkpoint.cid` and a
+  non-decreasing epoch. Append and fsync the verified head before reporting
+  `rollback_checked = true`.
+- More than one sequence newer: the latest head's `prev` cannot prove the
+  intervening chain. Return the valid state with `rollback_checked = false` and
+  leave the checkpoint unchanged. Do not use this state for membership changes,
+  grants, or head updates.
+- A lower sequence, a broken direct link, equal-sequence CID disagreement, or
+  epoch regression is rejected.
+- `update_head` requires a checked checkpoint and appends the new stored head
+  after the PDS compare-and-swap succeeds. A local append failure is returned;
+  the next load revalidates the PDS head against the previous durable checkpoint.
 
 The auditor checks:
 
@@ -429,52 +546,74 @@ The auditor checks:
    PUK reachable through the TAK-signed chain.
 3. Every active device has a `deviceEnvelope` for the current PUK generation.
 4. No current or future-epoch envelope exists for a removed member or device.
-   Old-epoch envelopes are historical and allowed.
+    Old-epoch envelopes are historical and allowed.
 5. No duplicate PUK or device keys exist, and no device belongs to two members.
 6. Every envelope's sender was active at `senderHeadSeq`, belongs to the
-   principal for `cenvelope` records, belongs to the same member for
-   `deviceEnvelope` records, and has a valid low-S signature.
-7. PUK chain links are TAK-signed, member-bound, generation-increasing, acyclic,
+    principal for `cenvelope` records, belongs to the same member for
+    `deviceEnvelope` records, and has a valid low-S signature.
+7. `castleEpochLink` records form one gap-free chain from the head's current
+   epoch to epoch 1. Each link advances exactly one epoch, has an active
+   principal-device sender, and verifies before its previous key is opened.
+8. PUK chain links are TAK-signed, member-bound, generation-increasing, acyclic,
    no newer than the head's `headSeq`, and end at the head's current PUK.
-8. The report includes `rollback_checked`, per-member coverage, and stale or
-   missing counts.
+9. The report includes `rollback_checked`, per-member coverage, epoch-link
+   coverage, and stale or missing counts.
 
-Accepted limitations: an old epoch whose envelopes were deleted may be
-unreadable; a local attacker can rewrite the checkpoint; a TAK holder can
+Accepted limitations: a PDS can withhold an epoch link or blob and make
+historical objects unavailable; a checkpoint-to-head sequence gap is valid but
+unchecked; a local attacker can rewrite the checkpoint; a TAK holder can
 equivocate at equal sequence.
 
 ## Write cadence and jitter
 
 ```rust
 pub struct CastleCadence {
-    pub chunks_per_session: u16,   // power of two, 1..=64
-    pub records_per_session: u8,   // 1..=chunks_per_session
-    pub jitter: JitterPolicy,      // min_ms <= max_ms, bounded maximum
+    pub upload_chunks_per_session: u16, // actual calls; 1..=192, attempts x slots
+    pub records_per_session: u8,        // successful citem writes, at most 64
+    pub mime_attempts_per_object: u8,   // fixed 1..=3, same for every object
+    pub jitter: JitterPolicy,           // min_ms <= max_ms, bounded maximum
 }
 ```
 
 `plan_session(real, existing, cadence)` produces exactly `records_per_session`
-citem writes and exactly `chunks_per_session` chunk writes.
+citem writes and exactly `upload_chunks_per_session` upload requests on a
+successful session. Each object consumes
+`padded_chunk_count * mime_attempts_per_object` upload requests. The upload
+budget must be divisible by `mime_attempts_per_object`; the resulting logical
+chunk slots are `1..=64`, and `records_per_session` cannot exceed that slot
+count. The budget must also be a satisfiable sum of the real and no-op object
+costs.
 
-- Real writes consume their padded chunk counts.
-- Remaining slots are no-op rewrites of existing objects under fresh nonces.
+- Real writes consume their padded chunk counts for every fixed MIME attempt.
+- Remaining budget is filled by no-op rewrites of existing objects, with the
+  same fixed attempt count and fresh nonces.
 - A real object may be padded to a minimum bucket with
   `seal_object_with_min_padding`. The wire format is unchanged and
   `true_chunk_count` stays honest.
 - If the budget cannot be satisfied, the session fails with
-  `CadenceUnsatisfiable`; it never silently writes fewer chunks.
+  `CadenceUnsatisfiable` before network I/O; it never silently sends fewer
+  uploads.
 
 `CastleSessionExecutor` in `keytog-atproto`:
 
-- Uploads every chunk through the existing MIME gate. A non-generic MIME
-  re-seals the whole object with fresh nonces and restarts its uploads.
+- For each object, performs exactly `mime_attempts_per_object` full-object MIME
+  attempts. Every attempt re-seals every chunk with fresh nonces, even after an
+  earlier attempt passes. It uses the first complete all-generic attempt in the
+  citem and leaves other attempt blobs unreferenced.
+- Every upload request, including unused MIME attempts, consumes a cadence slot.
+  A PDS cannot change the request count by returning a non-generic MIME early.
+- If no attempt passes, the session fails after consuming its fixed upload
+  budget and writes no citem. Transport, size, or CID failures abort the session;
+  exact record counts apply only to successful sessions.
 - Writes or updates the citem only after all blobs pass; no record on failure.
 - No-op rewrites re-seal caller-supplied plaintext under the same DEK, upload
   the whole object under fresh nonces, update the full `blobs` array and the
   signature, and `put` with the old citem CID as `swap_cid`.
-- Applies jitter between uploads and writes through an injectable `SessionDelay`
-  trait. Production uses `tokio::time::sleep`; tests use a recorder.
-- Uses the default three MIME attempts and never reuses a nonce.
+- Applies jitter between every upload and record write through an injectable
+  `SessionDelay` trait. Production uses `tokio::time::sleep`; tests use a
+  recorder.
+- Production uses three MIME attempts per object. The configured attempt count
+  is fixed for the whole session, and no nonce is reused.
 
 Jitter blurs when in a window a session happened. It does not hide that a session
 happened; commit `rev` and firehose `time` remain accepted leaks.
@@ -519,6 +658,8 @@ happened; commit `rev` and firehose `time` remain accepted leaks.
   device, or PUK IDs; `prev` and Record CID binding.
 - A head signed by a non-pinned TAK is rejected.
 - Removed history remains available for sender authorization.
+- Every accepted epoch transition has one signed `castleEpochLink`; a new
+  member opens a whole-Castle object created before admission.
 - No plaintext timestamp appears in the serialized head.
 
 **Implementation (Green):**
@@ -536,17 +677,19 @@ happened; commit `rev` and firehose `time` remain accepted leaks.
 - A forged or removed sender is rejected.
 - A `deviceEnvelope` whose opened seed does not derive the head's `pukKey` is
   rejected.
-- A test opener that panics proves signature verification runs **before**
-  `open_key`.
-- A PUK rotation chain opens old-epoch envelopes and objects.
+- Panic openers prove signatures run **before** `open_key`, `open_secret`, and
+  the symmetric `castleEpochLink` unwrap.
+- PUK rotation opens old-PUK envelopes; the epoch-link chain opens every older
+  Castle epoch key and object.
 - A rotation without a matching TAK-signed head is rejected.
 - Chain cycles, generation gaps, and a wrong member are rejected.
 
 **Implementation (Green):**
 
-- `cenvelope`, `deviceEnvelope`, and `pukRotation` wire types and constructors.
+- `cenvelope`, `deviceEnvelope`, `pukRotation`, and `castleEpochLink` wire types
+  and constructors.
 - Sender authorization from head history.
-- `open_verified_envelope` with signature-first ordering.
+- `open_verified_envelope` and epoch-link opening with signature-first ordering.
 - `wrap::seal_secret` / `open_secret` for 32-byte secrets.
 
 ### Slice 3.A4 — Items, zone DEK wrap, and grants
@@ -556,7 +699,8 @@ happened; commit `rev` and firehose `time` remain accepted leaks.
 - `citem` round-trip; tampered `wrappedDek`; wrong epoch, object, or vault.
 - A mousehole citem requires a grant; a whole-Castle citem opens with the epoch
   key.
-- A grant to the wrong member, PUK, generation, or epoch fails.
+- A grant to the wrong member, PUK, generation, or epoch fails; a non-member
+  recipient is rejected.
 - A grant recipient removed at or before `senderHeadSeq`, or addressed to a PUK
   generation superseded before that sequence, is rejected.
 - A grant sender that is not the citem sender or the principal is rejected.
@@ -569,26 +713,35 @@ happened; commit `rev` and firehose `time` remain accepted leaks.
 
 - `citem`, `grant`, and `CastlePayloadV1` header.
 - `castle::zone::wrap_dek` / `unwrap_dek` with XChaCha20-Poly1305 and fixed AAD.
+- `castle::zone::wrap_previous_epoch` / `unwrap_previous_epoch` for
+  `castleEpochLink` records, with type-specific AAD.
 - Frozen digest test for a seeded wrap.
 
 ### Slice 3.A5 — Rotation, revocation, and the auditor
 
 **Test (Red):**
 
-- Revoking one of five members produces four `cenvelope` records and a total
-  encoded batch below 10 KiB.
+- Revoking one of five members produces four `cenvelope` records and one
+  `castleEpochLink`; the encoded staged records total below 10 KiB.
 - The removed member can open old-epoch objects and fails on new ones.
-- A removed device cannot open a future epoch or an ungranted mousehole.
-- Remaining members open the new epoch.
+- Removing one of two devices rotates that member's PUK and the Castle epoch.
+  The removed device cannot open the new epoch or future grants to the new PUK;
+  the surviving device still opens old objects and grants.
+- Removing a member's last device fails unless the same transition removes the
+  member.
+- Remaining members open the new epoch and every prior whole-Castle epoch.
 - The Box Auditor rejects a stale PUK envelope, a stale or rolled-back head, a
-  missing current envelope, an envelope for a revoked recipient, duplicate
-  device keys, and an unknown sender.
+  missing current envelope, a missing or branched epoch link, an envelope for a
+  revoked recipient, duplicate device keys, and an unknown sender.
 - Equal-sequence head equivocation is rejected against a checkpoint.
+- A direct successor with the wrong `prev` is rejected; a sequence gap returns
+  `rollback_checked = false` and does not advance the checkpoint.
 - `rollback_checked = false` when no checkpoint exists.
 
 **Implementation (Green):**
 
-- `revoke_member`, `remove_device`, and `rotate_epoch`.
+- `revoke_member`, `revoke_device` (member PUK plus Castle epoch), and
+  `rotate_epoch`.
 - `CastleAuditor`, `CastleAuditReport`, and checkpoint comparison.
 - Head history authorization for old envelopes.
 
@@ -596,7 +749,10 @@ happened; commit `rev` and firehose `time` remain accepted leaks.
 
 **Test (Red):**
 
-- A session emits exactly the configured chunk and record counts.
+- A successful session sends exactly `upload_chunks_per_session` upload requests
+  and writes exactly `records_per_session` citems.
+- Each object consumes exactly its padded chunk count times the fixed MIME
+  attempt count, even when an early attempt passes.
 - A no-op rewrite changes nonce bytes and CIDs without changing the object ID.
 - `JitterPolicy` samples inside the inclusive bounds.
 - An unsatisfiable budget returns `CadenceUnsatisfiable`.
@@ -613,9 +769,12 @@ happened; commit `rev` and firehose `time` remain accepted leaks.
 
 **Test (Red):**
 
-- `castle_vectors.json` contains content CIDs for `castleHead`, `cenvelope`,
-  `deviceEnvelope`, `pukRotation`, `citem`, and `grant`, including `$bytes`,
-  multiple signatures, and repository binding.
+- `castle_vectors.json` contains ATProto content CIDs for all Castle record
+  types, including `$bytes`, multiple signatures, and repository binding. Frozen
+  AAD and envelope known-answer vectors cover `cenvelope`, `deviceEnvelope`,
+  `pukRotation`, `castleEpochLink`, `citem`, and `grant`. The AAD vector pins
+  `vaultId = "0192f03a-7c8b-7000-8000-112233445566"` to its existing 16-byte
+  representation and pins base32 Castle IDs to their raw bytes.
 - The gate-chain subset covers the anonymous scraper, honest and hostile PDS,
   compliant member, compromised member device, principal device, removed member,
   and recovery share holder.
@@ -633,15 +792,18 @@ happened; commit `rev` and firehose `time` remain accepted leaks.
 
 **Test (Red):**
 
-- A sealer returns `Vec<Vec<u8>>`; a non-generic MIME causes exactly one full
-  re-seal with fresh nonces for every chunk.
+- A sealer returns `Vec<Vec<u8>>`; every MIME attempt uploads the full object
+  with fresh nonces. The gate selects the first complete all-generic attempt.
+- A fixed-attempt session performs every configured full-object attempt even
+  when an earlier attempt passes; unused attempt blobs remain unreferenced.
 - A size or CID mismatch fails without a retry.
 - No citem is written when the gate fails.
-- The attempt cap applies to the whole object.
+- The fixed attempt count applies to the whole object, not per blob.
 
 **Implementation (Green):**
 
-- `store_object_with_mime_gate` beside the existing one-blob gate.
+- `store_object_with_fixed_mime_attempts` beside the existing one-blob gate;
+  it consumes all configured attempts even after an all-generic candidate.
 - Upload with `application/octet-stream`; write only returned MIME and size.
 
 ### Slice 3.B2 — Castle head checkpoint
@@ -650,6 +812,10 @@ happened; commit `rev` and firehose `time` remain accepted leaks.
 
 - Reopen preserves the latest head.
 - Monotonic `headSeq`; equal-sequence CID equality.
+- A direct successor's `prev` equals the stored checkpoint CID; a broken link
+  fails closed.
+- A sequence gap returns `rollback_checked = false` and does not advance the
+  stored checkpoint.
 - A tampered or malformed line fails closed.
 - `O_NOFOLLOW`, owner-only creation, fsync before success, and the read cap.
 - A newer head with a lower epoch is rejected.
@@ -662,9 +828,9 @@ happened; commit `rev` and firehose `time` remain accepted leaks.
 
 **Test (Red):**
 
-- Serve an older signed head; swap a head; delete a current `cenvelope`;
-  substitute a stale PUK or device envelope; swap a grant; relocate a citem
-  rkey; override a MIME type.
+- Serve an older signed head; supply a broken `prev`; delete a current
+  `cenvelope` or epoch link; substitute a stale PUK or device envelope; swap a
+  grant; relocate a citem rkey; override a MIME type.
 - Each mutation fails with the expected `CastleError` at the repository or
   auditor layer; the relocated citem fails with `RkeyMismatch`.
 
@@ -677,18 +843,27 @@ happened; commit `rev` and firehose `time` remain accepted leaks.
 
 **Test (Red):**
 
-- `initialize` writes the envelopes first and creates the head last; a failure
-  before the head leaves no visible head.
+- `initialize` writes the envelopes first, creates the head last, then appends
+  and fsyncs it as the local baseline. A failure before head creation leaves no
+  visible Castle; a checkpoint failure after creation returns an error while the
+  head remains visible and can be loaded to establish a baseline.
 - `load_head` and `load_state` validate AT-URIs, collections, rkeys, values,
   signatures, and configured limits; page cursors, item-count, and byte caps are
   enforced.
 - `load_state` loads the head, current-epoch `cenvelope` records,
-  current-generation `deviceEnvelope` records, and all PUK rotations up to
-  `max_puk_rotations`; historical envelopes are loaded on demand for historical
-  object reads.
-- `update_head` requires `prev`, `headSeq + 1`, and a valid TAK signature; a
-  stale `swap_cid` fails the head update. Already-written future-epoch or
-  unknown-member envelopes are ignored by the auditor.
+  current-generation `deviceEnvelope` records, the full epoch-link chain up to
+  `max_epoch_links`, bounded grants, and PUK rotations up to
+  `max_puk_rotations`.
+- `update_head` requires a checked local checkpoint, `prev`, `headSeq + 1`, and
+  a valid TAK signature; a stale `swap_cid` fails the head update. It durably
+  appends the returned head and CID to the checkpoint after the CAS succeeds.
+  Already-written future-epoch or unknown-member records are ignored by the
+  auditor.
+- A head more than one sequence ahead of the checkpoint returns
+  `rollback_checked = false`, leaves the checkpoint unchanged, and cannot be
+  used for mutations or grants.
+- `append_item` and `append_grant` reject a `CastleState` with
+  `rollback_checked = false`; read-only list/open calls propagate that status.
 - Two concurrent head updates cannot both commit; the losing `swap_cid` fails.
 - A revocation interrupted before the head leaves the old epoch current and no
   new head visible.
@@ -696,12 +871,16 @@ happened; commit `rev` and firehose `time` remain accepted leaks.
 
 **Implementation (Green):**
 
-- `CastleRepository::initialize`, `load_head`, `load_state`, and `update_head`.
-- Envelopes are written first; the singleton head is the commit point and is
-  updated with `put_record` and `swap_cid`. No `apply_writes` CAS extension is
-  required.
+- `CastleRepository::initialize`, `load_head`, `load_state`, and `update_head`
+  share the `CastleHeadStore`; initialization and successful updates persist the
+  resulting head and Record CID.
+- Envelopes, PUK rotations, and epoch links are written first; the singleton
+  head is the commit point and is updated with `put_record` and `swap_cid`. These
+  writes are staged, not an atomic multi-record batch. No `apply_writes` CAS
+  extension is required.
 - `CastleLoadLimits` with positive page, head-byte, member, device, envelope,
-  rotation, item-count, record-byte, object-byte, depth, and node caps.
+  rotation, epoch-link, grant, item-count, record-byte, object-byte, depth, and
+  node caps.
 
 ### Slice 3.B5 — Object and grant path
 
@@ -710,13 +889,17 @@ happened; commit `rev` and firehose `time` remain accepted leaks.
 - All blobs upload before the citem is written; a missing or failed blob writes
   nothing.
 - `append_grant` verifies the citem sender or principal and writes only for a
-  mousehole citem. A grant to a superseded PUK generation is rejected.
+  mousehole citem. The recipient must be an active Castle member; a grant to a
+  superseded PUK generation is rejected.
 - `list_items` follows cursors, stops at `max_items`, and rejects repeated
   cursors or oversized records.
+- Grant lookup follows cursors, stops at `max_grants`, rejects repeated cursors,
+  and returns `ResourceLimit` rather than `NotGranted` when the scan cap is hit.
 - `load_object` verifies raw blob CIDs, exact sizes, `tck-frame` AAD, padded
   chunk count, and object ID.
-- A historical-epoch object read loads the matching old `cenvelope` on demand
-  after the PUK chain resolves the old PUK.
+- A historical-epoch object read follows verified `castleEpochLink` records to
+  the citem's creation epoch. A newly added member opens pre-join whole-Castle
+  items through the same chain.
 - A whole-Castle item opens with the epoch key; a mousehole opens only through a
   grant.
 - A removed member fails to open a new-epoch item.
@@ -732,15 +915,19 @@ happened; commit `rev` and firehose `time` remain accepted leaks.
 
 **Test (Red):**
 
-- Exactly the configured chunks and records per session, including no-op
-  rewrites.
+- Exactly the configured upload-request and record counts on a successful
+  session, including no-op rewrites and every fixed MIME attempt.
 - Jitter delays are recorded inside the configured bounds.
-- A MIME retry re-seals the whole object and never reuses a nonce.
+- A first-attempt MIME failure does not change the upload count; the executor
+  re-seals the whole object for each remaining fixed attempt and never reuses a
+  nonce.
+- All fixed attempts failing writes no citem; upload-call count remains fixed
+  unless transport, size, or CID validation aborts the session.
 - Concurrent no-op rewrites conflict on `swap_cid`; the losing write changes
   nothing.
 - `LocalReplicaAdapter` round-trips Castle records and blobs offline.
 - The ignored live-PDS test writes and loads a valid Castle head, `cenvelope`,
-  MIME-gated citem, and blob.
+  `castleEpochLink`, fixed-attempt MIME-gated citem, and blob.
 
 **Implementation (Green):**
 
@@ -754,19 +941,23 @@ All of the following pass:
 
 1. TAK-signed genesis, membership, device, PUK, and epoch changes verify against
    the pinned Town trust root.
-2. Revoking one of five members writes exactly four `cenvelope` records, total
-   encoded size below 10 KiB, and one compare-and-swap head update that is the
-   commit point.
-3. A compromised member device cannot open future epochs or ungranted
-   mouseholes, and can still open objects granted before revocation.
-4. The Box/Epoch Auditor rejects stale PUK injection, stale or rolled-back heads,
-   missing current envelopes, extra revoked-recipient envelopes, duplicate
-   devices, and unknown senders.
-5. Every HPKE envelope and PUK chain link is authenticated before `open_key`
-   runs; envelope signatures use the sending device key, and chain links use the
-   TAK.
-6. A session writes exactly the configured chunk and record counts, including
-   no-op rewrites under fresh nonces; jitter is applied and bounded.
+2. Revoking one of five members writes exactly four `cenvelope` records and one
+   `castleEpochLink`; the staged record set is below 10 KiB, and one
+   compare-and-swap head update is the commit point.
+3. A compromised member or removed device cannot open future epochs or future
+   grants to an excluded PUK. Surviving members can open old whole-Castle items;
+   already accessible objects and grants remain accessible to removed holders.
+   A newly added member can open pre-join whole-Castle items through epoch links,
+   but does not inherit earlier mousehole grants.
+4. The Box/Epoch Auditor rejects stale PUK injection, broken head continuity,
+   missing current envelopes, missing or branched epoch links,
+   revoked-recipient envelopes, duplicate devices, and unknown senders.
+5. Every HPKE signature is checked before `open_key` or `open_secret`. PUK
+   rotation links are TAK-signed; epoch links are principal-device-signed. Each
+   signature is checked before its secret is unwrapped.
+6. A successful session sends exactly `upload_chunks_per_session` blob-upload
+   requests, including every fixed MIME attempt and no-op rewrite, and writes
+   exactly `records_per_session` citems. Jitter is applied and bounded.
 7. No Castle record carries a plaintext `createdAt` or `issuedAt`; all rkeys are
    random 26-character base32; logical metadata is encrypted.
 8. Castle record CIDs and signatures match the checked-in ATProto vectors.
@@ -807,12 +998,16 @@ cargo +1.90.0 check --workspace --all-targets --locked
   sender/epoch/object IDs, object count, commit `rev`, and firehose `time` remain
   visible. Spaces are Phase 5.
 - Jitter is not cover traffic; it does not hide session existence.
+- Every successful session uploads the configured number of full MIME attempts,
+  even when an earlier attempt passes. This fixed profile costs more uploads; a
+  transport, size, or CID failure aborts the session and writes no citem.
 - The local checkpoint protects against PDS rollback relative to the last local
-  checkpoint; it does not resist an attacker with local write access.
+  checkpoint only when continuity is proven. A sequence gap is reported as
+  unchecked and is not checkpointed; local write access can rewrite the log.
 - One Castle writer per repository; head updates use `swap_cid` and conflicting
   updates fail. A failed head update can leave future-epoch or unknown-member
-  envelopes in the repo; readers ignore them, and a future cleanup operation can
-  prune them.
+  envelopes or epoch links in the repo; readers ignore them, and a future cleanup
+  operation can prune them.
 - No CAK or TAK rotation. TAK replacement remains a Town-level operation outside
   Phase 3.
 - No external timestamp; logical timestamps are signer assertions inside
@@ -823,18 +1018,22 @@ cargo +1.90.0 check --workspace --all-targets --locked
   clients treat `objectId` as identity. Keep follows the same signed-rkey rule in
   Phase 4.
 - Retained head history is bounded; exceeding `CastleLoadLimits` fails closed.
+- A new member receives historical access to whole-Castle objects through the
+  epoch chain. Mousehole grants are not inherited; each remains bound to its
+  named member PUK.
 - No dedicated index; listing decrypts citems. A dedicated encrypted index is
   deferred.
 - PUK and epoch key storage is caller-owned; Phase 3 provides in-memory keyring
   types and does not implement secure-element or OS keychain storage.
-- A hostile PDS can withhold old envelopes, making historical objects
-  unreadable. It cannot forge current-epoch coverage without failing the
-  auditor.
+- A hostile PDS can withhold an epoch link or blob, making historical objects
+  unreadable. It cannot forge current-epoch coverage or an epoch link without
+  failing the auditor.
 
 ## Out of scope
 
 - Keep, Shamir recovery, `kenvelope`, `kitem`, and crypto-shredding.
 - Spaces, STAR-lite, and space credentials.
+- External counterparty/Guild mousehole grants.
 - S3 local replicas and multi-replica sync.
 - External anchoring, Rekor, RFC 3161, and witness repos.
 - A Castle index, media ingestion, and EXIF scrubbing.
