@@ -19,16 +19,16 @@
 
 mod anchor;
 mod bytes;
-mod didkey;
+pub(crate) mod didkey;
 mod error;
 mod head;
 mod keys;
 mod manifest;
 mod model;
 mod pin;
-mod sign;
+pub(crate) mod sign;
 mod timestamp;
-mod validate;
+pub(crate) mod validate;
 mod vault;
 mod verifier;
 mod writer;

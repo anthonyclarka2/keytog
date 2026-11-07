@@ -3,85 +3,27 @@
 use std::fmt;
 
 use atproto_dasl::CidCore;
-use hpke::rand_core::TryRng;
-use p256::ecdsa::signature::Signer;
-use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
-use zeroize::Zeroizing;
 
-use crate::attest;
-use crate::entropy::OsEntropy;
-use crate::town::didkey;
+use crate::p256::{P256Error, P256PublicKey, P256SigningKey};
 use crate::town::model::InlineSignature;
 use crate::town::sign::CidSigner;
 use crate::town::timestamp::format_timestamp;
 use crate::town::{Bytes, TownError};
 
-/// A validated P-256 public key shared by the TAK and Publisher wrappers.
-#[derive(Clone)]
-pub(crate) struct P256PublicKey {
-    sec1: [u8; 33],
-    did_key: String,
-}
-
-impl P256PublicKey {
-    fn from_sec1(sec1: [u8; 33]) -> Result<Self, TownError> {
-        VerifyingKey::from_sec1_bytes(&sec1).map_err(|_| TownError::InvalidPublicKey)?;
-        Ok(Self {
-            sec1,
-            did_key: didkey::encode(&sec1),
-        })
-    }
-
-    fn from_verifying(verifying: VerifyingKey) -> Self {
-        let sec1 = compressed_sec1(&verifying);
-        Self {
-            sec1,
-            did_key: didkey::encode(&sec1),
-        }
-    }
-
-    fn from_did_key(text: &str) -> Result<Self, TownError> {
-        Self::from_sec1(didkey::decode(text)?)
-    }
-
-    fn verify_low_s(&self, message: &[u8], signature: &[u8]) -> Result<(), TownError> {
-        attest::verify_low_s(&self.sec1, message, signature).map_err(TownError::from)
-    }
-
-    fn did_key(&self) -> &str {
-        &self.did_key
-    }
-
-    fn sec1(&self) -> [u8; 33] {
-        self.sec1
+fn map_public_key_error(error: P256Error) -> TownError {
+    match error {
+        P256Error::InvalidPublicKey => TownError::InvalidPublicKey,
+        P256Error::Entropy => TownError::Entropy,
+        _ => TownError::InvalidDidKey,
     }
 }
 
-impl fmt::Debug for P256PublicKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("P256PublicKey")
-            .field("did_key", &self.did_key)
-            .finish_non_exhaustive()
+fn map_signing_key_error(error: P256Error) -> TownError {
+    match error {
+        P256Error::Entropy => TownError::Entropy,
+        P256Error::InvalidSignatureEncoding => TownError::InvalidSignatureEncoding,
+        _ => TownError::InvalidSigningKey,
     }
-}
-
-impl PartialEq for P256PublicKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.sec1 == other.sec1
-    }
-}
-
-impl Eq for P256PublicKey {}
-
-/// Copies the compressed SEC1 point out of a verifying key.
-///
-/// P-256 always compresses to 33 bytes; `copy_from_slice` states that invariant
-/// without an explicit panic path.
-fn compressed_sec1(verifying: &VerifyingKey) -> [u8; 33] {
-    let point = verifying.to_sec1_point(true);
-    let mut sec1 = [0u8; 33];
-    sec1.copy_from_slice(point.as_bytes());
-    sec1
 }
 
 macro_rules! public_key_wrapper {
@@ -98,7 +40,9 @@ macro_rules! public_key_wrapper {
             /// Returns [`TownError::InvalidDidKey`] for a malformed identifier
             /// and [`TownError::InvalidPublicKey`] for an invalid curve point.
             pub fn from_did_key(text: &str) -> Result<Self, TownError> {
-                P256PublicKey::from_did_key(text).map(Self)
+                P256PublicKey::from_did_key(text)
+                    .map(Self)
+                    .map_err(map_public_key_error)
             }
 
             /// Validates a compressed SEC1 P-256 point.
@@ -108,7 +52,9 @@ macro_rules! public_key_wrapper {
             /// Returns [`TownError::InvalidPublicKey`] unless the input is a
             /// valid 33-byte compressed point.
             pub fn from_sec1_compressed(sec1: &[u8; 33]) -> Result<Self, TownError> {
-                P256PublicKey::from_sec1(*sec1).map(Self)
+                P256PublicKey::from_sec1(*sec1)
+                    .map(Self)
+                    .map_err(map_public_key_error)
             }
 
             /// Returns the canonical `did:key`.
@@ -130,7 +76,9 @@ macro_rules! public_key_wrapper {
             /// Returns [`TownError::Attest`] for malformed, high-S, or
             /// non-verifying signatures.
             pub fn verify_low_s(&self, message: &[u8], signature: &[u8]) -> Result<(), TownError> {
-                self.0.verify_low_s(message, signature)
+                self.0
+                    .verify_low_s(message, signature)
+                    .map_err(TownError::from)
             }
         }
     };
@@ -150,7 +98,7 @@ macro_rules! signing_key_wrapper {
     ($(#[$meta:meta])* $name:ident, $public:ident) => {
         $(#[$meta])*
         pub struct $name {
-            inner: SigningKey,
+            inner: P256SigningKey,
         }
 
         impl $name {
@@ -161,13 +109,8 @@ macro_rules! signing_key_wrapper {
             /// Returns [`TownError::Entropy`] when the OS CSPRNG fails and
             /// [`TownError::InvalidSigningKey`] if the drawn scalar is invalid.
             pub fn generate() -> Result<Self, TownError> {
-                let mut entropy = OsEntropy::os();
-                let mut seed = Zeroizing::new([0u8; 32]);
-                if let Err(never) = entropy.try_fill_bytes(seed.as_mut_slice()) {
-                    match never {}
-                }
-                entropy.finish().map_err(|_| TownError::Entropy)?;
-                Self::from_seed(&seed)
+                let inner = P256SigningKey::generate().map_err(map_signing_key_error)?;
+                Ok(Self { inner })
             }
 
             /// Derives a key from a raw 32-byte scalar.
@@ -177,17 +120,14 @@ macro_rules! signing_key_wrapper {
             /// Returns [`TownError::InvalidSigningKey`] unless the seed is a
             /// valid non-zero P-256 scalar.
             pub fn from_seed(seed: &[u8; 32]) -> Result<Self, TownError> {
-                SigningKey::from_slice(seed)
-                    .map(|inner| Self { inner })
-                    .map_err(|_| TownError::InvalidSigningKey)
+                let inner = P256SigningKey::from_seed(seed).map_err(map_signing_key_error)?;
+                Ok(Self { inner })
             }
 
             /// Returns the matching public key.
             #[must_use]
             pub fn public_key(&self) -> $public {
-                $public(P256PublicKey::from_verifying(
-                    self.inner.verifying_key().clone(),
-                ))
+                $public(self.inner.public_key())
             }
 
             /// Returns the canonical `did:key`.
@@ -224,13 +164,7 @@ macro_rules! signing_key_wrapper {
             }
 
             fn sign_message(&self, message: &[u8]) -> Result<[u8; 64], TownError> {
-                let signature: Signature = self.inner.sign(message);
-                let normalized = signature.normalize_s();
-                let bytes = normalized.to_bytes();
-                bytes
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| TownError::InvalidSignatureEncoding)
+                self.inner.sign_message(message).map_err(map_signing_key_error)
             }
         }
 
@@ -269,6 +203,7 @@ signing_key_wrapper! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use p256::ecdsa::Signature;
 
     #[test]
     fn public_keys_round_trip_through_did_key_and_sec1() {

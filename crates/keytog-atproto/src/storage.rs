@@ -5,7 +5,6 @@
 //! `Ok(None)`; missing blobs return [`StorageError::NotFound`].
 
 use std::collections::BTreeMap;
-use std::fmt;
 
 use async_trait::async_trait;
 use atproto_dasl::CidCore;
@@ -13,6 +12,8 @@ use keytog_core::datamodel;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::RwLock;
+
+pub use keytog_core::wire::BlobRef;
 
 /// Largest page size an adapter accepts.
 pub const MAX_PAGE_SIZE: u8 = 100;
@@ -110,17 +111,6 @@ pub struct RecordRef {
     pub uri: String,
     /// CID of the written record.
     pub cid: String,
-}
-
-/// An ATProto blob reference with the MIME type and size the store reported.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BlobRef {
-    /// Raw-codec CID of the blob bytes.
-    pub cid: String,
-    /// MIME type returned by the store.
-    pub mime_type: String,
-    /// Exact blob size in bytes.
-    pub size: u64,
 }
 
 /// One page of records in ascending record-key order.
@@ -445,73 +435,9 @@ impl StorageAdapter for MemoryAdapter {
     }
 }
 
-impl BlobRef {
-    /// Builds the ATProto blob object this reference serializes to.
-    #[must_use]
-    pub fn to_value(&self) -> Value {
-        serde_json::json!({
-            "$type": "blob",
-            "ref": { "$link": self.cid },
-            "mimeType": self.mime_type,
-            "size": self.size,
-        })
-    }
-
-    /// Parses the ATProto blob shape.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError::InvalidRecord`] for a missing or malformed
-    /// `ref.$link`, MIME type, or size.
-    pub fn from_value(value: &Value) -> Result<Self, StorageError> {
-        let object = value.as_object().ok_or(StorageError::InvalidRecord)?;
-        if object.get("$type").and_then(Value::as_str) != Some("blob") {
-            return Err(StorageError::InvalidRecord);
-        }
-        let cid = object
-            .get("ref")
-            .and_then(Value::as_object)
-            .and_then(|reference| reference.get("$link"))
-            .and_then(Value::as_str)
-            .ok_or(StorageError::InvalidRecord)?;
-        parse_raw_cid(cid)?;
-        let mime_type = object
-            .get("mimeType")
-            .and_then(Value::as_str)
-            .ok_or(StorageError::InvalidRecord)?;
-        validate_mime_type(mime_type)?;
-        let size = object
-            .get("size")
-            .and_then(Value::as_u64)
-            .ok_or(StorageError::InvalidRecord)?;
-        Ok(Self {
-            cid: cid.to_string(),
-            mime_type: mime_type.to_string(),
-            size,
-        })
-    }
-}
-
-impl Serialize for BlobRef {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.to_value().serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for BlobRef {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        Self::from_value(&value).map_err(serde::de::Error::custom)
-    }
-}
-
-impl fmt::Display for BlobRef {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{} ({}, {} bytes)",
-            self.cid, self.mime_type, self.size
-        )
+impl From<keytog_core::wire::WireError> for StorageError {
+    fn from(_: keytog_core::wire::WireError) -> Self {
+        Self::InvalidRecord
     }
 }
 

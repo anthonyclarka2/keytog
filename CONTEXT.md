@@ -83,7 +83,9 @@ chunked authenticated containers).
   both the member PUK and Castle epoch. Member-only `grant` mouseholes,
   verify-before-open sender authentication, strict local head continuity,
   encrypted per-object metadata, and fixed upload-attempt cadence with jitter
-  complete the phase. Implementation is next.
+  complete the phase. Implementation started 2026-11-07: 3.A1–3.A2
+  (shared primitives, `BlobRef` move, and the TAK-signed Castle head) are in
+  place; 3.A3–3.A7 and Track B remain.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key
@@ -232,4 +234,5 @@ and any user-facing account-setup flow.
 7. ~~Plan Phase 3 (Castle / Ramparts).~~ Completed 2026-11-06 in
    `plans/PHASE-3.md` and `plans/PHASE-3-SPLIT.md`.
 8. Execute `plans/PHASE-3.md` (Castle head, PUK chain, envelopes, epoch
-   rotation, item/grant, auditor, cadence, and storage integration) next.
+   rotation, item/grant, auditor, cadence, and storage integration). In progress:
+   3.A1–3.A2 landed 2026-11-07; 3.A3–3.A7 and Track B remain.

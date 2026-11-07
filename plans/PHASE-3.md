@@ -1,6 +1,6 @@
 # Phase 3: The Castle / Ramparts Gate
 
-**Status:** Planned 2026-11-06. Implementation not started.
+**Status:** In progress. 3.A1–3.A2 landed 2026-11-07 (shared primitives and the TAK-signed Castle head).
 **Execution base:** the `main` commit containing this revised plan; both worktrees start there.
 **Seams under test:** Seam 1 (`keytog-core` Castle model, crypto, verifier, and
 auditor) and Seam 2 (`keytog-atproto` Castle repository, checkpoint, and session
