@@ -13,7 +13,7 @@ use crate::castle::{CASTLE_SIGNATURE_TYPE, CastleError, CastleId};
 use crate::keys::{EpochKey, XWingPrivateKey, XWingPublicKey};
 use crate::p256::{P256Error, P256PublicKey, P256SigningKey};
 use crate::town::sign::CidSigner;
-use crate::town::{Bytes, TakSigningKey};
+use crate::town::{Bytes, TakPublicKey, TakSigningKey};
 
 fn map_public_key_error(error: P256Error) -> CastleError {
     match error {
@@ -66,6 +66,10 @@ impl Puk {
     #[must_use]
     pub fn private_key(&self) -> XWingPrivateKey {
         XWingPrivateKey::from_seed_bytes(&self.0)
+    }
+
+    pub(crate) fn expose_secret(&self) -> &[u8; 32] {
+        &self.0
     }
 }
 
@@ -197,6 +201,115 @@ impl DevicePublicKey {
             .verify_low_s(message, signature)
             .map_err(CastleError::from)
     }
+}
+
+/// A 32-byte device XWing wrap-key seed.
+///
+/// The wrap key decrypts `deviceEnvelope` records addressed to this device.
+/// `Debug` and `Display` redact private material; dropping the key zeroizes it.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct DeviceWrapKey(Zeroizing<[u8; 32]>);
+
+impl DeviceWrapKey {
+    /// Derives a device wrap key from a raw 32-byte XWing seed.
+    #[must_use]
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        Self(Zeroizing::new(*seed))
+    }
+
+    /// Generates a device wrap key from the operating-system CSPRNG.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CastleError::Entropy`] when the OS CSPRNG fails.
+    pub fn generate() -> Result<Self, CastleError> {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::fill(seed.as_mut_slice()).map_err(|_| CastleError::Entropy)?;
+        Ok(Self(seed))
+    }
+
+    /// Returns the matching XWing public key.
+    #[must_use]
+    pub fn public_key(&self) -> XWingPublicKey {
+        self.private_key().public_key()
+    }
+
+    /// Returns the XWing decryption key for opening device envelopes.
+    #[must_use]
+    pub fn private_key(&self) -> XWingPrivateKey {
+        XWingPrivateKey::from_seed_bytes(&self.0)
+    }
+}
+
+impl fmt::Debug for DeviceWrapKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DeviceWrapKey([REDACTED])")
+    }
+}
+
+impl fmt::Display for DeviceWrapKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// A role-checked key that verifies a Castle signature.
+pub(crate) trait SignatureVerifier {
+    /// Returns the verifier's canonical `did:key`.
+    fn verifier_did_key(&self) -> &str;
+
+    /// Verifies a low-S signature over a raw message.
+    fn verify_message(&self, message: &[u8], signature: &[u8]) -> Result<(), CastleError>;
+}
+
+impl SignatureVerifier for DevicePublicKey {
+    fn verifier_did_key(&self) -> &str {
+        self.did_key()
+    }
+
+    fn verify_message(&self, message: &[u8], signature: &[u8]) -> Result<(), CastleError> {
+        self.verify_low_s(message, signature)
+    }
+}
+
+impl SignatureVerifier for TakPublicKey {
+    fn verifier_did_key(&self) -> &str {
+        self.did_key()
+    }
+
+    fn verify_message(&self, message: &[u8], signature: &[u8]) -> Result<(), CastleError> {
+        self.verify_low_s(message, signature)
+            .map_err(CastleError::from)
+    }
+}
+
+/// Verifies every signature over `record` for one authorized signer.
+pub(crate) fn verify_castle_signatures(
+    record: &Value,
+    signatures: &[CastleSignature],
+    expected_key: &str,
+    verifier: &impl SignatureVerifier,
+    repository: &str,
+) -> Result<(), CastleError> {
+    if signatures.is_empty() {
+        return Err(CastleError::MissingSignatures);
+    }
+    for signature in signatures {
+        if signature.record_type != CASTLE_SIGNATURE_TYPE {
+            return Err(CastleError::InvalidRecordType {
+                expected: CASTLE_SIGNATURE_TYPE,
+            });
+        }
+        if signature.key != expected_key || verifier.verifier_did_key() != expected_key {
+            return Err(CastleError::UnknownSigner);
+        }
+        let cid = castle_content_cid(record, &signature.key, repository)?;
+        if signature.cid != cid.to_string() {
+            return Err(CastleError::SignatureCidMismatch);
+        }
+        verifier.verify_message(cid.to_bytes().as_slice(), signature.signature_bytes())?;
+    }
+    Ok(())
 }
 
 /// An embedded `dev.keytog.castleSignature` attestation.

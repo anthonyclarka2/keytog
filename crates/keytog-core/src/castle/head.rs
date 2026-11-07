@@ -524,6 +524,22 @@ impl CastleHead {
             .is_some_and(|device| device.is_active_at(seq))
     }
 
+    /// Returns whether `device_id` is an active principal device at `seq`.
+    #[must_use]
+    pub fn is_principal_device_active_at(&self, device_id: CastleId, seq: u64) -> bool {
+        self.principal_device_at(device_id, seq).is_some()
+    }
+
+    pub(crate) fn principal_device_at(
+        &self,
+        device_id: CastleId,
+        seq: u64,
+    ) -> Option<&CastleDevice> {
+        self.device(device_id).filter(|device| {
+            device.member_id == self.principal_member_id && device.is_active_at(seq)
+        })
+    }
+
     /// Returns whether `device_id` belongs to `member_id` and both are active at
     /// `seq`.
     #[must_use]
@@ -563,6 +579,20 @@ impl CastleHead {
     ) -> Result<CidCore, CastleError> {
         let value = to_value(self)?;
         castle_content_cid(&value, signature.key(), repository)
+    }
+
+    /// Revalidates and re-signs a head after a crate-internal state change.
+    #[allow(dead_code)] // Phase 3.A5 revocation and rotation plans use this.
+    pub(crate) fn re_sign(
+        &mut self,
+        trust_pin: &TownTrustPin,
+        tak_signer: &TakSigningKey,
+    ) -> Result<(), CastleError> {
+        if tak_signer.did_key() != trust_pin.tak_did_key() {
+            return Err(CastleError::TakSignerMismatch);
+        }
+        self.validate_static(trust_pin, &CastleHistoryLimits::default())?;
+        self.sign_in_place(tak_signer, trust_pin.repository_did())
     }
 
     /// Verifies the head's static shape and TAK signature with default limits.

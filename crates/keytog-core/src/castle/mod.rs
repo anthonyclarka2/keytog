@@ -4,24 +4,51 @@
 //! history, PUK and device keys, and the shared primitives used by envelopes,
 //! epoch links, items, and grants. No I/O, network, or terminal code lives here.
 
+mod aad;
+mod envelope;
 mod error;
 mod head;
 mod id;
 mod keys;
+pub mod zone;
 
+use serde::Serialize;
+use serde_json::Value;
+
+pub use envelope::{
+    CastleEpochLink, Cenvelope, DeviceEnvelope, PukRotation, resolve_epoch, resolve_puk,
+};
 pub use error::CastleError;
 pub use head::{
     CastleDevice, CastleHead, CastleHistoryLimits, CastleMember, DEFAULT_MAX_DEVICES,
     DEFAULT_MAX_MEMBERS,
 };
 pub use id::{CASTLE_ID_TEXT_LEN, CastleId};
-pub use keys::{CastleKeyring, CastleSignature, DevicePublicKey, DeviceSigningKey, Puk};
+pub use keys::{
+    CastleKeyring, CastleSignature, DevicePublicKey, DeviceSigningKey, DeviceWrapKey, Puk,
+};
+
+pub(crate) fn record_value<T: Serialize>(record: &T) -> Result<Value, CastleError> {
+    serde_json::to_value(record).map_err(|_| CastleError::Encoding)
+}
 
 /// NSID of the singleton Castle head record.
 pub const CASTLE_HEAD_TYPE: &str = "dev.keytog.castleHead";
 
 /// NSID of an embedded Castle signature.
 pub const CASTLE_SIGNATURE_TYPE: &str = "dev.keytog.castleSignature";
+
+/// NSID of a Castle epoch envelope.
+pub const CENVELOPE_TYPE: &str = "dev.keytog.cenvelope";
+
+/// NSID of a member PUK envelope for one device.
+pub const DEVICE_ENVELOPE_TYPE: &str = "dev.keytog.deviceEnvelope";
+
+/// NSID of a TAK-signed PUK rotation link.
+pub const PUK_ROTATION_TYPE: &str = "dev.keytog.pukRotation";
+
+/// NSID of a principal-signed backward Castle epoch link.
+pub const CASTLE_EPOCH_LINK_TYPE: &str = "dev.keytog.castleEpochLink";
 
 /// The only Castle zone value.
 pub const CASTLE_ZONE: &str = "castle";

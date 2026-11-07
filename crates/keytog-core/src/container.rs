@@ -66,7 +66,7 @@ impl ZoneId {
     ///
     /// The `match` is exhaustive, so a new variant fails to compile until it has
     /// a wire value.
-    const fn wire_byte(self) -> u8 {
+    pub(crate) const fn wire_byte(self) -> u8 {
         match self {
             Self::Castle => 1,
             Self::Keep => 2,

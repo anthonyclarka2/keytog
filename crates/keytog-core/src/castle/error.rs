@@ -3,6 +3,7 @@
 use crate::attest::AttestError;
 use crate::datamodel::DataModelError;
 use crate::town::TownError;
+use crate::wrap::WrapError;
 
 /// Errors from Castle construction, signing, and verification.
 ///
@@ -110,6 +111,39 @@ pub enum CastleError {
     /// A signature's `cid` does not match its record content CID.
     #[error("signature CID does not match the record content")]
     SignatureCidMismatch,
+    /// A wrapped key is malformed or has the wrong length.
+    #[error("invalid Castle envelope")]
+    InvalidEnvelope,
+    /// A Castle AEAD operation failed.
+    #[error("Castle authentication failed")]
+    Authentication,
+    /// A sender head sequence lies outside the verified head history.
+    #[error("sender head sequence is outside the head history")]
+    SenderHeadOutOfRange,
+    /// A sender device is not an active principal device.
+    #[error("sender device is not an authorized sender")]
+    UnauthorizedSender,
+    /// An envelope or rotation does not match the head state.
+    #[error("record does not match the Castle head")]
+    HeadMismatch,
+    /// An opened PUK does not derive the head's public key.
+    #[error("PUK does not match the head")]
+    PukMismatch,
+    /// A record names an epoch outside the head's history.
+    #[error("epoch does not match the Castle head")]
+    EpochMismatch,
+    /// An epoch-link chain is missing a transition.
+    #[error("Castle epoch chain is broken")]
+    ChainBroken,
+    /// An epoch-link or PUK chain contains a branch or cycle.
+    #[error("Castle key chain contains a branch or cycle")]
+    ChainBranch,
+    /// A PUK rotation does not bind the head member.
+    #[error("PUK rotation does not match the head")]
+    RotationMismatch,
+    /// A PUK chain is missing a rotation or generation.
+    #[error("PUK chain is broken")]
+    PukChainBroken,
     /// A CID string is not a blessed CIDv1.
     #[error("invalid CID")]
     InvalidCid,
@@ -122,6 +156,9 @@ pub enum CastleError {
     /// A content CID or signature failed attestation validation.
     #[error(transparent)]
     Attest(AttestError),
+    /// An HPKE envelope operation failed.
+    #[error(transparent)]
+    Wrap(#[from] WrapError),
 }
 
 impl From<AttestError> for CastleError {

@@ -1,6 +1,6 @@
 # Phase 3 Parallel Split
 
-**Status:** In progress. 3.A1–3.A2 landed 2026-11-07.
+**Status:** In progress. 3.A1–3.A3 landed 2026-11-07.
 **Execution base:** the `main` commit containing this revised plan; both worktrees start there.
 **Plan:** `plans/PHASE-3.md`.
 
