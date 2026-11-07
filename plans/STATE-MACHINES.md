@@ -1,0 +1,73 @@
+# State Machines: Registry and Enforcement Status
+
+**Created:** 2026-11-07
+**Source review:** `plans/REVIEW-2026-11-07-STATE-MACHINES.md`
+**Scope:** Cross-call state in `keytog-core`, `keytog-atproto`, the local
+journals/checkpoints, and the planned Castle lifecycle.
+
+This is the living registry. When a phase adds or changes a sequence, chain,
+journal, checkpoint, session, or retry loop, update the affected row in the same
+change. A state machine is **encoded** when one named transition function or a
+type prevents illegal states; it is **open** when callers must remember a check.
+
+## Status legend
+
+| Status | Meaning |
+|---|---|
+| `Fix now` | Small, high-impact gap. Land before the next feature slice. |
+| `Before A4` | Must land before the item/grant APIs take the unverified type. |
+| `Before Phase 5` | Required before multi-writer, multi-process, or CLI use. |
+| `Planned` | The machine is specified but not implemented; encode it in the named slice. |
+| `Encoded` | Enforcement is centralized and tested. Keep it that way. |
+| `Documented` | Accepted limitation; no code fix without a new trust input. |
+| `No action` | Contained or test-only. |
+
+## Registry
+
+| ID | Machine / commit point | State tuple | Legal transitions and enforcement | Status |
+|---|---|---|---|---|
+| SM-1 | `MemoryAdapter::apply_writes` batch commit (`keytog-atproto/src/storage.rs:400-445`) | committed record map + pending batch | validate all → mutate snapshot → replace map. The replace is unlocked, so concurrent commits are lost. | **Fix now.** Hold the write guard across the whole transition; add a concurrent-batch test. |
+| SM-2 | Castle head verification before record use (`castle/envelope.rs` verify/open; `castle/head.rs:604`) | `(trust_pin, CastleHead, record)` | seal verifies the head; verify/open accept any head. A forged head can authorize a sender the TAK never approved. | **Before A4.** `VerifiedCastleHead` newtype; all record/auditor/repository APIs take it. |
+| SM-3 | Castle head successor (`castle/head.rs:656-735`) | `(headSeq, prev, epoch, principal, members, devices, PUK id/generation/key)` | `next` builds only `headSeq+1` with `prev = previous CID`; `check_successor` checks retained history, removals, epoch steps, PUK generation steps. Principal continuity and same-id/generation PUK-key equality are unchecked. | **Fix now.** Compare principal; require PUK-key equality when id/generation are unchanged; negative tests. |
+| SM-4 | Town writer append (`town/writer.rs:149-155, 212-240`) | `(manifest, pin, signer, previous_head)` | `append` checks `prev`/sequence/manifest binding, signs entry and head. It does not verify the previous head signature and keeps no cursor, so one head can be reused into a fork. | **Fix now in part.** Verify the previous head; decide whether a writer cursor/typestate is required beyond the one-writer rule. |
+| SM-5 | `TownRepository::update_manifest` (`keytog-atproto/src/town_repo.rs:130-167`) | `(manifest seq/CID, head entrySeq/entryHead, entries)` | read current → verify → check sequence/head preservation → unconditional `apply_writes`. A concurrent append can be overwritten by the stale head. | **Before Phase 5.** Add CAS to the batch or commit the head last with `swap_cid`; race test. |
+| SM-6 | PDS session (`keytog-atproto/src/pds.rs:201-204, 378-399, 470-496, 774-780`) | `(access JWT, refresh JWT, server generation, dead flag)` | login → install; 401 → refresh once under lock → retry. Empty JWTs count as active, no dead state, and non-idempotent writes are retried. | **Fix now.** Reject empty tokens; explicit `Active`/`Dead`; retry only idempotent requests; document timeout ambiguity. |
+| SM-7 | `LocalReplicaAdapter` journal (`keytog-atproto/src/local.rs:185-190, 596-613, 757, 773-842`) | `(metadata, journal, records, blobs)` | validate → durable journal → apply records → delete journal; recovery rolls back. Mutex is per instance; readers do not participate. | **Same-instance now; cross-process before multi-process.** Reader lock; then a shared lock file or an explicit single-process contract. |
+| SM-8 | `FileAnchorPublisher` append log (`keytog-atproto/src/anchor_store.rs:83-177`) | append-only JSONL + last anchor per vault | read latest → `check_monotonic` → append line → fsync. Per-instance mutex; a crash-partial final line fails the whole log. | **Before multi-process.** Interprocess lock; partial-line repair or fail-closed recovery policy. |
+| SM-9 | Castle epoch/PUK chains (`castle/envelope.rs:868-962`) | `(head epoch/PUK, epoch links, PUK rotations, current key)` | walk backward one step per link; verify signature before unwrap; reject gaps, branches, cycles, generation gaps. | **Encoded.** Optional `EpochChain`/`PukChain` deep module to shrink caller setup. |
+| SM-10 | Town manifest revision (`town/manifest.rs:29-42, 86-132`) | `(manifestSeq, ordered delegations, createdAt, signature)` | `new` accepts any nonzero seq; `revise` appends relative to the receiver. Same-sequence forks are detectable only by an anchor at that sequence. | **Scheduled with SM-5.** Require genesis seq 1; CAS plus anchors for revisions. |
+| SM-11 | Town head reissue (`town/head.rs:65-105`) | `(manifest CID/seq, entryHead, entrySeq)` | TAK signs a head binding a caller-supplied entry tip. A stale tip truncates the chain; anchors catch rollback only when present. | **Documented; optional fix.** A `VerifiedChainTip` parameter would prevent accidental truncation. |
+| SM-12 | Town transition clock (`town/writer.rs:149-168`; `town/validate.rs:339-411`) | `(caller now, delegation interval/revocation, entry createdAt, signature issuedAt)` | writer checks publisher validity at `now`; verifier checks at `issuedAt`. A revoked publisher can backdate into an old window. | **Documented.** No trusted time. Add monotonic timestamps as defense in depth; record the limit in `SECURITY.md`. |
+| SM-13 | Castle envelope freshness (`castle/envelope.rs:975-1002`) | `(senderDeviceId, senderHeadSeq, head history)` | sender must be active at the claimed sequence; historical senders remain valid. `senderHeadSeq` is self-asserted. | **Documented.** Write-integrity limit already in `PHASE-3.md`; surface author/epoch/sequence to readers. |
+| SM-14 | MIME attempt/reseal gate (`keytog-atproto/src/mime.rs:30-82`) | `(attempt count, sealer, last BlobRef)` | seal → upload generic → check size/CID → require generic MIME → success or retry. Fresh nonce is a doc contract; builder may ignore `BlobRef`. | **No action now.** A6 session executor owns sealing and fixed attempts. |
+| SM-15 | Hostile wrapper observation log (`keytog-atproto/src/hostile.rs:93-229`) | `(mutation, observed heads, recorded bytes)` | `TruncateHead` depends on prior observations; `observe_head` trusts shape; logs grow without bound. | **Test-only.** Cap history; not production risk. |
+| SM-16 | Castle checkpoint, staged revocation, cadence (`plans/PHASE-3.md:520-616, 855-893`) | `(head, checkpoint, rollback_checked, staged records, session plan)` | no checkpoint → baseline unchecked; +1 → link/fsync/checked; gap → unchecked; lower/equivocation → reject. Revocation stages wraps then head CAS. Session plan fixes upload/record counts. | **Planned.** Encode in A5/A6 as `CastleState<Unchecked/Checked>`, `RevocationPlan::commit`, and validated `SessionPlan`. |
+| SM-17 | Container header, Shamir share set, archive tags | `(true/padded chunk counts, share set fields, format tag)` | all checks live inside one open/decode/import transition; fail closed. | **No action.** Contained and well tested. |
+
+## Encoded reference machines
+
+These are already explicit and should stay the pattern for new state:
+
+- **Town entry chain:** `TownVerifier` owns `expected_seq`, `previous_cid`, and
+  `anchor_matched`; `finish` consumes `self`.
+- **Town delegation lifecycle:** active/expired/revoked intervals and
+  non-overlap are validated in `town/validate.rs`.
+- **Castle head transitions:** genesis and `next` derive sequence and `prev`;
+  `check_successor` checks retained history.
+- **Castle epoch/PUK chains:** SM-9.
+- **Local replica journal:** SM-7 after locking is fixed.
+- **Anchor log:** SM-8 after locking is fixed.
+- **Container object header:** SM-17.
+
+## Update rule
+
+For each change that adds state:
+
+1. Name the commit point (the single write/check that makes the transition
+   durable).
+2. Name the recovery path after a crash, timeout, or conflict.
+3. Add a transition-matrix test and one bypass test (skip, replay, or race).
+4. Update this row and the phase plan in the same commit.
+
+The full review rationale and fix order live in
+`plans/REVIEW-2026-11-07-STATE-MACHINES.md`.

@@ -3,15 +3,16 @@
 **Status:** Active. Principal decisions D1–D10 confirmed 2026-11-03. Phases 0–2
 are complete: scaffold and KAT harness, `tck-frame/v1` and adversary inspector,
 then the storage seam, MIME gate, Town gate, local anchor log, and
-`TownRepository`. Phase 2 is recorded in `plans/PHASE-2.md`; Phase 3 (Castle /
-Ramparts) is planned in `plans/PHASE-3.md` and `plans/PHASE-3-SPLIT.md`, with
-execution next. Phase 2 post-completion hardening (2026-11-06) adds upload CID
-verification, XRPC timeouts, error redaction, append/update verification, and
-anchor `O_NOFOLLOW`; `SECURITY.md` records the pre-alpha posture and known
-limitations. Post-review fixes (2026-11-03) are recorded in
-`plans/RESEARCH-atproto-keybase.md` Revision 2.1 and in each phase file. D2
-remains the `dev.keytog.*` placeholder; production Town records remain blocked
-until it is replaced.
+`TownRepository`. Phase 2 is recorded in `plans/PHASE-2.md`. Phase 3 (Castle /
+Ramparts) is in progress: 3.A1–3.A3 (shared primitives, TAK-signed head,
+envelopes, PUK rotation, and epoch links) landed 2026-11-07; the remaining
+slices are tracked in `plans/PHASE-3.md` and `plans/PHASE-3-SPLIT.md`. Phase 2
+post-completion hardening (2026-11-06) adds upload CID verification, XRPC
+timeouts, error redaction, append/update verification, and anchor `O_NOFOLLOW`;
+`SECURITY.md` records the pre-alpha posture and known limitations. Post-review
+fixes (2026-11-03) are recorded in `plans/RESEARCH-atproto-keybase.md` Revision
+2.1 and in each phase file. D2 remains the `dev.keytog.*` placeholder;
+production Town records remain blocked until it is replaced.
 **Architecture & Evidence:** `plans/RESEARCH-atproto-keybase.md`.
 **User Safety Input:** `plans/USER-MISTAKES.md`. Apply the CLI foundation
 guardrails before the first user-facing CLI flow, and the phase-specific
@@ -152,6 +153,52 @@ review in `plans/RESEARCH-atproto-keybase.md` Revision 2.1 and from SPEC §9
   AAD binds `object_id`, not `rkey`, but per-object Keep records carry a signed
   `rkey` and a relocated record is rejected. Test the Keep relocation case in
   Phase 4.
+
+## State-machine review gate
+
+`plans/STATE-MACHINES.md` is the living registry of cross-call state and its
+enforcement status. `plans/REVIEW-2026-11-07-STATE-MACHINES.md` records the
+2026-11-07 audit and rationale. The reusable workflow is the
+`state-machine-review` skill.
+
+Apply the gate at four points:
+
+1. **Phase planning:** run `state-machine-review` once per seam, before writing
+   implementation code. Feed the transition rows into the phase plan.
+2. **Diff review:** when a change touches a stateful module, run the skill as
+   the **State** axis beside Standards and Spec. Block on:
+   - a new cross-call field with no named transition function;
+   - a public function that takes a value whose verification precondition is not
+     encoded in its type;
+   - a check-then-write across an await without CAS or a lock;
+   - a new sequence, chain, journal, or checkpoint without gap, replay, and
+     fork tests.
+3. **PR body:** add a **State delta** section naming the state tuple, transitions
+   added or removed, the bypass considered, and the test names.
+4. **Phase completion:** update `plans/STATE-MACHINES.md`, confirm every new
+   machine has one commit point and one recovery path, and land the transition
+   and bypass tests.
+
+Standard test patterns: one test per legal and rejected transition edge, one
+concrete bypass test per accepted risk, barrier or crash-point tests for
+concurrent batches and journals, and `trybuild` compile-fail tests only for
+security-critical typestates such as `VerifiedCastleHead` and checked
+checkpoints.
+
+Current fix order from the registry:
+
+1. `SM-1`, `SM-3`, and `SM-6` now: storage batch atomicity, Castle successor
+   continuity, and PDS session state.
+2. `SM-2` before Phase 3 slice A4: require `VerifiedCastleHead` for every Castle
+   record verification and open.
+3. `SM-5` and `SM-10` before Phase 5: Town manifest/head CAS and genesis
+   sequence discipline.
+4. `SM-7` and `SM-8` before multi-process use: local replica and anchor-log
+   locking plus partial-line recovery.
+5. `SM-16` in Phase 3 A5/A6: encode the Castle checkpoint, staged revocation,
+   and session cadence as typestates or validated plans.
+6. `SM-11` through `SM-13`: document the accepted trust limits in `SECURITY.md`;
+   no local check can substitute for trusted time or a trusted append-only log.
 
 ## Code-quality backlog
 

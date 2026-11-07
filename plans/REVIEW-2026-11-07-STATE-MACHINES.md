@@ -6,7 +6,8 @@
 **Method:** Three parallel `explore` subagents (core, storage, plan/documented
 state), followed by direct source verification of every high-impact claim.
 **Status:** Findings open unless marked. No production code changed by this
-review.
+review. The living registry is `plans/STATE-MACHINES.md`; the reusable workflow
+is the `state-machine-review` skill.
 
 ## Verdict
 
@@ -80,6 +81,11 @@ fully encapsulated verifier loops are excluded.
 8. Document SM-11 through SM-13 in `SECURITY.md`; no code change.
 
 ## Proposed workflow integration
+
+**Implemented 2026-11-07:** the living registry is `plans/STATE-MACHINES.md` and
+the skill is `/Users/ajc/.agents/skills/state-machine-review/SKILL.md`. The
+remaining fits are recorded in `plans/ROADMAP.md` under "State-machine review
+gate".
 
 ### 1. Keep a living registry
 
