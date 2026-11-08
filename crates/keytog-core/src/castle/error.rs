@@ -144,6 +144,15 @@ pub enum CastleError {
     /// The encrypted logical header is malformed or exceeds its cap.
     #[error("invalid Castle payload header")]
     InvalidHeader,
+    /// The current head is older than the local checkpoint.
+    #[error("Castle head rolled back behind the checkpoint")]
+    HeadRollback,
+    /// Two different heads share the checkpoint sequence.
+    #[error("Castle head equivocation at the checkpoint sequence")]
+    HeadEquivocation,
+    /// The Castle audit found a structural problem or unclean coverage.
+    #[error(transparent)]
+    Audit(#[from] CastleAuditError),
     /// An epoch-link chain is missing a transition.
     #[error("Castle epoch chain is broken")]
     ChainBroken,
@@ -180,6 +189,26 @@ impl From<AttestError> for CastleError {
             other => Self::Attest(other),
         }
     }
+}
+
+/// Structural failures and unclean coverage from [`crate::castle::CastleAuditor`].
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum CastleAuditError {
+    /// Two members share one PUK public key.
+    #[error("duplicate member PUK public key")]
+    DuplicatePukKey,
+    /// Two devices share a signing key or wrap key.
+    #[error("duplicate device signing or wrap key")]
+    DuplicateDeviceKey,
+    /// The audit completed but found stale or missing records.
+    #[error("Castle audit found {stale} stale and {missing} missing record(s)")]
+    Unclean {
+        /// Number of stale records.
+        stale: usize,
+        /// Number of missing current records.
+        missing: usize,
+    },
 }
 
 impl From<TownError> for CastleError {

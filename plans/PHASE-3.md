@@ -1,6 +1,6 @@
 # Phase 3: The Castle / Ramparts Gate
 
-**Status:** In progress. 3.A1–3.A3 landed 2026-11-07 (shared primitives, the TAK-signed head, envelopes, PUK chain, and epoch links), with 3.A3's negative-path tests closed the same day. 3.A4 landed 2026-11-08 (items, DEK wrap, encrypted header, grants, blob validation).
+**Status:** In progress. 3.A1–3.A3 landed 2026-11-07 (shared primitives, the TAK-signed head, envelopes, PUK chain, and epoch links), with 3.A3's negative-path tests closed the same day. 3.A4 landed 2026-11-08 (items, DEK wrap, encrypted header, grants, blob validation), and 3.A5 landed the same day (rotation/revocation plans, checkpoint comparison, and the auditor).
 **Execution base:** the `main` commit containing this revised plan; both worktrees start there.
 **Seams under test:** Seam 1 (`keytog-core` Castle model, crypto, verifier, and
 auditor) and Seam 2 (`keytog-atproto` Castle repository, checkpoint, and session
@@ -767,6 +767,17 @@ AAD bytes are pinned in `castle::aad`.
   `rotate_epoch`.
 - `CastleAuditor`, `CastleAuditReport`, and checkpoint comparison.
 - Head history authorization for old envelopes.
+
+**Coverage note (2026-11-08):** `castle_rotation.rs` covers five-member
+revocation (four cenvelopes, one link, under 10 KiB), old-epoch reads through the
+new link, device revocation with PUK and epoch rotation, last-device rejection,
+PUK rotation without an epoch change, and a future mousehole grant that the
+removed device cannot open. `castle_audit.rs` covers clean coverage, missing
+envelopes, required and unique epoch links, PUK-chain reachability, duplicate
+PUK/device keys, direct successors, gaps, rollback, equivocation, and a broken
+`prev`. `castle::audit` unit tests cover stale PUK envelopes, current-epoch
+envelopes for removed members, new-generation envelopes for removed devices,
+and unknown senders.
 
 ### Slice 3.A6 — Cadence and padding
 

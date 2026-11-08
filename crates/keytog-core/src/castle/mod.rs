@@ -5,6 +5,7 @@
 //! epoch links, items, and grants. No I/O, network, or terminal code lives here.
 
 mod aad;
+mod audit;
 mod envelope;
 mod error;
 mod head;
@@ -13,15 +14,19 @@ mod item;
 mod keys;
 mod payload;
 mod record;
+mod rotation;
 pub mod zone;
 
 use serde::Serialize;
 use serde_json::Value;
 
+pub use audit::{
+    CastleAuditReport, CastleAuditor, CastleCheckpointStatus, CastleMemberAudit, compare_checkpoint,
+};
 pub use envelope::{
     CastleEpochLink, Cenvelope, DeviceEnvelope, PukRotation, resolve_epoch, resolve_puk,
 };
-pub use error::CastleError;
+pub use error::{CastleAuditError, CastleError};
 pub use head::{
     CastleDevice, CastleHead, CastleHistoryLimits, CastleMember, DEFAULT_MAX_DEVICES,
     DEFAULT_MAX_MEMBERS, VerifiedCastleHead,
@@ -34,6 +39,10 @@ pub use keys::{
 pub use payload::{
     CASTLE_PAYLOAD_MAGIC, CastlePayloadHeader, MAX_CASTLE_HEADER_LEN, MAX_CASTLE_KIND_LEN,
     MAX_CASTLE_MEDIA_TYPE_LEN, MAX_CASTLE_NAME_LEN,
+};
+pub use rotation::{
+    CastleRotation, CastleRotationParams, DeviceRevocationParams, DeviceRevocationPlan,
+    PukRotationParams, PukRotationPlan,
 };
 
 pub(crate) fn record_value<T: Serialize>(record: &T) -> Result<Value, CastleError> {

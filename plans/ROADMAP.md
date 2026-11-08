@@ -5,9 +5,10 @@ are complete: scaffold and KAT harness, `tck-frame/v1` and adversary inspector,
 then the storage seam, MIME gate, Town gate, local anchor log, and
 `TownRepository`. Phase 2 is recorded in `plans/PHASE-2.md`. Phase 3 (Castle /
 Ramparts) is in progress: 3.A1–3.A3 (shared primitives, TAK-signed head,
-envelopes, PUK rotation, and epoch links) landed 2026-11-07, and 3.A4
-(items, object-DEK wrap, encrypted `CKP1` header, and grants) landed
-2026-11-08; the remaining slices are tracked in `plans/PHASE-3.md` and
+envelopes, PUK rotation, and epoch links) landed 2026-11-07; 3.A4 (items,
+object-DEK wrap, encrypted `CKP1` header, and grants) and 3.A5
+(rotation/revocation plans, checkpoint comparison, and auditor) landed
+2026-11-08. The remaining slices are tracked in `plans/PHASE-3.md` and
 `plans/PHASE-3-SPLIT.md`. Phase 2
 post-completion hardening (2026-11-06) adds upload CID verification, XRPC
 timeouts, error redaction, append/update verification, and anchor `O_NOFOLLOW`;
@@ -196,8 +197,10 @@ Status from the registry (2026-11-08):
    explicit state, and Town manifests require genesis sequence 1.
 2. **Partially fixed:** `SM-7` (same-instance reader/writer lock) and `SM-8`
    (partial-line repair). Interprocess locks remain before multi-process use.
-3. **Planned:** `SM-16` in Phase 3 A5/A6. Encode the Castle checkpoint, staged
-   revocation, and session cadence as typestates or validated plans.
+3. **Partially fixed:** `SM-16`. A5 added `compare_checkpoint`, the rotation,
+   PUK-rotation, and device-revocation plans, and the auditor. Track B still
+   needs the typed repository state, and A6 still needs the validated session
+   plan.
 4. **Documented:** `SM-11` through `SM-13` in `SECURITY.md`. No local check can
    substitute for trusted time or a trusted append-only log.
 

@@ -639,11 +639,16 @@ impl PukRotation {
         if self.head_seq == 0 || self.head_seq > head.head_seq() || self.generation < 2 {
             return Err(CastleError::HeadMismatch);
         }
+        if self.from_puk_id == self.to_puk_id {
+            return Err(CastleError::RotationMismatch);
+        }
         let member = head
             .member(self.member_id)
             .ok_or(CastleError::UnknownMember)?;
         if member.puk_generation() < self.generation
-            || (member.puk_generation() == self.generation && member.puk_id() != self.to_puk_id)
+            || (member.puk_generation() == self.generation
+                && (member.puk_id() != self.to_puk_id
+                    || member.puk_key().as_slice() != self.to_puk_key.as_slice()))
         {
             return Err(CastleError::RotationMismatch);
         }

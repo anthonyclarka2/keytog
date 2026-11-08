@@ -93,7 +93,8 @@ chunked authenticated containers).
   (shared primitives, `BlobRef` move, the TAK-signed Castle head, and
   cenvelope/deviceEnvelope/PUK-rotation/epoch-link records with
   verify-before-open chains) are in place; 3.A4 adds `citem`, `grant`, the
-  `CKP1` encrypted header, object-DEK wrapping, and blob validation; 3.A5–3.A7
+  `CKP1` encrypted header, object-DEK wrapping, and blob validation; 3.A5 adds
+  rotation/revocation plans, checkpoint comparison, and the auditor; 3.A6–3.A7
   and Track B remain.
 - State-machine review fixes (2026-11-08): SM-1 through SM-7 and SM-10 are
   fixed, including a `VerifiedCastleHead` typestate, Town writer cursor and
@@ -249,5 +250,6 @@ and any user-facing account-setup flow.
    `plans/PHASE-3.md` and `plans/PHASE-3-SPLIT.md`.
 8. Execute `plans/PHASE-3.md` (Castle head, PUK chain, envelopes, epoch
    rotation, item/grant, auditor, cadence, and storage integration). In progress:
-   3.A1–3.A4 landed (head/envelopes/epoch links 2026-11-07; items, DEK
-   wrap, encrypted header, and grants 2026-11-08); 3.A5–3.A7 and Track B remain.
+   3.A1–3.A5 landed (head/envelopes/epoch links 2026-11-07; items, DEK
+   wrap, encrypted header, grants, rotation/revocation plans, checkpoint
+   comparison, and auditor 2026-11-08); 3.A6–3.A7 and Track B remain.

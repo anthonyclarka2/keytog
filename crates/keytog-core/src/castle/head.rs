@@ -439,23 +439,7 @@ impl CastleHead {
             return Err(CastleError::PrincipalRemoval);
         }
         self.next(trust_pin, tak_signer, |members, devices, next_seq| {
-            let member = members
-                .iter_mut()
-                .find(|member| member.member_id == member_id)
-                .ok_or(CastleError::UnknownMember)?;
-            if member.removed_at_seq.is_some() {
-                return Err(CastleError::InvalidHistory);
-            }
-            member.removed_at_seq = Some(next_seq);
-            for device in devices
-                .iter_mut()
-                .filter(|device| device.member_id == member_id)
-            {
-                if device.removed_at_seq.is_none() {
-                    device.removed_at_seq = Some(next_seq);
-                }
-            }
-            Ok(())
+            remove_member_entries(members, devices, next_seq, member_id)
         })
     }
 
@@ -477,27 +461,7 @@ impl CastleHead {
         device_id: CastleId,
     ) -> Result<Self, CastleError> {
         self.next(trust_pin, tak_signer, |_, devices, next_seq| {
-            let index = devices
-                .iter()
-                .position(|device| device.device_id == device_id)
-                .ok_or(CastleError::UnknownDevice)?;
-            if devices[index].removed_at_seq.is_some() {
-                return Err(CastleError::InvalidHistory);
-            }
-            let member_id = devices[index].member_id;
-            let remaining = devices
-                .iter()
-                .filter(|candidate| {
-                    candidate.member_id == member_id
-                        && candidate.device_id != device_id
-                        && candidate.is_active_at(next_seq)
-                })
-                .count();
-            if remaining == 0 {
-                return Err(CastleError::LastDevice);
-            }
-            devices[index].removed_at_seq = Some(next_seq);
-            Ok(())
+            remove_device_entries(devices, next_seq, device_id)
         })
     }
 
@@ -821,6 +785,20 @@ impl CastleHead {
             u64,
         ) -> Result<(), CastleError>,
     ) -> Result<Self, CastleError> {
+        self.next_inner(trust_pin, tak_signer, false, apply)
+    }
+
+    fn next_inner(
+        &self,
+        trust_pin: &TownTrustPin,
+        tak_signer: &TakSigningKey,
+        rotate_epoch: bool,
+        apply: impl FnOnce(
+            &mut Vec<CastleMember>,
+            &mut Vec<CastleDevice>,
+            u64,
+        ) -> Result<(), CastleError>,
+    ) -> Result<Self, CastleError> {
         if tak_signer.did_key() != trust_pin.tak_did_key() {
             return Err(CastleError::TakSignerMismatch);
         }
@@ -829,6 +807,11 @@ impl CastleHead {
             .checked_add(1)
             .filter(|seq| *seq <= MAX_SAFE_INTEGER)
             .ok_or(CastleError::SequenceOutOfRange)?;
+        let next_epoch = if rotate_epoch {
+            next_counter(self.epoch)?
+        } else {
+            self.epoch
+        };
         let mut members = self.members.clone();
         let mut devices = self.devices.clone();
         apply(&mut members, &mut devices, next_seq)?;
@@ -839,7 +822,7 @@ impl CastleHead {
             zone: CASTLE_ZONE.to_string(),
             head_seq: next_seq,
             prev: Some(self.record_cid()?.to_string()),
-            epoch: self.epoch,
+            epoch: next_epoch,
             principal_member_id: self.principal_member_id,
             members,
             devices,
@@ -848,6 +831,111 @@ impl CastleHead {
         head.validate_static(trust_pin, &CastleHistoryLimits::default())?;
         head.sign_in_place(tak_signer, trust_pin.repository_did())?;
         Ok(head)
+    }
+
+    /// Returns a successor with the next Castle epoch and no membership change.
+    pub(crate) fn with_epoch_rotated(
+        &self,
+        trust_pin: &TownTrustPin,
+        tak_signer: &TakSigningKey,
+    ) -> Result<Self, CastleError> {
+        self.next_inner(trust_pin, tak_signer, true, |_, _, _| Ok(()))
+    }
+
+    /// Returns a successor that removes a member and rotates the Castle epoch.
+    pub(crate) fn with_member_removed_at_new_epoch(
+        &self,
+        trust_pin: &TownTrustPin,
+        tak_signer: &TakSigningKey,
+        member_id: CastleId,
+    ) -> Result<Self, CastleError> {
+        if member_id == self.principal_member_id {
+            return Err(CastleError::PrincipalRemoval);
+        }
+        self.next_inner(
+            trust_pin,
+            tak_signer,
+            true,
+            move |members, devices, next_seq| {
+                remove_member_entries(members, devices, next_seq, member_id)
+            },
+        )
+    }
+
+    /// Returns a successor that rotates one member's PUK.
+    pub(crate) fn with_puk_rotated(
+        &self,
+        trust_pin: &TownTrustPin,
+        tak_signer: &TakSigningKey,
+        member_id: CastleId,
+        new_puk_id: CastleId,
+        new_puk_key: &XWingPublicKey,
+    ) -> Result<Self, CastleError> {
+        let current_seq = self.head_seq;
+        self.next(trust_pin, tak_signer, move |members, _, _| {
+            let member = members
+                .iter_mut()
+                .find(|member| member.member_id == member_id)
+                .ok_or(CastleError::UnknownMember)?;
+            if !member.is_active_at(current_seq) {
+                return Err(CastleError::UnknownMember);
+            }
+            member.puk_id = new_puk_id;
+            member.puk_key = Bytes::new(new_puk_key.to_bytes().to_vec());
+            member.puk_generation = next_counter(member.puk_generation)?;
+            Ok(())
+        })
+    }
+
+    /// Returns a successor that removes a device, rotates the member PUK, and
+    /// rotates the Castle epoch in one head transition.
+    pub(crate) fn with_device_removed_at_new_epoch(
+        &self,
+        trust_pin: &TownTrustPin,
+        tak_signer: &TakSigningKey,
+        device_id: CastleId,
+        new_puk_id: CastleId,
+        new_puk_key: &XWingPublicKey,
+    ) -> Result<Self, CastleError> {
+        let current_seq = self.head_seq;
+        self.next_inner(
+            trust_pin,
+            tak_signer,
+            true,
+            move |members, devices, next_seq| {
+                let index = devices
+                    .iter()
+                    .position(|device| device.device_id == device_id)
+                    .ok_or(CastleError::UnknownDevice)?;
+                if devices[index].removed_at_seq.is_some() {
+                    return Err(CastleError::InvalidHistory);
+                }
+                let member_id = devices[index].member_id;
+                let remaining = devices
+                    .iter()
+                    .filter(|candidate| {
+                        candidate.member_id == member_id
+                            && candidate.device_id != device_id
+                            && candidate.is_active_at(next_seq)
+                    })
+                    .count();
+                if remaining == 0 {
+                    return Err(CastleError::LastDevice);
+                }
+                let member = members
+                    .iter_mut()
+                    .find(|member| member.member_id == member_id)
+                    .ok_or(CastleError::UnknownMember)?;
+                if !member.is_active_at(current_seq) {
+                    return Err(CastleError::UnknownMember);
+                }
+                member.puk_id = new_puk_id;
+                member.puk_key = Bytes::new(new_puk_key.to_bytes().to_vec());
+                member.puk_generation = next_counter(member.puk_generation)?;
+                devices[index].removed_at_seq = Some(next_seq);
+                Ok(())
+            },
+        )
     }
 
     fn sign_in_place(
@@ -947,6 +1035,59 @@ impl CastleHead {
         }
         Ok(())
     }
+}
+
+fn remove_member_entries(
+    members: &mut [CastleMember],
+    devices: &mut [CastleDevice],
+    next_seq: u64,
+    member_id: CastleId,
+) -> Result<(), CastleError> {
+    let member = members
+        .iter_mut()
+        .find(|member| member.member_id == member_id)
+        .ok_or(CastleError::UnknownMember)?;
+    if member.removed_at_seq.is_some() {
+        return Err(CastleError::InvalidHistory);
+    }
+    member.removed_at_seq = Some(next_seq);
+    for device in devices
+        .iter_mut()
+        .filter(|device| device.member_id == member_id)
+    {
+        if device.removed_at_seq.is_none() {
+            device.removed_at_seq = Some(next_seq);
+        }
+    }
+    Ok(())
+}
+
+fn remove_device_entries(
+    devices: &mut [CastleDevice],
+    next_seq: u64,
+    device_id: CastleId,
+) -> Result<(), CastleError> {
+    let index = devices
+        .iter()
+        .position(|device| device.device_id == device_id)
+        .ok_or(CastleError::UnknownDevice)?;
+    if devices[index].removed_at_seq.is_some() {
+        return Err(CastleError::InvalidHistory);
+    }
+    let member_id = devices[index].member_id;
+    let remaining = devices
+        .iter()
+        .filter(|candidate| {
+            candidate.member_id == member_id
+                && candidate.device_id != device_id
+                && candidate.is_active_at(next_seq)
+        })
+        .count();
+    if remaining == 0 {
+        return Err(CastleError::LastDevice);
+    }
+    devices[index].removed_at_seq = Some(next_seq);
+    Ok(())
 }
 
 fn active_at(added_at_seq: u64, removed_at_seq: Option<u64>, seq: u64) -> bool {
