@@ -92,6 +92,9 @@ pub enum StorageError {
     /// Town record verification failed.
     #[error(transparent)]
     Town(#[from] keytog_core::town::TownError),
+    /// Castle verification failed.
+    #[error(transparent)]
+    Castle(#[from] keytog_core::castle::CastleError),
 }
 
 /// A record returned by an adapter.

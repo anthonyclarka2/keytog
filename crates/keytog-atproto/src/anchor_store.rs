@@ -192,13 +192,13 @@ impl AnchorPublisher for FileAnchorPublisher {
     }
 }
 
-async fn sync_directory(path: &Path) {
+pub(crate) async fn sync_directory(path: &Path) {
     if let Ok(directory) = tokio::fs::File::open(path).await {
         let _ = directory.sync_all().await;
     }
 }
 
-async fn ensure_directory(path: &Path) -> Result<(), StorageError> {
+pub(crate) async fn ensure_directory(path: &Path) -> Result<(), StorageError> {
     match tokio::fs::symlink_metadata(path).await {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -215,7 +215,7 @@ async fn ensure_directory(path: &Path) -> Result<(), StorageError> {
 }
 
 #[cfg(unix)]
-async fn set_owner_only(path: &Path) -> Result<(), StorageError> {
+pub(crate) async fn set_owner_only(path: &Path) -> Result<(), StorageError> {
     use std::os::unix::fs::PermissionsExt;
     let mut options = OpenOptions::new();
     options.read(true).custom_flags(libc::O_NOFOLLOW);
@@ -226,7 +226,7 @@ async fn set_owner_only(path: &Path) -> Result<(), StorageError> {
 }
 
 #[cfg(not(unix))]
-async fn set_owner_only(_path: &Path) -> Result<(), StorageError> {
+pub(crate) async fn set_owner_only(_path: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 

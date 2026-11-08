@@ -96,7 +96,8 @@ chunked authenticated containers).
   `CKP1` encrypted header, object-DEK wrapping, and blob validation; 3.A5 adds
   rotation/revocation plans, checkpoint comparison, and the auditor; 3.A6 adds
   cadence, jitter, and minimum-bucket padding; 3.A7 adds Castle vectors and
-  gate-chain tests, completing Track A; Track B remains.
+  gate-chain tests, completing Track A; Track B 3.B1 (fixed-attempt object
+  gate) and 3.B2 (Castle head checkpoint) are in place.
 - State-machine review fixes (2026-11-08): SM-1 through SM-7 and SM-10 are
   fixed, including a `VerifiedCastleHead` typestate, Town writer cursor and
   store-revision CAS, PDS session states, and anchor partial-line repair.
@@ -256,4 +257,5 @@ and any user-facing account-setup flow.
    wrap, encrypted header, grants, rotation/revocation plans, checkpoint
    comparison, auditor, cadence, jitter, and minimum-bucket padding
    2026-11-08); 3.A7 adds Castle vectors and gate-chain tests, completing
-   Track A; Track B remains.
+   Track A; Track B 3.B1 (fixed-attempt object gate) and 3.B2 (Castle head
+   checkpoint) are in place.

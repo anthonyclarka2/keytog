@@ -6,6 +6,7 @@
 //! upload MIME/reseal gate.
 
 pub mod anchor_store;
+pub mod castle_checkpoint;
 pub mod hostile;
 pub mod local;
 pub mod mime;
@@ -14,6 +15,9 @@ pub mod storage;
 pub mod town_repo;
 
 pub use anchor_store::{AnchorPublisher, FileAnchorPublisher};
+pub use castle_checkpoint::{
+    CastleHeadStore, FileCastleHeadStore, MAX_CASTLE_HEAD_LOG_BYTES, StoredCastleHead,
+};
 pub use hostile::{HostileMutation, HostilePdsAdapter, RecordPath};
 pub use local::{
     LOCAL_RECORD_ARCHIVE_VERSION, LOCAL_RECORD_INDEX_NSID, LocalRecordArchive,
@@ -21,7 +25,9 @@ pub use local::{
     REPLICA_FORMAT_VERSION, RepoArchive, RepoFormat,
 };
 pub use mime::{
-    DEFAULT_MIME_ATTEMPTS, GENERIC_MIME, create_record_with_sealed_blob, store_blob_with_mime_gate,
+    DEFAULT_MIME_ATTEMPTS, GENERIC_MIME, create_record_with_fixed_mime_attempts,
+    create_record_with_sealed_blob, store_blob_with_mime_gate,
+    store_object_with_fixed_mime_attempts,
 };
 pub use pds::{PdsConfig, PdsTimeouts, PublicPdsAdapter, ResponseLimits};
 pub use storage::{

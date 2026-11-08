@@ -1,6 +1,6 @@
 # Phase 3: The Castle / Ramparts Gate
 
-**Status:** In progress. 3.A1–3.A3 landed 2026-11-07 (shared primitives, the TAK-signed head, envelopes, PUK chain, and epoch links), with 3.A3's negative-path tests closed the same day. 3.A4 landed 2026-11-08 (items, DEK wrap, encrypted header, grants, blob validation); 3.A5 landed the same day (rotation/revocation plans, checkpoint comparison, and the auditor); 3.A6 landed the same day (cadence, jitter, and minimum-bucket padding); 3.A7 landed the same day (Castle vectors and gate-chain tests). Track A is complete.
+**Status:** In progress. 3.A1–3.A3 landed 2026-11-07 (shared primitives, the TAK-signed head, envelopes, PUK chain, and epoch links), with 3.A3's negative-path tests closed the same day. 3.A4 landed 2026-11-08 (items, DEK wrap, encrypted header, grants, blob validation); 3.A5 landed the same day (rotation/revocation plans, checkpoint comparison, and the auditor); 3.A6 landed the same day (cadence, jitter, and minimum-bucket padding); 3.A7 landed the same day (Castle vectors and gate-chain tests), completing Track A. Track B started 2026-11-08: 3.B1 (fixed-attempt object gate) and 3.B2 (Castle head checkpoint).
 **Execution base:** the `main` commit containing this revised plan; both worktrees start there.
 **Seams under test:** Seam 1 (`keytog-core` Castle model, crypto, verifier, and
 auditor) and Seam 2 (`keytog-atproto` Castle repository, checkpoint, and session
@@ -856,6 +856,12 @@ member, and the Castle/Keep zone-separation placeholder.
   it consumes all configured attempts even after an all-generic candidate.
 - Upload with `application/octet-stream`; write only returned MIME and size.
 
+**Coverage note (2026-11-08):** `mime::store_object_with_fixed_mime_attempts`
+uploads every chunk of every fixed attempt, selects the first all-generic
+attempt, and fails without a retry on a size or CID mismatch. Tests cover
+per-attempt fresh nonces, all attempts running after an early success, attempt
+selection, zero/empty inputs, and no record on failure.
+
 ### Slice 3.B2 — Castle head checkpoint
 
 **Test (Red):**
@@ -873,6 +879,13 @@ member, and the Castle/Keep zone-separation placeholder.
 **Implementation (Green):**
 
 - `CastleHeadStore` trait and `FileCastleHeadStore` JSONL implementation.
+
+**Coverage note (2026-11-08):** `FileCastleHeadStore` is an append-only JSONL
+log with owner-only creation, `O_NOFOLLOW`, a 16 MiB read cap, fsync on append,
+record-CID validation, monotonic sequence, equal-sequence CID equality, direct
+`prev` linkage, and non-decreasing epochs. Tests cover reopen, idempotent
+equal-sequence appends, equivocation, gaps, wrong `prev`, epoch regression,
+malformed lines, CID tampering, the read cap, permissions, and symlinks.
 
 ### Slice 3.B3 — Hostile Castle mutations
 

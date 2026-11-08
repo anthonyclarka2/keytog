@@ -68,6 +68,9 @@ bounty.
   delegation validity at the signature's `issuedAt`. Append-time writes from one
   `TownWriter` instance are sequential; cross-instance backdating remains an
   accepted limit.
+- The Castle head checkpoint detects rollback relative to the last local
+  checkpoint only when continuity is proven. A sequence gap is unchecked and is
+  not checkpointed; local write access can rewrite the log.
 - Castle `senderHeadSeq` is self-asserted. A removed device can create a new
   envelope or citem claiming an older sequence and still verify as a historical
   sender. Readers must display the author, claimed sequence, and current
