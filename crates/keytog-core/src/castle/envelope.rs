@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::castle::aad::{
     castle_epoch_link_aad, cenvelope_aad, device_envelope_aad, puk_rotation_aad,
 };
-use crate::castle::head::CastleHead;
 use crate::castle::keys::{CastleSignature, sign_castle_record, verify_castle_signatures};
+use crate::castle::record::{check_common, principal_sender, sender_device, signing_device};
 use crate::castle::zone::{WRAPPED_KEY_LEN, unwrap_previous_epoch, wrap_previous_epoch};
 use crate::castle::{
     CASTLE_EPOCH_LINK_TYPE, CASTLE_ZONE, CENVELOPE_TYPE, CastleError, CastleId,
@@ -975,68 +975,10 @@ pub fn resolve_puk(
     Ok(puk)
 }
 
-fn signing_device<'a>(
-    head: &'a CastleHead,
-    did_key: &str,
-) -> Result<&'a crate::castle::CastleDevice, CastleError> {
-    head.devices()
-        .iter()
-        .find(|device| device.signing_key() == did_key)
-        .ok_or(CastleError::UnknownDevice)
-}
-
-fn sender_device<'a>(
-    head: &'a VerifiedCastleHead<'_>,
-    sender_device_id: CastleId,
-    sender_head_seq: u64,
-) -> Result<&'a crate::castle::CastleDevice, CastleError> {
-    if sender_head_seq == 0 || sender_head_seq > head.head_seq() {
-        return Err(CastleError::SenderHeadOutOfRange);
-    }
-    let device = head
-        .device(sender_device_id)
-        .ok_or(CastleError::UnknownDevice)?;
-    if !device.is_active_at(sender_head_seq) {
-        return Err(CastleError::UnauthorizedSender);
-    }
-    Ok(device)
-}
-
-fn principal_sender<'a>(
-    head: &'a VerifiedCastleHead<'_>,
-    sender_device_id: CastleId,
-    sender_head_seq: u64,
-) -> Result<&'a crate::castle::CastleDevice, CastleError> {
-    let device = sender_device(head, sender_device_id, sender_head_seq)?;
-    if !head.is_principal_device_active_at(sender_device_id, sender_head_seq) {
-        return Err(CastleError::UnauthorizedSender);
-    }
-    Ok(device)
-}
-
-fn check_common(
-    record_type: &str,
-    expected: &'static str,
-    vault_id: &str,
-    zone: &str,
-    trust_pin: &TownTrustPin,
-) -> Result<(), CastleError> {
-    if record_type != expected {
-        return Err(CastleError::InvalidRecordType { expected });
-    }
-    if zone != CASTLE_ZONE {
-        return Err(CastleError::InvalidZone);
-    }
-    if vault_id != trust_pin.vault_id_text() {
-        return Err(CastleError::VaultMismatch);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::castle::{CastleDevice, CastleMember, DeviceSigningKey, DeviceWrapKey};
+    use crate::castle::{CastleDevice, CastleHead, CastleMember, DeviceSigningKey, DeviceWrapKey};
     use crate::container::VaultId;
     use serde_json::json;
 

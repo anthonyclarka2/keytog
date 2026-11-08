@@ -49,6 +49,17 @@ impl BlobRef {
         })
     }
 
+    /// Validates an already-constructed blob reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WireError::InvalidCid`] when the CID is not a blessed raw
+    /// CIDv1 and [`WireError::InvalidMimeType`] for an unusable MIME label.
+    pub fn validate(&self) -> Result<(), WireError> {
+        parse_raw_cid(&self.cid)?;
+        validate_mime_type(&self.mime_type)
+    }
+
     /// Parses the ATProto blob shape.
     ///
     /// # Errors
@@ -68,21 +79,21 @@ impl BlobRef {
             .and_then(|reference| reference.get("$link"))
             .and_then(Value::as_str)
             .ok_or(WireError::InvalidBlobRef)?;
-        parse_raw_cid(cid)?;
         let mime_type = object
             .get("mimeType")
             .and_then(Value::as_str)
             .ok_or(WireError::InvalidBlobRef)?;
-        validate_mime_type(mime_type)?;
         let size = object
             .get("size")
             .and_then(Value::as_u64)
             .ok_or(WireError::InvalidBlobRef)?;
-        Ok(Self {
+        let blob = Self {
             cid: cid.to_string(),
             mime_type: mime_type.to_string(),
             size,
-        })
+        };
+        blob.validate()?;
+        Ok(blob)
     }
 }
 

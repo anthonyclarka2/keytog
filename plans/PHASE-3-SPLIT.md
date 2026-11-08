@@ -1,6 +1,6 @@
 # Phase 3 Parallel Split
 
-**Status:** In progress. 3.A1–3.A3 landed 2026-11-07; 3.A3's negative-path tests closed the same day.
+**Status:** In progress. 3.A1–3.A4 landed: head/envelopes/epoch links on 2026-11-07, items/DEK wrap/encrypted header/grants on 2026-11-08. 3.A5–3.A7 and Track B remain.
 **Execution base:** the `main` commit containing this revised plan; both worktrees start there.
 **Plan:** `plans/PHASE-3.md`.
 

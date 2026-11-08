@@ -1,6 +1,6 @@
 # Phase 3: The Castle / Ramparts Gate
 
-**Status:** In progress. 3.A1–3.A3 landed 2026-11-07 (shared primitives, the TAK-signed head, envelopes, PUK chain, and epoch links), with 3.A3's negative-path tests closed the same day.
+**Status:** In progress. 3.A1–3.A3 landed 2026-11-07 (shared primitives, the TAK-signed head, envelopes, PUK chain, and epoch links), with 3.A3's negative-path tests closed the same day. 3.A4 landed 2026-11-08 (items, DEK wrap, encrypted header, grants, blob validation).
 **Execution base:** the `main` commit containing this revised plan; both worktrees start there.
 **Seams under test:** Seam 1 (`keytog-core` Castle model, crypto, verifier, and
 auditor) and Seam 2 (`keytog-atproto` Castle repository, checkpoint, and session
@@ -268,7 +268,9 @@ records separately recover older Castle epoch keys.
 The header carries `logicalCreatedAt`, optional `logicalUpdatedAt`, `name`,
 `mediaType`, `nextPart`, and `kind`. All fields are inside the ciphertext.
 Logical timestamps use the existing canonical UTC RFC 3339 format with
-millisecond precision. A length cap rejects oversized headers.
+millisecond precision. `nextPart` is the next part's `objectId`. `kind` is 1–32
+lowercase ASCII letters, digits, `.`, `_`, or `-`. The encoded JSON header is
+capped at 4096 bytes; `header_len` counts only the JSON.
 
 ### `dev.keytog.grant` — random rkey
 
@@ -729,6 +731,14 @@ testable.
 - `castle::zone::wrap_previous_epoch` / `unwrap_previous_epoch` for
   `castleEpochLink` records, with type-specific AAD.
 - Frozen digest test for a seeded wrap.
+
+**Coverage note (2026-11-08):** `castle_items.rs` covers whole-Castle and
+mousehole round-trips, encrypted-header secrecy, wrong-vault rejection, grant
+authorization by the citem sender's member or the principal, removed recipients,
+and a superseded PUK generation. `castle::item` unit tests cover a tampered
+`wrappedDek`, wrong epoch/object AAD, non-member grants, wrong PUK ids, and blob
+shape. The seeded DEK wrap is pinned in `castle::zone`; `grant` and `castleDek`
+AAD bytes are pinned in `castle::aad`.
 
 ### Slice 3.A5 — Rotation, revocation, and the auditor
 

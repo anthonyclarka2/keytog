@@ -132,6 +132,18 @@ pub enum CastleError {
     /// A record names an epoch outside the head's history.
     #[error("epoch does not match the Castle head")]
     EpochMismatch,
+    /// A mousehole item has no inline DEK and no usable grant.
+    #[error("item requires a grant")]
+    NotGranted,
+    /// A blob reference does not match the Castle blob profile.
+    #[error("invalid Castle blob reference")]
+    InvalidBlob,
+    /// A grant does not match its item, recipient, or PUK state.
+    #[error("grant does not match the item or recipient")]
+    GrantMismatch,
+    /// The encrypted logical header is malformed or exceeds its cap.
+    #[error("invalid Castle payload header")]
+    InvalidHeader,
     /// An epoch-link chain is missing a transition.
     #[error("Castle epoch chain is broken")]
     ChainBroken,

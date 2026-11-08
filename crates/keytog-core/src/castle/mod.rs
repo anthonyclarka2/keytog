@@ -9,7 +9,10 @@ mod envelope;
 mod error;
 mod head;
 mod id;
+mod item;
 mod keys;
+mod payload;
+mod record;
 pub mod zone;
 
 use serde::Serialize;
@@ -24,8 +27,13 @@ pub use head::{
     DEFAULT_MAX_MEMBERS, VerifiedCastleHead,
 };
 pub use id::{CASTLE_ID_TEXT_LEN, CastleId};
+pub use item::{CASTLE_BLOB_LEN, CASTLE_BLOB_MIME, Citem, Grant, MAX_CITEM_BLOBS};
 pub use keys::{
     CastleKeyring, CastleSignature, DevicePublicKey, DeviceSigningKey, DeviceWrapKey, Puk,
+};
+pub use payload::{
+    CASTLE_PAYLOAD_MAGIC, CastlePayloadHeader, MAX_CASTLE_HEADER_LEN, MAX_CASTLE_KIND_LEN,
+    MAX_CASTLE_MEDIA_TYPE_LEN, MAX_CASTLE_NAME_LEN,
 };
 
 pub(crate) fn record_value<T: Serialize>(record: &T) -> Result<Value, CastleError> {
@@ -49,6 +57,12 @@ pub const PUK_ROTATION_TYPE: &str = "dev.keytog.pukRotation";
 
 /// NSID of a principal-signed backward Castle epoch link.
 pub const CASTLE_EPOCH_LINK_TYPE: &str = "dev.keytog.castleEpochLink";
+
+/// NSID of a Castle object item.
+pub const CITEM_TYPE: &str = "dev.keytog.citem";
+
+/// NSID of a mousehole object grant.
+pub const GRANT_TYPE: &str = "dev.keytog.grant";
 
 /// The only Castle zone value.
 pub const CASTLE_ZONE: &str = "castle";

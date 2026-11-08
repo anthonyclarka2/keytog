@@ -12,6 +12,8 @@ const CENVELOPE_LABEL: &[u8] = b"keytog/v1/castle/cenvelope\0";
 const DEVICE_ENVELOPE_LABEL: &[u8] = b"keytog/v1/castle/device-envelope\0";
 const PUK_ROTATION_LABEL: &[u8] = b"keytog/v1/castle/puk-rotation\0";
 const CASTLE_EPOCH_LINK_LABEL: &[u8] = b"keytog/v1/castle/epoch-link\0";
+const GRANT_LABEL: &[u8] = b"keytog/v1/castle/grant\0";
+const CASTLE_DEK_LABEL: &[u8] = b"keytog/v1/castle/dek-wrap\0";
 
 /// Builds the `CenvelopeAad` byte string.
 pub(crate) fn cenvelope_aad(
@@ -96,6 +98,43 @@ pub(crate) fn castle_epoch_link_aad(
         &counter(to_epoch),
         sender_device_id.as_bytes(),
         &counter(sender_head_seq),
+    ])
+}
+
+/// Builds the `GrantAad` byte string.
+#[allow(clippy::too_many_arguments)] // The frozen AAD layout has eight fields.
+pub(crate) fn grant_aad(
+    vault_id: VaultId,
+    object_id: CastleId,
+    epoch: u64,
+    member_id: CastleId,
+    puk_id: CastleId,
+    puk_generation: u64,
+    sender_device_id: CastleId,
+    sender_head_seq: u64,
+) -> Vec<u8> {
+    build(&[
+        GRANT_LABEL,
+        vault_id.as_bytes(),
+        zone(),
+        object_id.as_bytes(),
+        &counter(epoch),
+        member_id.as_bytes(),
+        puk_id.as_bytes(),
+        &counter(puk_generation),
+        sender_device_id.as_bytes(),
+        &counter(sender_head_seq),
+    ])
+}
+
+/// Builds the `CastleDekAad` byte string for an inline object-DEK wrap.
+pub(crate) fn castle_dek_aad(vault_id: VaultId, epoch: u64, object_id: CastleId) -> Vec<u8> {
+    build(&[
+        CASTLE_DEK_LABEL,
+        vault_id.as_bytes(),
+        zone(),
+        &counter(epoch),
+        object_id.as_bytes(),
     ])
 }
 
@@ -203,6 +242,43 @@ mod tests {
             )
         );
         assert_eq!(aad.len(), 85);
+    }
+
+    #[test]
+    fn grant_aad_is_pinned() {
+        let aad = grant_aad(vault(), id(0x77), 3, id(0x22), id(0x33), 2, id(0x44), 7);
+        assert_eq!(
+            hex::encode(&aad),
+            concat!(
+                "6b6579746f672f76312f636173746c652f6772616e7400",
+                "11111111111111111111111111111111",
+                "01",
+                "77777777777777777777777777777777",
+                "0000000000000003",
+                "22222222222222222222222222222222",
+                "33333333333333333333333333333333",
+                "0000000000000002",
+                "44444444444444444444444444444444",
+                "0000000000000007"
+            )
+        );
+        assert_eq!(aad.len(), 128);
+    }
+
+    #[test]
+    fn castle_dek_aad_is_pinned() {
+        let aad = castle_dek_aad(vault(), 3, id(0x77));
+        assert_eq!(
+            hex::encode(&aad),
+            concat!(
+                "6b6579746f672f76312f636173746c652f64656b2d7772617000",
+                "11111111111111111111111111111111",
+                "01",
+                "0000000000000003",
+                "77777777777777777777777777777777"
+            )
+        );
+        assert_eq!(aad.len(), 67);
     }
 }
 

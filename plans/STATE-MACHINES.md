@@ -44,6 +44,7 @@ type prevents illegal states; it is **open** when callers must remember a check.
 | SM-15 | Hostile wrapper observation log (`keytog-atproto/src/hostile.rs:93-229`) | `(mutation, observed heads, recorded bytes)` | `TruncateHead` depends on prior observations; `observe_head` trusts shape; logs grow without bound. | **Test-only.** Cap history; not production risk. |
 | SM-16 | Castle checkpoint, staged revocation, cadence (`plans/PHASE-3.md:520-616, 855-893`) | `(head, checkpoint, rollback_checked, staged records, session plan)` | no checkpoint → baseline unchecked; +1 → link/fsync/checked; gap → unchecked; lower/equivocation → reject. Revocation stages wraps then head CAS. Session plan fixes upload/record counts. | **Planned.** Encode in A5/A6 as `CastleState<Unchecked/Checked>`, `RevocationPlan::commit`, and validated `SessionPlan`. |
 | SM-17 | Container header, Shamir share set, archive tags | `(true/padded chunk counts, share set fields, format tag)` | all checks live inside one open/decode/import transition; fail closed. | **No action.** Contained and well tested. |
+| SM-18 | Castle item/grant authorization (`castle/item.rs`) | `(VerifiedCastleHead, citem, grant, recipient PUK generation)` | citem verifies blob profile, sender history, and signature; grant requires a mousehole citem, a sender from the citem sender's member or the principal, an active recipient at `senderHeadSeq`, the current-generation PUK when the grant claims the current head, and signature verification before HPKE unwrap. | **Encoded 2026-11-08.** Tests cover unauthorized senders, removed recipients, superseded generations, and wrong object/epoch. |
 
 ## Encoded reference machines
 
@@ -56,6 +57,7 @@ These are already explicit and should stay the pattern for new state:
 - **Castle head transitions:** genesis and `next` derive sequence and `prev`;
   `check_successor` checks retained history.
 - **Castle epoch/PUK chains:** SM-9.
+- **Castle item/grant authorization:** SM-18.
 - **Local replica journal:** SM-7 after locking is fixed.
 - **Anchor log:** SM-8 after locking is fixed.
 - **Container object header:** SM-17.
