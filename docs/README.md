@@ -28,10 +28,11 @@ For the full terminology model, see [`../ONTOLOGY.md`](../ONTOLOGY.md).
 
 | Page | Topic |
 | --- | --- |
-| `local-inference-throughput.html` | Output tokens per second: M4 Pro vs RTX 4070 |
+| `local-inference-throughput.html` | Throughput and model size: M4 Pro vs RTX 4070 |
 
-The benchmark page is a standalone report. Its chart lives at
-`diagrams/local-inference-throughput.svg`.
+The benchmark page is a standalone report. Its charts live at
+`diagrams/local-inference-throughput.svg` and
+`diagrams/local-inference-size-scatter.svg`.
 
 ## Diagram variants
 
@@ -60,8 +61,9 @@ node docs/diagrams/generate.mjs
 ```
 
 The generated `.svg` files are committed. No runtime dependencies or build step
-are required to view the pages. The benchmark chart is hand-authored; edit
-`diagrams/local-inference-throughput.svg` directly.
+are required to view the pages. The benchmark charts are hand-authored; edit
+`diagrams/local-inference-throughput.svg` and
+`diagrams/local-inference-size-scatter.svg` directly.
 
 ## Status
 
