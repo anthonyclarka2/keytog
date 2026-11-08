@@ -153,6 +153,12 @@ pub enum CastleError {
     /// The Castle audit found a structural problem or unclean coverage.
     #[error(transparent)]
     Audit(#[from] CastleAuditError),
+    /// A Castle cadence or jitter policy is invalid.
+    #[error("invalid Castle cadence")]
+    InvalidCadence,
+    /// A Castle session budget cannot be satisfied.
+    #[error("Castle session cadence is unsatisfiable")]
+    CadenceUnsatisfiable,
     /// An epoch-link chain is missing a transition.
     #[error("Castle epoch chain is broken")]
     ChainBroken,

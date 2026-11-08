@@ -1,6 +1,6 @@
 # Phase 3: The Castle / Ramparts Gate
 
-**Status:** In progress. 3.A1–3.A3 landed 2026-11-07 (shared primitives, the TAK-signed head, envelopes, PUK chain, and epoch links), with 3.A3's negative-path tests closed the same day. 3.A4 landed 2026-11-08 (items, DEK wrap, encrypted header, grants, blob validation), and 3.A5 landed the same day (rotation/revocation plans, checkpoint comparison, and the auditor).
+**Status:** In progress. 3.A1–3.A3 landed 2026-11-07 (shared primitives, the TAK-signed head, envelopes, PUK chain, and epoch links), with 3.A3's negative-path tests closed the same day. 3.A4 landed 2026-11-08 (items, DEK wrap, encrypted header, grants, blob validation); 3.A5 landed the same day (rotation/revocation plans, checkpoint comparison, and the auditor); 3.A6 landed the same day (cadence, jitter, and minimum-bucket padding).
 **Execution base:** the `main` commit containing this revised plan; both worktrees start there.
 **Seams under test:** Seam 1 (`keytog-core` Castle model, crypto, verifier, and
 auditor) and Seam 2 (`keytog-atproto` Castle repository, checkpoint, and session
@@ -798,6 +798,12 @@ and unknown senders.
 
 - `CastleCadence`, `JitterPolicy`, `SessionPlan`, and `plan_session`.
 - `container::seal_object_with_min_padding`.
+
+**Coverage note (2026-11-08):** `castle::cadence` covers cadence validation,
+budget filling with real and no-op costs, unsatisfiable budgets, non-bucket
+costs, and inclusive jitter sampling. `container` covers minimum-bucket sealing,
+invalid buckets, and fresh nonce/CID rewrites. Track B's session executor
+consumes the `SessionPlan`; it cannot change the fixed upload or record counts.
 
 ### Slice 3.A7 — Vectors and gate-chain tests
 

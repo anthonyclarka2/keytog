@@ -239,6 +239,9 @@ pub enum ContainerError {
     /// The chunk count is zero, non-power-of-two, or above the limit.
     #[error("invalid chunk count")]
     InvalidChunkCount,
+    /// A requested minimum padding bucket is invalid or below the true count.
+    #[error("invalid padding bucket")]
+    InvalidPadding,
     /// A chunk is not exactly 1 MiB.
     #[error("invalid chunk length")]
     InvalidChunkLength,
@@ -359,6 +362,67 @@ pub fn seal_object(
     seal_object_with_entropy(plaintext, dek, context, OsEntropy::os())
 }
 
+/// Seals an object with at least `min_padded_chunk_count` chunks.
+///
+/// The wire format is unchanged. The requested bucket must be a power of two,
+/// no larger than [`MAX_CHUNKS`], and no smaller than the true chunk count. If
+/// the natural bucket is already larger, the natural bucket wins. The encrypted
+/// header keeps the real `true_chunk_count`; only dummy chunks grow.
+///
+/// # Errors
+///
+/// Returns [`ContainerError::InvalidPadding`] for a bad minimum,
+/// [`ContainerError::TooLarge`], or an encryption/entropy error.
+pub fn seal_object_with_min_padding(
+    plaintext: &[u8],
+    dek: &ObjectDek,
+    context: &ObjectContext,
+    min_padded_chunk_count: u32,
+) -> Result<SealedObject, ContainerError> {
+    let entropy = OsEntropy::os();
+    entropy.run(
+        |entropy| {
+            seal_object_with_min_padding_rng(
+                plaintext,
+                dek,
+                context,
+                min_padded_chunk_count,
+                entropy,
+            )
+        },
+        ContainerError::Entropy,
+    )
+}
+
+fn seal_object_with_min_padding_rng(
+    plaintext: &[u8],
+    dek: &ObjectDek,
+    context: &ObjectContext,
+    min_padded_chunk_count: u32,
+    rng: &mut impl CryptoRng,
+) -> Result<SealedObject, ContainerError> {
+    let true_plaintext_len =
+        u64::try_from(plaintext.len()).map_err(|_| ContainerError::TooLarge)?;
+    let true_chunk_count = chunk_count_for_len(true_plaintext_len)?;
+    let natural = padded_chunk_count(true_chunk_count)?;
+    if min_padded_chunk_count < true_chunk_count
+        || min_padded_chunk_count > MAX_CHUNKS
+        || !min_padded_chunk_count.is_power_of_two()
+    {
+        return Err(ContainerError::InvalidPadding);
+    }
+    let padded = natural.max(min_padded_chunk_count);
+    seal_object_with_counts(
+        plaintext,
+        dek,
+        context,
+        true_plaintext_len,
+        true_chunk_count,
+        padded,
+        rng,
+    )
+}
+
 fn seal_object_with_entropy<S>(
     plaintext: &[u8],
     dek: &ObjectDek,
@@ -393,6 +457,27 @@ pub(crate) fn seal_object_with_rng(
         u64::try_from(plaintext.len()).map_err(|_| ContainerError::TooLarge)?;
     let true_chunk_count = chunk_count_for_len(true_plaintext_len)?;
     let padded_chunk_count = padded_chunk_count(true_chunk_count)?;
+    seal_object_with_counts(
+        plaintext,
+        dek,
+        context,
+        true_plaintext_len,
+        true_chunk_count,
+        padded_chunk_count,
+        rng,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // Split from the public wrappers for padding control.
+fn seal_object_with_counts(
+    plaintext: &[u8],
+    dek: &ObjectDek,
+    context: &ObjectContext,
+    true_plaintext_len: u64,
+    true_chunk_count: u32,
+    padded_chunk_count: u32,
+    rng: &mut impl CryptoRng,
+) -> Result<SealedObject, ContainerError> {
     let padded_len = usize::try_from(padded_chunk_count).map_err(|_| ContainerError::TooLarge)?;
     let cipher = chunk_cipher(dek);
 
@@ -495,8 +580,6 @@ pub fn open_object(
     if header.padded_chunk_count != observed_chunk_count
         || header.true_chunk_count == 0
         || header.true_chunk_count > observed_chunk_count
-        || padded_chunk_count(header.true_chunk_count).map_err(|_| ContainerError::InvalidHeader)?
-            != observed_chunk_count
         || chunk_count_for_len(header.true_plaintext_len)
             .map_err(|_| ContainerError::InvalidHeader)?
             != header.true_chunk_count
@@ -744,6 +827,85 @@ mod tests {
             padded_chunk_count(MAX_CHUNKS + 1),
             Err(ContainerError::TooLarge)
         ));
+    }
+
+    #[test]
+    fn min_padding_emits_the_requested_bucket_and_preserves_true_count() {
+        let mut rng = rng();
+        let sealed = seal_object_with_min_padding_rng(b"hello", &dek(), &context(), 4, &mut rng)
+            .expect("seal");
+        assert_eq!(sealed.header.true_chunk_count, 1);
+        assert_eq!(sealed.header.padded_chunk_count, 4);
+        assert_eq!(sealed.chunks().len(), 4);
+        let opened = open_object(sealed.chunks(), &dek(), &context()).expect("open");
+        assert_eq!(&*opened, b"hello");
+
+        let large = pattern(FIRST_CHUNK_PAYLOAD_LEN + 1);
+        let sealed = seal_object_with_min_padding_rng(&large, &dek(), &context(), 2, &mut rng)
+            .expect("seal");
+        assert_eq!(sealed.header.true_chunk_count, 2);
+        assert_eq!(sealed.header.padded_chunk_count, 2);
+    }
+
+    #[test]
+    fn public_min_padding_round_trips() {
+        let sealed = seal_object_with_min_padding(b"x", &dek(), &context(), 2).expect("seal");
+        assert_eq!(sealed.chunks().len(), 2);
+        let opened = open_object(sealed.chunks(), &dek(), &context()).expect("open");
+        assert_eq!(&*opened, b"x");
+    }
+
+    #[test]
+    fn min_padding_rejects_invalid_buckets() {
+        let mut rng = rng();
+        assert!(matches!(
+            seal_object_with_min_padding_rng(b"x", &dek(), &context(), 3, &mut rng),
+            Err(ContainerError::InvalidPadding)
+        ));
+        assert!(matches!(
+            seal_object_with_min_padding_rng(b"x", &dek(), &context(), 0, &mut rng),
+            Err(ContainerError::InvalidPadding)
+        ));
+        let large = pattern(FIRST_CHUNK_PAYLOAD_LEN + 1);
+        assert!(matches!(
+            seal_object_with_min_padding_rng(&large, &dek(), &context(), 1, &mut rng),
+            Err(ContainerError::InvalidPadding)
+        ));
+        assert!(matches!(
+            seal_object_with_min_padding_rng(b"x", &dek(), &context(), MAX_CHUNKS * 2, &mut rng),
+            Err(ContainerError::InvalidPadding)
+        ));
+    }
+
+    #[test]
+    fn resealing_uses_fresh_nonces_and_keeps_the_object_context() {
+        let first = seal_object_with_rng(
+            b"same plaintext",
+            &dek(),
+            &context(),
+            &mut ChaCha20Rng::from_seed([1u8; 32]),
+        )
+        .expect("first");
+        let second = seal_object_with_rng(
+            b"same plaintext",
+            &dek(),
+            &context(),
+            &mut ChaCha20Rng::from_seed([2u8; 32]),
+        )
+        .expect("second");
+        assert_ne!(first.chunks()[0], second.chunks()[0]);
+        assert_ne!(
+            atproto_dasl::compute_raw_cid(first.chunks()[0].as_slice()),
+            atproto_dasl::compute_raw_cid(second.chunks()[0].as_slice())
+        );
+        assert_eq!(
+            &*open_object(first.chunks(), &dek(), &context()).expect("first"),
+            b"same plaintext"
+        );
+        assert_eq!(
+            &*open_object(second.chunks(), &dek(), &context()).expect("second"),
+            b"same plaintext"
+        );
     }
 
     #[test]

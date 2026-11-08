@@ -6,6 +6,7 @@
 
 mod aad;
 mod audit;
+mod cadence;
 mod envelope;
 mod error;
 mod head;
@@ -23,6 +24,7 @@ use serde_json::Value;
 pub use audit::{
     CastleAuditReport, CastleAuditor, CastleCheckpointStatus, CastleMemberAudit, compare_checkpoint,
 };
+pub use cadence::{CastleCadence, JitterPolicy, MAX_JITTER_MS, SessionPlan};
 pub use envelope::{
     CastleEpochLink, Cenvelope, DeviceEnvelope, PukRotation, resolve_epoch, resolve_puk,
 };

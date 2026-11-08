@@ -6,10 +6,10 @@ then the storage seam, MIME gate, Town gate, local anchor log, and
 `TownRepository`. Phase 2 is recorded in `plans/PHASE-2.md`. Phase 3 (Castle /
 Ramparts) is in progress: 3.A1–3.A3 (shared primitives, TAK-signed head,
 envelopes, PUK rotation, and epoch links) landed 2026-11-07; 3.A4 (items,
-object-DEK wrap, encrypted `CKP1` header, and grants) and 3.A5
-(rotation/revocation plans, checkpoint comparison, and auditor) landed
-2026-11-08. The remaining slices are tracked in `plans/PHASE-3.md` and
-`plans/PHASE-3-SPLIT.md`. Phase 2
+object-DEK wrap, encrypted `CKP1` header, and grants), 3.A5
+(rotation/revocation plans, checkpoint comparison, and auditor), and 3.A6
+(cadence, jitter, and minimum-bucket padding) landed 2026-11-08. The remaining
+slices are tracked in `plans/PHASE-3.md` and `plans/PHASE-3-SPLIT.md`. Phase 2
 post-completion hardening (2026-11-06) adds upload CID verification, XRPC
 timeouts, error redaction, append/update verification, and anchor `O_NOFOLLOW`;
 `SECURITY.md` records the pre-alpha posture and known limitations. Post-review
@@ -198,9 +198,9 @@ Status from the registry (2026-11-08):
 2. **Partially fixed:** `SM-7` (same-instance reader/writer lock) and `SM-8`
    (partial-line repair). Interprocess locks remain before multi-process use.
 3. **Partially fixed:** `SM-16`. A5 added `compare_checkpoint`, the rotation,
-   PUK-rotation, and device-revocation plans, and the auditor. Track B still
-   needs the typed repository state, and A6 still needs the validated session
-   plan.
+   PUK-rotation, and device-revocation plans, and the auditor. A6 added the
+   validated cadence and session plan. Track B still needs the typed repository
+   state.
 4. **Documented:** `SM-11` through `SM-13` in `SECURITY.md`. No local check can
    substitute for trusted time or a trusted append-only log.
 
