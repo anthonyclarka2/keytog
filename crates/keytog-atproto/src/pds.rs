@@ -19,8 +19,8 @@ use zeroize::Zeroizing;
 
 use crate::local::RepoArchive;
 use crate::storage::{
-    BlobRef, RecordPage, RecordRef, RecordWrite, StorageAdapter, StorageError, StoredRecord,
-    parse_at_uri, parse_raw_cid, validate_collection, validate_limit, validate_path,
+    BlobRef, RecordPage, RecordRef, RecordWrite, StorageAdapter, StorageError, StoreRevision,
+    StoredRecord, parse_at_uri, parse_raw_cid, validate_collection, validate_limit, validate_path,
     validate_repository_did,
 };
 
@@ -35,6 +35,7 @@ const APPLY_WRITES: &str = "com.atproto.repo.applyWrites";
 const UPLOAD_BLOB: &str = "com.atproto.repo.uploadBlob";
 const GET_BLOB: &str = "com.atproto.sync.getBlob";
 const GET_REPO: &str = "com.atproto.sync.getRepo";
+const GET_LATEST_COMMIT: &str = "com.atproto.sync.getLatestCommit";
 
 /// Maximum characters retained from a server-supplied error message.
 const MAX_ERROR_MESSAGE_CHARS: usize = 1024;
@@ -198,15 +199,36 @@ impl fmt::Debug for PdsConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionState {
+    Active,
+    Dead,
+}
+
 struct Session {
+    state: SessionState,
     access_jwt: Zeroizing<String>,
     refresh_jwt: Zeroizing<String>,
+}
+
+impl Session {
+    fn from_response(response: SessionResponse) -> Result<Self, StorageError> {
+        if response.access_jwt.is_empty() || response.refresh_jwt.is_empty() {
+            return Err(StorageError::Auth);
+        }
+        Ok(Self {
+            state: SessionState::Active,
+            access_jwt: Zeroizing::new(response.access_jwt),
+            refresh_jwt: Zeroizing::new(response.refresh_jwt),
+        })
+    }
 }
 
 impl fmt::Debug for Session {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Session")
+            .field("state", &self.state)
             .field("access_jwt", &"[redacted]")
             .field("refresh_jwt", &"[redacted]")
             .finish()
@@ -261,6 +283,7 @@ impl PublicPdsAdapter {
             base_url: config.base_url,
             repository_did: config.expected_did,
             session: Mutex::new(Session {
+                state: SessionState::Dead,
                 access_jwt: Zeroizing::new(String::new()),
                 refresh_jwt: Zeroizing::new(String::new()),
             }),
@@ -303,10 +326,7 @@ impl PublicPdsAdapter {
         if session.did != adapter.repository_did {
             return Err(StorageError::Auth);
         }
-        *adapter.session.lock().await = Session {
-            access_jwt: Zeroizing::new(session.access_jwt),
-            refresh_jwt: Zeroizing::new(session.refresh_jwt),
-        };
+        *adapter.session.lock().await = Session::from_response(session)?;
         Ok(adapter)
     }
 
@@ -334,12 +354,79 @@ impl PublicPdsAdapter {
                 &query,
                 None,
                 self.limits.max_repo_car_bytes,
+                true,
             )
             .await?;
         Ok(RepoArchive {
             format: crate::local::RepoFormat::AtprotoRepoCarV1,
             bytes,
         })
+    }
+
+    async fn apply_writes_with_swap(
+        &self,
+        swap_commit: Option<&str>,
+        writes: &[RecordWrite],
+    ) -> Result<(), StorageError> {
+        for write in writes {
+            validate_path(write.collection(), write.rkey())?;
+        }
+        let mut body_writes = Vec::with_capacity(writes.len());
+        for write in writes {
+            let value = match write {
+                RecordWrite::Create {
+                    collection,
+                    rkey,
+                    value,
+                } => serde_json::json!({
+                    "action": "create",
+                    "collection": collection,
+                    "rkey": rkey,
+                    "value": value,
+                }),
+                RecordWrite::Put {
+                    collection,
+                    rkey,
+                    value,
+                } => serde_json::json!({
+                    "action": "update",
+                    "collection": collection,
+                    "rkey": rkey,
+                    "value": value,
+                }),
+                RecordWrite::Delete { collection, rkey } => serde_json::json!({
+                    "action": "delete",
+                    "collection": collection,
+                    "rkey": rkey,
+                }),
+            };
+            body_writes.push(value);
+        }
+        let mut body = serde_json::json!({
+            "repo": self.repository_did,
+            "validate": self.validate_writes,
+            "writes": body_writes,
+        });
+        if let Some(swap_commit) = swap_commit {
+            body["swapCommit"] = serde_json::json!(swap_commit);
+        }
+        match self
+            .send_authed(
+                Method::POST,
+                APPLY_WRITES,
+                &[],
+                Some(&body),
+                self.limits.max_json_bytes,
+                false,
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(StorageError::Xrpc {
+                status: 400, code, ..
+            }) if code.contains("Swap") => Err(StorageError::Conflict),
+            Err(error) => Err(error),
+        }
     }
 
     fn xrpc_url(&self, method: &str, query: &[(&str, &str)]) -> Result<Url, StorageError> {
@@ -382,20 +469,29 @@ impl PublicPdsAdapter {
         query: &[(&str, &str)],
         body: Option<&Value>,
         max_bytes: usize,
+        retry_on_401: bool,
     ) -> Result<Vec<u8>, StorageError> {
-        let access = self.session.lock().await.access_jwt.clone();
+        let access = self.active_access().await?;
         let response = self
             .send_with_access(&method, xrpc, query, body, max_bytes, &access)
             .await;
         match response {
-            Err(StorageError::Xrpc { status: 401, .. }) => {
+            Err(StorageError::Xrpc { status: 401, .. }) if retry_on_401 => {
                 self.refresh_if_needed(&access).await?;
-                let access = self.session.lock().await.access_jwt.clone();
+                let access = self.active_access().await?;
                 self.send_with_access(&method, xrpc, query, body, max_bytes, &access)
                     .await
             }
             other => other,
         }
+    }
+
+    async fn active_access(&self) -> Result<Zeroizing<String>, StorageError> {
+        let session = self.session.lock().await;
+        if session.state != SessionState::Active {
+            return Err(StorageError::Auth);
+        }
+        Ok(session.access_jwt.clone())
     }
 
     async fn send_with_access(
@@ -469,30 +565,56 @@ impl PublicPdsAdapter {
 
     async fn refresh_if_needed(&self, used_access: &str) -> Result<(), StorageError> {
         let _guard = self.refresh_lock.lock().await;
-        let current = self.session.lock().await.access_jwt.clone();
-        if current.as_str() != used_access {
-            return Ok(());
+        {
+            let session = self.session.lock().await;
+            if session.state != SessionState::Active {
+                return Err(StorageError::Auth);
+            }
+            if session.access_jwt.as_str() != used_access {
+                return Ok(());
+            }
         }
-        let refresh = self.session.lock().await.refresh_jwt.clone();
-        let mut header = HeaderValue::from_str(&format!("Bearer {}", refresh.as_str()))
-            .map_err(|_| StorageError::Auth)?;
+
+        let refresh = {
+            let session = self.session.lock().await;
+            session.refresh_jwt.clone()
+        };
+        let result = self.refresh_session(&refresh).await;
+        let mut session = self.session.lock().await;
+        match result {
+            Ok(replacement) => {
+                *session = replacement;
+                Ok(())
+            }
+            Err(error) => {
+                // A failed refresh is terminal for this session. Further calls
+                // fail fast instead of retrying the same dead credentials.
+                session.state = SessionState::Dead;
+                Err(error)
+            }
+        }
+    }
+
+    async fn refresh_session(&self, refresh: &str) -> Result<Session, StorageError> {
+        let mut header =
+            HeaderValue::from_str(&format!("Bearer {refresh}")).map_err(|_| StorageError::Auth)?;
         header.set_sensitive(true);
         let request = self
             .client
             .request(Method::POST, self.xrpc_url(REFRESH_SESSION, &[])?)
             .header(AUTHORIZATION, header);
         let response = request.send().await.map_err(|_| StorageError::Http)?;
+        let status = response.status();
         let bytes = Zeroizing::new(read_bounded(response, self.limits.max_json_bytes).await?);
+        if !status.is_success() {
+            return Err(StorageError::Auth);
+        }
         let session: SessionResponse =
             serde_json::from_slice(bytes.as_slice()).map_err(|_| StorageError::Auth)?;
         if session.did != self.repository_did {
             return Err(StorageError::Auth);
         }
-        *self.session.lock().await = Session {
-            access_jwt: Zeroizing::new(session.access_jwt),
-            refresh_jwt: Zeroizing::new(session.refresh_jwt),
-        };
-        Ok(())
+        Session::from_response(session)
     }
 
     fn record_value(&self, value: &Value) -> Result<StoredRecord, StorageError> {
@@ -538,6 +660,7 @@ impl StorageAdapter for PublicPdsAdapter {
                 &query,
                 None,
                 self.limits.max_json_bytes,
+                true,
             )
             .await
         {
@@ -576,6 +699,7 @@ impl StorageAdapter for PublicPdsAdapter {
                 &query,
                 None,
                 self.limits.max_json_bytes,
+                true,
             )
             .await?;
         let page: ListRecordsResponse =
@@ -611,6 +735,7 @@ impl StorageAdapter for PublicPdsAdapter {
                 &[],
                 Some(&body),
                 self.limits.max_json_bytes,
+                false,
             )
             .await?;
         let response: RecordResponse =
@@ -644,6 +769,7 @@ impl StorageAdapter for PublicPdsAdapter {
                 &[],
                 Some(&body),
                 self.limits.max_json_bytes,
+                false,
             )
             .await?;
         let response: RecordResponse =
@@ -667,6 +793,7 @@ impl StorageAdapter for PublicPdsAdapter {
             &[],
             Some(&body),
             self.limits.max_json_bytes,
+            false,
         )
         .await?;
         Ok(())
@@ -675,14 +802,14 @@ impl StorageAdapter for PublicPdsAdapter {
     async fn upload_blob(&self, bytes: &[u8], content_type: &str) -> Result<BlobRef, StorageError> {
         crate::storage::validate_mime_type(content_type)?;
         let uploaded_len = bytes.len() as u64;
-        let access = self.session.lock().await.access_jwt.clone();
+        let access = self.active_access().await?;
         let body = match self
             .send_upload_with_access(bytes, content_type, &access)
             .await
         {
             Err(StorageError::Xrpc { status: 401, .. }) => {
                 self.refresh_if_needed(&access).await?;
-                let access = self.session.lock().await.access_jwt.clone();
+                let access = self.active_access().await?;
                 self.send_upload_with_access(bytes, content_type, &access)
                     .await?
             }
@@ -710,6 +837,7 @@ impl StorageAdapter for PublicPdsAdapter {
                 &query,
                 None,
                 self.limits.max_blob_bytes,
+                true,
             )
             .await?;
         if atproto_dasl::compute_raw_cid(&bytes).to_string() != cid {
@@ -718,55 +846,38 @@ impl StorageAdapter for PublicPdsAdapter {
         Ok(bytes)
     }
 
+    async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
+        let query = [("did", self.repository_did.as_str())];
+        let bytes = self
+            .send_authed(
+                Method::GET,
+                GET_LATEST_COMMIT,
+                &query,
+                None,
+                self.limits.max_json_bytes,
+                true,
+            )
+            .await?;
+        let response: LatestCommitResponse =
+            serde_json::from_slice(&bytes).map_err(|_| StorageError::InvalidRecord)?;
+        if response.cid.is_empty() {
+            return Err(StorageError::InvalidRecord);
+        }
+        Ok(Some(StoreRevision::new(response.cid)))
+    }
+
     async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
-        for write in writes {
-            validate_path(write.collection(), write.rkey())?;
-        }
-        let mut body_writes = Vec::with_capacity(writes.len());
-        for write in writes {
-            let value = match write {
-                RecordWrite::Create {
-                    collection,
-                    rkey,
-                    value,
-                } => serde_json::json!({
-                    "action": "create",
-                    "collection": collection,
-                    "rkey": rkey,
-                    "value": value,
-                }),
-                RecordWrite::Put {
-                    collection,
-                    rkey,
-                    value,
-                } => serde_json::json!({
-                    "action": "update",
-                    "collection": collection,
-                    "rkey": rkey,
-                    "value": value,
-                }),
-                RecordWrite::Delete { collection, rkey } => serde_json::json!({
-                    "action": "delete",
-                    "collection": collection,
-                    "rkey": rkey,
-                }),
-            };
-            body_writes.push(value);
-        }
-        let body = serde_json::json!({
-            "repo": self.repository_did,
-            "validate": self.validate_writes,
-            "writes": body_writes,
-        });
-        self.send_authed(
-            Method::POST,
-            APPLY_WRITES,
-            &[],
-            Some(&body),
-            self.limits.max_json_bytes,
-        )
-        .await?;
-        Ok(())
+        self.apply_writes_with_swap(None, writes).await
+    }
+
+    async fn apply_writes_at(
+        &self,
+        expected: Option<&StoreRevision>,
+        writes: &[RecordWrite],
+    ) -> Result<(), StorageError> {
+        let expected = expected.ok_or(StorageError::Config("batch revision is required"))?;
+        self.apply_writes_with_swap(Some(expected.as_str()), writes)
+            .await
     }
 }
 
@@ -794,6 +905,11 @@ struct ListRecordsResponse {
 #[derive(Deserialize)]
 struct UploadBlobResponse {
     blob: Value,
+}
+
+#[derive(Deserialize)]
+struct LatestCommitResponse {
+    cid: String,
 }
 
 async fn read_bounded(mut response: Response, max_bytes: usize) -> Result<Vec<u8>, StorageError> {

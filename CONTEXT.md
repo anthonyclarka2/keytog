@@ -93,6 +93,11 @@ chunked authenticated containers).
   (shared primitives, `BlobRef` move, the TAK-signed Castle head, and
   cenvelope/deviceEnvelope/PUK-rotation/epoch-link records with
   verify-before-open chains) are in place; 3.A4–3.A7 and Track B remain.
+- State-machine review fixes (2026-11-08): SM-1 through SM-7 and SM-10 are
+  fixed, including a `VerifiedCastleHead` typestate, Town writer cursor and
+  store-revision CAS, PDS session states, and anchor partial-line repair.
+  SM-7/SM-8 cross-process locks and SM-16 (Castle checkpoint/revocation/cadence)
+  remain. `plans/STATE-MACHINES.md` is the registry.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key

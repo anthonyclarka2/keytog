@@ -66,7 +66,7 @@ async fn append(
     text: &str,
     now: u64,
 ) -> (keytog_core::town::TownEntry, TownHead) {
-    let writer = TownWriter::with_publisher(
+    let mut writer = TownWriter::with_publisher(
         fixture.manifest.clone(),
         fixture.pin.clone(),
         &fixture.publisher,
@@ -484,7 +484,7 @@ async fn append_rejects_an_invalid_entry_signature() {
     let adapter = memory();
     let fixture = fixture();
     initialize(&adapter, &fixture).await;
-    let writer = TownWriter::with_publisher(
+    let mut writer = TownWriter::with_publisher(
         fixture.manifest.clone(),
         fixture.pin.clone(),
         &fixture.publisher,
@@ -528,7 +528,7 @@ async fn append_rejects_an_invalid_head_signature() {
     let adapter = memory();
     let fixture = fixture();
     initialize(&adapter, &fixture).await;
-    let writer = TownWriter::with_publisher(
+    let mut writer = TownWriter::with_publisher(
         fixture.manifest.clone(),
         fixture.pin.clone(),
         &fixture.publisher,
@@ -571,7 +571,7 @@ async fn append_failure_leaves_neither_half_visible() {
         )
         .await
         .expect("occupy");
-    let writer = TownWriter::with_publisher(
+    let mut writer = TownWriter::with_publisher(
         fixture.manifest.clone(),
         fixture.pin.clone(),
         &fixture.publisher,
@@ -601,7 +601,7 @@ async fn concurrent_appends_cannot_both_commit_the_next_sequence() {
     let adapter = memory();
     let fixture = fixture();
     initialize(&adapter, &fixture).await;
-    let writer = TownWriter::with_publisher(
+    let mut writer = TownWriter::with_publisher(
         fixture.manifest.clone(),
         fixture.pin.clone(),
         &fixture.publisher,

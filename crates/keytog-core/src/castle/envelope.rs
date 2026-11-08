@@ -16,7 +16,8 @@ use crate::castle::keys::{CastleSignature, sign_castle_record, verify_castle_sig
 use crate::castle::zone::{WRAPPED_KEY_LEN, unwrap_previous_epoch, wrap_previous_epoch};
 use crate::castle::{
     CASTLE_EPOCH_LINK_TYPE, CASTLE_ZONE, CENVELOPE_TYPE, CastleError, CastleId,
-    DEVICE_ENVELOPE_TYPE, DevicePublicKey, DeviceSigningKey, PUK_ROTATION_TYPE, Puk, record_value,
+    DEVICE_ENVELOPE_TYPE, DevicePublicKey, DeviceSigningKey, PUK_ROTATION_TYPE, Puk,
+    VerifiedCastleHead, record_value,
 };
 use crate::keys::{EpochKey, XWingPublicKey};
 use crate::town::{Bytes, TakSigningKey, TownTrustPin};
@@ -53,12 +54,11 @@ impl Cenvelope {
     /// Returns a signature, sender-authorization, head-binding, or HPKE error.
     pub fn seal(
         trust_pin: &TownTrustPin,
-        head: &CastleHead,
+        head: &VerifiedCastleHead<'_>,
         signer: &DeviceSigningKey,
         member_id: CastleId,
         epoch_key: &EpochKey,
     ) -> Result<Self, CastleError> {
-        head.verify(trust_pin)?;
         let sender = signing_device(head, &signer.did_key())?;
         if !head.is_principal_device_active_at(sender.device_id(), head.head_seq()) {
             return Err(CastleError::UnauthorizedSender);
@@ -171,7 +171,11 @@ impl Cenvelope {
     ///
     /// Returns [`CastleError`] for a malformed record, an inactive or
     /// non-principal sender, or an invalid signature.
-    pub fn verify(&self, trust_pin: &TownTrustPin, head: &CastleHead) -> Result<(), CastleError> {
+    pub fn verify(
+        &self,
+        trust_pin: &TownTrustPin,
+        head: &VerifiedCastleHead<'_>,
+    ) -> Result<(), CastleError> {
         check_common(
             &self.record_type,
             CENVELOPE_TYPE,
@@ -208,7 +212,7 @@ impl Cenvelope {
     pub fn open_verified(
         &self,
         trust_pin: &TownTrustPin,
-        head: &CastleHead,
+        head: &VerifiedCastleHead<'_>,
         puk: &Puk,
     ) -> Result<EpochKey, CastleError> {
         self.verify(trust_pin, head)?;
@@ -266,12 +270,11 @@ impl DeviceEnvelope {
     /// Returns a signature, sender-authorization, head-binding, or HPKE error.
     pub fn seal(
         trust_pin: &TownTrustPin,
-        head: &CastleHead,
+        head: &VerifiedCastleHead<'_>,
         signer: &DeviceSigningKey,
         device_id: CastleId,
         puk: &Puk,
     ) -> Result<Self, CastleError> {
-        head.verify(trust_pin)?;
         let sender = signing_device(head, &signer.did_key())?;
         if !sender.is_active_at(head.head_seq()) {
             return Err(CastleError::UnauthorizedSender);
@@ -390,7 +393,11 @@ impl DeviceEnvelope {
     ///
     /// Returns [`CastleError`] for a malformed record, inactive sender or
     /// recipient, cross-member recipient, or invalid signature.
-    pub fn verify(&self, trust_pin: &TownTrustPin, head: &CastleHead) -> Result<(), CastleError> {
+    pub fn verify(
+        &self,
+        trust_pin: &TownTrustPin,
+        head: &VerifiedCastleHead<'_>,
+    ) -> Result<(), CastleError> {
         check_common(
             &self.record_type,
             DEVICE_ENVELOPE_TYPE,
@@ -436,7 +443,7 @@ impl DeviceEnvelope {
     pub fn open_verified(
         &self,
         trust_pin: &TownTrustPin,
-        head: &CastleHead,
+        head: &VerifiedCastleHead<'_>,
         device_key: &crate::castle::DeviceWrapKey,
     ) -> Result<Puk, CastleError> {
         self.verify(trust_pin, head)?;
@@ -501,7 +508,7 @@ impl PukRotation {
     /// head-binding error, a PUK mismatch, or an HPKE error.
     pub fn seal(
         trust_pin: &TownTrustPin,
-        head: &CastleHead,
+        head: &VerifiedCastleHead<'_>,
         tak_signer: &TakSigningKey,
         member_id: CastleId,
         from_puk_id: CastleId,
@@ -511,7 +518,6 @@ impl PukRotation {
         if tak_signer.did_key() != trust_pin.tak_did_key() {
             return Err(CastleError::TakSignerMismatch);
         }
-        head.verify(trust_pin)?;
         let member = head.member(member_id).ok_or(CastleError::UnknownMember)?;
         if member.puk_generation() < 2 || from_puk_id == member.puk_id() {
             return Err(CastleError::RotationMismatch);
@@ -618,7 +624,11 @@ impl PukRotation {
     ///
     /// Returns [`CastleError`] for a malformed record, a rotation newer than the
     /// head, a member/generation mismatch, or an invalid TAK signature.
-    pub fn verify(&self, trust_pin: &TownTrustPin, head: &CastleHead) -> Result<(), CastleError> {
+    pub fn verify(
+        &self,
+        trust_pin: &TownTrustPin,
+        head: &VerifiedCastleHead<'_>,
+    ) -> Result<(), CastleError> {
         check_common(
             &self.record_type,
             PUK_ROTATION_TYPE,
@@ -658,7 +668,7 @@ impl PukRotation {
     pub fn open_previous_verified(
         &self,
         trust_pin: &TownTrustPin,
-        head: &CastleHead,
+        head: &VerifiedCastleHead<'_>,
         new_puk: &Puk,
     ) -> Result<Puk, CastleError> {
         self.verify(trust_pin, head)?;
@@ -707,12 +717,11 @@ impl CastleEpochLink {
     /// Returns a sender-authorization, head-binding, or AEAD error.
     pub fn seal(
         trust_pin: &TownTrustPin,
-        head: &CastleHead,
+        head: &VerifiedCastleHead<'_>,
         signer: &DeviceSigningKey,
         previous_key: &EpochKey,
         new_key: &EpochKey,
     ) -> Result<Self, CastleError> {
-        head.verify(trust_pin)?;
         let from_epoch = head
             .epoch()
             .checked_sub(1)
@@ -808,7 +817,11 @@ impl CastleEpochLink {
     ///
     /// Returns [`CastleError`] for a malformed step, an inactive or
     /// non-principal sender, a bad wrap length, or an invalid signature.
-    pub fn verify(&self, trust_pin: &TownTrustPin, head: &CastleHead) -> Result<(), CastleError> {
+    pub fn verify(
+        &self,
+        trust_pin: &TownTrustPin,
+        head: &VerifiedCastleHead<'_>,
+    ) -> Result<(), CastleError> {
         check_common(
             &self.record_type,
             CASTLE_EPOCH_LINK_TYPE,
@@ -845,7 +858,7 @@ impl CastleEpochLink {
     pub fn open_verified_previous(
         &self,
         trust_pin: &TownTrustPin,
-        head: &CastleHead,
+        head: &VerifiedCastleHead<'_>,
         new_key: &EpochKey,
     ) -> Result<EpochKey, CastleError> {
         self.verify(trust_pin, head)?;
@@ -870,7 +883,7 @@ impl CastleEpochLink {
 /// AEAD error.
 pub fn resolve_epoch(
     trust_pin: &TownTrustPin,
-    head: &CastleHead,
+    head: &VerifiedCastleHead<'_>,
     links: &[CastleEpochLink],
     current_key: &EpochKey,
     target_epoch: u64,
@@ -920,7 +933,7 @@ pub fn resolve_epoch(
 /// not verify, or the chain branches or cycles.
 pub fn resolve_puk(
     trust_pin: &TownTrustPin,
-    head: &CastleHead,
+    head: &VerifiedCastleHead<'_>,
     rotations: &[PukRotation],
     member_id: CastleId,
     current_puk: &Puk,
@@ -972,11 +985,11 @@ fn signing_device<'a>(
         .ok_or(CastleError::UnknownDevice)
 }
 
-fn sender_device(
-    head: &CastleHead,
+fn sender_device<'a>(
+    head: &'a VerifiedCastleHead<'_>,
     sender_device_id: CastleId,
     sender_head_seq: u64,
-) -> Result<&crate::castle::CastleDevice, CastleError> {
+) -> Result<&'a crate::castle::CastleDevice, CastleError> {
     if sender_head_seq == 0 || sender_head_seq > head.head_seq() {
         return Err(CastleError::SenderHeadOutOfRange);
     }
@@ -989,11 +1002,11 @@ fn sender_device(
     Ok(device)
 }
 
-fn principal_sender(
-    head: &CastleHead,
+fn principal_sender<'a>(
+    head: &'a VerifiedCastleHead<'_>,
     sender_device_id: CastleId,
     sender_head_seq: u64,
-) -> Result<&crate::castle::CastleDevice, CastleError> {
+) -> Result<&'a crate::castle::CastleDevice, CastleError> {
     let device = sender_device(head, sender_device_id, sender_head_seq)?;
     if !head.is_principal_device_active_at(sender_device_id, sender_head_seq) {
         return Err(CastleError::UnauthorizedSender);
@@ -1028,6 +1041,10 @@ mod tests {
     use serde_json::json;
 
     const REPOSITORY: &str = "did:plc:abcdefghijklmnopqrstuvwx";
+
+    fn v<'a>(head: &'a CastleHead, pin: &TownTrustPin) -> VerifiedCastleHead<'a> {
+        head.verified(pin).expect("verified head")
+    }
 
     fn pin_for(tak: &TakSigningKey) -> TownTrustPin {
         TownTrustPin::new(REPOSITORY, VaultId::new([0x11; 16]), &tak.did_key()).expect("pin")
@@ -1134,32 +1151,46 @@ mod tests {
         let key2 = EpochKey::from_bytes([2u8; 32]);
         let key3 = EpochKey::from_bytes([3u8; 32]);
 
-        let head2 = successor_with_epoch(&head1, &tak, &pin, 2);
-        let link1 = CastleEpochLink::seal(&pin, &head2, &signing, &key1, &key2).expect("link 1");
-        link1.verify(&pin, &head2).expect("verify link 1");
+        let head2 = successor_with_epoch(&v(&head1, &pin), &tak, &pin, 2);
+        let link1 =
+            CastleEpochLink::seal(&pin, &v(&head2, &pin), &signing, &key1, &key2).expect("link 1");
+        link1.verify(&pin, &v(&head2, &pin)).expect("verify link 1");
 
-        let head3 = successor_with_epoch(&head2, &tak, &pin, 3);
-        let link2 = CastleEpochLink::seal(&pin, &head3, &signing, &key2, &key3).expect("link 2");
-        link2.verify(&pin, &head3).expect("verify link 2");
+        let head3 = successor_with_epoch(&v(&head2, &pin), &tak, &pin, 3);
+        let link2 =
+            CastleEpochLink::seal(&pin, &v(&head3, &pin), &signing, &key2, &key3).expect("link 2");
+        link2.verify(&pin, &v(&head3, &pin)).expect("verify link 2");
 
         assert_eq!(
-            resolve_epoch(&pin, &head3, &[link1.clone(), link2.clone()], &key3, 1)
-                .expect("epoch 1")
-                .expose_secret(),
+            resolve_epoch(
+                &pin,
+                &v(&head3, &pin),
+                &[link1.clone(), link2.clone()],
+                &key3,
+                1
+            )
+            .expect("epoch 1")
+            .expose_secret(),
             key1.expose_secret()
         );
         assert_eq!(
-            resolve_epoch(&pin, &head3, &[link1.clone(), link2.clone()], &key3, 2)
-                .expect("epoch 2")
-                .expose_secret(),
+            resolve_epoch(
+                &pin,
+                &v(&head3, &pin),
+                &[link1.clone(), link2.clone()],
+                &key3,
+                2
+            )
+            .expect("epoch 2")
+            .expose_secret(),
             key2.expose_secret()
         );
         assert!(matches!(
-            resolve_epoch(&pin, &head3, &[link1.clone(), link1], &key3, 1),
+            resolve_epoch(&pin, &v(&head3, &pin), &[link1.clone(), link1], &key3, 1),
             Err(CastleError::ChainBranch)
         ));
         assert!(matches!(
-            resolve_epoch(&pin, &head3, &[link2], &key3, 1),
+            resolve_epoch(&pin, &v(&head3, &pin), &[link2], &key3, 1),
             Err(CastleError::ChainBroken)
         ));
     }
@@ -1169,16 +1200,17 @@ mod tests {
         let tak = tak();
         let pin = pin_for(&tak);
         let (head1, _, _, _, signing, _) = genesis(&tak, &pin);
-        let head2 = successor_with_epoch(&head1, &tak, &pin, 2);
+        let head2 = successor_with_epoch(&v(&head1, &pin), &tak, &pin, 2);
         let key1 = EpochKey::from_bytes([1u8; 32]);
         let key2 = EpochKey::from_bytes([2u8; 32]);
-        let mut link = CastleEpochLink::seal(&pin, &head2, &signing, &key1, &key2).expect("link");
+        let mut link =
+            CastleEpochLink::seal(&pin, &v(&head2, &pin), &signing, &key1, &key2).expect("link");
 
         let mut tampered = link.wrapped_previous.as_slice().to_vec();
         tampered[0] ^= 0x01;
         link.wrapped_previous = Bytes::new(tampered);
         assert!(matches!(
-            link.open_verified_previous(&pin, &head2, &key2),
+            link.open_verified_previous(&pin, &v(&head2, &pin), &key2),
             Err(CastleError::SignatureCidMismatch)
         ));
         link.wrapped_previous = Bytes::new(vec![0u8; WRAPPED_KEY_LEN]);
@@ -1186,9 +1218,10 @@ mod tests {
         let value = record_value(&link).expect("serialize");
         link.signatures
             .push(sign_castle_record(&value, &signing, REPOSITORY).expect("sign"));
-        link.verify(&pin, &head2).expect("re-signed link verifies");
+        link.verify(&pin, &v(&head2, &pin))
+            .expect("re-signed link verifies");
         assert!(matches!(
-            link.open_verified_previous(&pin, &head2, &key2),
+            link.open_verified_previous(&pin, &v(&head2, &pin), &key2),
             Err(CastleError::Authentication)
         ));
     }
@@ -1200,12 +1233,19 @@ mod tests {
         let (head1, principal, _, puk1, signing, _) = genesis(&tak, &pin);
         let puk2 = Puk::from_seed(&[7u8; 32]);
         let puk2_id = CastleId::from_bytes([8u8; 16]);
-        let head2 =
-            successor_with_puk(&head1, &tak, &pin, principal.member_id(), puk2_id, &puk2, 2);
+        let head2 = successor_with_puk(
+            &v(&head1, &pin),
+            &tak,
+            &pin,
+            principal.member_id(),
+            puk2_id,
+            &puk2,
+            2,
+        );
 
         let rotation = PukRotation::seal(
             &pin,
-            &head2,
+            &v(&head2, &pin),
             &tak,
             principal.member_id(),
             principal.puk_id(),
@@ -1213,15 +1253,17 @@ mod tests {
             &puk2,
         )
         .expect("rotation");
-        rotation.verify(&pin, &head2).expect("verify rotation");
+        rotation
+            .verify(&pin, &v(&head2, &pin))
+            .expect("verify rotation");
         assert!(matches!(
-            rotation.verify(&pin, &head1),
+            rotation.verify(&pin, &v(&head1, &pin)),
             Err(CastleError::HeadMismatch)
         ));
 
         let old_puk = resolve_puk(
             &pin,
-            &head2,
+            &v(&head2, &pin),
             std::slice::from_ref(&rotation),
             principal.member_id(),
             &puk2,
@@ -1234,18 +1276,23 @@ mod tests {
         );
 
         let epoch_key = EpochKey::from_bytes([9u8; 32]);
-        let old_envelope =
-            Cenvelope::seal(&pin, &head1, &signing, principal.member_id(), &epoch_key)
-                .expect("old envelope");
+        let old_envelope = Cenvelope::seal(
+            &pin,
+            &v(&head1, &pin),
+            &signing,
+            principal.member_id(),
+            &epoch_key,
+        )
+        .expect("old envelope");
         let opened = old_envelope
-            .open_verified(&pin, &head2, &old_puk)
+            .open_verified(&pin, &v(&head2, &pin), &old_puk)
             .expect("open historical envelope");
         assert_eq!(opened.expose_secret(), epoch_key.expose_secret());
 
         assert!(matches!(
             resolve_puk(
                 &pin,
-                &head2,
+                &v(&head2, &pin),
                 &[],
                 principal.member_id(),
                 &puk2,
@@ -1260,9 +1307,14 @@ mod tests {
         let tak = tak();
         let pin = pin_for(&tak);
         let (head, _, principal_device, puk, signing, wrapping) = genesis(&tak, &pin);
-        let mut forged =
-            DeviceEnvelope::seal(&pin, &head, &signing, principal_device.device_id(), &puk)
-                .expect("device envelope");
+        let mut forged = DeviceEnvelope::seal(
+            &pin,
+            &v(&head, &pin),
+            &signing,
+            principal_device.device_id(),
+            &puk,
+        )
+        .expect("device envelope");
 
         let other_puk = Puk::from_seed(&[0x99; 32]);
         let aad = device_envelope_aad(
@@ -1286,7 +1338,7 @@ mod tests {
             .push(sign_castle_record(&value, &signing, REPOSITORY).expect("sign"));
 
         assert!(matches!(
-            forged.open_verified(&pin, &head, &wrapping),
+            forged.open_verified(&pin, &v(&head, &pin), &wrapping),
             Err(CastleError::PukMismatch)
         ));
     }
@@ -1347,7 +1399,7 @@ mod tests {
 
         let forged = forge_cenvelope(
             &pin,
-            &head,
+            &v(&head, &pin),
             &second_signing,
             second_device.device_id(),
             head.head_seq(),
@@ -1355,7 +1407,7 @@ mod tests {
             &epoch_key,
         );
         assert!(matches!(
-            forged.verify(&pin, &head),
+            forged.verify(&pin, &v(&head, &pin)),
             Err(CastleError::UnauthorizedSender)
         ));
 
@@ -1368,7 +1420,7 @@ mod tests {
             .expect("remove device");
         let forged = forge_cenvelope(
             &pin,
-            &removed,
+            &v(&removed, &pin),
             &extra_signing,
             extra_device.device_id(),
             removed.head_seq(),
@@ -1376,7 +1428,7 @@ mod tests {
             &epoch_key,
         );
         assert!(matches!(
-            forged.verify(&pin, &removed),
+            forged.verify(&pin, &v(&removed, &pin)),
             Err(CastleError::UnauthorizedSender)
         ));
     }
@@ -1388,11 +1440,12 @@ mod tests {
         let (head, principal, _, puk, signing, _) = genesis(&tak, &pin);
         let key = EpochKey::from_bytes([9u8; 32]);
         let mut envelope =
-            Cenvelope::seal(&pin, &head, &signing, principal.member_id(), &key).expect("cenvelope");
+            Cenvelope::seal(&pin, &v(&head, &pin), &signing, principal.member_id(), &key)
+                .expect("cenvelope");
 
         envelope.wrapped = Bytes::new(vec![0u8; 10]);
         assert!(matches!(
-            envelope.open_verified(&pin, &head, &puk),
+            envelope.open_verified(&pin, &v(&head, &pin), &puk),
             Err(CastleError::SignatureCidMismatch)
         ));
         envelope.signatures.clear();
@@ -1401,10 +1454,10 @@ mod tests {
             .signatures
             .push(sign_castle_record(&value, &signing, REPOSITORY).expect("sign"));
         envelope
-            .verify(&pin, &head)
+            .verify(&pin, &v(&head, &pin))
             .expect("re-signed envelope verifies");
         assert!(matches!(
-            envelope.open_verified(&pin, &head, &puk),
+            envelope.open_verified(&pin, &v(&head, &pin), &puk),
             Err(CastleError::Wrap(crate::wrap::WrapError::InvalidEnvelope))
         ));
     }
@@ -1422,9 +1475,9 @@ mod tests {
         let key3 = EpochKey::from_bytes([3u8; 32]);
 
         // A member device is not a principal device.
-        let head2 = successor_with_epoch(&head2, &tak, &pin, 2);
+        let head2 = successor_with_epoch(&v(&head2, &pin), &tak, &pin, 2);
         assert!(matches!(
-            CastleEpochLink::seal(&pin, &head2, &second_signing, &key2, &key3),
+            CastleEpochLink::seal(&pin, &v(&head2, &pin), &second_signing, &key2, &key3),
             Err(CastleError::UnauthorizedSender)
         ));
 
@@ -1438,14 +1491,14 @@ mod tests {
 
         // A removed principal device cannot seal against the later head.
         assert!(matches!(
-            CastleEpochLink::seal(&pin, &head4, &extra_signing, &key2, &key3),
+            CastleEpochLink::seal(&pin, &v(&head4, &pin), &extra_signing, &key2, &key3),
             Err(CastleError::UnauthorizedSender)
         ));
 
         // A link signed before removal still verifies at its own sequence.
-        let mut link =
-            CastleEpochLink::seal(&pin, &head3, &extra_signing, &key2, &key3).expect("link");
-        link.verify(&pin, &head4)
+        let mut link = CastleEpochLink::seal(&pin, &v(&head3, &pin), &extra_signing, &key2, &key3)
+            .expect("link");
+        link.verify(&pin, &v(&head4, &pin))
             .expect("historical sender stays verifiable");
         assert_eq!(link.sender_head_seq(), 4);
         assert_eq!(link.from_epoch(), 1);
@@ -1457,7 +1510,7 @@ mod tests {
         link.signatures
             .push(sign_castle_record(&value, &extra_signing, REPOSITORY).expect("sign"));
         assert!(matches!(
-            link.verify(&pin, &head4),
+            link.verify(&pin, &v(&head4, &pin)),
             Err(CastleError::UnauthorizedSender)
         ));
     }
@@ -1467,22 +1520,23 @@ mod tests {
         let tak = tak();
         let pin = pin_for(&tak);
         let (head1, _, _, _, signing, _) = genesis(&tak, &pin);
-        let head2 = successor_with_epoch(&head1, &tak, &pin, 2);
-        let head3 = successor_with_epoch(&head2, &tak, &pin, 3);
+        let head2 = successor_with_epoch(&v(&head1, &pin), &tak, &pin, 2);
+        let head3 = successor_with_epoch(&v(&head2, &pin), &tak, &pin, 3);
         let key1 = EpochKey::from_bytes([1u8; 32]);
         let key2 = EpochKey::from_bytes([2u8; 32]);
         let key3 = EpochKey::from_bytes([3u8; 32]);
 
-        let link = CastleEpochLink::seal(&pin, &head2, &signing, &key1, &key2).expect("link");
+        let link =
+            CastleEpochLink::seal(&pin, &v(&head2, &pin), &signing, &key1, &key2).expect("link");
         assert_eq!(link.to_epoch(), 2);
         // A link for a future epoch does not verify against an older head.
         assert!(matches!(
-            link.verify(&pin, &head1),
+            link.verify(&pin, &v(&head1, &pin)),
             Err(CastleError::EpochMismatch)
         ));
         // The verified link opens with the wrapping key only.
         assert!(matches!(
-            link.open_verified_previous(&pin, &head2, &key3),
+            link.open_verified_previous(&pin, &v(&head2, &pin), &key3),
             Err(CastleError::Authentication)
         ));
 
@@ -1495,7 +1549,7 @@ mod tests {
             .signatures
             .push(sign_castle_record(&value, &signing, REPOSITORY).expect("sign"));
         assert!(matches!(
-            gapped.verify(&pin, &head3),
+            gapped.verify(&pin, &v(&head3, &pin)),
             Err(CastleError::EpochMismatch)
         ));
 
@@ -1507,7 +1561,7 @@ mod tests {
         zero.signatures
             .push(sign_castle_record(&value, &signing, REPOSITORY).expect("sign"));
         assert!(matches!(
-            zero.verify(&pin, &head2),
+            zero.verify(&pin, &v(&head2, &pin)),
             Err(CastleError::EpochMismatch)
         ));
 
@@ -1520,7 +1574,7 @@ mod tests {
             .signatures
             .push(sign_castle_record(&value, &signing, REPOSITORY).expect("sign"));
         assert!(matches!(
-            short.verify(&pin, &head2),
+            short.verify(&pin, &v(&head2, &pin)),
             Err(CastleError::InvalidEnvelope)
         ));
     }
@@ -1530,38 +1584,40 @@ mod tests {
         let tak = tak();
         let pin = pin_for(&tak);
         let (head1, _, _, _, signing, _) = genesis(&tak, &pin);
-        let head2 = successor_with_epoch(&head1, &tak, &pin, 2);
-        let head3 = successor_with_epoch(&head2, &tak, &pin, 3);
+        let head2 = successor_with_epoch(&v(&head1, &pin), &tak, &pin, 2);
+        let head3 = successor_with_epoch(&v(&head2, &pin), &tak, &pin, 3);
         let key1 = EpochKey::from_bytes([1u8; 32]);
         let key2 = EpochKey::from_bytes([2u8; 32]);
         let key3 = EpochKey::from_bytes([3u8; 32]);
-        let link1 = CastleEpochLink::seal(&pin, &head2, &signing, &key1, &key2).expect("link 1");
-        let link2 = CastleEpochLink::seal(&pin, &head3, &signing, &key2, &key3).expect("link 2");
+        let link1 =
+            CastleEpochLink::seal(&pin, &v(&head2, &pin), &signing, &key1, &key2).expect("link 1");
+        let link2 =
+            CastleEpochLink::seal(&pin, &v(&head3, &pin), &signing, &key2, &key3).expect("link 2");
         let links = [link1, link2];
 
         assert!(matches!(
-            resolve_epoch(&pin, &head3, &links, &key3, 0),
+            resolve_epoch(&pin, &v(&head3, &pin), &links, &key3, 0),
             Err(CastleError::EpochMismatch)
         ));
         assert!(matches!(
-            resolve_epoch(&pin, &head3, &links, &key3, 4),
+            resolve_epoch(&pin, &v(&head3, &pin), &links, &key3, 4),
             Err(CastleError::EpochMismatch)
         ));
         assert_eq!(
-            resolve_epoch(&pin, &head3, &[], &key3, 3)
+            resolve_epoch(&pin, &v(&head3, &pin), &[], &key3, 3)
                 .expect("current epoch")
                 .expose_secret(),
             key3.expose_secret()
         );
         // A link from a later epoch sits unused instead of poisoning the walk.
         assert_eq!(
-            resolve_epoch(&pin, &head2, &links, &key2, 1)
+            resolve_epoch(&pin, &v(&head2, &pin), &links, &key2, 1)
                 .expect("epoch 1")
                 .expose_secret(),
             key1.expose_secret()
         );
         assert!(matches!(
-            resolve_epoch(&pin, &head2, &[links[1].clone()], &key2, 1),
+            resolve_epoch(&pin, &v(&head2, &pin), &[links[1].clone()], &key2, 1),
             Err(CastleError::ChainBroken)
         ));
     }
@@ -1573,15 +1629,22 @@ mod tests {
         let (head1, principal, _, puk1, _, _) = genesis(&tak, &pin);
         let puk2 = Puk::from_seed(&[7u8; 32]);
         let puk2_id = CastleId::from_bytes([8u8; 16]);
-        let head2 =
-            successor_with_puk(&head1, &tak, &pin, principal.member_id(), puk2_id, &puk2, 2);
+        let head2 = successor_with_puk(
+            &v(&head1, &pin),
+            &tak,
+            &pin,
+            principal.member_id(),
+            puk2_id,
+            &puk2,
+            2,
+        );
 
         // Only the pinned TAK may authorize a rotation.
         let other_tak = TakSigningKey::from_seed(&[2u8; 32]).expect("other TAK");
         assert!(matches!(
             PukRotation::seal(
                 &pin,
-                &head2,
+                &v(&head2, &pin),
                 &other_tak,
                 principal.member_id(),
                 principal.puk_id(),
@@ -1596,7 +1659,7 @@ mod tests {
         assert!(matches!(
             PukRotation::seal(
                 &pin,
-                &head1,
+                &v(&head1, &pin),
                 &tak,
                 principal.member_id(),
                 CastleId::from_bytes([0x77; 16]),
@@ -1610,7 +1673,7 @@ mod tests {
         assert!(matches!(
             PukRotation::seal(
                 &pin,
-                &head2,
+                &v(&head2, &pin),
                 &tak,
                 principal.member_id(),
                 puk2_id,
@@ -1625,7 +1688,7 @@ mod tests {
         assert!(matches!(
             PukRotation::seal(
                 &pin,
-                &head2,
+                &v(&head2, &pin),
                 &tak,
                 principal.member_id(),
                 principal.puk_id(),
@@ -1637,7 +1700,7 @@ mod tests {
 
         let rotation = PukRotation::seal(
             &pin,
-            &head2,
+            &v(&head2, &pin),
             &tak,
             principal.member_id(),
             principal.puk_id(),
@@ -1655,7 +1718,7 @@ mod tests {
             .signatures
             .push(sign_castle_record(&value, &tak, REPOSITORY).expect("sign"));
         assert!(matches!(
-            unknown.verify(&pin, &head2),
+            unknown.verify(&pin, &v(&head2, &pin)),
             Err(CastleError::UnknownMember)
         ));
 
@@ -1668,7 +1731,7 @@ mod tests {
             .signatures
             .push(sign_castle_record(&value, &tak, REPOSITORY).expect("sign"));
         assert!(matches!(
-            first.verify(&pin, &head2),
+            first.verify(&pin, &v(&head2, &pin)),
             Err(CastleError::HeadMismatch)
         ));
     }
@@ -1680,11 +1743,18 @@ mod tests {
         let (head1, principal, _, puk1, _, _) = genesis(&tak, &pin);
         let puk2 = Puk::from_seed(&[7u8; 32]);
         let puk2_id = CastleId::from_bytes([8u8; 16]);
-        let head2 =
-            successor_with_puk(&head1, &tak, &pin, principal.member_id(), puk2_id, &puk2, 2);
+        let head2 = successor_with_puk(
+            &v(&head1, &pin),
+            &tak,
+            &pin,
+            principal.member_id(),
+            puk2_id,
+            &puk2,
+            2,
+        );
         let mut rotation = PukRotation::seal(
             &pin,
-            &head2,
+            &v(&head2, &pin),
             &tak,
             principal.member_id(),
             principal.puk_id(),
@@ -1697,7 +1767,7 @@ mod tests {
         tampered[0] ^= 0x01;
         rotation.wrapped_previous = Bytes::new(tampered);
         assert!(matches!(
-            rotation.open_previous_verified(&pin, &head2, &puk2),
+            rotation.open_previous_verified(&pin, &v(&head2, &pin), &puk2),
             Err(CastleError::SignatureCidMismatch)
         ));
 
@@ -1712,10 +1782,10 @@ mod tests {
             .signatures
             .push(sign_castle_record(&value, &tak, REPOSITORY).expect("sign"));
         rotation
-            .verify(&pin, &head2)
+            .verify(&pin, &v(&head2, &pin))
             .expect("re-signed rotation verifies");
         assert!(matches!(
-            rotation.open_previous_verified(&pin, &head2, &puk2),
+            rotation.open_previous_verified(&pin, &v(&head2, &pin), &puk2),
             Err(CastleError::Wrap(crate::wrap::WrapError::Open))
         ));
 
@@ -1728,13 +1798,13 @@ mod tests {
             .signatures
             .push(sign_castle_record(&value, &tak, REPOSITORY).expect("sign"));
         assert!(matches!(
-            short.open_previous_verified(&pin, &head2, &puk2),
+            short.open_previous_verified(&pin, &v(&head2, &pin), &puk2),
             Err(CastleError::Wrap(crate::wrap::WrapError::InvalidEnvelope))
         ));
 
         // A PUK that is not the head's current PUK is rejected before unwrap.
         assert!(matches!(
-            rotation.open_previous_verified(&pin, &head2, &puk1),
+            rotation.open_previous_verified(&pin, &v(&head2, &pin), &puk1),
             Err(CastleError::PukMismatch)
         ));
     }
@@ -1746,15 +1816,29 @@ mod tests {
         let (head1, principal, _, puk1, _, _) = genesis(&tak, &pin);
         let puk2 = Puk::from_seed(&[7u8; 32]);
         let puk2_id = CastleId::from_bytes([8u8; 16]);
-        let head2 =
-            successor_with_puk(&head1, &tak, &pin, principal.member_id(), puk2_id, &puk2, 2);
+        let head2 = successor_with_puk(
+            &v(&head1, &pin),
+            &tak,
+            &pin,
+            principal.member_id(),
+            puk2_id,
+            &puk2,
+            2,
+        );
         let puk3 = Puk::from_seed(&[9u8; 32]);
         let puk3_id = CastleId::from_bytes([0x0a; 16]);
-        let head3 =
-            successor_with_puk(&head2, &tak, &pin, principal.member_id(), puk3_id, &puk3, 3);
+        let head3 = successor_with_puk(
+            &v(&head2, &pin),
+            &tak,
+            &pin,
+            principal.member_id(),
+            puk3_id,
+            &puk3,
+            3,
+        );
         let first = PukRotation::seal(
             &pin,
-            &head2,
+            &v(&head2, &pin),
             &tak,
             principal.member_id(),
             principal.puk_id(),
@@ -1764,7 +1848,7 @@ mod tests {
         .expect("rotation 1");
         let second = PukRotation::seal(
             &pin,
-            &head3,
+            &v(&head3, &pin),
             &tak,
             principal.member_id(),
             puk2_id,
@@ -1776,7 +1860,7 @@ mod tests {
 
         let oldest = resolve_puk(
             &pin,
-            &head3,
+            &v(&head3, &pin),
             &chain,
             principal.member_id(),
             &puk3,
@@ -1789,7 +1873,7 @@ mod tests {
         assert!(matches!(
             resolve_puk(
                 &pin,
-                &head2,
+                &v(&head2, &pin),
                 std::slice::from_ref(&second),
                 principal.member_id(),
                 &puk2,
@@ -1799,8 +1883,15 @@ mod tests {
         ));
 
         // The current PUK short-circuits without a rotation.
-        let current = resolve_puk(&pin, &head3, &[], principal.member_id(), &puk3, puk3_id)
-            .expect("current PUK");
+        let current = resolve_puk(
+            &pin,
+            &v(&head3, &pin),
+            &[],
+            principal.member_id(),
+            &puk3,
+            puk3_id,
+        )
+        .expect("current PUK");
         assert_eq!(
             current.public_key().to_bytes(),
             puk3.public_key().to_bytes()
@@ -1810,7 +1901,7 @@ mod tests {
         assert!(matches!(
             resolve_puk(
                 &pin,
-                &head3,
+                &v(&head3, &pin),
                 &[chain[0].clone(), chain[1].clone(), chain[1].clone()],
                 principal.member_id(),
                 &puk3,
@@ -1830,7 +1921,7 @@ mod tests {
         assert!(matches!(
             resolve_puk(
                 &pin,
-                &head3,
+                &v(&head3, &pin),
                 &[gapped, chain[1].clone()],
                 principal.member_id(),
                 &puk3,
@@ -1850,7 +1941,7 @@ mod tests {
         assert!(matches!(
             resolve_puk(
                 &pin,
-                &head3,
+                &v(&head3, &pin),
                 &[first, other_member],
                 principal.member_id(),
                 &puk3,
@@ -1865,15 +1956,20 @@ mod tests {
         let tak = tak();
         let pin = pin_for(&tak);
         let (head, _, principal_device, puk, signing, wrapping) = genesis(&tak, &pin);
-        let mut envelope =
-            DeviceEnvelope::seal(&pin, &head, &signing, principal_device.device_id(), &puk)
-                .expect("device envelope");
+        let mut envelope = DeviceEnvelope::seal(
+            &pin,
+            &v(&head, &pin),
+            &signing,
+            principal_device.device_id(),
+            &puk,
+        )
+        .expect("device envelope");
 
         let mut tampered = envelope.wrapped.as_slice().to_vec();
         tampered[0] ^= 0x01;
         envelope.wrapped = Bytes::new(tampered);
         assert!(matches!(
-            envelope.open_verified(&pin, &head, &wrapping),
+            envelope.open_verified(&pin, &v(&head, &pin), &wrapping),
             Err(CastleError::SignatureCidMismatch)
         ));
 
@@ -1884,10 +1980,10 @@ mod tests {
             .signatures
             .push(sign_castle_record(&value, &signing, REPOSITORY).expect("sign"));
         envelope
-            .verify(&pin, &head)
+            .verify(&pin, &v(&head, &pin))
             .expect("re-signed envelope verifies");
         assert!(matches!(
-            envelope.open_verified(&pin, &head, &wrapping),
+            envelope.open_verified(&pin, &v(&head, &pin), &wrapping),
             Err(CastleError::Wrap(crate::wrap::WrapError::InvalidEnvelope))
         ));
     }

@@ -5,9 +5,9 @@
 `plans/PHASE-2.md`, `plans/PHASE-3.md`, and `plans/PHASE-3-SPLIT.md`.
 **Method:** Three parallel `explore` subagents (core, storage, plan/documented
 state), followed by direct source verification of every high-impact claim.
-**Status:** Findings open unless marked. No production code changed by this
-review. The living registry is `plans/STATE-MACHINES.md`; the reusable workflow
-is the `state-machine-review` skill.
+**Status:** Most findings fixed 2026-11-08; see Resolution. The living registry
+is `plans/STATE-MACHINES.md`; the reusable workflow is the
+`state-machine-review` skill.
 
 ## Verdict
 
@@ -23,6 +23,35 @@ suite and `rust-skills` review did not surface. Three are high impact:
 Three fixes are small and should land before Phase 3 Track B: `SM-1`, `SM-3`,
 and `SM-6`. `SM-2` should land before the A4 item/grant APIs take
 `&CastleHead`; otherwise the unverified-head precondition spreads.
+
+## Resolution (2026-11-08)
+
+- **SM-1:** `MemoryAdapter::apply_writes` holds one write guard across snapshot,
+  validation, and commit. Concurrent and failed-batch tests added.
+- **SM-2:** Castle records and chains require `VerifiedCastleHead`, produced
+  only by `CastleHead::verified`/`verified_with_limits`.
+- **SM-3:** `check_successor` checks principal continuity and rejects a changed
+  PUK key when the PUK id/generation are unchanged.
+- **SM-4:** `TownWriter::append` verifies the previous head and tracks the last
+  returned head; reuse returns `WriterFork`. It now takes `&mut self`.
+- **SM-5:** `StorageAdapter` gained `StoreRevision`, `repo_revision`, and
+  `apply_writes_at`; `TownRepository` uses the revision for append and manifest
+  updates. PDS sends `swapCommit`; memory/local compare an atomic revision.
+- **SM-6:** PDS sessions reject empty tokens, have an explicit `Dead` state, and
+  retry only idempotent requests on 401.
+- **SM-7:** local replica readers now take the same instance lock as writers.
+  Cross-process sharing remains unsupported.
+- **SM-8:** the anchor log ignores a trailing partial line and repairs it on
+  append. An interprocess lock remains before multi-process use.
+- **SM-10:** `TownManifest::new` accepts only genesis sequence 1.
+- **SM-11 through SM-13:** recorded in `SECURITY.md`.
+- **SM-16:** still planned for A5/A6.
+
+Verification: `cargo fmt --all -- --check`,
+`cargo clippy --workspace --all-targets --locked -- -D warnings`,
+`cargo test --workspace --locked`, `cargo check --workspace --all-targets
+--locked`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+--locked`.
 
 ## Definition used
 

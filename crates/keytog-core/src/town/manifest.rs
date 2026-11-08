@@ -36,7 +36,7 @@ impl TownManifest {
         if tak_signer.did_key() != trust_pin.tak_did_key() {
             return Err(TownError::TakSignerMismatch);
         }
-        if manifest_seq == 0 {
+        if manifest_seq != 1 {
             return Err(TownError::InvalidManifestSequence);
         }
         check_safe_integer(manifest_seq, TownError::ManifestSequenceOutOfRange)?;

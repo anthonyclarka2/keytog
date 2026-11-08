@@ -598,3 +598,185 @@ async fn xrpc_errors_redact_the_bearer_token() {
     assert!(!message.chars().any(char::is_control));
     assert!(message.contains("[redacted]"));
 }
+
+#[tokio::test]
+async fn login_rejects_empty_session_tokens() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.server.createSession"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "accessJwt": "",
+            "refreshJwt": REFRESH,
+            "did": DID,
+        })))
+        .mount(&server)
+        .await;
+
+    let result = PublicPdsAdapter::login(
+        PdsConfig::new(
+            &server.uri(),
+            "alice.example",
+            "app-password",
+            DID,
+            limits(),
+            false,
+        )
+        .expect("config"),
+    )
+    .await;
+
+    assert!(matches!(result, Err(StorageError::Auth)));
+}
+
+#[tokio::test]
+async fn failed_refresh_marks_the_session_dead() {
+    let server = MockServer::start().await;
+    let adapter = login(&server).await;
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.repo.getRecord"))
+        .and(header("authorization", format!("Bearer {ACCESS}")))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": "ExpiredToken",
+            "message": "Token has expired",
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.server.refreshSession"))
+        .and(header("authorization", format!("Bearer {REFRESH}")))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+            "error": "InvalidToken",
+            "message": "Refresh token is invalid",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    assert!(matches!(
+        adapter.get_record(COLLECTION, RKEY).await,
+        Err(StorageError::Auth)
+    ));
+    assert!(matches!(
+        adapter.get_record(COLLECTION, RKEY).await,
+        Err(StorageError::Auth)
+    ));
+}
+
+#[tokio::test]
+async fn write_401_is_not_refreshed_or_retried() {
+    let server = MockServer::start().await;
+    let adapter = login(&server).await;
+
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.repo.createRecord"))
+        .and(header("authorization", format!("Bearer {ACCESS}")))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": "ExpiredToken",
+            "message": "Token has expired",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.server.refreshSession"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let result = adapter
+        .create_record(COLLECTION, RKEY, &json!({"$type": COLLECTION}))
+        .await;
+    assert!(matches!(
+        result,
+        Err(StorageError::Xrpc { status: 401, .. })
+    ));
+}
+
+#[tokio::test]
+async fn apply_writes_at_sends_the_repo_swap_commit() {
+    const COMMIT: &str = "bafyreiezfiv2kquv52fyefq2eqg7fwbybo2dfkkjbrho72mwh5mm44u7zq";
+    let server = MockServer::start().await;
+    let adapter = login(&server).await;
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.sync.getLatestCommit"))
+        .and(query_param("did", DID))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "cid": COMMIT,
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.repo.applyWrites"))
+        .and(body_json(json!({
+            "repo": DID,
+            "validate": false,
+            "writes": [{
+                "action": "update",
+                "collection": COLLECTION,
+                "rkey": RKEY,
+                "value": {"$type": "dev.keytog.entry", "seq": 1},
+            }],
+            "swapCommit": COMMIT,
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+
+    let revision = adapter
+        .repo_revision()
+        .await
+        .expect("revision")
+        .expect("supported");
+    adapter
+        .apply_writes_at(
+            Some(&revision),
+            &[RecordWrite::Put {
+                collection: COLLECTION.to_string(),
+                rkey: RKEY.to_string(),
+                value: json!({"$type": "dev.keytog.entry", "seq": 1}),
+            }],
+        )
+        .await
+        .expect("apply");
+}
+
+#[tokio::test]
+async fn apply_writes_at_maps_swap_failures_to_conflict() {
+    let server = MockServer::start().await;
+    let adapter = login(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.sync.getLatestCommit"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "cid": "bafyreiezfiv2kquv52fyefq2eqg7fwbybo2dfkkjbrho72mwh5mm44u7zq",
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.repo.applyWrites"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "InvalidSwap",
+            "message": "Commit CID does not match",
+        })))
+        .mount(&server)
+        .await;
+
+    let revision = adapter
+        .repo_revision()
+        .await
+        .expect("revision")
+        .expect("supported");
+    let result = adapter
+        .apply_writes_at(
+            Some(&revision),
+            &[RecordWrite::Delete {
+                collection: COLLECTION.to_string(),
+                rkey: RKEY.to_string(),
+            }],
+        )
+        .await;
+    assert!(matches!(result, Err(StorageError::Conflict)));
+}

@@ -17,8 +17,8 @@ use serde_json::Value;
 
 use crate::anchor_store::AnchorPublisher;
 use crate::storage::{
-    RecordWrite, StorageAdapter, StorageError, StoredRecord, check_record_limits, parse_at_uri,
-    validate_limit, validate_rkey,
+    RecordWrite, StorageAdapter, StorageError, StoreRevision, StoredRecord, check_record_limits,
+    parse_at_uri, validate_limit, validate_rkey,
 };
 
 /// Required bounds for a Town load.
@@ -133,6 +133,7 @@ impl TownRepository {
         manifest: &TownManifest,
         town_head: &TownHead,
     ) -> Result<(), StorageError> {
+        let revision = Self::snapshot_revision(adapter).await?;
         let current_manifest = Self::read_manifest(adapter, trust_pin, None).await?;
         let current_head = Self::read_head(adapter, trust_pin, None).await?;
         // The adapter is untrusted. Verify the state we are about to build on
@@ -151,18 +152,21 @@ impl TownRepository {
         TownVerifier::new(manifest, town_head, None, trust_pin).map_err(StorageError::Town)?;
 
         adapter
-            .apply_writes(&[
-                RecordWrite::Put {
-                    collection: MANIFEST_TYPE.to_string(),
-                    rkey: SINGLETON_RKEY.to_string(),
-                    value: serde_json::to_value(manifest)?,
-                },
-                RecordWrite::Put {
-                    collection: TOWN_HEAD_TYPE.to_string(),
-                    rkey: SINGLETON_RKEY.to_string(),
-                    value: serde_json::to_value(town_head)?,
-                },
-            ])
+            .apply_writes_at(
+                Some(&revision),
+                &[
+                    RecordWrite::Put {
+                        collection: MANIFEST_TYPE.to_string(),
+                        rkey: SINGLETON_RKEY.to_string(),
+                        value: serde_json::to_value(manifest)?,
+                    },
+                    RecordWrite::Put {
+                        collection: TOWN_HEAD_TYPE.to_string(),
+                        rkey: SINGLETON_RKEY.to_string(),
+                        value: serde_json::to_value(town_head)?,
+                    },
+                ],
+            )
             .await
     }
 
@@ -261,6 +265,7 @@ impl TownRepository {
         entry: &TownEntry,
         town_head: &TownHead,
     ) -> Result<(), StorageError> {
+        let revision = Self::snapshot_revision(adapter).await?;
         let manifest = Self::read_manifest(adapter, trust_pin, None).await?;
         let current_head = Self::read_head(adapter, trust_pin, None).await?;
         TownVerifier::new(&manifest, &current_head, None, trust_pin).map_err(StorageError::Town)?;
@@ -348,19 +353,30 @@ impl TownRepository {
             .map_err(StorageError::Town)?;
 
         adapter
-            .apply_writes(&[
-                RecordWrite::Create {
-                    collection: ENTRY_TYPE.to_string(),
-                    rkey: entry.rkey().to_string(),
-                    value: serde_json::to_value(entry)?,
-                },
-                RecordWrite::Put {
-                    collection: TOWN_HEAD_TYPE.to_string(),
-                    rkey: SINGLETON_RKEY.to_string(),
-                    value: serde_json::to_value(town_head)?,
-                },
-            ])
+            .apply_writes_at(
+                Some(&revision),
+                &[
+                    RecordWrite::Create {
+                        collection: ENTRY_TYPE.to_string(),
+                        rkey: entry.rkey().to_string(),
+                        value: serde_json::to_value(entry)?,
+                    },
+                    RecordWrite::Put {
+                        collection: TOWN_HEAD_TYPE.to_string(),
+                        rkey: SINGLETON_RKEY.to_string(),
+                        value: serde_json::to_value(town_head)?,
+                    },
+                ],
+            )
             .await
+    }
+
+    async fn snapshot_revision<A: StorageAdapter>(
+        adapter: &A,
+    ) -> Result<StoreRevision, StorageError> {
+        adapter.repo_revision().await?.ok_or(StorageError::Config(
+            "adapter does not support batch revisions",
+        ))
     }
 
     async fn read_manifest<A: StorageAdapter>(

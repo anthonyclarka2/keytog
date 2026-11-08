@@ -6,9 +6,10 @@
 audited. **Do not use it to protect real secrets, production accounts, or other
 people's data.**
 
-Phase 2 implements public Town records and local Town storage only. Castle and
-Keep (the private zones) are not implemented. Known-answer tests (KATs) show
-format compatibility with the named references; they do not prove the absence of
+Phase 2 implements public Town records and local Town storage. Phase 3 Castle
+core (head, envelopes, PUK and epoch chains) is in progress; Keep (the
+principal-only zone) is not implemented. Known-answer tests (KATs) show format
+compatibility with the named references; they do not prove the absence of
 implementation flaws.
 
 ## Supported versions
@@ -55,8 +56,27 @@ bounty.
   is a Phase 5 hardening step.
 - `tck-frame/v1` AAD binds `object_id`, not `rkey` or the AT-URI. A relocated
   intact Castle/Keep record still decrypts; `rkey` is an opaque locator.
-- One Town writer process per repository. Manifest or delegation changes require
-  quiescing the writer.
+- One Town writer process per repository. `TownRepository` uses an adapter
+  revision token and PDS `swapCommit` for append/manifest batches; the local
+  replica and in-memory revisions are per adapter instance, so two local
+  adapters or processes sharing one root are unsupported.
+- A TAK can sign a `TownHead` that binds a stale entry tip
+  (`TownHead::for_manifest`). Only an anchor at the newest sequence detects the
+  resulting truncation.
+- There is no trusted time. A Publisher can call `TownWriter::append` with a
+  backdated `now_unix` inside an old delegation window, and the verifier checks
+  delegation validity at the signature's `issuedAt`. Append-time writes from one
+  `TownWriter` instance are sequential; cross-instance backdating remains an
+  accepted limit.
+- Castle `senderHeadSeq` is self-asserted. A removed device can create a new
+  envelope or citem claiming an older sequence and still verify as a historical
+  sender. Readers must display the author, claimed sequence, and current
+  membership; preventing old-key writes needs re-encryption or a trusted
+  append-only log.
+- The local replica and anchor log are single-process. Same-instance readers and
+  writers share a lock, but a second adapter or process opening the same root is
+  unsupported. The anchor log repairs a crash-partial trailing line; it does not
+  yet take an interprocess lock.
 - PDS repo CAR commit/MST verification is deferred to Phase 5.
   `PublicPdsAdapter::export_repo` returns untrusted bytes.
 - Castle/Keep sender authentication, fixed write cadence, and timing jitter are

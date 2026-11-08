@@ -87,22 +87,29 @@ impl FileAnchorPublisher {
         {
             options.custom_flags(libc::O_NOFOLLOW);
         }
-        let file = match options.open(&self.path).await {
+        let mut file = match options.open(&self.path).await {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),
         };
         let mut bytes = Vec::new();
-        file.take(MAX_ANCHOR_LOG_BYTES.saturating_add(1))
+        (&mut file)
+            .take(MAX_ANCHOR_LOG_BYTES.saturating_add(1))
             .read_to_end(&mut bytes)
             .await?;
         if bytes.len() as u64 > MAX_ANCHOR_LOG_BYTES {
             return Err(StorageError::ResourceLimit);
         }
         let text = String::from_utf8(bytes).map_err(|_| StorageError::MalformedArchive)?;
+        // A crash during append can leave a final line without its newline. It
+        // was never acknowledged, so ignore it on read; append repairs it.
+        let complete = match text.rfind('\n') {
+            Some(index) => &text[..=index],
+            None => "",
+        };
         let mut anchors = Vec::new();
         let mut previous: Option<TownAnchor> = None;
-        for line in text.lines() {
+        for line in complete.lines() {
             if line.trim().is_empty() {
                 continue;
             }
@@ -121,12 +128,46 @@ impl FileAnchorPublisher {
         }
         Ok(anchors)
     }
+
+    async fn repair_partial_line(&self) -> Result<(), StorageError> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        #[cfg(unix)]
+        {
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = match options.open(&self.path).await {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(MAX_ANCHOR_LOG_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .await?;
+        if bytes.len() as u64 > MAX_ANCHOR_LOG_BYTES {
+            return Err(StorageError::ResourceLimit);
+        }
+        if bytes.last() == Some(&b'\n') {
+            return Ok(());
+        }
+        let complete_len = bytes
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |index| index + 1);
+        file.set_len(complete_len as u64).await?;
+        file.sync_all().await?;
+        sync_directory(self.path.parent().ok_or(StorageError::InvalidPath)?).await;
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl AnchorPublisher for FileAnchorPublisher {
     async fn append(&self, anchor: &TownAnchor) -> Result<(), StorageError> {
         let _guard = self.lock.lock().await;
+        self.repair_partial_line().await?;
         if let Some(previous) = self.anchors(anchor.vault_id()).await?.last() {
             anchor
                 .check_monotonic(previous)
@@ -285,7 +326,7 @@ mod tests {
             .await
             .expect("equal anchor");
 
-        let writer = TownWriter::with_tak(town.manifest.clone(), town.pin.clone(), &town.tak)
+        let mut writer = TownWriter::with_tak(town.manifest.clone(), town.pin.clone(), &town.tak)
             .expect("writer");
         let (_, new_head) = writer
             .append(
@@ -300,6 +341,49 @@ mod tests {
             publisher.append(&genesis_anchor).await,
             Err(StorageError::Town(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn partial_trailing_line_is_ignored_and_repaired() {
+        let dir = TestDir::new();
+        let path = dir.0.join("anchors.jsonl");
+        let town = town();
+        let anchor = anchor_for(&town, &town.head, 1_700_000_001);
+        let publisher = FileAnchorPublisher::open(&path).await.expect("open");
+        publisher.append(&anchor).await.expect("append");
+        drop(publisher);
+
+        let mut file = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .await
+            .expect("open partial");
+        tokio::io::AsyncWriteExt::write_all(&mut file, b"{\"truncated\":")
+            .await
+            .expect("write partial");
+        tokio::io::AsyncWriteExt::flush(&mut file)
+            .await
+            .expect("flush");
+        drop(file);
+
+        let publisher = FileAnchorPublisher::open(&path).await.expect("reopen");
+        assert_eq!(
+            publisher
+                .anchors(town.pin.vault_id_text())
+                .await
+                .expect("anchors")
+                .len(),
+            1
+        );
+        publisher.append(&anchor).await.expect("repair and append");
+        assert_eq!(
+            publisher
+                .anchors(town.pin.vault_id_text())
+                .await
+                .expect("anchors")
+                .len(),
+            2
+        );
     }
 
     #[tokio::test]

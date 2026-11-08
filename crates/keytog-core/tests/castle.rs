@@ -9,7 +9,7 @@ use keytog_core::castle::{
 use keytog_core::container::VaultId;
 use keytog_core::keys::EpochKey;
 use keytog_core::keys::ObjectDek;
-use keytog_core::town::{TakSigningKey, TownTrustPin};
+use keytog_core::town::{Bytes, TakSigningKey, TownTrustPin};
 use keytog_core::wire::BlobRef;
 use keytog_core::wrap::{KEY_ENVELOPE_LEN, KeyEnvelope, open_key, seal_key};
 use serde::{Serialize, de::DeserializeOwned};
@@ -365,6 +365,7 @@ fn head_rejects_tampered_membership_and_prev() {
         value["members"][0]["pukGeneration"] = json!(2);
     });
     assert!(tampered.verify(&pin).is_err());
+    assert!(tampered.verified(&pin).is_err());
 
     let bad_prev = mutate(&head, |value| {
         value["prev"] = json!(head.record_cid().expect("cid").to_string());
@@ -454,6 +455,25 @@ fn successor_checks_sequence_link_and_epoch() {
     assert!(matches!(
         linked.check_successor(&higher_epoch_previous),
         Err(CastleError::EpochRegression)
+    ));
+
+    let switched_principal = mutate(&next, |value| {
+        value["principalMemberId"] = json!(second.member_id().to_text());
+    });
+    assert!(matches!(
+        switched_principal.check_successor(&head),
+        Err(CastleError::InvalidHistory)
+    ));
+
+    let replaced_puk_key = mutate(&next, |value| {
+        value["members"][0]["pukKey"] = serde_json::to_value(Bytes::new(
+            Puk::from_seed(&[0x77; 32]).public_key().to_bytes().to_vec(),
+        ))
+        .expect("puk key");
+    });
+    assert!(matches!(
+        replaced_puk_key.check_successor(&head),
+        Err(CastleError::InvalidHistory)
     ));
 }
 

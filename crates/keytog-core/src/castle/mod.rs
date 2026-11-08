@@ -21,7 +21,7 @@ pub use envelope::{
 pub use error::CastleError;
 pub use head::{
     CastleDevice, CastleHead, CastleHistoryLimits, CastleMember, DEFAULT_MAX_DEVICES,
-    DEFAULT_MAX_MEMBERS,
+    DEFAULT_MAX_MEMBERS, VerifiedCastleHead,
 };
 pub use id::{CASTLE_ID_TEXT_LEN, CastleId};
 pub use keys::{

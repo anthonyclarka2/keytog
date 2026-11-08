@@ -152,7 +152,7 @@ async fn town_smoke(
     let genesis = TownHead::genesis(&manifest, &pin, now, &tak)?;
     TownRepository::initialize(adapter, &pin, &manifest, &genesis).await?;
 
-    let writer = TownWriter::with_publisher(manifest.clone(), pin.clone(), &publisher)?;
+    let mut writer = TownWriter::with_publisher(manifest.clone(), pin.clone(), &publisher)?;
     let (entry, head) = writer.append(
         &genesis,
         json!({"$type": "dev.keytog.test.note", "text": "live smoke"}),

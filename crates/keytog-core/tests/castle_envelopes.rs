@@ -2,7 +2,7 @@
 
 use keytog_core::castle::{
     CastleDevice, CastleError, CastleHead, CastleId, CastleMember, Cenvelope, DeviceEnvelope,
-    DeviceSigningKey, DeviceWrapKey, Puk, PukRotation,
+    DeviceSigningKey, DeviceWrapKey, Puk, PukRotation, VerifiedCastleHead,
 };
 use keytog_core::container::VaultId;
 use keytog_core::keys::EpochKey;
@@ -47,6 +47,10 @@ fn device(
     (device, signing, wrapping)
 }
 
+fn v<'a>(head: &'a CastleHead, pin: &TownTrustPin) -> VerifiedCastleHead<'a> {
+    head.verified(pin).expect("verified head")
+}
+
 fn genesis(
     tak: &TakSigningKey,
     pin: &TownTrustPin,
@@ -72,15 +76,21 @@ fn cenvelope_wraps_the_epoch_key_to_an_active_member() {
     let (head, principal, _, puk, signing, _) = genesis(&tak, &pin);
     let epoch_key = EpochKey::from_bytes([9u8; 32]);
 
-    let envelope = Cenvelope::seal(&pin, &head, &signing, principal.member_id(), &epoch_key)
-        .expect("seal cenvelope");
-    envelope.verify(&pin, &head).expect("verify");
+    let envelope = Cenvelope::seal(
+        &pin,
+        &v(&head, &pin),
+        &signing,
+        principal.member_id(),
+        &epoch_key,
+    )
+    .expect("seal cenvelope");
+    envelope.verify(&pin, &v(&head, &pin)).expect("verify");
     assert_eq!(envelope.epoch(), 1);
     assert_eq!(envelope.member_id(), principal.member_id());
     assert_eq!(envelope.puk_generation(), 1);
 
     let opened = envelope
-        .open_verified(&pin, &head, &puk)
+        .open_verified(&pin, &v(&head, &pin), &puk)
         .expect("open epoch key");
     assert_eq!(opened.expose_secret(), epoch_key.expose_secret());
 
@@ -90,7 +100,7 @@ fn cenvelope_wraps_the_epoch_key_to_an_active_member() {
         serde_json::from_value::<Cenvelope>(value).expect("deserialize")
     };
     assert!(matches!(
-        tampered.verify(&pin, &head),
+        tampered.verify(&pin, &v(&head, &pin)),
         Err(CastleError::SignatureCidMismatch)
     ));
 }
@@ -101,18 +111,24 @@ fn device_envelope_self_wraps_and_opens() {
     let pin = pin_for(&tak);
     let (head, _, principal_device, puk, signing, wrapping) = genesis(&tak, &pin);
 
-    let envelope = DeviceEnvelope::seal(&pin, &head, &signing, principal_device.device_id(), &puk)
-        .expect("seal device envelope");
-    envelope.verify(&pin, &head).expect("verify");
+    let envelope = DeviceEnvelope::seal(
+        &pin,
+        &v(&head, &pin),
+        &signing,
+        principal_device.device_id(),
+        &puk,
+    )
+    .expect("seal device envelope");
+    envelope.verify(&pin, &v(&head, &pin)).expect("verify");
 
     let opened = envelope
-        .open_verified(&pin, &head, &wrapping)
+        .open_verified(&pin, &v(&head, &pin), &wrapping)
         .expect("open PUK");
     assert_eq!(opened.public_key().to_bytes(), puk.public_key().to_bytes());
 
     let other = DeviceWrapKey::from_seed(&[0x77; 32]);
     assert!(matches!(
-        envelope.open_verified(&pin, &head, &other),
+        envelope.open_verified(&pin, &v(&head, &pin), &other),
         Err(CastleError::HeadMismatch)
     ));
 }
@@ -131,20 +147,26 @@ fn only_principal_devices_may_create_cenvelopes() {
     let epoch_key = EpochKey::from_bytes([9u8; 32]);
 
     assert!(matches!(
-        Cenvelope::seal(&pin, &head, &second_signing, second.member_id(), &epoch_key),
+        Cenvelope::seal(
+            &pin,
+            &v(&head, &pin),
+            &second_signing,
+            second.member_id(),
+            &epoch_key
+        ),
         Err(CastleError::UnauthorizedSender)
     ));
 
     let envelope = Cenvelope::seal(
         &pin,
-        &head,
+        &v(&head, &pin),
         &principal_signing,
         second.member_id(),
         &epoch_key,
     )
     .expect("principal seals to new member");
     let opened = envelope
-        .open_verified(&pin, &head, &second_puk)
+        .open_verified(&pin, &v(&head, &pin), &second_puk)
         .expect("new member opens");
     assert_eq!(opened.expose_secret(), epoch_key.expose_secret());
 }
@@ -168,7 +190,7 @@ fn puk_rotation_round_trips_on_a_generation_two_member() {
 
     let rotation = PukRotation::seal(
         &pin,
-        &head,
+        &v(&head, &pin),
         &tak,
         principal.member_id(),
         CastleId::from_bytes([9; 16]),
@@ -176,19 +198,19 @@ fn puk_rotation_round_trips_on_a_generation_two_member() {
         &new_puk,
     )
     .expect("rotation");
-    rotation.verify(&pin, &head).expect("verify");
+    rotation.verify(&pin, &v(&head, &pin)).expect("verify");
     assert_eq!(rotation.generation(), 2);
     assert_eq!(rotation.to_puk_id(), principal.puk_id());
 
     let opened = rotation
-        .open_previous_verified(&pin, &head, &new_puk)
+        .open_previous_verified(&pin, &v(&head, &pin), &new_puk)
         .expect("open previous PUK");
     assert_eq!(
         opened.public_key().to_bytes(),
         old_puk.public_key().to_bytes()
     );
     assert!(matches!(
-        rotation.open_previous_verified(&pin, &head, &old_puk),
+        rotation.open_previous_verified(&pin, &v(&head, &pin), &old_puk),
         Err(CastleError::PukMismatch)
     ));
 }

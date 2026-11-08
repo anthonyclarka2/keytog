@@ -26,8 +26,8 @@ pub use mime::{
 pub use pds::{PdsConfig, PdsTimeouts, PublicPdsAdapter, ResponseLimits};
 pub use storage::{
     BlobRef, MAX_PAGE_SIZE, MemoryAdapter, RecordPage, RecordRef, RecordWrite, StorageAdapter,
-    StorageError, StoredRecord, check_record_limits, json_depth, json_nodes, parse_at_uri,
-    parse_cid, parse_raw_cid, validate_collection, validate_limit, validate_mime_type,
-    validate_path, validate_repository_did, validate_rkey,
+    StorageError, StoreRevision, StoredRecord, check_record_limits, json_depth, json_nodes,
+    parse_at_uri, parse_cid, parse_raw_cid, validate_collection, validate_limit,
+    validate_mime_type, validate_path, validate_repository_did, validate_rkey,
 };
 pub use town_repo::{TownLoadLimits, TownRepository};

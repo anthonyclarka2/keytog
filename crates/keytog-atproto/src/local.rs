@@ -28,8 +28,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
 use crate::storage::{
-    BlobRef, RecordPage, RecordRef, RecordWrite, StorageAdapter, StorageError, StoredRecord,
-    check_record_limits, parse_at_uri, parse_cid, parse_raw_cid, validate_path,
+    BlobRef, RecordPage, RecordRef, RecordWrite, StorageAdapter, StorageError, StoreRevision,
+    StoredRecord, check_record_limits, parse_at_uri, parse_cid, parse_raw_cid, validate_path,
     validate_repository_did, validate_rkey,
 };
 
@@ -181,12 +181,18 @@ struct LocalIndexEntry {
 }
 
 /// A local directory replica bound to one repository DID and vault.
+///
+/// Reads and writes take one instance-level lock, so a reader cannot observe a
+/// half-applied batch from the same adapter. Opening the same root from two
+/// adapters or processes is not supported; use one writer per root until the
+/// cross-process lock lands.
 #[derive(Debug)]
 pub struct LocalReplicaAdapter {
     root: PathBuf,
     repository_did: String,
     vault_id: String,
     lock: Mutex<()>,
+    revision: AtomicU64,
 }
 
 impl LocalReplicaAdapter {
@@ -253,6 +259,7 @@ impl LocalReplicaAdapter {
             repository_did: repository_did.to_string(),
             vault_id: vault_id.to_string(),
             lock: Mutex::new(()),
+            revision: AtomicU64::new(0),
         };
         adapter.recover_journal().await?;
         Ok(adapter)
@@ -507,7 +514,7 @@ impl LocalReplicaAdapter {
             let mut page_cursor: Option<String> = None;
             loop {
                 let page = self
-                    .list_records(&collection, page_cursor.as_deref(), 100)
+                    .list_records_locked(&collection, page_cursor.as_deref(), 100)
                     .await?;
                 if page.records.is_empty() {
                     break;
@@ -591,26 +598,8 @@ impl LocalReplicaAdapter {
     }
 }
 
-#[async_trait]
-impl StorageAdapter for LocalReplicaAdapter {
-    async fn get_record(
-        &self,
-        collection: &str,
-        rkey: &str,
-    ) -> Result<Option<StoredRecord>, StorageError> {
-        validate_path(collection, rkey)?;
-        let path = self.record_path(collection, rkey);
-        Ok(self
-            .read_record_file(&path)
-            .await?
-            .map(|record| StoredRecord {
-                uri: self.uri(collection, rkey),
-                cid: record.cid,
-                value: record.value,
-            }))
-    }
-
-    async fn list_records(
+impl LocalReplicaAdapter {
+    async fn list_records_locked(
         &self,
         collection: &str,
         cursor: Option<&str>,
@@ -673,108 +662,10 @@ impl StorageAdapter for LocalReplicaAdapter {
         })
     }
 
-    async fn create_record(
-        &self,
-        collection: &str,
-        rkey: &str,
-        value: &Value,
-    ) -> Result<RecordRef, StorageError> {
-        validate_path(collection, rkey)?;
-        let cid = datamodel::record_cid(value)?.to_string();
-        let record = RecordFile {
-            cid: cid.clone(),
-            value: value.clone(),
-        };
-        let bytes = serde_json::to_vec(&record)?;
-        let _guard = self.lock.lock().await;
-        let path = self.record_path(collection, rkey);
-        ensure_regular_file(&path).await?;
-        if tokio::fs::try_exists(&path).await? {
-            return Err(StorageError::AlreadyExists);
-        }
-        write_atomic(&path, &bytes).await?;
-        Ok(RecordRef {
-            uri: self.uri(collection, rkey),
-            cid,
-        })
-    }
-
-    async fn put_record(
-        &self,
-        collection: &str,
-        rkey: &str,
-        value: &Value,
-        swap_cid: Option<&str>,
-    ) -> Result<RecordRef, StorageError> {
-        validate_path(collection, rkey)?;
-        let cid = datamodel::record_cid(value)?.to_string();
-        let record = RecordFile {
-            cid: cid.clone(),
-            value: value.clone(),
-        };
-        let bytes = serde_json::to_vec(&record)?;
-        let _guard = self.lock.lock().await;
-        let path = self.record_path(collection, rkey);
-        let current = self
-            .read_record_file(&path)
-            .await?
-            .ok_or(StorageError::NotFound)?;
-        if swap_cid.is_some_and(|expected| expected != current.cid) {
-            return Err(StorageError::Conflict);
-        }
-        write_atomic(&path, &bytes).await?;
-        Ok(RecordRef {
-            uri: self.uri(collection, rkey),
-            cid,
-        })
-    }
-
-    async fn delete_record(&self, collection: &str, rkey: &str) -> Result<(), StorageError> {
-        validate_path(collection, rkey)?;
-        let _guard = self.lock.lock().await;
-        let path = self.record_path(collection, rkey);
-        match tokio::fs::remove_file(&path).await {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Err(StorageError::NotFound)
-            }
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    async fn upload_blob(&self, bytes: &[u8], content_type: &str) -> Result<BlobRef, StorageError> {
-        crate::storage::validate_mime_type(content_type)?;
-        let cid = atproto_dasl::compute_raw_cid(bytes).to_string();
-        let _guard = self.lock.lock().await;
-        self.write_blob(&cid, bytes).await?;
-        Ok(BlobRef {
-            cid,
-            mime_type: content_type.to_string(),
-            size: bytes.len() as u64,
-        })
-    }
-
-    async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError> {
-        parse_raw_cid(cid)?;
-        let path = self.blob_path(cid);
-        let bytes = match tokio::fs::read(&path).await {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(StorageError::NotFound);
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if atproto_dasl::compute_raw_cid(&bytes).to_string() != cid {
-            return Err(StorageError::CidMismatch);
-        }
-        Ok(bytes)
-    }
-
-    async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
+    async fn apply_writes_locked(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
         for write in writes {
             validate_path(write.collection(), write.rkey())?;
         }
-        let _guard = self.lock.lock().await;
 
         let mut seen = BTreeSet::new();
         let mut operations = Vec::with_capacity(writes.len());
@@ -836,9 +727,165 @@ impl StorageAdapter for LocalReplicaAdapter {
                 }
             }
         }
-
         remove_file_durable(&self.journal_path()).await?;
+        self.revision.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+}
+
+#[async_trait]
+impl StorageAdapter for LocalReplicaAdapter {
+    async fn get_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<Option<StoredRecord>, StorageError> {
+        validate_path(collection, rkey)?;
+        let _guard = self.lock.lock().await;
+        let path = self.record_path(collection, rkey);
+        Ok(self
+            .read_record_file(&path)
+            .await?
+            .map(|record| StoredRecord {
+                uri: self.uri(collection, rkey),
+                cid: record.cid,
+                value: record.value,
+            }))
+    }
+
+    async fn list_records(
+        &self,
+        collection: &str,
+        cursor: Option<&str>,
+        limit: u8,
+    ) -> Result<RecordPage, StorageError> {
+        let _guard = self.lock.lock().await;
+        self.list_records_locked(collection, cursor, limit).await
+    }
+    async fn create_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &Value,
+    ) -> Result<RecordRef, StorageError> {
+        validate_path(collection, rkey)?;
+        let cid = datamodel::record_cid(value)?.to_string();
+        let record = RecordFile {
+            cid: cid.clone(),
+            value: value.clone(),
+        };
+        let bytes = serde_json::to_vec(&record)?;
+        let _guard = self.lock.lock().await;
+        let path = self.record_path(collection, rkey);
+        ensure_regular_file(&path).await?;
+        if tokio::fs::try_exists(&path).await? {
+            return Err(StorageError::AlreadyExists);
+        }
+        write_atomic(&path, &bytes).await?;
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        Ok(RecordRef {
+            uri: self.uri(collection, rkey),
+            cid,
+        })
+    }
+
+    async fn put_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &Value,
+        swap_cid: Option<&str>,
+    ) -> Result<RecordRef, StorageError> {
+        validate_path(collection, rkey)?;
+        let cid = datamodel::record_cid(value)?.to_string();
+        let record = RecordFile {
+            cid: cid.clone(),
+            value: value.clone(),
+        };
+        let bytes = serde_json::to_vec(&record)?;
+        let _guard = self.lock.lock().await;
+        let path = self.record_path(collection, rkey);
+        let current = self
+            .read_record_file(&path)
+            .await?
+            .ok_or(StorageError::NotFound)?;
+        if swap_cid.is_some_and(|expected| expected != current.cid) {
+            return Err(StorageError::Conflict);
+        }
+        write_atomic(&path, &bytes).await?;
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        Ok(RecordRef {
+            uri: self.uri(collection, rkey),
+            cid,
+        })
+    }
+
+    async fn delete_record(&self, collection: &str, rkey: &str) -> Result<(), StorageError> {
+        validate_path(collection, rkey)?;
+        let _guard = self.lock.lock().await;
+        let path = self.record_path(collection, rkey);
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StorageError::NotFound);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn upload_blob(&self, bytes: &[u8], content_type: &str) -> Result<BlobRef, StorageError> {
+        crate::storage::validate_mime_type(content_type)?;
+        let cid = atproto_dasl::compute_raw_cid(bytes).to_string();
+        let _guard = self.lock.lock().await;
+        self.write_blob(&cid, bytes).await?;
+        Ok(BlobRef {
+            cid,
+            mime_type: content_type.to_string(),
+            size: bytes.len() as u64,
+        })
+    }
+
+    async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError> {
+        parse_raw_cid(cid)?;
+        let _guard = self.lock.lock().await;
+        let path = self.blob_path(cid);
+        let bytes = match tokio::fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StorageError::NotFound);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if atproto_dasl::compute_raw_cid(&bytes).to_string() != cid {
+            return Err(StorageError::CidMismatch);
+        }
+        Ok(bytes)
+    }
+
+    async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
+        Ok(Some(StoreRevision::new(
+            self.revision.load(Ordering::SeqCst).to_string(),
+        )))
+    }
+
+    async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
+        let _guard = self.lock.lock().await;
+        self.apply_writes_locked(writes).await
+    }
+
+    async fn apply_writes_at(
+        &self,
+        expected: Option<&StoreRevision>,
+        writes: &[RecordWrite],
+    ) -> Result<(), StorageError> {
+        let expected = expected.ok_or(StorageError::Config("batch revision is required"))?;
+        let _guard = self.lock.lock().await;
+        if expected.as_str() != self.revision.load(Ordering::SeqCst).to_string() {
+            return Err(StorageError::Conflict);
+        }
+        self.apply_writes_locked(writes).await
     }
 }
 
@@ -1016,6 +1063,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::Arc;
+    use std::time::Duration;
 
     const REPOSITORY: &str = "did:plc:abcdefghijklmnopqrstuvwx";
     const VAULT: &str = "0192f03a-7c8b-7000-8000-112233445566";
@@ -1075,6 +1123,31 @@ mod tests {
             adapter.get_blob(&blob.cid).await.expect("blob"),
             b"ciphertext"
         );
+    }
+
+    #[tokio::test]
+    async fn readers_wait_for_the_batch_lock() {
+        let dir = TestDir::new("reader-lock");
+        let adapter = Arc::new(open_adapter(&dir).await);
+        adapter
+            .create_record(COLLECTION, "000000000001", &json!({"seq": 1}))
+            .await
+            .expect("create");
+
+        let guard = adapter.lock.lock().await;
+        let reader = {
+            let adapter = Arc::clone(&adapter);
+            tokio::spawn(async move { adapter.get_record(COLLECTION, "000000000001").await })
+        };
+        let mut reader = reader;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut reader)
+                .await
+                .is_err(),
+            "reader bypassed the batch lock"
+        );
+        drop(guard);
+        assert!(reader.await.expect("reader task").expect("read").is_some());
     }
 
     #[tokio::test]

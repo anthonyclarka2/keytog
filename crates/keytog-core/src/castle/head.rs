@@ -1,6 +1,7 @@
 //! TAK-signed Castle head, membership history, and head transitions.
 
 use std::collections::BTreeSet;
+use std::fmt;
 
 use atproto_dasl::CidCore;
 use serde::{Deserialize, Serialize};
@@ -226,6 +227,72 @@ pub struct CastleHead {
     pub(crate) devices: Vec<CastleDevice>,
     #[serde(default)]
     pub(crate) signatures: Vec<CastleSignature>,
+}
+
+/// A Castle head that passed static validation and TAK signature verification.
+///
+/// Castle records must be verified against a head the pinned TAK signed. Taking
+/// this type instead of `&CastleHead` makes that precondition part of the
+/// interface rather than caller discipline.
+#[derive(Clone, Copy)]
+pub struct VerifiedCastleHead<'a> {
+    head: &'a CastleHead,
+}
+
+impl<'a> VerifiedCastleHead<'a> {
+    /// Returns the verified head.
+    #[must_use]
+    pub fn head(&self) -> &'a CastleHead {
+        self.head
+    }
+}
+
+impl std::ops::Deref for VerifiedCastleHead<'_> {
+    type Target = CastleHead;
+
+    fn deref(&self) -> &Self::Target {
+        self.head
+    }
+}
+
+impl fmt::Debug for VerifiedCastleHead<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedCastleHead")
+            .field("head_seq", &self.head.head_seq)
+            .field("epoch", &self.head.epoch)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CastleHead {
+    /// Verifies this head with default history limits and returns a value that
+    /// Castle record APIs accept.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::verify`].
+    pub fn verified(
+        &self,
+        trust_pin: &TownTrustPin,
+    ) -> Result<VerifiedCastleHead<'_>, CastleError> {
+        self.verify(trust_pin)?;
+        Ok(VerifiedCastleHead { head: self })
+    }
+
+    /// Verifies this head with explicit history limits and returns a value that
+    /// Castle record APIs accept.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::verify_with_limits`].
+    pub fn verified_with_limits<'a>(
+        &'a self,
+        trust_pin: &TownTrustPin,
+        limits: &CastleHistoryLimits,
+    ) -> Result<VerifiedCastleHead<'a>, CastleError> {
+        self.verify_with_limits(trust_pin, limits)?;
+        Ok(VerifiedCastleHead { head: self })
+    }
 }
 
 impl CastleHead {
@@ -671,6 +738,9 @@ impl CastleHead {
         if self.epoch > previous.epoch && self.epoch != next_counter(previous.epoch)? {
             return Err(CastleError::EpochGap);
         }
+        if self.principal_member_id != previous.principal_member_id {
+            return Err(CastleError::InvalidHistory);
+        }
 
         for old in &previous.members {
             let new = self
@@ -691,10 +761,14 @@ impl CastleHead {
                 }
                 _ => {}
             }
-            if (new.puk_id != old.puk_id || new.puk_generation != old.puk_generation)
-                && (new.puk_id == old.puk_id
-                    || new.puk_generation != next_counter(old.puk_generation)?)
-            {
+            let puk_changed = new.puk_id != old.puk_id || new.puk_generation != old.puk_generation;
+            if puk_changed {
+                if new.puk_id == old.puk_id
+                    || new.puk_generation != next_counter(old.puk_generation)?
+                {
+                    return Err(CastleError::InvalidHistory);
+                }
+            } else if new.puk_key != old.puk_key {
                 return Err(CastleError::InvalidHistory);
             }
         }

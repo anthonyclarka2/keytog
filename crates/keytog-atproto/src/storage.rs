@@ -5,6 +5,7 @@
 //! `Ok(None)`; missing blobs return [`StorageError::NotFound`].
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use atproto_dasl::CidCore;
@@ -111,6 +112,27 @@ pub struct RecordRef {
     pub uri: String,
     /// CID of the written record.
     pub cid: String,
+}
+
+/// An opaque store revision used for optimistic batch commits.
+///
+/// The value is adapter-specific: a repository commit CID for a PDS, or a
+/// monotonic counter for a local/in-memory store. Callers treat it as a token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreRevision(String);
+
+impl StoreRevision {
+    /// Wraps an adapter-supplied revision string.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Returns the revision string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// One page of records in ascending record-key order.
@@ -221,6 +243,33 @@ pub trait StorageAdapter: Send + Sync {
 
     /// Applies a batch of creates, updates, and deletes atomically.
     async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError>;
+
+    /// Returns an opaque revision for the current repository state.
+    ///
+    /// Adapters that support optimistic batch commits return `Some`. The
+    /// default is `None`, which makes [`Self::apply_writes_at`] with an expected
+    /// revision fail closed.
+    async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
+        Ok(None)
+    }
+
+    /// Applies a batch only if the store is still at `expected`.
+    ///
+    /// Returns [`StorageError::Conflict`] when another writer advanced the
+    /// store first. The default implementation rejects any non-`None`
+    /// expectation instead of silently applying a stale batch.
+    async fn apply_writes_at(
+        &self,
+        expected: Option<&StoreRevision>,
+        writes: &[RecordWrite],
+    ) -> Result<(), StorageError> {
+        if expected.is_some() {
+            return Err(StorageError::Config(
+                "adapter does not support compare-and-swap batches",
+            ));
+        }
+        self.apply_writes(writes).await
+    }
 }
 
 /// An in-memory adapter for tests and pure integration paths.
@@ -229,6 +278,7 @@ pub struct MemoryAdapter {
     repository_did: String,
     records: RwLock<BTreeMap<(String, String), (String, Value)>>,
     blobs: RwLock<BTreeMap<String, Vec<u8>>>,
+    revision: AtomicU64,
 }
 
 impl MemoryAdapter {
@@ -243,6 +293,7 @@ impl MemoryAdapter {
             repository_did: repository_did.to_string(),
             records: RwLock::new(BTreeMap::new()),
             blobs: RwLock::new(BTreeMap::new()),
+            revision: AtomicU64::new(0),
         })
     }
 
@@ -337,6 +388,7 @@ impl StorageAdapter for MemoryAdapter {
             return Err(StorageError::AlreadyExists);
         }
         records.insert(key, (cid.clone(), value.clone()));
+        self.revision.fetch_add(1, Ordering::SeqCst);
         Ok(RecordRef {
             uri: self.uri(collection, rkey),
             cid,
@@ -361,6 +413,7 @@ impl StorageAdapter for MemoryAdapter {
             return Err(StorageError::Conflict);
         }
         records.insert(key, (cid.clone(), value.clone()));
+        self.revision.fetch_add(1, Ordering::SeqCst);
         Ok(RecordRef {
             uri: self.uri(collection, rkey),
             cid,
@@ -373,7 +426,9 @@ impl StorageAdapter for MemoryAdapter {
         records
             .remove(&(collection.to_string(), rkey.to_string()))
             .map(|_| ())
-            .ok_or(StorageError::NotFound)
+            .ok_or(StorageError::NotFound)?;
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     async fn upload_blob(&self, bytes: &[u8], content_type: &str) -> Result<BlobRef, StorageError> {
@@ -397,40 +452,32 @@ impl StorageAdapter for MemoryAdapter {
             .ok_or(StorageError::NotFound)
     }
 
+    async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
+        Ok(Some(StoreRevision::new(
+            self.revision.load(Ordering::SeqCst).to_string(),
+        )))
+    }
+
     async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
-        for write in writes {
-            validate_path(write.collection(), write.rkey())?;
+        let mut committed = self.records.write().await;
+        apply_writes_to(&mut committed, writes)?;
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn apply_writes_at(
+        &self,
+        expected: Option<&StoreRevision>,
+        writes: &[RecordWrite],
+    ) -> Result<(), StorageError> {
+        let expected = expected.ok_or(StorageError::Config("batch revision is required"))?;
+        let mut committed = self.records.write().await;
+        let current = self.revision.load(Ordering::SeqCst).to_string();
+        if expected.as_str() != current {
+            return Err(StorageError::Conflict);
         }
-        let mut records = self.records.write().await.clone();
-        for write in writes {
-            let key = (write.collection().to_string(), write.rkey().to_string());
-            match write {
-                RecordWrite::Create { value, .. } => {
-                    if records.contains_key(&key) {
-                        return Err(StorageError::AlreadyExists);
-                    }
-                    records.insert(
-                        key,
-                        (datamodel::record_cid(value)?.to_string(), value.clone()),
-                    );
-                }
-                RecordWrite::Put { value, .. } => {
-                    if !records.contains_key(&key) {
-                        return Err(StorageError::NotFound);
-                    }
-                    records.insert(
-                        key,
-                        (datamodel::record_cid(value)?.to_string(), value.clone()),
-                    );
-                }
-                RecordWrite::Delete { .. } => {
-                    if records.remove(&key).is_none() {
-                        return Err(StorageError::NotFound);
-                    }
-                }
-            }
-        }
-        *self.records.write().await = records;
+        apply_writes_to(&mut committed, writes)?;
+        self.revision.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -439,6 +486,48 @@ impl From<keytog_core::wire::WireError> for StorageError {
     fn from(_: keytog_core::wire::WireError) -> Self {
         Self::InvalidRecord
     }
+}
+
+fn apply_writes_to(
+    records: &mut BTreeMap<(String, String), (String, Value)>,
+    writes: &[RecordWrite],
+) -> Result<(), StorageError> {
+    for write in writes {
+        validate_path(write.collection(), write.rkey())?;
+    }
+    // Validate and mutate the snapshot before replacing the committed map, so
+    // a failed batch leaves no partial state.
+    let mut next = records.clone();
+    for write in writes {
+        let key = (write.collection().to_string(), write.rkey().to_string());
+        match write {
+            RecordWrite::Create { value, .. } => {
+                if next.contains_key(&key) {
+                    return Err(StorageError::AlreadyExists);
+                }
+                next.insert(
+                    key,
+                    (datamodel::record_cid(value)?.to_string(), value.clone()),
+                );
+            }
+            RecordWrite::Put { value, .. } => {
+                if !next.contains_key(&key) {
+                    return Err(StorageError::NotFound);
+                }
+                next.insert(
+                    key,
+                    (datamodel::record_cid(value)?.to_string(), value.clone()),
+                );
+            }
+            RecordWrite::Delete { .. } => {
+                if next.remove(&key).is_none() {
+                    return Err(StorageError::NotFound);
+                }
+            }
+        }
+    }
+    *records = next;
+    Ok(())
 }
 
 /// Validates an ATProto NSID collection name.
@@ -659,6 +748,7 @@ pub fn check_record_limits(
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::Arc;
 
     const REPOSITORY: &str = "did:plc:abcdefghijklmnopqrstuvwx";
     const COLLECTION: &str = "dev.keytog.entry";
@@ -738,6 +828,120 @@ mod tests {
         assert_eq!(
             adapter.get_blob(&blob.cid).await.expect("get"),
             b"ciphertext"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_batches_do_not_lose_commits() {
+        const BATCHES: u32 = 32;
+        let adapter = Arc::new(MemoryAdapter::new(REPOSITORY).expect("memory"));
+        let mut tasks = Vec::with_capacity(BATCHES as usize);
+        for index in 0..BATCHES {
+            let adapter = Arc::clone(&adapter);
+            tasks.push(tokio::spawn(async move {
+                adapter
+                    .apply_writes(&[RecordWrite::Create {
+                        collection: COLLECTION.to_string(),
+                        rkey: format!("{index:012}"),
+                        value: json!({"$type": COLLECTION, "index": index}),
+                    }])
+                    .await
+                    .expect("batch");
+            }));
+        }
+        for task in tasks {
+            task.await.expect("task");
+        }
+        for index in 0..BATCHES {
+            assert!(
+                adapter
+                    .get_record(COLLECTION, &format!("{index:012}"))
+                    .await
+                    .expect("get")
+                    .is_some(),
+                "batch {index} was lost"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_revisions_are_rejected() {
+        let adapter = MemoryAdapter::new(REPOSITORY).expect("memory");
+        let revision = adapter
+            .repo_revision()
+            .await
+            .expect("revision")
+            .expect("supported");
+        adapter
+            .create_record(COLLECTION, "first", &json!({"$type": COLLECTION}))
+            .await
+            .expect("first");
+
+        let stale = adapter
+            .apply_writes_at(
+                Some(&revision),
+                &[RecordWrite::Create {
+                    collection: COLLECTION.to_string(),
+                    rkey: "stale".to_string(),
+                    value: json!({"$type": COLLECTION}),
+                }],
+            )
+            .await;
+        assert!(matches!(stale, Err(StorageError::Conflict)));
+        assert!(
+            adapter
+                .get_record(COLLECTION, "stale")
+                .await
+                .expect("get")
+                .is_none()
+        );
+
+        let current = adapter
+            .repo_revision()
+            .await
+            .expect("revision")
+            .expect("supported");
+        adapter
+            .apply_writes_at(
+                Some(&current),
+                &[RecordWrite::Create {
+                    collection: COLLECTION.to_string(),
+                    rkey: "committed".to_string(),
+                    value: json!({"$type": COLLECTION}),
+                }],
+            )
+            .await
+            .expect("fresh revision commits");
+    }
+
+    #[tokio::test]
+    async fn failed_batches_leave_no_partial_state() {
+        let adapter = MemoryAdapter::new(REPOSITORY).expect("memory");
+        adapter
+            .create_record(COLLECTION, "existing", &json!({"$type": COLLECTION}))
+            .await
+            .expect("existing");
+        let result = adapter
+            .apply_writes(&[
+                RecordWrite::Create {
+                    collection: COLLECTION.to_string(),
+                    rkey: "new".to_string(),
+                    value: json!({"$type": COLLECTION}),
+                },
+                RecordWrite::Create {
+                    collection: COLLECTION.to_string(),
+                    rkey: "existing".to_string(),
+                    value: json!({"$type": COLLECTION}),
+                },
+            ])
+            .await;
+        assert!(matches!(result, Err(StorageError::AlreadyExists)));
+        assert!(
+            adapter
+                .get_record(COLLECTION, "new")
+                .await
+                .expect("get")
+                .is_none()
         );
     }
 

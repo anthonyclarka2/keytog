@@ -49,8 +49,8 @@ pub enum TownError {
     /// A record's `vaultId` does not match the trust pin.
     #[error("vault identifier does not match the trust pin")]
     VaultMismatch,
-    /// A manifest sequence is zero.
-    #[error("manifest sequence must be at least 1")]
+    /// A manifest sequence is zero or a non-genesis `new` sequence.
+    #[error("genesis manifest sequence must be 1")]
     InvalidManifestSequence,
     /// A manifest sequence exceeds the ATProto safe-integer range.
     #[error("manifest sequence is outside the supported range")]
@@ -84,6 +84,9 @@ pub enum TownError {
     /// A Town head's entry sequence and entry CID disagree with the chain.
     #[error("TownHead entry sequence and entry CID disagree")]
     HeadEntryMismatch,
+    /// A writer already advanced past the supplied previous head.
+    #[error("writer has already advanced past the supplied head")]
+    WriterFork,
     /// An entry sequence and entry CID nullability disagree.
     #[error("entry sequence and entry CID nullability disagree")]
     EntryHeadMismatch,

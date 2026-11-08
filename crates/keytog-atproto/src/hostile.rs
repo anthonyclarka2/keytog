@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::storage::{
-    BlobRef, RecordPage, RecordRef, RecordWrite, StorageAdapter, StorageError, StoredRecord,
-    validate_rkey,
+    BlobRef, RecordPage, RecordRef, RecordWrite, StorageAdapter, StorageError, StoreRevision,
+    StoredRecord, validate_rkey,
 };
 
 const ENTRY_COLLECTION: &str = "dev.keytog.entry";
@@ -362,8 +362,29 @@ impl<A: StorageAdapter> StorageAdapter for HostilePdsAdapter<A> {
         result
     }
 
+    async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
+        self.inner.repo_revision().await
+    }
+
     async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
         let result = self.inner.apply_writes(writes).await;
+        self.after_batch(&result, writes);
+        result
+    }
+
+    async fn apply_writes_at(
+        &self,
+        expected: Option<&StoreRevision>,
+        writes: &[RecordWrite],
+    ) -> Result<(), StorageError> {
+        let result = self.inner.apply_writes_at(expected, writes).await;
+        self.after_batch(&result, writes);
+        result
+    }
+}
+
+impl<A: StorageAdapter> HostilePdsAdapter<A> {
+    fn after_batch(&self, result: &Result<(), StorageError>, writes: &[RecordWrite]) {
         if result.is_ok() {
             for write in writes {
                 match write {
@@ -380,7 +401,6 @@ impl<A: StorageAdapter> StorageAdapter for HostilePdsAdapter<A> {
             }
         }
         self.record(&result.as_ref().map_err(|error| error.to_string()));
-        result
     }
 }
 

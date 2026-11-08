@@ -186,20 +186,18 @@ crash-point tests for concurrent batches and journals, and `trybuild`
 compile-fail tests only for security-critical typestates such as
 `VerifiedCastleHead` and checked checkpoints.
 
-Current fix order from the registry:
+Status from the registry (2026-11-08):
 
-1. `SM-1`, `SM-3`, and `SM-6` now: storage batch atomicity, Castle successor
-   continuity, and PDS session state.
-2. `SM-2` before Phase 3 slice A4: require `VerifiedCastleHead` for every Castle
-   record verification and open.
-3. `SM-5` and `SM-10` before Phase 5: Town manifest/head CAS and genesis
-   sequence discipline.
-4. `SM-7` and `SM-8` before multi-process use: local replica and anchor-log
-   locking plus partial-line recovery.
-5. `SM-16` in Phase 3 A5/A6: encode the Castle checkpoint, staged revocation,
-   and session cadence as typestates or validated plans.
-6. `SM-11` through `SM-13`: document the accepted trust limits in `SECURITY.md`;
-   no local check can substitute for trusted time or a trusted append-only log.
+1. **Fixed:** `SM-1`, `SM-2`, `SM-3`, `SM-4`, `SM-5`, `SM-6`, and `SM-10`.
+   Storage batches are guarded, Castle records require `VerifiedCastleHead`,
+   Town writes use a writer cursor and store revision, PDS sessions have an
+   explicit state, and Town manifests require genesis sequence 1.
+2. **Partially fixed:** `SM-7` (same-instance reader/writer lock) and `SM-8`
+   (partial-line repair). Interprocess locks remain before multi-process use.
+3. **Planned:** `SM-16` in Phase 3 A5/A6. Encode the Castle checkpoint, staged
+   revocation, and session cadence as typestates or validated plans.
+4. **Documented:** `SM-11` through `SM-13` in `SECURITY.md`. No local check can
+   substitute for trusted time or a trusted append-only log.
 
 ## Code-quality backlog
 

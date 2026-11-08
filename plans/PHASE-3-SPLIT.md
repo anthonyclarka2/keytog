@@ -98,6 +98,7 @@ pub struct BlobRef { /* cid, mime_type, size; Phase 2 wire shape */ }
 pub struct CastleHead { /* vaultId, zone, headSeq, prev, epoch,
                            principalMemberId, members[], devices[],
                            signatures[] */ }
+pub struct VerifiedCastleHead<'a> { /* private */ }
 pub struct CastleMember { /* memberId, pukId, pukKey, pukGeneration,
                              addedAtSeq, removedAtSeq */ }
 pub struct CastleDevice { /* deviceId, memberId, signingKey, wrapKey,
@@ -141,6 +142,16 @@ impl CastleHead {
         principal_devices: Vec<CastleDevice>,
     ) -> Result<Self, CastleError>;
 
+    pub fn verified<'a>(
+        &'a self,
+        trust_pin: &TownTrustPin,
+    ) -> Result<VerifiedCastleHead<'a>, CastleError>;
+    pub fn verified_with_limits<'a>(
+        &'a self,
+        trust_pin: &TownTrustPin,
+        limits: &CastleHistoryLimits,
+    ) -> Result<VerifiedCastleHead<'a>, CastleError>;
+
     pub fn add_member(/* … */) -> Result<Self, CastleError>;
     pub fn remove_member(/* … */) -> Result<CastleRotation, CastleError>;
     pub fn add_device(/* … */) -> Result<Self, CastleError>;
@@ -169,6 +180,11 @@ The upload budget must be divisible by the attempt count, yield `1..=64`
 logical chunk slots, and equal a satisfiable sum of real and no-op object costs.
 `plans/PHASE-3.md` freezes the shared versioned binary AAD layouts; both tracks
 use the same encoder and vectors.
+
+Every Castle record verify/open, `resolve_epoch`/`resolve_puk`, and future
+auditor/repository API takes `&VerifiedCastleHead`, not `&CastleHead`.
+`CastleHead::verified` is the only constructor. A raw head may still be
+inspected or serialized, but it cannot authorize a sender.
 
 ```rust
 // keytog-atproto::castle_checkpoint

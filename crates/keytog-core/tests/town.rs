@@ -105,7 +105,7 @@ fn build_chain(
     let manifest = manifest(tak, vec![delegation]);
     let pin = pin_for(tak);
     let genesis_head = genesis(&manifest, tak);
-    let writer =
+    let mut writer =
         TownWriter::with_publisher(manifest.clone(), pin.clone(), publisher).expect("writer");
     let (entry1, head1) = writer
         .append(&genesis_head, payload("one"), NOW)
@@ -218,7 +218,7 @@ fn data_model_rejects_invalid_payloads() {
     let manifest = manifest(&tak, vec![delegation]);
     let pin = pin_for(&tak);
     let genesis_head = genesis(&manifest, &tak);
-    let writer = TownWriter::with_publisher(manifest, pin, &publisher).expect("writer");
+    let mut writer = TownWriter::with_publisher(manifest, pin, &publisher).expect("writer");
 
     assert!(matches!(
         writer.append(
@@ -290,6 +290,10 @@ fn manifest_signer_must_match_the_pin() {
         TownManifest::new(&pin_for(&tak), 0, NOW, &tak, vec![]),
         Err(TownError::InvalidManifestSequence)
     ));
+    assert!(matches!(
+        TownManifest::new(&pin_for(&tak), 2, NOW, &tak, vec![]),
+        Err(TownError::InvalidManifestSequence)
+    ));
 }
 
 #[test]
@@ -349,7 +353,7 @@ fn delegation_wrong_vault_scope_key_and_time_are_rejected() {
     );
     let pin = pin_for(&tak);
     let genesis_head = genesis(&manifest, &tak);
-    let writer = TownWriter::with_publisher(manifest, pin, &publisher).expect("writer");
+    let mut writer = TownWriter::with_publisher(manifest, pin, &publisher).expect("writer");
     assert!(matches!(
         writer.append(&genesis_head, payload("early"), NOT_BEFORE - 1),
         Err(TownError::DelegationNotYetValid)
@@ -419,7 +423,7 @@ fn tak_can_write_and_entries_are_immutable() {
     let manifest = manifest(&tak, vec![delegation]);
     let pin = pin_for(&tak);
     let genesis_head = genesis(&manifest, &tak);
-    let writer = TownWriter::with_tak(manifest.clone(), pin.clone(), &tak).expect("writer");
+    let mut writer = TownWriter::with_tak(manifest.clone(), pin.clone(), &tak).expect("writer");
     let (entry1, head1) = writer
         .append(&genesis_head, payload("one"), NOW)
         .expect("entry");
@@ -522,7 +526,7 @@ fn six_attacks_are_rejected() {
     ));
 
     // 4. Deleted middle entry.
-    let writer =
+    let mut writer =
         TownWriter::with_publisher(manifest.clone(), pin.clone(), &publisher).expect("writer");
     let (entry3, head3) = writer
         .append(&head, payload("three"), NOW)
@@ -692,7 +696,7 @@ fn anchors_are_signed_and_ancestors_are_accepted() {
     let manifest = manifest(&tak, vec![delegation]);
     let pin = pin_for(&tak);
     let genesis_head = genesis(&manifest, &tak);
-    let writer =
+    let mut writer =
         TownWriter::with_publisher(manifest.clone(), pin.clone(), &publisher).expect("writer");
     let (entry1, head1) = writer
         .append(&genesis_head, payload("one"), NOW)
@@ -736,7 +740,7 @@ fn anchors_are_signed_and_ancestors_are_accepted() {
 
     // A valid anchor for a different entry at the same sequence is rejected
     // when that entry is pushed.
-    let alt_writer =
+    let mut alt_writer =
         TownWriter::with_publisher(manifest.clone(), pin.clone(), &publisher).expect("writer");
     let (alt_entry1, alt_head1) = alt_writer
         .append(&genesis_head, payload("alternate"), NOW)
@@ -769,7 +773,7 @@ fn anchor_monotonicity_rejects_rollback_and_equivocation() {
     let manifest = manifest(&tak, vec![delegation]);
     let pin = pin_for(&tak);
     let genesis_head = genesis(&manifest, &tak);
-    let writer =
+    let mut writer =
         TownWriter::with_publisher(manifest.clone(), pin.clone(), &publisher).expect("writer");
     let (entry1, head1) = writer
         .append(&genesis_head, payload("one"), NOW)
@@ -975,7 +979,7 @@ fn publisher_revocation_and_expiry_block_new_writes_but_not_history() {
     let base_manifest = manifest(&tak, vec![first_delegation.clone()]);
     let pin = pin_for(&tak);
     let genesis_head = genesis(&base_manifest, &tak);
-    let writer =
+    let mut writer =
         TownWriter::with_publisher(base_manifest.clone(), pin.clone(), &publisher).expect("writer");
     let (entry1, head1) = writer
         .append(&genesis_head, payload("one"), NOW)
@@ -1017,7 +1021,7 @@ fn publisher_revocation_and_expiry_block_new_writes_but_not_history() {
         &tak,
     )
     .expect("reissued head");
-    let revoked_writer =
+    let mut revoked_writer =
         TownWriter::with_publisher(revised.clone(), revoked_pin.clone(), &publisher)
             .expect("writer");
     assert!(matches!(
@@ -1026,7 +1030,7 @@ fn publisher_revocation_and_expiry_block_new_writes_but_not_history() {
     ));
 
     // Historical signature at NOW remains valid under the revised manifest.
-    let tak_writer =
+    let mut tak_writer =
         TownWriter::with_tak(revised.clone(), revoked_pin.clone(), &tak).expect("writer");
     let (entry2, head2) = tak_writer
         .append(&revised_head, payload("two"), NOW + 10)
@@ -1045,7 +1049,7 @@ fn publisher_revocation_and_expiry_block_new_writes_but_not_history() {
     );
     let expired_pin = pin_for(&tak);
     let expired_genesis = genesis(&expired_manifest, &tak);
-    let expired_writer =
+    let mut expired_writer =
         TownWriter::with_publisher(expired_manifest, expired_pin, &publisher).expect("writer");
     assert!(matches!(
         expired_writer.append(&expired_genesis, payload("expired"), NOW + 6),
@@ -1083,7 +1087,7 @@ fn head_reissue_binds_a_revised_manifest_and_preserves_the_entry_head() {
     let manifest = manifest(&tak, vec![delegation]);
     let pin = pin_for(&tak);
     let genesis_head = genesis(&manifest, &tak);
-    let writer =
+    let mut writer =
         TownWriter::with_publisher(manifest.clone(), pin.clone(), &publisher).expect("writer");
     let (entry1, head1) = writer
         .append(&genesis_head, payload("one"), NOW)
@@ -1149,12 +1153,16 @@ fn sequence_overflow_is_rejected() {
     let manifest = manifest(&tak, vec![delegation]);
     let pin = pin_for(&tak);
     let genesis_head = genesis(&manifest, &tak);
-    let writer = TownWriter::with_publisher(manifest, pin, &publisher).expect("writer");
-
-    let full_head = mutate(&genesis_head, |record| {
-        record["entrySeq"] = json!(MAX_ENTRY_SEQ);
-        record["entryHead"] = json!("bafyreiezfiv2kquv52fyefq2eqg7fwbybo2dfkkjbrho72mwh5mm44u7zq");
-    });
+    let full_head = TownHead::for_manifest(
+        &manifest,
+        &pin,
+        Some(&genesis_head.record_cid().expect("cid").to_string()),
+        MAX_ENTRY_SEQ,
+        NOW,
+        &tak,
+    )
+    .expect("full head");
+    let mut writer = TownWriter::with_publisher(manifest, pin, &publisher).expect("writer");
     assert!(matches!(
         writer.append(&full_head, payload("overflow"), NOW),
         Err(TownError::EntrySequenceOverflow { seq }) if seq == MAX_ENTRY_SEQ + 1
@@ -1391,4 +1399,32 @@ fn writer_signer_role_is_checked() {
 
     let signer = TownWriterSigner::Tak(&tak);
     assert_eq!(signer.did_key(), tak.did_key());
+}
+
+#[test]
+fn writer_rejects_forged_previous_heads_and_reused_heads() {
+    let tak = tak();
+    let publisher = publisher();
+    let delegation = delegation(&tak, &publisher, NOT_BEFORE, NOT_AFTER);
+    let manifest = manifest(&tak, vec![delegation]);
+    let pin = pin_for(&tak);
+    let genesis_head = genesis(&manifest, &tak);
+    let mut writer = TownWriter::with_publisher(manifest, pin, &publisher).expect("writer");
+
+    let forged = mutate(&genesis_head, |record| {
+        record["entryHead"] = json!("bafyreiezfiv2kquv52fyefq2eqg7fwbybo2dfkkjbrho72mwh5mm44u7zq");
+        record["entrySeq"] = json!(1);
+    });
+    assert!(writer.append(&forged, payload("forged"), NOW).is_err());
+
+    let (_, head1) = writer
+        .append(&genesis_head, payload("one"), NOW)
+        .expect("entry one");
+    assert!(matches!(
+        writer.append(&genesis_head, payload("fork"), NOW),
+        Err(TownError::WriterFork)
+    ));
+    writer
+        .append(&head1, payload("two"), NOW)
+        .expect("entry two");
 }

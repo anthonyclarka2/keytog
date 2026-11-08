@@ -6,9 +6,9 @@ use crate::datamodel;
 use crate::town::keys::{PublisherSigningKey, TakSigningKey};
 use crate::town::model::{TownEntry, TownHead, TownManifest, to_value};
 use crate::town::sign::{CidSigner, sign_record};
-use crate::town::timestamp::{format_timestamp, parse_timestamp};
+use crate::town::timestamp::format_timestamp;
 use crate::town::validate::{
-    ManifestState, check_entry_seq, delegation_allows_now, parse_record_cid, validate_manifest,
+    ManifestState, delegation_allows_now, validate_head, validate_manifest,
 };
 use crate::town::{ENTRY_TYPE, MAX_ENTRY_SEQ, TOWN_HEAD_TYPE, TownError, TownTrustPin, ZONE};
 
@@ -55,6 +55,7 @@ pub struct TownWriter<'a> {
     trust_pin: TownTrustPin,
     signer: TownWriterSigner<'a>,
     manifest_state: ManifestState,
+    last_head_cid: Option<String>,
 }
 
 impl<'a> TownWriter<'a> {
@@ -97,6 +98,7 @@ impl<'a> TownWriter<'a> {
             trust_pin,
             signer,
             manifest_state,
+            last_head_cid: None,
         })
     }
 
@@ -136,23 +138,37 @@ impl<'a> TownWriter<'a> {
     ///
     /// The payload must be a JSON object with a non-empty `$type`; nested
     /// ATProto blob objects are rejected. The previous head must bind this
-    /// manifest's record CID and sequence. A Publisher must be active at
-    /// `now_unix`.
+    /// manifest's record CID and sequence and carry valid signatures. A
+    /// Publisher must be active at `now_unix`.
+    ///
+    /// The writer is a session: after a successful append it accepts only the
+    /// newly returned head. Reusing an earlier head returns
+    /// [`TownError::WriterFork`], which prevents an accidental same-sequence
+    /// fork from one writer instance.
     ///
     /// # Errors
     ///
     /// Returns [`TownError::HeadManifestMismatch`] or
     /// [`TownError::HeadEntryMismatch`] for a stale head,
-    /// [`TownError::EntrySequenceOverflow`] past
+    /// [`TownError::WriterFork`] when the writer already advanced past
+    /// `previous_head`, [`TownError::EntrySequenceOverflow`] past
     /// [`MAX_ENTRY_SEQ`], a delegation error for an unauthorized write, or a
     /// payload/data-model error.
     pub fn append(
-        &self,
+        &mut self,
         previous_head: &TownHead,
         payload: Value,
         now_unix: u64,
     ) -> Result<(TownEntry, TownHead), TownError> {
         self.check_head_binding(previous_head)?;
+        let previous_cid = previous_head.record_cid()?.to_string();
+        if self
+            .last_head_cid
+            .as_ref()
+            .is_some_and(|expected| expected != &previous_cid)
+        {
+            return Err(TownError::WriterFork);
+        }
         if let TownWriterSigner::Publisher(key) = self.signer {
             delegation_allows_now(&self.manifest_state.delegations, &key.did_key(), now_unix)?;
         }
@@ -205,37 +221,14 @@ impl<'a> TownWriter<'a> {
             now_unix,
             self.trust_pin.repository_did(),
         )?);
+        self.last_head_cid = Some(head.record_cid()?.to_string());
         Ok((entry, head))
     }
 
-    /// Checks that a previous head binds this writer's manifest.
+    /// Checks that a previous head binds this writer's manifest and verifies
+    /// its signatures.
     fn check_head_binding(&self, head: &TownHead) -> Result<(), TownError> {
-        if head.record_type() != TOWN_HEAD_TYPE {
-            return Err(TownError::InvalidRecordType {
-                expected: TOWN_HEAD_TYPE,
-            });
-        }
-        if head.zone() != ZONE {
-            return Err(TownError::InvalidZone);
-        }
-        if head.vault_id() != self.trust_pin.vault_id_text() {
-            return Err(TownError::VaultMismatch);
-        }
-        let manifest_cid = parse_record_cid(head.manifest_cid())?;
-        if manifest_cid != self.manifest_state.cid || head.manifest_seq() != self.manifest_state.seq
-        {
-            return Err(TownError::HeadManifestMismatch);
-        }
-        let entry_seq = head.entry_seq();
-        check_entry_seq(entry_seq)?;
-        let entry_head = match head.entry_head() {
-            Some(text) => Some(parse_record_cid(text)?),
-            None => None,
-        };
-        if (entry_seq == 0) != entry_head.is_none() {
-            return Err(TownError::EntryHeadMismatch);
-        }
-        parse_timestamp(head.created_at())?;
+        validate_head(head, &self.manifest_state, &self.trust_pin)?;
         Ok(())
     }
 }
