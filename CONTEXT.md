@@ -98,7 +98,8 @@ chunked authenticated containers).
   cadence, jitter, and minimum-bucket padding; 3.A7 adds Castle vectors and
   gate-chain tests, completing Track A; Track B 3.B1 (fixed-attempt object
   gate), 3.B2 (Castle head checkpoint), 3.B3 (hostile Castle mutations), and
-  3.B4 (Castle repository with `CheckedCastleState`) are in place.
+  3.B4 (Castle repository with `CheckedCastleState`) and 3.B5 (object and
+  grant path) are in place.
 - State-machine review fixes (2026-11-08): SM-1 through SM-7 and SM-10 are
   fixed, including a `VerifiedCastleHead` typestate, Town writer cursor and
   store-revision CAS, PDS session states, and anchor partial-line repair.
@@ -260,4 +261,4 @@ and any user-facing account-setup flow.
    2026-11-08); 3.A7 adds Castle vectors and gate-chain tests, completing
    Track A; Track B 3.B1 (fixed-attempt object gate) and 3.B2 (Castle head
    checkpoint), 3.B3 (hostile Castle mutations), and 3.B4 (Castle repository
-   with `CheckedCastleState`) are in place.
+   with `CheckedCastleState`) and 3.B5 (object and grant path) are in place.

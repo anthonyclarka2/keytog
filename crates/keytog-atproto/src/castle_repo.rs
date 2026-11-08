@@ -7,17 +7,22 @@
 //! compare-and-swap head write; the head is the commit point.
 
 use std::collections::BTreeSet;
+use std::fmt;
 
 use keytog_core::castle::{
-    CASTLE_EPOCH_LINK_TYPE, CASTLE_HEAD_TYPE, CENVELOPE_TYPE, CITEM_TYPE, CastleAuditReport,
-    CastleAuditor, CastleCheckpointStatus, CastleEpochLink, CastleHead, CastleHistoryLimits,
-    Cenvelope, Citem, DEVICE_ENVELOPE_TYPE, DeviceEnvelope, GRANT_TYPE, Grant, PUK_ROTATION_TYPE,
-    PukRotation, SINGLETON_RKEY,
+    CASTLE_BLOB_LEN, CASTLE_EPOCH_LINK_TYPE, CASTLE_HEAD_TYPE, CENVELOPE_TYPE, CITEM_TYPE,
+    CastleAuditReport, CastleAuditor, CastleCheckpointStatus, CastleEpochLink, CastleHead,
+    CastleHistoryLimits, CastleId, CastlePayloadHeader, Cenvelope, Citem, DEVICE_ENVELOPE_TYPE,
+    DeviceEnvelope, GRANT_TYPE, Grant, PUK_ROTATION_TYPE, Puk, PukRotation, SINGLETON_RKEY,
+    resolve_epoch,
 };
+use keytog_core::container::{ObjectContext, ObjectId, ZoneId, open_object};
 use keytog_core::datamodel;
+use keytog_core::keys::EpochKey;
 use keytog_core::town::TownTrustPin;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::castle_checkpoint::{CastleHeadStore, StoredCastleHead};
 use crate::storage::{
@@ -238,6 +243,82 @@ pub struct CastleUpdate<'a> {
     pub rotations: &'a [PukRotation],
     /// New epoch links.
     pub epoch_links: &'a [CastleEpochLink],
+}
+
+/// Keys the caller holds for opening one Castle object.
+#[derive(Clone, Copy, Debug)]
+pub struct CastleKeySource<'a> {
+    /// The current Castle epoch key.
+    pub epoch_key: &'a EpochKey,
+    /// The caller's Castle member identifier.
+    pub member_id: CastleId,
+    /// The caller's member PUK.
+    pub puk: &'a Puk,
+}
+
+/// A loaded citem and its record CID.
+#[derive(Clone, Debug)]
+pub struct StoredCitem {
+    item: Citem,
+    cid: String,
+}
+
+impl StoredCitem {
+    /// Returns the citem.
+    #[must_use]
+    pub fn item(&self) -> &Citem {
+        &self.item
+    }
+
+    /// Returns the record CID.
+    #[must_use]
+    pub fn cid(&self) -> &str {
+        &self.cid
+    }
+}
+
+/// An opened Castle object.
+pub struct CastleObject {
+    item: Citem,
+    header: CastlePayloadHeader,
+    content: Zeroizing<Vec<u8>>,
+}
+
+impl CastleObject {
+    /// Returns the citem that names the object.
+    #[must_use]
+    pub fn item(&self) -> &Citem {
+        &self.item
+    }
+
+    /// Returns the decrypted logical header.
+    #[must_use]
+    pub fn header(&self) -> &CastlePayloadHeader {
+        &self.header
+    }
+
+    /// Returns the object content.
+    #[must_use]
+    pub fn content(&self) -> &[u8] {
+        &self.content
+    }
+
+    /// Consumes the object and returns the zeroizing content buffer.
+    #[must_use]
+    pub fn into_content(self) -> Zeroizing<Vec<u8>> {
+        self.content
+    }
+}
+
+impl fmt::Debug for CastleObject {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CastleObject")
+            .field("item", &self.item)
+            .field("header", &self.header)
+            .field("content", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Reads and writes Castle records through a [`StorageAdapter`].
@@ -572,6 +653,7 @@ impl CastleRepository {
         item: &Citem,
     ) -> Result<RecordRef, StorageError> {
         item.verify(trust_pin, &state.head().verified(trust_pin)?)?;
+        verify_item_blobs(adapter, item).await?;
         create_castle_record(adapter, CITEM_TYPE, item.rkey().to_text(), item).await
     }
 
@@ -593,6 +675,114 @@ impl CastleRepository {
         citem.verify(trust_pin, &head)?;
         grant.verify(trust_pin, &head, citem)?;
         create_castle_record(adapter, GRANT_TYPE, grant.rkey().to_text(), grant).await
+    }
+
+    /// Lists and verifies every citem under the configured item cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::ResourceLimit`] past `max_items`,
+    /// [`StorageError::MalformedArchive`] for a cursor loop,
+    /// [`StorageError::RkeyMismatch`] for a relocated record, and
+    /// [`StorageError::Castle`] for an invalid item.
+    pub async fn list_items<A: StorageAdapter>(
+        adapter: &A,
+        trust_pin: &TownTrustPin,
+        state: &CastleState,
+        limits: &CastleLoadLimits,
+    ) -> Result<Vec<StoredCitem>, StorageError> {
+        limits.validate()?;
+        let head = state.head.verified(trust_pin)?;
+        let mut items = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = BTreeSet::new();
+        loop {
+            let page = adapter
+                .list_records(CITEM_TYPE, cursor.as_deref(), limits.page_size)
+                .await?;
+            if page.records.is_empty() {
+                if page.cursor.is_some() {
+                    return Err(StorageError::MalformedArchive);
+                }
+                break;
+            }
+            for record in page.records {
+                if items.len() >= limits.max_items {
+                    return Err(StorageError::ResourceLimit);
+                }
+                let item: Citem =
+                    parse_castle_record(&record, CITEM_TYPE, None, true, trust_pin, limits)?;
+                item.verify(trust_pin, &head)?;
+                items.push(StoredCitem {
+                    item,
+                    cid: record.cid,
+                });
+            }
+            match page.cursor {
+                Some(next) => {
+                    if !seen_cursors.insert(next.clone()) {
+                        return Err(StorageError::MalformedArchive);
+                    }
+                    cursor = Some(next);
+                }
+                None => break,
+            }
+        }
+        Ok(items)
+    }
+
+    /// Loads, verifies, decrypts, and parses one Castle object.
+    ///
+    /// Whole-Castle items open with the creation-epoch key, following verified
+    /// epoch links for historical epochs. Mousehole items require a matching
+    /// grant to the caller's member PUK.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::NotFound`] for a missing citem or blob,
+    /// [`StorageError::RkeyMismatch`] for a relocated record,
+    /// [`StorageError::CidMismatch`] or [`StorageError::SizeMismatch`] for bad
+    /// blob bytes, [`StorageError::ResourceLimit`] past the object or grant cap,
+    /// [`StorageError::Container`] for a bad frame, and
+    /// [`StorageError::Castle`] for a missing grant or a verification failure.
+    pub async fn load_object<A: StorageAdapter>(
+        adapter: &A,
+        trust_pin: &TownTrustPin,
+        state: &CastleState,
+        item_rkey: &str,
+        key_source: &CastleKeySource<'_>,
+        limits: &CastleLoadLimits,
+    ) -> Result<CastleObject, StorageError> {
+        limits.validate()?;
+        let head = state.head.verified(trust_pin)?;
+        let record = adapter
+            .get_record(CITEM_TYPE, item_rkey)
+            .await?
+            .ok_or(StorageError::NotFound)?;
+        let item: Citem = parse_castle_record(
+            &record,
+            CITEM_TYPE,
+            Some(item_rkey),
+            true,
+            trust_pin,
+            limits,
+        )?;
+        item.verify(trust_pin, &head)?;
+        let chunks = load_blob_chunks(adapter, &item, limits).await?;
+        let dek = open_item_dek(trust_pin, &head, state, key_source, &item, limits).await?;
+        let context = ObjectContext {
+            vault_id: trust_pin.vault_id(),
+            zone_id: ZoneId::Castle,
+            epoch: item.epoch(),
+            object_id: ObjectId::new(*item.object_id().as_bytes()),
+        };
+        let plaintext = open_object(&chunks, &dek, &context)?;
+        let (header, content) = CastlePayloadHeader::decode(&plaintext)?;
+        Ok(CastleObject {
+            item,
+            header,
+            content: Zeroizing::new(content.to_vec()),
+        })
     }
 
     async fn load_records<T: DeserializeOwned>(
@@ -635,6 +825,88 @@ impl CastleRepository {
         }
         Ok(records)
     }
+}
+
+async fn verify_item_blobs<A: StorageAdapter>(
+    adapter: &A,
+    item: &Citem,
+) -> Result<(), StorageError> {
+    for blob in item.blobs() {
+        let bytes = adapter.get_blob(&blob.cid).await?;
+        if bytes.len() as u64 != blob.size || blob.size != CASTLE_BLOB_LEN {
+            return Err(StorageError::SizeMismatch);
+        }
+        if atproto_dasl::compute_raw_cid(&bytes).to_string() != blob.cid {
+            return Err(StorageError::CidMismatch);
+        }
+    }
+    Ok(())
+}
+
+async fn load_blob_chunks<A: StorageAdapter>(
+    adapter: &A,
+    item: &Citem,
+    limits: &CastleLoadLimits,
+) -> Result<Vec<Vec<u8>>, StorageError> {
+    let mut total = 0usize;
+    let mut chunks = Vec::with_capacity(item.blobs().len());
+    for blob in item.blobs() {
+        let size = usize::try_from(blob.size).map_err(|_| StorageError::ResourceLimit)?;
+        total = total.saturating_add(size);
+        if total > limits.max_object_bytes {
+            return Err(StorageError::ResourceLimit);
+        }
+        let bytes = adapter.get_blob(&blob.cid).await?;
+        if bytes.len() as u64 != blob.size || blob.size != CASTLE_BLOB_LEN {
+            return Err(StorageError::SizeMismatch);
+        }
+        if atproto_dasl::compute_raw_cid(&bytes).to_string() != blob.cid {
+            return Err(StorageError::CidMismatch);
+        }
+        chunks.push(bytes);
+    }
+    Ok(chunks)
+}
+
+async fn open_item_dek(
+    trust_pin: &TownTrustPin,
+    head: &keytog_core::castle::VerifiedCastleHead<'_>,
+    state: &CastleState,
+    key_source: &CastleKeySource<'_>,
+    item: &Citem,
+    limits: &CastleLoadLimits,
+) -> Result<keytog_core::keys::ObjectDek, StorageError> {
+    if item.wrapped_dek().is_some() {
+        let epoch_key = if item.epoch() == state.head().epoch() {
+            EpochKey::from_bytes(*key_source.epoch_key.expose_secret())
+        } else {
+            resolve_epoch(
+                trust_pin,
+                head,
+                state.epoch_links(),
+                key_source.epoch_key,
+                item.epoch(),
+            )?
+        };
+        return Ok(item.open_verified(trust_pin, head, &epoch_key)?);
+    }
+
+    let mut last_error = None;
+    for grant in state.grants().iter().filter(|grant| {
+        grant.object_id() == item.object_id() && grant.member_id() == key_source.member_id
+    }) {
+        match item.open_mousehole_verified(trust_pin, head, grant, key_source.puk) {
+            Ok(dek) => return Ok(dek),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if let Some(error) = last_error {
+        return Err(error.into());
+    }
+    if state.grants().len() >= limits.max_grants {
+        return Err(StorageError::ResourceLimit);
+    }
+    Err(keytog_core::castle::CastleError::NotGranted.into())
 }
 
 async fn create_castle_record<A, T>(

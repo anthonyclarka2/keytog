@@ -347,6 +347,10 @@ async fn mutations_require_a_checked_state() {
         .await
         .expect("checked");
     let checked = checked_state.require_checked().expect("checked state");
+    adapter
+        .upload_blob(&vec![1u8; 1_048_576], CASTLE_BLOB_MIME)
+        .await
+        .expect("upload blob");
     let created = CastleRepository::append_item(&adapter, &fixture.pin, &checked, &item)
         .await
         .expect("append item");

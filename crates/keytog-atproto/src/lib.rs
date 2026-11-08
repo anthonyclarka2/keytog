@@ -20,7 +20,8 @@ pub use castle_checkpoint::{
     CastleHeadStore, FileCastleHeadStore, MAX_CASTLE_HEAD_LOG_BYTES, StoredCastleHead,
 };
 pub use castle_repo::{
-    CastleLoadLimits, CastleRepository, CastleState, CastleUpdate, CheckedCastleState,
+    CastleKeySource, CastleLoadLimits, CastleObject, CastleRepository, CastleState, CastleUpdate,
+    CheckedCastleState, StoredCitem,
 };
 pub use hostile::{HostileMutation, HostilePdsAdapter, RecordPath};
 pub use local::{

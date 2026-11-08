@@ -98,6 +98,9 @@ pub enum StorageError {
     /// Castle verification failed.
     #[error(transparent)]
     Castle(#[from] keytog_core::castle::CastleError),
+    /// Castle container opening failed.
+    #[error(transparent)]
+    Container(#[from] keytog_core::container::ContainerError),
 }
 
 /// A record returned by an adapter.

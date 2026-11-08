@@ -1,0 +1,570 @@
+//! Castle object and grant path integration tests.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use keytog_atproto::{
+    CastleKeySource, CastleLoadLimits, CastleRepository, CastleUpdate, FileCastleHeadStore,
+    MemoryAdapter, StorageAdapter, StorageError,
+};
+use keytog_core::castle::{
+    CASTLE_BLOB_MIME, CastleDevice, CastleError, CastleHead, CastleId, CastleMember,
+    CastlePayloadHeader, CastleRotationParams, Cenvelope, Citem, DeviceEnvelope, DeviceSigningKey,
+    DeviceWrapKey, Puk,
+};
+use keytog_core::container::{ObjectContext, ObjectId, VaultId, ZoneId, seal_object};
+use keytog_core::keys::{EpochKey, ObjectDek};
+use keytog_core::town::{TakSigningKey, TownTrustPin};
+use keytog_core::wire::BlobRef;
+
+const REPOSITORY: &str = "did:plc:abcdefghijklmnopqrstuvwx";
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new() -> Self {
+        Self(std::env::temp_dir().join(format!(
+            "keytog-castle-objects-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        )))
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Fixture {
+    pin: TownTrustPin,
+    tak: TakSigningKey,
+    head: CastleHead,
+    principal: CastleMember,
+    puk: Puk,
+    signing: DeviceSigningKey,
+    epoch_key: EpochKey,
+    cenvelopes: Vec<Cenvelope>,
+    device_envelopes: Vec<DeviceEnvelope>,
+}
+
+fn fixture() -> Fixture {
+    let tak = TakSigningKey::from_seed(&[1u8; 32]).expect("TAK");
+    let pin = TownTrustPin::new(REPOSITORY, VaultId::new([0x11; 16]), &tak.did_key()).expect("pin");
+    let puk = Puk::from_seed(&[2u8; 32]);
+    let principal = CastleMember::new(
+        CastleId::from_bytes([1u8; 16]),
+        CastleId::from_bytes([2u8; 16]),
+        &puk.public_key(),
+        1,
+        1,
+    );
+    let signing = DeviceSigningKey::from_seed(&[3u8; 32]).expect("signing");
+    let device = CastleDevice::new(
+        CastleId::from_bytes([3u8; 16]),
+        principal.member_id(),
+        &signing.public_key(),
+        &DeviceWrapKey::from_seed(&[103u8; 32]).public_key(),
+        1,
+    );
+    let head =
+        CastleHead::genesis(&pin, &tak, principal.clone(), vec![device.clone()]).expect("genesis");
+    let epoch_key = EpochKey::from_bytes([0x30; 32]);
+    let verified = head.verified(&pin).expect("head");
+    let cenvelopes = vec![
+        Cenvelope::seal(&pin, &verified, &signing, principal.member_id(), &epoch_key)
+            .expect("cenvelope"),
+    ];
+    let device_envelopes = vec![
+        DeviceEnvelope::seal(&pin, &verified, &signing, device.device_id(), &puk)
+            .expect("device envelope"),
+    ];
+    Fixture {
+        pin,
+        tak,
+        head,
+        principal,
+        puk,
+        signing,
+        epoch_key,
+        cenvelopes,
+        device_envelopes,
+    }
+}
+
+struct Open {
+    adapter: MemoryAdapter,
+    store: FileCastleHeadStore,
+    _dir: TestDir,
+}
+
+async fn initialized(fixture: &Fixture) -> Open {
+    let dir = TestDir::new();
+    let store = FileCastleHeadStore::open(&dir.0.join("heads.jsonl"))
+        .await
+        .expect("store");
+    let adapter = MemoryAdapter::new(REPOSITORY).expect("memory");
+    CastleRepository::initialize(
+        &adapter,
+        &fixture.pin,
+        &store,
+        &fixture.head,
+        &fixture.cenvelopes,
+        &fixture.device_envelopes,
+        &[],
+    )
+    .await
+    .expect("initialize");
+    Open {
+        adapter,
+        store,
+        _dir: dir,
+    }
+}
+
+fn context(fixture: &Fixture, object_id: CastleId, epoch: u64) -> ObjectContext {
+    ObjectContext {
+        vault_id: fixture.pin.vault_id(),
+        zone_id: ZoneId::Castle,
+        epoch,
+        object_id: ObjectId::new(*object_id.as_bytes()),
+    }
+}
+
+async fn upload_chunks(
+    adapter: &MemoryAdapter,
+    sealed: &keytog_core::container::SealedObject,
+) -> Vec<BlobRef> {
+    let mut blobs = Vec::new();
+    for chunk in sealed.chunks() {
+        blobs.push(
+            adapter
+                .upload_blob(chunk, CASTLE_BLOB_MIME)
+                .await
+                .expect("upload"),
+        );
+    }
+    blobs
+}
+
+fn seal_payload(
+    header: &CastlePayloadHeader,
+    content: &[u8],
+    dek: &ObjectDek,
+    context: &ObjectContext,
+) -> keytog_core::container::SealedObject {
+    let plaintext = header.encode_with_content(content).expect("header");
+    seal_object(&plaintext, dek, context).expect("seal")
+}
+
+#[tokio::test]
+async fn whole_castle_object_round_trips_without_plaintext_metadata() {
+    let fixture = fixture();
+    let open = initialized(&fixture).await;
+    let state = CastleRepository::load_state(
+        &open.adapter,
+        &fixture.pin,
+        &open.store,
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("state");
+    let checked = state.require_checked().expect("checked");
+    let object_id = CastleId::from_bytes([0x77; 16]);
+    let dek = ObjectDek::from_bytes([7u8; 32]);
+    let mut header = CastlePayloadHeader::from_unix(1_700_000_000, "file").expect("header");
+    header.name = Some("secret-plan.txt".to_string());
+    header.media_type = Some("text/plain".to_string());
+    let sealed = seal_payload(
+        &header,
+        b"the castle content",
+        &dek,
+        &context(&fixture, object_id, 1),
+    );
+    let blobs = upload_chunks(&open.adapter, &sealed).await;
+    let item = Citem::seal(
+        &fixture.pin,
+        &fixture.head.verified(&fixture.pin).expect("head"),
+        &fixture.signing,
+        object_id,
+        &fixture.epoch_key,
+        &dek,
+        blobs,
+    )
+    .expect("item");
+    CastleRepository::append_item(&open.adapter, &fixture.pin, &checked, &item)
+        .await
+        .expect("append");
+
+    let items = CastleRepository::list_items(
+        &open.adapter,
+        &fixture.pin,
+        &state,
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("list");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].item().object_id(), object_id);
+
+    let object = CastleRepository::load_object(
+        &open.adapter,
+        &fixture.pin,
+        &state,
+        &item.rkey().to_text(),
+        &CastleKeySource {
+            epoch_key: &fixture.epoch_key,
+            member_id: fixture.principal.member_id(),
+            puk: &fixture.puk,
+        },
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("load");
+    assert_eq!(object.header(), &header);
+    assert_eq!(object.content(), b"the castle content");
+    let public = serde_json::to_string(&item).expect("json");
+    assert!(!public.contains("secret-plan.txt"));
+    assert!(!public.contains("logicalCreatedAt"));
+    for chunk in sealed.chunks() {
+        let text = String::from_utf8_lossy(chunk);
+        assert!(!text.contains("secret-plan.txt"));
+    }
+}
+
+#[tokio::test]
+async fn append_item_requires_every_blob_before_writing() {
+    let fixture = fixture();
+    let open = initialized(&fixture).await;
+    let state = CastleRepository::load_state(
+        &open.adapter,
+        &fixture.pin,
+        &open.store,
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("state");
+    let checked = state.require_checked().expect("checked");
+    let object_id = CastleId::from_bytes([0x78; 16]);
+    let dek = ObjectDek::from_bytes([8u8; 32]);
+    let header = CastlePayloadHeader::from_unix(1_700_000_000, "file").expect("header");
+    let sealed = seal_payload(
+        &header,
+        b"missing blob",
+        &dek,
+        &context(&fixture, object_id, 1),
+    );
+    let mut blobs = upload_chunks(&open.adapter, &sealed).await;
+    let missing = blobs.pop().expect("blob");
+    // Remove the uploaded blob from a fresh adapter view by using its CID in a
+    // citem against an adapter that never received it.
+    let empty = MemoryAdapter::new(REPOSITORY).expect("memory");
+    let item = Citem::seal(
+        &fixture.pin,
+        &fixture.head.verified(&fixture.pin).expect("head"),
+        &fixture.signing,
+        object_id,
+        &fixture.epoch_key,
+        &dek,
+        blobs.into_iter().chain(std::iter::once(missing)).collect(),
+    )
+    .expect("item");
+    assert!(matches!(
+        CastleRepository::append_item(&empty, &fixture.pin, &checked, &item).await,
+        Err(StorageError::NotFound)
+    ));
+    assert!(
+        empty
+            .get_record("dev.keytog.citem", &item.rkey().to_text())
+            .await
+            .expect("get")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn mousehole_object_requires_a_matching_grant() {
+    let fixture = fixture();
+    let open = initialized(&fixture).await;
+    let state = CastleRepository::load_state(
+        &open.adapter,
+        &fixture.pin,
+        &open.store,
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("state");
+    let checked = state.require_checked().expect("checked");
+    let object_id = CastleId::from_bytes([0x79; 16]);
+    let dek = ObjectDek::from_bytes([9u8; 32]);
+    let header = CastlePayloadHeader::from_unix(1_700_000_000, "file").expect("header");
+    let sealed = seal_payload(
+        &header,
+        b"mousehole",
+        &dek,
+        &context(&fixture, object_id, 1),
+    );
+    let blobs = upload_chunks(&open.adapter, &sealed).await;
+    let item = Citem::seal_mousehole(
+        &fixture.pin,
+        &fixture.head.verified(&fixture.pin).expect("head"),
+        &fixture.signing,
+        object_id,
+        blobs,
+    )
+    .expect("mousehole");
+    CastleRepository::append_item(&open.adapter, &fixture.pin, &checked, &item)
+        .await
+        .expect("append");
+    let key_source = CastleKeySource {
+        epoch_key: &fixture.epoch_key,
+        member_id: fixture.principal.member_id(),
+        puk: &fixture.puk,
+    };
+    assert!(matches!(
+        CastleRepository::load_object(
+            &open.adapter,
+            &fixture.pin,
+            &state,
+            &item.rkey().to_text(),
+            &key_source,
+            &CastleLoadLimits::default(),
+        )
+        .await,
+        Err(StorageError::Castle(CastleError::NotGranted))
+    ));
+
+    let grant = keytog_core::castle::Grant::seal(
+        &fixture.pin,
+        &fixture.head.verified(&fixture.pin).expect("head"),
+        &fixture.signing,
+        &item,
+        fixture.principal.member_id(),
+        &dek,
+    )
+    .expect("grant");
+    CastleRepository::append_grant(&open.adapter, &fixture.pin, &checked, &item, &grant)
+        .await
+        .expect("append grant");
+    let state = CastleRepository::load_state(
+        &open.adapter,
+        &fixture.pin,
+        &open.store,
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("state");
+    let object = CastleRepository::load_object(
+        &open.adapter,
+        &fixture.pin,
+        &state,
+        &item.rkey().to_text(),
+        &key_source,
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("load");
+    assert_eq!(object.content(), b"mousehole");
+    let wrong = Puk::from_seed(&[0x55; 32]);
+    assert!(matches!(
+        CastleRepository::load_object(
+            &open.adapter,
+            &fixture.pin,
+            &state,
+            &item.rkey().to_text(),
+            &CastleKeySource {
+                epoch_key: &fixture.epoch_key,
+                member_id: fixture.principal.member_id(),
+                puk: &wrong,
+            },
+            &CastleLoadLimits::default(),
+        )
+        .await,
+        Err(StorageError::Castle(CastleError::PukMismatch))
+    ));
+}
+
+#[tokio::test]
+async fn historical_epoch_objects_follow_the_signed_link() {
+    let fixture = fixture();
+    let open = initialized(&fixture).await;
+    let state = CastleRepository::load_state(
+        &open.adapter,
+        &fixture.pin,
+        &open.store,
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("state");
+    let checked = state.require_checked().expect("checked");
+    let object_id = CastleId::from_bytes([0x7a; 16]);
+    let dek = ObjectDek::from_bytes([0x0a; 32]);
+    let header = CastlePayloadHeader::from_unix(1_700_000_000, "file").expect("header");
+    let sealed = seal_payload(
+        &header,
+        b"old epoch",
+        &dek,
+        &context(&fixture, object_id, 1),
+    );
+    let blobs = upload_chunks(&open.adapter, &sealed).await;
+    let old_item = Citem::seal(
+        &fixture.pin,
+        &fixture.head.verified(&fixture.pin).expect("head"),
+        &fixture.signing,
+        object_id,
+        &fixture.epoch_key,
+        &dek,
+        blobs,
+    )
+    .expect("item");
+    CastleRepository::append_item(&open.adapter, &fixture.pin, &checked, &old_item)
+        .await
+        .expect("append");
+
+    let next_key = EpochKey::from_bytes([0x31; 32]);
+    let plan = fixture
+        .head
+        .verified(&fixture.pin)
+        .expect("head")
+        .rotate_epoch(CastleRotationParams {
+            trust_pin: &fixture.pin,
+            tak: &fixture.tak,
+            principal_signer: &fixture.signing,
+            current_epoch_key: &fixture.epoch_key,
+            next_epoch_key: &next_key,
+        })
+        .expect("rotation");
+    CastleRepository::update_head(
+        &open.adapter,
+        &fixture.pin,
+        &open.store,
+        &checked,
+        CastleUpdate {
+            head: plan.head(),
+            cenvelopes: plan.cenvelopes(),
+            device_envelopes: &[],
+            rotations: &[],
+            epoch_links: std::slice::from_ref(plan.epoch_link()),
+        },
+    )
+    .await
+    .expect("update");
+    let state = CastleRepository::load_state(
+        &open.adapter,
+        &fixture.pin,
+        &open.store,
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("new state");
+    assert_eq!(state.head().epoch(), 2);
+    let object = CastleRepository::load_object(
+        &open.adapter,
+        &fixture.pin,
+        &state,
+        &old_item.rkey().to_text(),
+        &CastleKeySource {
+            epoch_key: &next_key,
+            member_id: fixture.principal.member_id(),
+            puk: &fixture.puk,
+        },
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("historical object");
+    assert_eq!(object.content(), b"old epoch");
+
+    // A removed holder with only the old epoch key cannot open a new object.
+    let new_item = Citem::seal(
+        &fixture.pin,
+        &plan.head().verified(&fixture.pin).expect("new head"),
+        &fixture.signing,
+        CastleId::from_bytes([0x7b; 16]),
+        &next_key,
+        &ObjectDek::from_bytes([0x0b; 32]),
+        upload_chunks(
+            &open.adapter,
+            &seal_payload(
+                &CastlePayloadHeader::from_unix(1_700_000_001, "file").expect("header"),
+                b"new epoch",
+                &ObjectDek::from_bytes([0x0b; 32]),
+                &context(&fixture, CastleId::from_bytes([0x7b; 16]), 2),
+            ),
+        )
+        .await,
+    )
+    .expect("new item");
+    CastleRepository::append_item(
+        &open.adapter,
+        &fixture.pin,
+        &state.require_checked().expect("checked"),
+        &new_item,
+    )
+    .await
+    .expect("append new");
+    assert!(matches!(
+        CastleRepository::load_object(
+            &open.adapter,
+            &fixture.pin,
+            &state,
+            &new_item.rkey().to_text(),
+            &CastleKeySource {
+                epoch_key: &fixture.epoch_key,
+                member_id: fixture.principal.member_id(),
+                puk: &fixture.puk,
+            },
+            &CastleLoadLimits::default(),
+        )
+        .await,
+        Err(StorageError::Castle(CastleError::Authentication))
+    ));
+}
+
+#[tokio::test]
+async fn list_items_enforces_the_item_cap() {
+    let fixture = fixture();
+    let open = initialized(&fixture).await;
+    let state = CastleRepository::load_state(
+        &open.adapter,
+        &fixture.pin,
+        &open.store,
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("state");
+    let checked = state.require_checked().expect("checked");
+    for (object_byte, dek_byte) in [(0x7c, 0x20), (0x7d, 0x21)] {
+        let object_id = CastleId::from_bytes([object_byte; 16]);
+        let dek = ObjectDek::from_bytes([dek_byte; 32]);
+        let sealed = seal_payload(
+            &CastlePayloadHeader::from_unix(1_700_000_000, "file").expect("header"),
+            b"capped",
+            &dek,
+            &context(&fixture, object_id, 1),
+        );
+        let blobs = upload_chunks(&open.adapter, &sealed).await;
+        let item = Citem::seal(
+            &fixture.pin,
+            &fixture.head.verified(&fixture.pin).expect("head"),
+            &fixture.signing,
+            object_id,
+            &fixture.epoch_key,
+            &dek,
+            blobs,
+        )
+        .expect("item");
+        CastleRepository::append_item(&open.adapter, &fixture.pin, &checked, &item)
+            .await
+            .expect("append");
+    }
+    let limits = CastleLoadLimits {
+        max_items: 1,
+        ..CastleLoadLimits::default()
+    };
+    assert!(matches!(
+        CastleRepository::list_items(&open.adapter, &fixture.pin, &state, &limits).await,
+        Err(StorageError::ResourceLimit)
+    ));
+}
