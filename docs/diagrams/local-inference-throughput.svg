@@ -1,0 +1,285 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 690" role="img" aria-labelledby="title desc">
+<title id="title">Output tokens per second by model: M4 Pro versus RTX 4070</title>
+<desc id="desc">Dumbbell chart comparing local inference throughput. For each of four models, a teal dot marks M4 Pro tokens per second and an amber dot marks RTX 4070 tokens per second. The RTX 4070 is faster in every case: 1.80 times for llama3-groq-tool-use 8b, 2.11 times for DeepSeek V4 Pro Qwen 3.5 9B, 2.04 times for qwen3 14b, and 2.18 times for qwen3 4b instruct. Average speedup is 2.03 times.</desc>
+<style>
+  :root {
+    --ink: #171a1b;
+    --muted: #5e655f;
+    --faint: #8a918b;
+    --hair: #d8dcd6;
+    --hair-strong: #b9beb8;
+    --surface: #ffffff;
+    --m4: #0f766e;
+    --m4-soft: #e3f2ef;
+    --rtx: #a16207;
+    --rtx-ink: #854d0e;
+    --rtx-soft: #f6ecd8;
+    --font-sans: "Avenir Next", "Segoe UI", ui-sans-serif, system-ui, -apple-system, sans-serif;
+    --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ink: #e8eaed;
+      --muted: #a5adb8;
+      --faint: #7f8791;
+      --hair: #2d333b;
+      --hair-strong: #414953;
+      --surface: #171a1e;
+      --m4: #5eead4;
+      --m4-soft: #102925;
+      --rtx: #e0aa4b;
+      --rtx-ink: #f0c674;
+      --rtx-soft: #2a2113;
+    }
+  }
+
+  @media print {
+    :root {
+      --ink: #171a1b;
+      --muted: #5e655f;
+      --faint: #8a918b;
+      --hair: #d8dcd6;
+      --hair-strong: #b9beb8;
+      --surface: #ffffff;
+      --m4: #0f766e;
+      --m4-soft: #e3f2ef;
+      --rtx: #a16207;
+      --rtx-ink: #854d0e;
+      --rtx-soft: #f6ecd8;
+    }
+  }
+
+  text {
+    font-family: var(--font-sans);
+    fill: var(--ink);
+  }
+
+  .mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .label {
+    font-size: 10.5px;
+    letter-spacing: 0.12em;
+    fill: var(--muted);
+  }
+
+  .sub-label {
+    font-size: 9.5px;
+    letter-spacing: 0.08em;
+    fill: var(--muted);
+  }
+
+  .title {
+    font-size: 27px;
+    font-weight: 650;
+    letter-spacing: -0.03em;
+  }
+
+  .subtitle {
+    font-size: 13px;
+    fill: var(--muted);
+  }
+
+  .legend {
+    font-size: 12.5px;
+    fill: var(--ink);
+  }
+
+  .model {
+    font-size: 13px;
+    font-weight: 600;
+    fill: var(--ink);
+  }
+
+  .index {
+    font-size: 10.5px;
+    fill: var(--muted);
+  }
+
+  .tick {
+    font-size: 11px;
+    fill: var(--muted);
+  }
+
+  .value-m4 {
+    font-size: 12px;
+    font-weight: 600;
+    fill: var(--m4);
+  }
+
+  .value-rtx {
+    font-size: 12px;
+    font-weight: 700;
+    fill: var(--rtx-ink);
+  }
+
+  .speedup {
+    font-size: 15px;
+    font-weight: 700;
+    fill: var(--rtx-ink);
+  }
+
+  .avg {
+    font-size: 40px;
+    font-weight: 700;
+    letter-spacing: -0.04em;
+    fill: var(--rtx-ink);
+  }
+
+  .avg-copy {
+    font-size: 14px;
+    font-weight: 600;
+    fill: var(--ink);
+  }
+
+  .grid {
+    stroke: var(--hair);
+    stroke-width: 1;
+  }
+
+  .grid-minor {
+    stroke: var(--hair);
+    stroke-width: 1;
+    opacity: 0.55;
+  }
+
+  .axis {
+    stroke: var(--hair-strong);
+    stroke-width: 1;
+  }
+
+  .rule {
+    stroke: var(--hair);
+    stroke-width: 1;
+  }
+
+  .connector {
+    stroke: var(--hair-strong);
+    stroke-width: 3;
+    stroke-linecap: round;
+    opacity: 0.8;
+  }
+
+  .dot-m4 {
+    fill: var(--m4);
+    stroke: var(--surface);
+    stroke-width: 2.5;
+  }
+
+  .dot-rtx {
+    fill: var(--rtx);
+    stroke: var(--surface);
+    stroke-width: 2.5;
+    stroke-linejoin: round;
+  }
+
+  .pill {
+    fill: var(--rtx-soft);
+  }
+</style>
+
+<rect width="1100" height="690" fill="var(--surface)"/>
+
+<!-- Header -->
+<text class="label" x="40" y="42">LOCAL INFERENCE / THROUGHPUT</text>
+<text class="title" x="40" y="80">Tokens per second by model</text>
+<text class="subtitle" x="40" y="106">Each line runs from M4 Pro to RTX 4070. Pills show RTX ÷ M4.</text>
+
+<!-- Legend -->
+<circle class="dot-m4" cx="906" cy="78" r="5.5"/>
+<text class="legend" x="918" y="82">M4 Pro</text>
+<path class="dot-rtx" d="M 984 72 L 990 78 L 984 84 L 978 78 Z"/>
+<text class="legend" x="996" y="82">RTX 4070</text>
+
+<line class="rule" x1="40" y1="132" x2="1060" y2="132"/>
+
+<!-- Column headings -->
+<text class="label" x="40" y="160">MODEL</text>
+<text class="label" x="340" y="160">OUTPUT TOKENS / SECOND</text>
+<text class="label" x="985" y="160" text-anchor="middle">SPEEDUP</text>
+<text class="sub-label" x="985" y="176" text-anchor="middle">RTX ÷ M4</text>
+
+<!-- Grid -->
+<g aria-hidden="true">
+  <line class="grid-minor" x1="407.5" y1="188" x2="407.5" y2="512"/>
+  <line class="grid-minor" x1="542.5" y1="188" x2="542.5" y2="512"/>
+  <line class="grid-minor" x1="677.5" y1="188" x2="677.5" y2="512"/>
+  <line class="grid-minor" x1="812.5" y1="188" x2="812.5" y2="512"/>
+  <line class="grid" x1="340" y1="188" x2="340" y2="512"/>
+  <line class="grid" x1="475" y1="188" x2="475" y2="512"/>
+  <line class="grid" x1="610" y1="188" x2="610" y2="512"/>
+  <line class="grid" x1="745" y1="188" x2="745" y2="512"/>
+  <line class="grid" x1="880" y1="188" x2="880" y2="512"/>
+</g>
+
+<!-- Row 01: llama3-groq-tool-use:8b -->
+<text class="index mono" x="40" y="212">01</text>
+<text class="model" x="68" y="212">llama3-groq-tool-use:8b</text>
+<line class="connector" x1="516.2" y1="208" x2="656.5" y2="208"/>
+<circle class="dot-m4" cx="516.2" cy="208" r="6.5"/>
+<path class="dot-rtx" d="M 656.5 200.5 L 664 208 L 656.5 215.5 L 649 208 Z"/>
+<text class="value-m4 mono" x="502.2" y="212" text-anchor="end">52.21</text>
+<text class="value-rtx mono" x="670.5" y="212">93.77</text>
+<rect class="pill" x="940" y="190" width="90" height="36" rx="18"/>
+<text class="speedup mono" x="985" y="213" text-anchor="middle">1.80×</text>
+
+<!-- Row 02: DeepSeek-V4-Pro-Qwen3.5-9B -->
+<text class="index mono" x="40" y="302">02</text>
+<text class="model" x="68" y="302">DeepSeek-V4-Pro-Qwen3.5-9B</text>
+<line class="connector" x1="469.1" y1="298" x2="612.3" y2="298"/>
+<circle class="dot-m4" cx="469.1" cy="298" r="6.5"/>
+<path class="dot-rtx" d="M 612.3 290.5 L 619.8 298 L 612.3 305.5 L 604.8 298 Z"/>
+<text class="value-m4 mono" x="455.1" y="302" text-anchor="end">38.26</text>
+<text class="value-rtx mono" x="626.3" y="302">80.69</text>
+<rect class="pill" x="940" y="280" width="90" height="36" rx="18"/>
+<text class="speedup mono" x="985" y="303" text-anchor="middle">2.11×</text>
+
+<!-- Row 03: qwen3:14b -->
+<text class="index mono" x="40" y="392">03</text>
+<text class="model" x="68" y="392">qwen3:14b</text>
+<line class="connector" x1="421.2" y1="388" x2="505.3" y2="388"/>
+<circle class="dot-m4" cx="421.2" cy="388" r="6.5"/>
+<path class="dot-rtx" d="M 505.3 380.5 L 512.8 388 L 505.3 395.5 L 497.8 388 Z"/>
+<text class="value-m4 mono" x="407.2" y="392" text-anchor="end">24.06</text>
+<text class="value-rtx mono" x="519.3" y="392">48.98</text>
+<rect class="pill" x="940" y="370" width="90" height="36" rx="18"/>
+<text class="speedup mono" x="985" y="393" text-anchor="middle">2.04×</text>
+
+<!-- Row 04: qwen3:4b-instruct-2507-q4_K_M -->
+<text class="index mono" x="40" y="482">04</text>
+<text class="model" x="68" y="482">qwen3:4b-instruct-2507-q4_K_M</text>
+<line class="connector" x1="558.7" y1="478" x2="817.3" y2="478"/>
+<circle class="dot-m4" cx="558.7" cy="478" r="6.5"/>
+<path class="dot-rtx" d="M 817.3 470.5 L 824.8 478 L 817.3 485.5 L 809.8 478 Z"/>
+<text class="value-m4 mono" x="544.7" y="482" text-anchor="end">64.79</text>
+<text class="value-rtx mono" x="831.3" y="482">141.42</text>
+<rect class="pill" x="940" y="460" width="90" height="36" rx="18"/>
+<text class="speedup mono" x="985" y="483" text-anchor="middle">2.18×</text>
+
+<!-- Axis -->
+<line class="axis" x1="340" y1="520" x2="880" y2="520"/>
+<line class="axis" x1="340" y1="520" x2="340" y2="526"/>
+<line class="axis" x1="475" y1="520" x2="475" y2="526"/>
+<line class="axis" x1="610" y1="520" x2="610" y2="526"/>
+<line class="axis" x1="745" y1="520" x2="745" y2="526"/>
+<line class="axis" x1="880" y1="520" x2="880" y2="526"/>
+<text class="tick mono" x="340" y="544" text-anchor="middle">0</text>
+<text class="tick mono" x="475" y="544" text-anchor="middle">40</text>
+<text class="tick mono" x="610" y="544" text-anchor="middle">80</text>
+<text class="tick mono" x="745" y="544" text-anchor="middle">120</text>
+<text class="tick mono" x="880" y="544" text-anchor="middle">160</text>
+<text class="label" x="340" y="568">TOKENS / SECOND</text>
+<text class="label" x="880" y="568" text-anchor="end">HIGHER IS BETTER</text>
+
+<!-- Summary -->
+<line class="rule" x1="40" y1="596" x2="1060" y2="596"/>
+<text class="label" x="40" y="622">AVERAGE SPEEDUP</text>
+<text class="avg mono" x="40" y="662">2.03×</text>
+<text class="avg-copy" x="190" y="642">faster on the RTX 4070</text>
+<text class="subtitle" x="190" y="660">Range 1.80×–2.18× across four models.</text>
+<text class="label" x="1060" y="642" text-anchor="end">SPEEDUP = RTX 4070 ÷ M4 PRO</text>
+<text class="subtitle" x="1060" y="660" text-anchor="end">Mean of the four model-level ratios.</text>
+</svg>

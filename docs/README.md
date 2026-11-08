@@ -24,6 +24,15 @@ For the full terminology model, see [`../ONTOLOGY.md`](../ONTOLOGY.md).
 | `permissions.html` | Roles, keys, grants, and recovery |
 | `review.html` | Diagram archive: selected set and alternates |
 
+## Benchmarks
+
+| Page | Topic |
+| --- | --- |
+| `local-inference-throughput.html` | Output tokens per second: M4 Pro vs RTX 4070 |
+
+The benchmark page is a standalone report. Its chart lives at
+`diagrams/local-inference-throughput.svg`.
+
 ## Diagram variants
 
 Each topic has three SVG treatments. The selected ones are in the chapters;
@@ -51,7 +60,8 @@ node docs/diagrams/generate.mjs
 ```
 
 The generated `.svg` files are committed. No runtime dependencies or build step
-are required to view the pages.
+are required to view the pages. The benchmark chart is hand-authored; edit
+`diagrams/local-inference-throughput.svg` directly.
 
 ## Status
 

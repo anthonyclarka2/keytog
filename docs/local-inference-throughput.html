@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Local inference throughput: M4 Pro vs RTX 4070</title>
+  <meta name="description" content="Output tokens per second for four local models on an Apple M4 Pro and an NVIDIA RTX 4070, with per-model speedups.">
+  <meta name="theme-color" content="#f3f4f1" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#101214" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/docs.css">
+  <style>
+    :root {
+      --bench-accent: #854d0e;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bench-accent: #f0c674;
+      }
+    }
+
+    .chapter-head .kicker {
+      color: var(--bench-accent);
+    }
+
+    .chapter-head .kicker::before {
+      background: var(--bench-accent);
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    .bench-table {
+      width: 100%;
+      min-width: 680px;
+      margin-top: 24px;
+      border-collapse: collapse;
+      font-size: 13.5px;
+    }
+
+    .bench-table th,
+    .bench-table td {
+      padding: 13px 14px;
+      border-top: 1px solid var(--hair);
+      text-align: left;
+      vertical-align: middle;
+    }
+
+    .bench-table thead th {
+      padding-top: 0;
+      border-top: 0;
+      color: var(--muted);
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 500;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    .bench-table .unit {
+      display: block;
+      margin-top: 3px;
+      color: var(--muted);
+      font-size: 9.5px;
+      letter-spacing: 0.04em;
+    }
+
+    .bench-table tbody th {
+      font-weight: 600;
+    }
+
+    .bench-table tbody th code {
+      padding: 0;
+      border: 0;
+      background: none;
+      color: var(--ink);
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+
+    .bench-table .num {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .bench-table .speedup {
+      color: var(--bench-accent);
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-weight: 700;
+    }
+
+    .bench-table tfoot th,
+    .bench-table tfoot td {
+      border-top: 2px solid var(--hair-strong);
+    }
+
+    .bench-table tfoot th {
+      font-weight: 600;
+    }
+
+    .bench-table .muted-cell {
+      color: var(--faint);
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="site-header-inner">
+      <a class="brand" href="index.html">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span class="brand-name">keytog</span>
+        <span class="brand-sub">benchmarks</span>
+      </a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="index.html">Concept guide</a>
+        <a href="local-inference-throughput.html" aria-current="page">Local inference</a>
+      </nav>
+      <span class="status-badge">Static report</span>
+    </div>
+  </header>
+
+  <main id="main" class="home-main">
+    <header class="chapter-head">
+      <p class="kicker">Benchmarks / local inference</p>
+      <h1>Same models.<br>Two GPUs.</h1>
+      <p class="deck">The RTX 4070 is faster on every model tested, by 1.80× to 2.18×. Throughput is output tokens per second; higher is better.</p>
+    </header>
+
+    <figure class="plate hero-plate">
+      <div class="plate-head">
+        <div>
+          <span class="plate-label">Figure 1 / throughput</span>
+          <h2>The RTX gap, model by model</h2>
+        </div>
+        <div class="plate-tags">
+          <span class="tag tag-rec">M4 Pro vs RTX 4070</span>
+          <span class="tag">4 models</span>
+        </div>
+      </div>
+      <p class="scroll-hint">Scroll the chart sideways if labels are small.</p>
+      <div class="diagram-scroll">
+        <img src="diagrams/local-inference-throughput.svg" width="1100" height="690" alt="Dumbbell chart comparing output tokens per second. llama3-groq-tool-use:8b runs at 52.21 on M4 Pro and 93.77 on RTX 4070, 1.80 times faster. DeepSeek-V4-Pro-Qwen3.5-9B runs at 38.26 and 80.69, 2.11 times faster. qwen3:14b runs at 24.06 and 48.98, 2.04 times faster. qwen3:4b-instruct-2507-q4_K_M runs at 64.79 and 141.42, 2.18 times faster. Average speedup is 2.03 times.">
+      </div>
+      <figcaption>
+        <p><strong>Read the gap.</strong> Each line spans one model's M4 Pro and RTX 4070 throughput. The amber pill is the speedup: RTX 4070 divided by M4 Pro. The RTX 4070 wins all four; the average is 2.03×.</p>
+        <div class="plate-links">
+          <a href="diagrams/local-inference-throughput.svg" target="_blank" rel="noopener">Open full-size SVG</a>
+        </div>
+      </figcaption>
+    </figure>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>The numbers</h2>
+        <p>Exact values behind the chart. Speedup is the RTX 4070 figure divided by the M4 Pro figure.</p>
+      </div>
+      <div class="table-scroll" tabindex="0" role="region" aria-labelledby="numbers-title">
+        <table class="bench-table">
+          <caption class="sr-only" id="numbers-title">Output tokens per second and speedup by model</caption>
+          <thead>
+            <tr>
+              <th scope="col">Model</th>
+              <th scope="col">M4 Pro <span class="unit">tok/s</span></th>
+              <th scope="col">RTX 4070 <span class="unit">tok/s</span></th>
+              <th scope="col">Speedup</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row"><code>llama3-groq-tool-use:8b</code></th>
+              <td class="num">52.21</td>
+              <td class="num">93.77</td>
+              <td class="speedup">1.80×</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>DeepSeek-V4-Pro-Qwen3.5-9B</code></th>
+              <td class="num">38.26</td>
+              <td class="num">80.69</td>
+              <td class="speedup">2.11×</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>qwen3:14b</code></th>
+              <td class="num">24.06</td>
+              <td class="num">48.98</td>
+              <td class="speedup">2.04×</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>qwen3:4b-instruct-2507-q4_K_M</code></th>
+              <td class="num">64.79</td>
+              <td class="num">141.42</td>
+              <td class="speedup">2.18×</td>
+            </tr>
+          </tbody>
+          <tfoot>
+            <tr>
+              <th scope="row">Average speedup</th>
+              <td colspan="2" class="num muted-cell">—</td>
+              <td class="speedup">2.03×</td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+      <p class="table-hint">Scroll the table sideways if it is wider than the screen.</p>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>Method</h2>
+      </div>
+      <aside class="callout">
+        <h3>What these numbers mean</h3>
+        <p>Throughput is output tokens per second, as provided for this comparison. Speedup is the RTX 4070 value divided by the M4 Pro value. Higher is better.</p>
+        <p>The page makes no claims about latency, prompt processing, power draw, or output quality. Four models, four ratios; the average is the mean of those ratios.</p>
+      </aside>
+    </section>
+
+    <footer class="sources">
+      <h2>Source</h2>
+      <ul>
+        <li>Local benchmark figures supplied for this comparison.</li>
+        <li><a href="index.html">keytog concept guide</a></li>
+      </ul>
+    </footer>
+  </main>
+
+  <footer class="site-footer">
+    <div class="site-footer-inner">
+      <span>keytog benchmarks. Static page, no tracking, no build step.</span>
+      <span>Pre-alpha and unaudited. <a href="../SECURITY.md">Security policy</a>.</span>
+    </div>
+  </footer>
+</body>
+</html>
