@@ -66,7 +66,8 @@ For each change that adds state:
 1. Name the commit point (the single write/check that makes the transition
    durable).
 2. Name the recovery path after a crash, timeout, or conflict.
-3. Add a transition-matrix test and one bypass test (skip, replay, or race).
+3. Add a transition-matrix test, one bypass test (skip, replay, or race), and a
+   stateful sequence test where operations compose.
 4. Update this row and the phase plan in the same commit.
 
 The full review rationale and fix order live in

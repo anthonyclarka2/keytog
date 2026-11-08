@@ -180,10 +180,11 @@ Apply the gate at four points:
    and bypass tests.
 
 Standard test patterns: one test per legal and rejected transition edge, one
-concrete bypass test per accepted risk, barrier or crash-point tests for
-concurrent batches and journals, and `trybuild` compile-fail tests only for
-security-critical typestates such as `VerifiedCastleHead` and checked
-checkpoints.
+concrete bypass test per accepted risk, one stateful/model-based sequence test
+over a set of operations with the invariant checked after each step, barrier or
+crash-point tests for concurrent batches and journals, and `trybuild`
+compile-fail tests only for security-critical typestates such as
+`VerifiedCastleHead` and checked checkpoints.
 
 Current fix order from the registry:
 
