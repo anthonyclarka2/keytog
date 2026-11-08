@@ -19,11 +19,18 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use keytog_atproto::{
-    AnchorPublisher, BlobRef, FileAnchorPublisher, PdsConfig, PublicPdsAdapter, ResponseLimits,
+    AnchorPublisher, BlobRef, CastleKeySource, CastleLoadLimits, CastleRepository, CastleUpdate,
+    FileAnchorPublisher, FileCastleHeadStore, PdsConfig, PublicPdsAdapter, ResponseLimits,
     StorageAdapter, StorageError, TownLoadLimits, TownRepository, store_blob_with_mime_gate,
+    store_object_with_fixed_mime_attempts,
+};
+use keytog_core::castle::{
+    CASTLE_EPOCH_LINK_TYPE, CASTLE_HEAD_TYPE, CENVELOPE_TYPE, CITEM_TYPE, CastleDevice, CastleHead,
+    CastleId, CastleMember, CastlePayloadHeader, CastleRotationParams, Cenvelope, Citem,
+    DEVICE_ENVELOPE_TYPE, DeviceEnvelope, DeviceSigningKey, DeviceWrapKey, Puk,
 };
 use keytog_core::container::{ObjectContext, ObjectId, VaultId, ZoneId, open_object, seal_object};
-use keytog_core::keys::ObjectDek;
+use keytog_core::keys::{EpochKey, ObjectDek};
 use keytog_core::town::{
     ENTRY_TYPE, MANIFEST_TYPE, PublisherDelegation, PublisherSigningKey, TOWN_HEAD_TYPE,
     TakSigningKey, TownAnchor, TownHead, TownManifest, TownTrustPin, TownWriter,
@@ -74,6 +81,7 @@ async fn live_pds_smoke() -> Result<(), Box<dyn Error>> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     blob_smoke(&adapter, now).await?;
     town_smoke(&adapter, &expected_did, now).await?;
+    castle_smoke(&adapter, &expected_did, now).await?;
     Ok(())
 }
 
@@ -124,6 +132,150 @@ async fn blob_smoke(adapter: &PublicPdsAdapter, now: u64) -> Result<(), Box<dyn 
     assert_eq!(opened.as_slice(), plaintext.as_slice());
 
     adapter.delete_record(TEST_COLLECTION, &rkey).await?;
+    Ok(())
+}
+
+async fn castle_smoke(
+    adapter: &PublicPdsAdapter,
+    repository_did: &str,
+    now: u64,
+) -> Result<(), Box<dyn Error>> {
+    let vault = VaultId::new([0x43; 16]);
+    let tak = TakSigningKey::generate()?;
+    let pin = TownTrustPin::new(repository_did, vault, &tak.did_key())?;
+    let puk = Puk::from_seed(&[0x51; 32]);
+    let principal = CastleMember::new(
+        CastleId::from_bytes([0x51; 16]),
+        CastleId::from_bytes([0x52; 16]),
+        &puk.public_key(),
+        1,
+        1,
+    );
+    let signing = DeviceSigningKey::from_seed(&[0x53; 32])?;
+    let wrapping = DeviceWrapKey::from_seed(&[0x54; 32]);
+    let device = CastleDevice::new(
+        CastleId::from_bytes([0x55; 16]),
+        principal.member_id(),
+        &signing.public_key(),
+        &wrapping.public_key(),
+        1,
+    );
+    let head = CastleHead::genesis(&pin, &tak, principal.clone(), vec![device.clone()])?;
+    let epoch_key = EpochKey::generate()?;
+    let verified = head.verified(&pin)?;
+    let cenvelopes = vec![Cenvelope::seal(
+        &pin,
+        &verified,
+        &signing,
+        principal.member_id(),
+        &epoch_key,
+    )?];
+    let device_envelopes = vec![DeviceEnvelope::seal(
+        &pin,
+        &verified,
+        &signing,
+        device.device_id(),
+        &puk,
+    )?];
+    let checkpoint_path = std::env::temp_dir().join(format!(
+        "keytog-live-castle-{}-{now}.jsonl",
+        std::process::id()
+    ));
+    let checkpoint = FileCastleHeadStore::open(&checkpoint_path).await?;
+    CastleRepository::initialize(
+        adapter,
+        &pin,
+        &checkpoint,
+        &head,
+        &cenvelopes,
+        &device_envelopes,
+        &[],
+    )
+    .await?;
+    let limits = CastleLoadLimits::default();
+    let state = CastleRepository::load_state(adapter, &pin, &checkpoint, &limits).await?;
+    let checked = state.require_checked()?;
+
+    let object_id = CastleId::from_bytes([0x56; 16]);
+    let dek = ObjectDek::generate()?;
+    let mut header = CastlePayloadHeader::from_unix(now, "file")?;
+    header.name = Some("live-castle.txt".to_string());
+    let plaintext = header.encode_with_content(b"live castle object")?;
+    let context = ObjectContext {
+        vault_id: pin.vault_id(),
+        zone_id: ZoneId::Castle,
+        epoch: 1,
+        object_id: ObjectId::new(*object_id.as_bytes()),
+    };
+    let blobs = {
+        let mut sealer = || {
+            seal_object(&plaintext, &dek, &context)
+                .map(keytog_core::container::SealedObject::into_chunks)
+                .map_err(|_| StorageError::Config("castle sealing failed"))
+        };
+        store_object_with_fixed_mime_attempts(adapter, &mut sealer, 3).await?
+    };
+    let item = Citem::seal(
+        &pin, &verified, &signing, object_id, &epoch_key, &dek, blobs,
+    )?;
+    CastleRepository::append_item(adapter, &pin, &checked, &item).await?;
+
+    let next_key = EpochKey::from_bytes([0x57; 32]);
+    let plan = verified.rotate_epoch(CastleRotationParams {
+        trust_pin: &pin,
+        tak: &tak,
+        principal_signer: &signing,
+        current_epoch_key: &epoch_key,
+        next_epoch_key: &next_key,
+    })?;
+    CastleRepository::update_head(
+        adapter,
+        &pin,
+        &checkpoint,
+        &checked,
+        CastleUpdate {
+            head: plan.head(),
+            cenvelopes: plan.cenvelopes(),
+            device_envelopes: &[],
+            rotations: &[],
+            epoch_links: std::slice::from_ref(plan.epoch_link()),
+        },
+    )
+    .await?;
+    let state = CastleRepository::load_state(adapter, &pin, &checkpoint, &limits).await?;
+    let object = CastleRepository::load_object(
+        adapter,
+        &pin,
+        &state,
+        &item.rkey().to_text(),
+        &CastleKeySource {
+            epoch_key: &next_key,
+            member_id: principal.member_id(),
+            puk: &puk,
+        },
+        &limits,
+    )
+    .await?;
+    assert_eq!(object.content(), b"live castle object");
+
+    let _ = adapter
+        .delete_record(CITEM_TYPE, &item.rkey().to_text())
+        .await;
+    for envelope in &cenvelopes {
+        let _ = adapter
+            .delete_record(CENVELOPE_TYPE, &envelope.rkey().to_text())
+            .await;
+    }
+    for envelope in &device_envelopes {
+        let _ = adapter
+            .delete_record(DEVICE_ENVELOPE_TYPE, &envelope.rkey().to_text())
+            .await;
+    }
+    let _ = adapter
+        .delete_record(CASTLE_EPOCH_LINK_TYPE, &plan.epoch_link().rkey().to_text())
+        .await;
+    let _ = adapter.delete_record(CASTLE_HEAD_TYPE, "self").await;
+    let _ = std::fs::remove_file(checkpoint_path);
     Ok(())
 }
 

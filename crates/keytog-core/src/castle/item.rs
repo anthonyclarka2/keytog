@@ -136,6 +136,54 @@ impl Citem {
         Ok(item)
     }
 
+    /// Re-seals an existing whole-Castle item with fresh blobs and a new
+    /// signature.
+    ///
+    /// The `rkey`, `objectId`, and creation epoch stay fixed. The caller must
+    /// supply the epoch key for `self.epoch()`, which may be historical. This is
+    /// the no-op rewrite path: fresh nonces change the blobs and CID without
+    /// changing the object identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CastleError::GrantMismatch`] for a mousehole item, a
+    /// verification, sender-authorization, blob-shape, wrap, signature, or
+    /// encoding error.
+    pub fn reseal(
+        &self,
+        trust_pin: &TownTrustPin,
+        head: &VerifiedCastleHead<'_>,
+        signer: &DeviceSigningKey,
+        epoch_key: &EpochKey,
+        dek: &ObjectDek,
+        blobs: Vec<BlobRef>,
+    ) -> Result<Self, CastleError> {
+        self.verify(trust_pin, head)?;
+        if self.wrapped_dek.is_none() {
+            return Err(CastleError::GrantMismatch);
+        }
+        validate_blobs(&blobs)?;
+        let sender = signing_device(head, &signer.did_key())?;
+        if !sender.is_active_at(head.head_seq()) {
+            return Err(CastleError::UnauthorizedSender);
+        }
+        let aad = castle_dek_aad(trust_pin.vault_id(), self.epoch, self.object_id);
+        let wrapped = wrap_dek(epoch_key, dek, &aad)?;
+        let mut item = self.clone();
+        item.blobs = blobs;
+        item.wrapped_dek = Some(Bytes::new(wrapped.to_vec()));
+        item.sender_device_id = sender.device_id();
+        item.sender_head_seq = head.head_seq();
+        item.signatures.clear();
+        let value = record_value(&item)?;
+        item.signatures.push(sign_castle_record(
+            &value,
+            signer,
+            trust_pin.repository_did(),
+        )?);
+        Ok(item)
+    }
+
     /// Returns the record `$type`.
     #[must_use]
     pub fn record_type(&self) -> &str {
@@ -980,6 +1028,48 @@ mod tests {
             superseded.verify(&pin, &head, &item),
             Err(CastleError::GrantMismatch)
         ));
+    }
+
+    #[test]
+    fn reseal_keeps_identity_and_changes_the_record() {
+        let (pin, castle) = castle();
+        let head = castle.head.verified(&pin).expect("head");
+        let epoch_key = EpochKey::from_bytes([9u8; 32]);
+        let dek = ObjectDek::from_bytes([7u8; 32]);
+        let object_id = CastleId::from_bytes([0x77; 16]);
+        let item = Citem::seal(
+            &pin,
+            &head,
+            &castle.second_signing,
+            object_id,
+            &epoch_key,
+            &dek,
+            vec![blob(1)],
+        )
+        .expect("item");
+        let old_cid =
+            crate::datamodel::record_cid(&record_value(&item).expect("value")).expect("cid");
+        let resealed = item
+            .reseal(
+                &pin,
+                &head,
+                &castle.second_signing,
+                &epoch_key,
+                &dek,
+                vec![blob(2)],
+            )
+            .expect("reseal");
+        assert_eq!(resealed.rkey(), item.rkey());
+        assert_eq!(resealed.object_id(), item.object_id());
+        assert_eq!(resealed.epoch(), item.epoch());
+        assert_ne!(resealed.blobs()[0].cid, item.blobs()[0].cid);
+        resealed.verify(&pin, &head).expect("verify");
+        resealed
+            .open_verified(&pin, &head, &epoch_key)
+            .expect("open");
+        let new_cid =
+            crate::datamodel::record_cid(&record_value(&resealed).expect("value")).expect("cid");
+        assert_ne!(old_cid, new_cid);
     }
 
     #[test]

@@ -4,16 +4,10 @@
 are complete: scaffold and KAT harness, `tck-frame/v1` and adversary inspector,
 then the storage seam, MIME gate, Town gate, local anchor log, and
 `TownRepository`. Phase 2 is recorded in `plans/PHASE-2.md`. Phase 3 (Castle /
-Ramparts) is in progress: 3.A1–3.A3 (shared primitives, TAK-signed head,
-envelopes, PUK rotation, and epoch links) landed 2026-11-07; 3.A4 (items,
-object-DEK wrap, encrypted `CKP1` header, and grants), 3.A5
-(rotation/revocation plans, checkpoint comparison, and auditor), and 3.A6
-(cadence, jitter, and minimum-bucket padding) landed 2026-11-08 together with
-3.A7 (Castle vectors and gate-chain tests), completing Track A. Track B started:
-3.B1 (fixed-attempt object gate), 3.B2 (Castle head checkpoint), 3.B3 (hostile
-Castle mutations), 3.B4 (Castle repository), and 3.B5 (object and grant path)
-are in place. The remaining slice is tracked in `plans/PHASE-3.md` and
-`plans/PHASE-3-SPLIT.md`. Phase 2
+Ramparts) completed 2026-11-08: Track A (head, envelopes, epoch links, items,
+grants, auditor, cadence, vectors, and gate-chain tests) and Track B (fixed
+MIME gate, checkpoint, hostile mutations, repository, object/grant path, and
+session executor) are in place. Phase 4 is next. Phase 2
 post-completion hardening (2026-11-06) adds upload CID verification, XRPC
 timeouts, error redaction, append/update verification, and anchor `O_NOFOLLOW`;
 `SECURITY.md` records the pre-alpha posture and known limitations. Post-review

@@ -301,6 +301,12 @@ impl SessionPlan {
     pub const fn record_budget(&self) -> u8 {
         self.records_per_session
     }
+
+    /// Returns the fixed MIME-attempt count.
+    #[must_use]
+    pub const fn mime_attempts_per_object(&self) -> u8 {
+        self.mime_attempts_per_object
+    }
 }
 
 #[cfg(test)]

@@ -82,7 +82,7 @@ chunked authenticated containers).
   the new entry and head signatures; and the anchor log opens with `O_NOFOLLOW`
   and caps reads. `SECURITY.md` records the pre-alpha status, threat model, and
   known limitations.
-- Phase 3 planned (2026-11-06) in `plans/PHASE-3.md` and
+- Phase 3 complete (2026-11-08) in `plans/PHASE-3.md` and
   `plans/PHASE-3-SPLIT.md`: TAK-signed Castle head with bounded member/device
   history, member PUK chain, signed backward `castleEpochLink` records for full
   whole-Castle history, and `cenvelope` epoch rotation. Device revocation rotates
@@ -98,8 +98,8 @@ chunked authenticated containers).
   cadence, jitter, and minimum-bucket padding; 3.A7 adds Castle vectors and
   gate-chain tests, completing Track A; Track B 3.B1 (fixed-attempt object
   gate), 3.B2 (Castle head checkpoint), 3.B3 (hostile Castle mutations), and
-  3.B4 (Castle repository with `CheckedCastleState`) and 3.B5 (object and
-  grant path) are in place.
+  3.B4 (Castle repository with `CheckedCastleState`), 3.B5 (object and grant
+  path), and 3.B6 (session executor and integration) are in place.
 - State-machine review fixes (2026-11-08): SM-1 through SM-7 and SM-10 are
   fixed, including a `VerifiedCastleHead` typestate, Town writer cursor and
   store-revision CAS, PDS session states, and anchor partial-line repair.
@@ -253,12 +253,8 @@ and any user-facing account-setup flow.
    `SECURITY.md`).~~ Completed 2026-11-06.
 7. ~~Plan Phase 3 (Castle / Ramparts).~~ Completed 2026-11-06 in
    `plans/PHASE-3.md` and `plans/PHASE-3-SPLIT.md`.
-8. Execute `plans/PHASE-3.md` (Castle head, PUK chain, envelopes, epoch
-   rotation, item/grant, auditor, cadence, and storage integration). In progress:
-   3.A1–3.A5 landed (head/envelopes/epoch links 2026-11-07; items, DEK
-   wrap, encrypted header, grants, rotation/revocation plans, checkpoint
-   comparison, auditor, cadence, jitter, and minimum-bucket padding
-   2026-11-08); 3.A7 adds Castle vectors and gate-chain tests, completing
-   Track A; Track B 3.B1 (fixed-attempt object gate) and 3.B2 (Castle head
-   checkpoint), 3.B3 (hostile Castle mutations), and 3.B4 (Castle repository
-   with `CheckedCastleState`) and 3.B5 (object and grant path) are in place.
+8. ~~Execute `plans/PHASE-3.md` (Castle head, PUK chain, envelopes, epoch
+   rotation, item/grant, auditor, cadence, and storage integration).~~
+   Completed 2026-11-08: Track A 3.A1–3.A7 and Track B 3.B1–3.B6, including
+   vectors, the repository, object/grant path, session executor, local-replica
+   integration, and an ignored live-PDS Castle smoke test.

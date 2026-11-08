@@ -6,8 +6,9 @@
 audited. **Do not use it to protect real secrets, production accounts, or other
 people's data.**
 
-Phase 2 implements public Town records and local Town storage. Phase 3 Castle
-core (head, envelopes, PUK and epoch chains) is in progress; Keep (the
+Phase 2 implements public Town records and local Town storage. Phase 3
+implements the Castle head, envelopes, PUK and epoch chains, items, grants,
+auditor, repository, and fixed-cadence session executor; Keep (the
 principal-only zone) is not implemented. Known-answer tests (KATs) show format
 compatibility with the named references; they do not prove the absence of
 implementation flaws.

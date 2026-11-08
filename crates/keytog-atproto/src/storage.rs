@@ -43,6 +43,9 @@ pub enum StorageError {
     /// A record's signed rkey does not match the path that returned it.
     #[error("record rkey does not match its path")]
     RkeyMismatch,
+    /// A Castle session plan cannot be satisfied by its objects.
+    #[error("Castle session cadence is unsatisfiable")]
+    CadenceUnsatisfiable,
     /// Stored bytes do not hash to their recorded CID.
     #[error("content ID mismatch")]
     CidMismatch,

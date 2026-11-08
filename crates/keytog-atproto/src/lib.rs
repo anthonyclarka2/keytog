@@ -8,6 +8,7 @@
 pub mod anchor_store;
 pub mod castle_checkpoint;
 pub mod castle_repo;
+pub mod castle_session;
 pub mod hostile;
 pub mod local;
 pub mod mime;
@@ -22,6 +23,10 @@ pub use castle_checkpoint::{
 pub use castle_repo::{
     CastleKeySource, CastleLoadLimits, CastleObject, CastleRepository, CastleState, CastleUpdate,
     CheckedCastleState, StoredCitem,
+};
+pub use castle_session::{
+    CastleExistingObject, CastleRealObject, CastleSessionExecutor, SessionDelay, SessionOutcome,
+    TokioSessionDelay,
 };
 pub use hostile::{HostileMutation, HostilePdsAdapter, RecordPath};
 pub use local::{

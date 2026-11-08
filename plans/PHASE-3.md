@@ -1,6 +1,6 @@
 # Phase 3: The Castle / Ramparts Gate
 
-**Status:** In progress. 3.A1–3.A3 landed 2026-11-07 (shared primitives, the TAK-signed head, envelopes, PUK chain, and epoch links), with 3.A3's negative-path tests closed the same day. 3.A4 landed 2026-11-08 (items, DEK wrap, encrypted header, grants, blob validation); 3.A5 landed the same day (rotation/revocation plans, checkpoint comparison, and the auditor); 3.A6 landed the same day (cadence, jitter, and minimum-bucket padding); 3.A7 landed the same day (Castle vectors and gate-chain tests), completing Track A. Track B started 2026-11-08: 3.B1 (fixed-attempt object gate), 3.B2 (Castle head checkpoint), 3.B3 (hostile Castle mutations), 3.B4 (Castle repository), and 3.B5 (object and grant path).
+**Status:** Complete 2026-11-08. 3.A1–3.A3 landed 2026-11-07 (shared primitives, the TAK-signed head, envelopes, PUK chain, and epoch links), with 3.A3's negative-path tests closed the same day. 3.A4 landed 2026-11-08 (items, DEK wrap, encrypted header, grants, blob validation); 3.A5 landed the same day (rotation/revocation plans, checkpoint comparison, and the auditor); 3.A6 landed the same day (cadence, jitter, and minimum-bucket padding); 3.A7 landed the same day (Castle vectors and gate-chain tests), completing Track A. Track B started 2026-11-08: 3.B1 (fixed-attempt object gate), 3.B2 (Castle head checkpoint), 3.B3 (hostile Castle mutations), 3.B4 (Castle repository), 3.B5 (object and grant path), and 3.B6 (session executor and integration).
 **Execution base:** the `main` commit containing this revised plan; both worktrees start there.
 **Seams under test:** Seam 1 (`keytog-core` Castle model, crypto, verifier, and
 auditor) and Seam 2 (`keytog-atproto` Castle repository, checkpoint, and session
@@ -1023,6 +1023,15 @@ the item cap, and the absence of plaintext names in records and blob bytes.
 - `CastleSessionExecutor`, `SessionDelay`, and integration tests.
 - Extend `crates/keytog-atproto/tests/live_pds.rs`; it remains ignored by default
   and performs no network I/O in CI.
+
+**Coverage note (2026-11-08):** `CastleSessionExecutor` runs the fixed upload
+and record budgets from `SessionPlan`, re-seals every object for every MIME
+attempt, leaves unused attempts unreferenced, applies jitter through
+`SessionDelay`, and rewrites no-op citems with fresh nonces under the old CID.
+Tests assert exact upload/record counts, delay bounds, no item on all-failing
+MIME attempts, plan mismatch rejection, and an offline `LocalReplicaAdapter`
+round-trip. The ignored live-PDS test writes and loads a Castle head, envelopes,
+epoch link, fixed-attempt blob, and citem.
 
 ## Completion criterion
 
