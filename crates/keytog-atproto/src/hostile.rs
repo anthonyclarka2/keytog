@@ -17,6 +17,8 @@ use crate::storage::{
 const ENTRY_COLLECTION: &str = "dev.keytog.entry";
 const MANIFEST_COLLECTION: &str = "dev.keytog.manifest";
 const HEAD_COLLECTION: &str = "dev.keytog.townHead";
+const CASTLE_HEAD_COLLECTION: &str = "dev.keytog.castleHead";
+const CASTLE_HEAD_TYPE: &str = "dev.keytog.castleHead";
 
 /// A record path inside a repository.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,6 +88,38 @@ pub enum HostileMutation {
         /// Replacement MIME type.
         mime_type: String,
     },
+    /// Hide one Castle record.
+    DeleteCastleRecord {
+        /// Target collection.
+        collection: String,
+        /// Target record key.
+        rkey: String,
+    },
+    /// Return an older signed Castle head with this sequence.
+    TruncateCastleHead {
+        /// Older head sequence to return.
+        head_seq: u64,
+    },
+    /// Rewrite a Castle envelope's PUK identifier and generation.
+    StaleCastleEnvelope {
+        /// Target collection.
+        collection: String,
+        /// Target record key.
+        rkey: String,
+        /// Replacement PUK identifier.
+        puk_id: String,
+        /// Replacement PUK generation.
+        puk_generation: u64,
+    },
+    /// Rewrite a Castle grant's object identifier.
+    SwapGrant {
+        /// Target collection.
+        collection: String,
+        /// Target record key.
+        rkey: String,
+        /// Replacement object identifier.
+        object_id: String,
+    },
 }
 
 /// A wrapper that applies one mutation to a backing adapter.
@@ -150,9 +184,11 @@ impl<A: StorageAdapter> HostilePdsAdapter<A> {
     }
 
     fn remember_head(&self, collection: &str, value: &Value) {
-        if collection != HEAD_COLLECTION
-            || value.get("$type").and_then(Value::as_str) != Some("dev.keytog.townHead")
-        {
+        let record_type = value.get("$type").and_then(Value::as_str);
+        let is_town = collection == HEAD_COLLECTION && record_type == Some("dev.keytog.townHead");
+        let is_castle =
+            collection == CASTLE_HEAD_COLLECTION && record_type == Some(CASTLE_HEAD_TYPE);
+        if !is_town && !is_castle {
             return;
         }
         if let Ok(mut heads) = self.heads.lock() {
@@ -166,6 +202,16 @@ impl<A: StorageAdapter> HostilePdsAdapter<A> {
                 .iter()
                 .rev()
                 .find(|head| head.get("entrySeq").and_then(Value::as_u64) == Some(seq))
+                .cloned()
+        })
+    }
+
+    fn older_castle_head(&self, seq: u64) -> Option<Value> {
+        self.heads.lock().ok().and_then(|heads| {
+            heads
+                .iter()
+                .rev()
+                .find(|head| head.get("headSeq").and_then(Value::as_u64) == Some(seq))
                 .cloned()
         })
     }
@@ -220,13 +266,62 @@ impl<A: StorageAdapter> HostilePdsAdapter<A> {
                     record.uri = format!("at://{repository}/{collection}/{to}");
                 }
             }
+            HostileMutation::DeleteCastleRecord {
+                collection: target_collection,
+                rkey: target_rkey,
+            } if target_collection == collection && target_rkey == rkey => return None,
+            HostileMutation::TruncateCastleHead { head_seq } => {
+                if record.value.get("$type").and_then(Value::as_str) == Some(CASTLE_HEAD_TYPE)
+                    && record.value.get("headSeq").and_then(Value::as_u64) != Some(*head_seq)
+                    && let Some(head) = self.older_castle_head(*head_seq)
+                {
+                    record.value = head;
+                    refresh_cid(&mut record);
+                }
+            }
+            HostileMutation::StaleCastleEnvelope {
+                collection: target_collection,
+                rkey: target_rkey,
+                puk_id,
+                puk_generation,
+            } if target_collection == collection && target_rkey == rkey => {
+                if let Some(object) = record.value.as_object_mut()
+                    && matches!(
+                        object.get("$type").and_then(Value::as_str),
+                        Some("dev.keytog.cenvelope" | "dev.keytog.deviceEnvelope")
+                    )
+                {
+                    object.insert("pukId".to_string(), Value::String(puk_id.clone()));
+                    object.insert("pukGeneration".to_string(), json_u64(*puk_generation));
+                    refresh_cid(&mut record);
+                }
+            }
+            HostileMutation::SwapGrant {
+                collection: target_collection,
+                rkey: target_rkey,
+                object_id,
+            } if target_collection == collection && target_rkey == rkey => {
+                if let Some(object) = record.value.as_object_mut()
+                    && object.get("$type").and_then(Value::as_str) == Some("dev.keytog.grant")
+                {
+                    object.insert("objectId".to_string(), Value::String(object_id.clone()));
+                    refresh_cid(&mut record);
+                }
+            }
             HostileMutation::RelocateRkey { .. }
             | HostileMutation::MimeOverride { .. }
             | HostileMutation::FlipPayload { .. }
-            | HostileMutation::StripSignatures { .. } => {}
+            | HostileMutation::StripSignatures { .. }
+            | HostileMutation::DeleteCastleRecord { .. }
+            | HostileMutation::StaleCastleEnvelope { .. }
+            | HostileMutation::SwapGrant { .. } => {}
         }
         Some(record)
     }
+}
+
+fn json_u64(value: u64) -> Value {
+    Value::Number(value.into())
 }
 
 fn refresh_cid(record: &mut StoredRecord) {
@@ -489,6 +584,119 @@ mod tests {
         assert!(record.uri.ends_with("/000000000099"));
         assert_eq!(record.cid, created.cid);
         assert_eq!(record.value, value);
+    }
+
+    #[tokio::test]
+    async fn castle_mutations_rewrite_or_hide_the_expected_record() {
+        let inner = MemoryAdapter::new(REPOSITORY).expect("memory");
+        let envelope = json!({
+            "$type": "dev.keytog.cenvelope",
+            "pukId": "aeaqcaibaeaqcaibaeaqcaibae",
+            "pukGeneration": 1,
+            "signatures": [],
+        });
+        let created = inner
+            .create_record("dev.keytog.cenvelope", "env", &envelope)
+            .await
+            .expect("create");
+        let hostile = HostilePdsAdapter::new(
+            inner,
+            HostileMutation::StaleCastleEnvelope {
+                collection: "dev.keytog.cenvelope".to_string(),
+                rkey: "env".to_string(),
+                puk_id: "aeaqcaibaeaqcaibaeaqcaibaf".to_string(),
+                puk_generation: 2,
+            },
+        );
+        let record = hostile
+            .get_record("dev.keytog.cenvelope", "env")
+            .await
+            .expect("get")
+            .expect("present");
+        assert_eq!(record.value["pukGeneration"], 2);
+        assert_eq!(record.value["pukId"], "aeaqcaibaeaqcaibaeaqcaibaf");
+        assert_ne!(record.cid, created.cid);
+
+        let inner = MemoryAdapter::new(REPOSITORY).expect("memory");
+        let grant = json!({
+            "$type": "dev.keytog.grant",
+            "objectId": "aeaqcaibaeaqcaibaeaqcaibae",
+            "signatures": [],
+        });
+        inner
+            .create_record("dev.keytog.grant", "grant", &grant)
+            .await
+            .expect("create");
+        let hostile = HostilePdsAdapter::new(
+            inner,
+            HostileMutation::SwapGrant {
+                collection: "dev.keytog.grant".to_string(),
+                rkey: "grant".to_string(),
+                object_id: "aeaqcaibaeaqcaibaeaqcaibag".to_string(),
+            },
+        );
+        let record = hostile
+            .get_record("dev.keytog.grant", "grant")
+            .await
+            .expect("get")
+            .expect("present");
+        assert_eq!(record.value["objectId"], "aeaqcaibaeaqcaibaeaqcaibag");
+    }
+
+    #[tokio::test]
+    async fn castle_delete_and_truncate_mutations_apply() {
+        let inner = MemoryAdapter::new(REPOSITORY).expect("memory");
+        inner
+            .create_record(
+                "dev.keytog.cenvelope",
+                "env",
+                &json!({"$type": "dev.keytog.cenvelope", "signatures": []}),
+            )
+            .await
+            .expect("create");
+        let hostile = HostilePdsAdapter::new(
+            inner,
+            HostileMutation::DeleteCastleRecord {
+                collection: "dev.keytog.cenvelope".to_string(),
+                rkey: "env".to_string(),
+            },
+        );
+        assert!(
+            hostile
+                .get_record("dev.keytog.cenvelope", "env")
+                .await
+                .expect("get")
+                .is_none()
+        );
+        assert!(!hostile.recorded_bytes().is_empty());
+
+        let inner = MemoryAdapter::new(REPOSITORY).expect("memory");
+        let hostile =
+            HostilePdsAdapter::new(inner, HostileMutation::TruncateCastleHead { head_seq: 1 });
+        for seq in 1..=2 {
+            let value = json!({
+                "$type": "dev.keytog.castleHead",
+                "headSeq": seq,
+                "vaultId": "vault",
+            });
+            if seq == 1 {
+                hostile
+                    .create_record(CASTLE_HEAD_COLLECTION, "self", &value)
+                    .await
+                    .expect("create");
+            } else {
+                hostile
+                    .put_record(CASTLE_HEAD_COLLECTION, "self", &value, None)
+                    .await
+                    .expect("put");
+            }
+        }
+        let head = hostile
+            .get_record(CASTLE_HEAD_COLLECTION, "self")
+            .await
+            .expect("get")
+            .expect("present");
+        assert_eq!(head.value["headSeq"], 1);
     }
 
     #[tokio::test]
