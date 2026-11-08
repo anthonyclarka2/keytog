@@ -1,6 +1,6 @@
 # Phase 3: The Castle / Ramparts Gate
 
-**Status:** In progress. 3.A1–3.A3 landed 2026-11-07 (shared primitives, the TAK-signed head, envelopes, PUK chain, and epoch links), with 3.A3's negative-path tests closed the same day. 3.A4 landed 2026-11-08 (items, DEK wrap, encrypted header, grants, blob validation); 3.A5 landed the same day (rotation/revocation plans, checkpoint comparison, and the auditor); 3.A6 landed the same day (cadence, jitter, and minimum-bucket padding).
+**Status:** In progress. 3.A1–3.A3 landed 2026-11-07 (shared primitives, the TAK-signed head, envelopes, PUK chain, and epoch links), with 3.A3's negative-path tests closed the same day. 3.A4 landed 2026-11-08 (items, DEK wrap, encrypted header, grants, blob validation); 3.A5 landed the same day (rotation/revocation plans, checkpoint comparison, and the auditor); 3.A6 landed the same day (cadence, jitter, and minimum-bucket padding); 3.A7 landed the same day (Castle vectors and gate-chain tests). Track A is complete.
 **Execution base:** the `main` commit containing this revised plan; both worktrees start there.
 **Seams under test:** Seam 1 (`keytog-core` Castle model, crypto, verifier, and
 auditor) and Seam 2 (`keytog-atproto` Castle repository, checkpoint, and session
@@ -825,6 +825,16 @@ consumes the `SessionPlan`; it cannot change the fixed upload or record counts.
 - Extend `scripts/town_vectors.mjs` or add `scripts/castle_vectors.mjs` using the
   existing `@atproto/lex-json` / `@atproto/lex-cbor` 0.1.7 harness.
 - Check in the fixture and record the reference versions in its note.
+
+**Coverage note (2026-11-08):** `scripts/castle_vectors.mjs` generated
+`castle_vectors.json` with `@atproto/lex-json` / `@atproto/lex-cbor` 0.1.7 and
+`multiformats` 13.4.2. `castle_vectors.rs` checks record CIDs, repository-bound
+content CIDs, low-S signatures, and Rust shape round-trips for `castleHead`,
+`cenvelope`, `deviceEnvelope`, `pukRotation`, `castleEpochLink`, `citem` (two
+signatures), and `grant`. The `castle::aad` unit test pins all six AAD layouts
+from the same fixture. `castle_gates.rs` covers the anonymous scraper, honest
+and hostile PDS, compliant member, compromised device, principal, removed
+member, and the Castle/Keep zone-separation placeholder.
 
 ## Track B — Castle storage (`keytog-atproto`, Seam 2)
 

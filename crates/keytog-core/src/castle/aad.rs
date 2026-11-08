@@ -245,6 +245,99 @@ mod tests {
     }
 
     #[test]
+    fn castle_vector_aad_matches_the_reference_fixture() {
+        use serde_json::Value;
+
+        let file: Value =
+            serde_json::from_str(include_str!("../../tests/vectors/castle_vectors.json"))
+                .expect("vectors");
+        let vault_hex = file["vaultId"].as_str().expect("vault").replace('-', "");
+        let vault_bytes: [u8; 16] = hex::decode(vault_hex)
+            .expect("vault hex")
+            .try_into()
+            .expect("16 bytes");
+        let vault = VaultId::new(vault_bytes);
+        let id = |name: &str| {
+            let text = file["ids"][name]["base32"].as_str().expect("base32");
+            let parsed = CastleId::from_text(text).expect("id");
+            let raw = hex::decode(file["ids"][name]["hex"].as_str().expect("raw id"))
+                .expect("raw id hex");
+            assert_eq!(parsed.as_bytes().as_slice(), raw.as_slice(), "{name}");
+            parsed
+        };
+        let aad = &file["aad"];
+        let epoch = aad["epoch"].as_u64().expect("epoch");
+        let generation = aad["pukGeneration"].as_u64().expect("generation");
+        let sender_head_seq = aad["senderHeadSeq"].as_u64().expect("sender seq");
+        let from_epoch = aad["fromEpoch"].as_u64().expect("from epoch");
+        let to_epoch = aad["toEpoch"].as_u64().expect("to epoch");
+        let rotation_head_seq = aad["rotationHeadSeq"].as_u64().expect("rotation seq");
+
+        assert_eq!(
+            hex::encode(cenvelope_aad(
+                vault,
+                epoch,
+                id("memberId"),
+                id("pukId"),
+                generation,
+                id("deviceId"),
+                sender_head_seq,
+            )),
+            aad["cenvelope"].as_str().expect("cenvelope aad")
+        );
+        assert_eq!(
+            hex::encode(device_envelope_aad(
+                vault,
+                id("memberId"),
+                id("deviceId"),
+                id("pukId"),
+                generation,
+                id("deviceId"),
+                sender_head_seq,
+            )),
+            aad["deviceEnvelope"].as_str().expect("device aad")
+        );
+        assert_eq!(
+            hex::encode(puk_rotation_aad(
+                vault,
+                id("memberId"),
+                id("pukId"),
+                id("nextPukId"),
+                generation,
+                rotation_head_seq,
+            )),
+            aad["pukRotation"].as_str().expect("rotation aad")
+        );
+        assert_eq!(
+            hex::encode(castle_epoch_link_aad(
+                vault,
+                from_epoch,
+                to_epoch,
+                id("deviceId"),
+                sender_head_seq,
+            )),
+            aad["epochLink"].as_str().expect("epoch link aad")
+        );
+        assert_eq!(
+            hex::encode(grant_aad(
+                vault,
+                id("objectId"),
+                epoch,
+                id("memberId"),
+                id("pukId"),
+                generation,
+                id("deviceId"),
+                sender_head_seq,
+            )),
+            aad["grant"].as_str().expect("grant aad")
+        );
+        assert_eq!(
+            hex::encode(castle_dek_aad(vault, epoch, id("objectId"))),
+            aad["castleDek"].as_str().expect("dek aad")
+        );
+    }
+
+    #[test]
     fn grant_aad_is_pinned() {
         let aad = grant_aad(vault(), id(0x77), 3, id(0x22), id(0x33), 2, id(0x44), 7);
         assert_eq!(

@@ -1,6 +1,6 @@
 # Phase 3 Parallel Split
 
-**Status:** In progress. 3.A1–3.A6 landed: head/envelopes/epoch links on 2026-11-07; items/DEK wrap/encrypted header/grants, rotation/revocation/auditor, and cadence/jitter/min-padding on 2026-11-08. 3.A7 and Track B remain.
+**Status:** Track A complete. 3.A1–3.A6 landed: head/envelopes/epoch links on 2026-11-07; items/DEK wrap/encrypted header/grants, rotation/revocation/auditor, and cadence/jitter/min-padding on 2026-11-08. 3.A7 (vectors and gate-chain tests) landed 2026-11-08. Track B remains.
 **Execution base:** the `main` commit containing this revised plan; both worktrees start there.
 **Plan:** `plans/PHASE-3.md`.
 
