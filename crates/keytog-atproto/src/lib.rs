@@ -7,6 +7,7 @@
 
 pub mod anchor_store;
 pub mod castle_checkpoint;
+pub mod castle_repo;
 pub mod hostile;
 pub mod local;
 pub mod mime;
@@ -17,6 +18,9 @@ pub mod town_repo;
 pub use anchor_store::{AnchorPublisher, FileAnchorPublisher};
 pub use castle_checkpoint::{
     CastleHeadStore, FileCastleHeadStore, MAX_CASTLE_HEAD_LOG_BYTES, StoredCastleHead,
+};
+pub use castle_repo::{
+    CastleLoadLimits, CastleRepository, CastleState, CastleUpdate, CheckedCastleState,
 };
 pub use hostile::{HostileMutation, HostilePdsAdapter, RecordPath};
 pub use local::{

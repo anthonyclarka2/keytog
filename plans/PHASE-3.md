@@ -1,6 +1,6 @@
 # Phase 3: The Castle / Ramparts Gate
 
-**Status:** In progress. 3.A1–3.A3 landed 2026-11-07 (shared primitives, the TAK-signed head, envelopes, PUK chain, and epoch links), with 3.A3's negative-path tests closed the same day. 3.A4 landed 2026-11-08 (items, DEK wrap, encrypted header, grants, blob validation); 3.A5 landed the same day (rotation/revocation plans, checkpoint comparison, and the auditor); 3.A6 landed the same day (cadence, jitter, and minimum-bucket padding); 3.A7 landed the same day (Castle vectors and gate-chain tests), completing Track A. Track B started 2026-11-08: 3.B1 (fixed-attempt object gate), 3.B2 (Castle head checkpoint), and 3.B3 (hostile Castle mutations).
+**Status:** In progress. 3.A1–3.A3 landed 2026-11-07 (shared primitives, the TAK-signed head, envelopes, PUK chain, and epoch links), with 3.A3's negative-path tests closed the same day. 3.A4 landed 2026-11-08 (items, DEK wrap, encrypted header, grants, blob validation); 3.A5 landed the same day (rotation/revocation plans, checkpoint comparison, and the auditor); 3.A6 landed the same day (cadence, jitter, and minimum-bucket padding); 3.A7 landed the same day (Castle vectors and gate-chain tests), completing Track A. Track B started 2026-11-08: 3.B1 (fixed-attempt object gate), 3.B2 (Castle head checkpoint), 3.B3 (hostile Castle mutations), and 3.B4 (Castle repository).
 **Execution base:** the `main` commit containing this revised plan; both worktrees start there.
 **Seams under test:** Seam 1 (`keytog-core` Castle model, crypto, verifier, and
 auditor) and Seam 2 (`keytog-atproto` Castle repository, checkpoint, and session
@@ -950,6 +950,16 @@ mechanics; B4 asserts the repository and auditor reject them.
 - `CastleLoadLimits` with positive page, head-byte, member, device, envelope,
   rotation, epoch-link, grant, item-count, record-byte, object-byte, depth, and
   node caps.
+
+**Coverage note (2026-11-08):** `CastleRepository` initializes records before
+the head, appends the baseline, loads bounded and validated records, runs the
+auditor, advances only a direct successor, and leaves a gap unchecked. Head
+updates stage records and commit with `swap_cid`. `CastleState::require_checked`
+returns `CheckedCastleState`, the only type accepted by item, grant, and head
+mutations. Tests cover baseline/reopen, checkpoint failure after head creation,
+stale envelopes, CAS conflicts, checked-state enforcement, resource limits, a
+clean sequence gap that leaves the checkpoint unchanged, missing envelopes, and
+a relocated head.
 
 ### Slice 3.B5 — Object and grant path
 

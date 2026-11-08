@@ -1,6 +1,6 @@
 # Phase 3 Parallel Split
 
-**Status:** Track A complete. 3.A1–3.A6 landed: head/envelopes/epoch links on 2026-11-07; items/DEK wrap/encrypted header/grants, rotation/revocation/auditor, and cadence/jitter/min-padding on 2026-11-08. 3.A7 (vectors and gate-chain tests) landed 2026-11-08. Track B started the same day: 3.B1, 3.B2, and 3.B3 are in place.
+**Status:** Track A complete. 3.A1–3.A6 landed: head/envelopes/epoch links on 2026-11-07; items/DEK wrap/encrypted header/grants, rotation/revocation/auditor, and cadence/jitter/min-padding on 2026-11-08. 3.A7 (vectors and gate-chain tests) landed 2026-11-08. Track B started the same day: 3.B1–3.B4 are in place.
 **Execution base:** the `main` commit containing this revised plan; both worktrees start there.
 **Plan:** `plans/PHASE-3.md`.
 
@@ -238,25 +238,22 @@ impl CastleRepository {
         adapter: &A,
         trust_pin: &TownTrustPin,
         head_store: &H,
-        old_head: &StoredCastleHead,
-        new_head: &CastleHead,
-        new_cenvelopes: &[Cenvelope],
-        new_device_envelopes: &[DeviceEnvelope],
-        new_rotations: &[PukRotation],
-        new_epoch_links: &[CastleEpochLink],
+        old_state: &CheckedCastleState<'_>,
+        update: CastleUpdate<'_>,
     ) -> Result<(), StorageError>;
 
     pub async fn append_item<A: StorageAdapter>(
         adapter: &A,
         trust_pin: &TownTrustPin,
-        state: &CastleState,
+        state: &CheckedCastleState<'_>,
         item: &Citem,
     ) -> Result<RecordRef, StorageError>;
 
     pub async fn append_grant<A: StorageAdapter>(
         adapter: &A,
         trust_pin: &TownTrustPin,
-        state: &CastleState,
+        state: &CheckedCastleState<'_>,
+        citem: &Citem,
         grant: &Grant,
     ) -> Result<RecordRef, StorageError>;
 
@@ -307,7 +304,10 @@ and propagates the `CastleState.rollback_checked` value. With no
 checkpoint, the first valid head is appended and fsynced as the baseline after
 full validation, but returns `rollback_checked = false`.
 
-`append_grant` accepts only an active Castle-member recipient. External
+`CastleState::require_checked` is the only way to obtain a
+`CheckedCastleState`, and every mutation API takes that type. `append_grant`
+verifies the supplied citem before the grant, so the caller cannot grant against
+an unverified object. It accepts only an active Castle-member recipient. External
 counterparty grants are out of scope. Grant lookup paginates the whole grant
 collection and must stop at `max_grants`; reaching the cap returns
 `ResourceLimit`, never `NotGranted`. Device revocation rotates the affected

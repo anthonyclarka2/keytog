@@ -10,9 +10,9 @@ object-DEK wrap, encrypted `CKP1` header, and grants), 3.A5
 (rotation/revocation plans, checkpoint comparison, and auditor), and 3.A6
 (cadence, jitter, and minimum-bucket padding) landed 2026-11-08 together with
 3.A7 (Castle vectors and gate-chain tests), completing Track A. Track B started:
-3.B1 (fixed-attempt object gate), 3.B2 (Castle head checkpoint), and 3.B3
-(hostile Castle mutations) are in place. The remaining slices are tracked in
-`plans/PHASE-3.md` and `plans/PHASE-3-SPLIT.md`. Phase 2
+3.B1 (fixed-attempt object gate), 3.B2 (Castle head checkpoint), 3.B3 (hostile
+Castle mutations), and 3.B4 (Castle repository) are in place. The remaining
+slices are tracked in `plans/PHASE-3.md` and `plans/PHASE-3-SPLIT.md`. Phase 2
 post-completion hardening (2026-11-06) adds upload CID verification, XRPC
 timeouts, error redaction, append/update verification, and anchor `O_NOFOLLOW`;
 `SECURITY.md` records the pre-alpha posture and known limitations. Post-review

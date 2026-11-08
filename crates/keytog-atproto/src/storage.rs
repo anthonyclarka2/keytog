@@ -40,6 +40,9 @@ pub enum StorageError {
     /// A record value is not acceptable for this store.
     #[error("invalid record value")]
     InvalidRecord,
+    /// A record's signed rkey does not match the path that returned it.
+    #[error("record rkey does not match its path")]
+    RkeyMismatch,
     /// Stored bytes do not hash to their recorded CID.
     #[error("content ID mismatch")]
     CidMismatch,

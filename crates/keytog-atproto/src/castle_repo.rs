@@ -1,0 +1,694 @@
+//! I/O-to-pure adapter for loading and updating a Castle.
+//!
+//! [`CastleRepository`] validates AT-URIs, signed rkeys, record CIDs, and
+//! configured limits before converting records to core types. The repository
+//! DID, vault ID, and TAK key come only from the caller-supplied
+//! [`TownTrustPin`]. Head changes are staged records followed by one
+//! compare-and-swap head write; the head is the commit point.
+
+use std::collections::BTreeSet;
+
+use keytog_core::castle::{
+    CASTLE_EPOCH_LINK_TYPE, CASTLE_HEAD_TYPE, CENVELOPE_TYPE, CITEM_TYPE, CastleAuditReport,
+    CastleAuditor, CastleCheckpointStatus, CastleEpochLink, CastleHead, CastleHistoryLimits,
+    Cenvelope, Citem, DEVICE_ENVELOPE_TYPE, DeviceEnvelope, GRANT_TYPE, Grant, PUK_ROTATION_TYPE,
+    PukRotation, SINGLETON_RKEY,
+};
+use keytog_core::datamodel;
+use keytog_core::town::TownTrustPin;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::castle_checkpoint::{CastleHeadStore, StoredCastleHead};
+use crate::storage::{
+    RecordRef, StorageAdapter, StorageError, StoredRecord, check_record_limits, parse_at_uri,
+    validate_limit,
+};
+
+/// Required bounds for a Castle load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CastleLoadLimits {
+    /// Records requested per page, `1..=100`.
+    pub page_size: u8,
+    /// Maximum serialized head bytes.
+    pub max_head_bytes: usize,
+    /// Maximum retained member history entries.
+    pub max_members: usize,
+    /// Maximum retained device history entries.
+    pub max_devices: usize,
+    /// Maximum cenvelope and device-envelope records to scan.
+    pub max_envelopes: usize,
+    /// Maximum PUK rotation records.
+    pub max_puk_rotations: usize,
+    /// Maximum Castle epoch-link records.
+    pub max_epoch_links: usize,
+    /// Maximum grant records.
+    pub max_grants: usize,
+    /// Maximum citem records.
+    pub max_items: usize,
+    /// Maximum JSON bytes in one Castle record.
+    pub max_record_bytes: usize,
+    /// Maximum total object bytes for one citem.
+    pub max_object_bytes: usize,
+    /// Maximum JSON depth of any record.
+    pub max_record_depth: usize,
+    /// Maximum JSON node count of any record.
+    pub max_record_nodes: usize,
+}
+
+impl Default for CastleLoadLimits {
+    fn default() -> Self {
+        Self {
+            page_size: 50,
+            max_head_bytes: 4 * 1024 * 1024,
+            max_members: 256,
+            max_devices: 1024,
+            max_envelopes: 2048,
+            max_puk_rotations: 1024,
+            max_epoch_links: 256,
+            max_grants: 1024,
+            max_items: 1024,
+            max_record_bytes: 4 * 1024 * 1024,
+            max_object_bytes: 64 * 1024 * 1024,
+            max_record_depth: 32,
+            max_record_nodes: 100_000,
+        }
+    }
+}
+
+impl CastleLoadLimits {
+    /// Checks every cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] for a zero cap or an invalid page size.
+    pub fn validate(&self) -> Result<(), StorageError> {
+        validate_limit(self.page_size)?;
+        if self.max_head_bytes == 0
+            || self.max_members == 0
+            || self.max_devices == 0
+            || self.max_envelopes == 0
+            || self.max_puk_rotations == 0
+            || self.max_epoch_links == 0
+            || self.max_grants == 0
+            || self.max_items == 0
+            || self.max_record_bytes == 0
+            || self.max_object_bytes == 0
+            || self.max_record_depth == 0
+            || self.max_record_nodes == 0
+        {
+            return Err(StorageError::Config("Castle limits must be positive"));
+        }
+        Ok(())
+    }
+}
+
+/// A validated Castle head and the records loaded for it.
+#[derive(Clone, Debug)]
+pub struct CastleState {
+    head: CastleHead,
+    head_cid: String,
+    checkpoint: CastleCheckpointStatus,
+    rollback_checked: bool,
+    cenvelopes: Vec<Cenvelope>,
+    device_envelopes: Vec<DeviceEnvelope>,
+    rotations: Vec<PukRotation>,
+    epoch_links: Vec<CastleEpochLink>,
+    grants: Vec<Grant>,
+}
+
+impl CastleState {
+    /// Returns the verified head.
+    #[must_use]
+    pub fn head(&self) -> &CastleHead {
+        &self.head
+    }
+
+    /// Returns the head's record CID.
+    #[must_use]
+    pub fn head_cid(&self) -> &str {
+        &self.head_cid
+    }
+
+    /// Returns the checkpoint relation.
+    #[must_use]
+    pub const fn checkpoint(&self) -> CastleCheckpointStatus {
+        self.checkpoint
+    }
+
+    /// Returns whether continuity back to the checkpoint is proven.
+    #[must_use]
+    pub const fn rollback_checked(&self) -> bool {
+        self.rollback_checked
+    }
+
+    /// Returns the current-epoch cenvelopes.
+    #[must_use]
+    pub fn cenvelopes(&self) -> &[Cenvelope] {
+        &self.cenvelopes
+    }
+
+    /// Returns the loaded device envelopes.
+    #[must_use]
+    pub fn device_envelopes(&self) -> &[DeviceEnvelope] {
+        &self.device_envelopes
+    }
+
+    /// Returns the loaded PUK rotations.
+    #[must_use]
+    pub fn rotations(&self) -> &[PukRotation] {
+        &self.rotations
+    }
+
+    /// Returns the loaded epoch links.
+    #[must_use]
+    pub fn epoch_links(&self) -> &[CastleEpochLink] {
+        &self.epoch_links
+    }
+
+    /// Returns the loaded grants.
+    #[must_use]
+    pub fn grants(&self) -> &[Grant] {
+        &self.grants
+    }
+}
+
+impl CastleState {
+    /// Requires proven continuity back to the local checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] when the state is unchecked.
+    pub fn require_checked(&self) -> Result<CheckedCastleState<'_>, StorageError> {
+        if self.rollback_checked {
+            Ok(CheckedCastleState { state: self })
+        } else {
+            Err(StorageError::Config(
+                "Castle mutations require a checked state",
+            ))
+        }
+    }
+}
+
+/// A Castle state that proved continuity back to the local checkpoint.
+///
+/// Mutation APIs take this type instead of a boolean, so an unchecked state
+/// cannot reach a head, item, or grant write.
+#[derive(Clone, Copy, Debug)]
+pub struct CheckedCastleState<'a> {
+    state: &'a CastleState,
+}
+
+impl<'a> CheckedCastleState<'a> {
+    /// Returns the underlying state.
+    #[must_use]
+    pub const fn state(&self) -> &'a CastleState {
+        self.state
+    }
+
+    /// Returns the verified head.
+    #[must_use]
+    pub fn head(&self) -> &'a CastleHead {
+        self.state.head()
+    }
+
+    /// Returns the head's record CID.
+    #[must_use]
+    pub fn head_cid(&self) -> &'a str {
+        self.state.head_cid()
+    }
+
+    /// Returns the checkpoint relation.
+    #[must_use]
+    pub const fn checkpoint(&self) -> CastleCheckpointStatus {
+        self.state.checkpoint()
+    }
+}
+
+/// Staged successor records for one head update.
+#[derive(Clone, Copy, Debug)]
+pub struct CastleUpdate<'a> {
+    /// The TAK-signed successor head.
+    pub head: &'a CastleHead,
+    /// New current-epoch envelopes.
+    pub cenvelopes: &'a [Cenvelope],
+    /// New device envelopes.
+    pub device_envelopes: &'a [DeviceEnvelope],
+    /// New PUK rotations.
+    pub rotations: &'a [PukRotation],
+    /// New epoch links.
+    pub epoch_links: &'a [CastleEpochLink],
+}
+
+/// Reads and writes Castle records through a [`StorageAdapter`].
+#[derive(Debug)]
+pub struct CastleRepository;
+
+impl CastleRepository {
+    /// Writes the initial envelopes and rotations, then creates the head and
+    /// appends it to the local checkpoint.
+    ///
+    /// A failure before head creation leaves no visible Castle. A checkpoint
+    /// failure after creation returns an error while the head remains visible;
+    /// a later load can establish the baseline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Castle`] for an invalid head or record,
+    /// [`StorageError::ResourceLimit`] when a configured cap is exceeded, and
+    /// adapter/checkpoint errors.
+    pub async fn initialize<A, H>(
+        adapter: &A,
+        trust_pin: &TownTrustPin,
+        head_store: &H,
+        head: &CastleHead,
+        cenvelopes: &[Cenvelope],
+        device_envelopes: &[DeviceEnvelope],
+        rotations: &[PukRotation],
+    ) -> Result<(), StorageError>
+    where
+        A: StorageAdapter,
+        H: CastleHeadStore + ?Sized,
+    {
+        let head_verified = head.verified(trust_pin)?;
+        for rotation in rotations {
+            rotation.verify(trust_pin, &head_verified)?;
+        }
+        for envelope in device_envelopes {
+            envelope.verify(trust_pin, &head_verified)?;
+        }
+        for envelope in cenvelopes {
+            envelope.verify(trust_pin, &head_verified)?;
+        }
+        CastleAuditor::audit(
+            trust_pin,
+            &head_verified,
+            None,
+            cenvelopes,
+            device_envelopes,
+            rotations,
+            &[],
+        )?
+        .require_clean()?;
+
+        for rotation in rotations {
+            create_castle_record(
+                adapter,
+                PUK_ROTATION_TYPE,
+                rotation.rkey().to_text(),
+                rotation,
+            )
+            .await?;
+        }
+        for envelope in device_envelopes {
+            create_castle_record(
+                adapter,
+                DEVICE_ENVELOPE_TYPE,
+                envelope.rkey().to_text(),
+                envelope,
+            )
+            .await?;
+        }
+        for envelope in cenvelopes {
+            create_castle_record(adapter, CENVELOPE_TYPE, envelope.rkey().to_text(), envelope)
+                .await?;
+        }
+        adapter
+            .create_record(
+                CASTLE_HEAD_TYPE,
+                SINGLETON_RKEY,
+                &serde_json::to_value(head)?,
+            )
+            .await?;
+        head_store
+            .append(&StoredCastleHead::new(head.clone())?)
+            .await
+    }
+
+    /// Loads and verifies the singleton head, if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::ResourceLimit`] when a cap is exceeded,
+    /// [`StorageError::CidMismatch`] or [`StorageError::InvalidPath`] for a
+    /// malformed or relocated record, and [`StorageError::Castle`] for a
+    /// signature or shape failure.
+    pub async fn load_head<A: StorageAdapter>(
+        adapter: &A,
+        trust_pin: &TownTrustPin,
+        limits: &CastleLoadLimits,
+    ) -> Result<Option<CastleHead>, StorageError> {
+        limits.validate()?;
+        let Some(record) = adapter.get_record(CASTLE_HEAD_TYPE, SINGLETON_RKEY).await? else {
+            return Ok(None);
+        };
+        let head: CastleHead = parse_castle_record(
+            &record,
+            CASTLE_HEAD_TYPE,
+            Some(SINGLETON_RKEY),
+            false,
+            trust_pin,
+            limits,
+        )?;
+        if head.members().len() > limits.max_members || head.devices().len() > limits.max_devices {
+            return Err(StorageError::ResourceLimit);
+        }
+        if datamodel::drisl_bytes(&record.value)?.len() > limits.max_head_bytes {
+            return Err(StorageError::ResourceLimit);
+        }
+        head.verify_with_limits(
+            trust_pin,
+            &CastleHistoryLimits::new(limits.max_members, limits.max_devices),
+        )
+        .map_err(StorageError::Castle)?;
+        Ok(Some(head))
+    }
+
+    /// Loads the head, its current records, and the local checkpoint relation.
+    ///
+    /// A clean head exactly one sequence newer than the checkpoint is appended
+    /// and fsynced before `rollback_checked = true` is returned. A gap is valid
+    /// but unchecked and does not advance the checkpoint. A first clean head is
+    /// baselined and returned unchecked.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::NotFound`] when no head exists,
+    /// [`StorageError::ResourceLimit`] when a cap is exceeded,
+    /// [`StorageError::Castle`] for an invalid record, a broken chain, or an
+    /// unclean audit, and adapter/checkpoint errors.
+    pub async fn load_state<A, H>(
+        adapter: &A,
+        trust_pin: &TownTrustPin,
+        head_store: &H,
+        limits: &CastleLoadLimits,
+    ) -> Result<CastleState, StorageError>
+    where
+        A: StorageAdapter,
+        H: CastleHeadStore + ?Sized,
+    {
+        limits.validate()?;
+        let head = Self::load_head(adapter, trust_pin, limits)
+            .await?
+            .ok_or(StorageError::NotFound)?;
+        let head_cid = head.record_cid()?.to_string();
+        let head_verified = head.verified(trust_pin)?;
+        let checkpoint = head_store.latest(trust_pin.vault_id_text()).await?;
+        let checkpoint_verified = match &checkpoint {
+            Some(stored) => Some(stored.head().verified(trust_pin)?),
+            None => None,
+        };
+
+        let cenvelopes: Vec<Cenvelope> = Self::load_records(
+            adapter,
+            trust_pin,
+            limits,
+            CENVELOPE_TYPE,
+            limits.max_envelopes,
+        )
+        .await?;
+        let device_envelopes: Vec<DeviceEnvelope> = Self::load_records(
+            adapter,
+            trust_pin,
+            limits,
+            DEVICE_ENVELOPE_TYPE,
+            limits.max_envelopes,
+        )
+        .await?;
+        let rotations: Vec<PukRotation> = Self::load_records(
+            adapter,
+            trust_pin,
+            limits,
+            PUK_ROTATION_TYPE,
+            limits.max_puk_rotations,
+        )
+        .await?;
+        let epoch_links: Vec<CastleEpochLink> = Self::load_records(
+            adapter,
+            trust_pin,
+            limits,
+            CASTLE_EPOCH_LINK_TYPE,
+            limits.max_epoch_links,
+        )
+        .await?;
+        let grants: Vec<Grant> =
+            Self::load_records(adapter, trust_pin, limits, GRANT_TYPE, limits.max_grants).await?;
+
+        for envelope in &cenvelopes {
+            envelope.verify(trust_pin, &head_verified)?;
+        }
+        for envelope in &device_envelopes {
+            envelope.verify(trust_pin, &head_verified)?;
+        }
+        for rotation in &rotations {
+            rotation.verify(trust_pin, &head_verified)?;
+        }
+        for link in &epoch_links {
+            link.verify(trust_pin, &head_verified)?;
+        }
+
+        let report: CastleAuditReport = CastleAuditor::audit(
+            trust_pin,
+            &head_verified,
+            checkpoint_verified.as_ref(),
+            &cenvelopes,
+            &device_envelopes,
+            &rotations,
+            &epoch_links,
+        )?
+        .require_clean()?;
+        let checkpoint_status = report.checkpoint();
+        let rollback_checked = report.rollback_checked();
+        let stored = StoredCastleHead::new(head.clone())?;
+        match checkpoint_status {
+            CastleCheckpointStatus::NoCheckpoint => {
+                head_store.append(&stored).await?;
+            }
+            CastleCheckpointStatus::DirectSuccessor => {
+                head_store.append(&stored).await?;
+            }
+            CastleCheckpointStatus::Current => {}
+            CastleCheckpointStatus::Gap => {}
+            _ => {}
+        }
+
+        Ok(CastleState {
+            head,
+            head_cid,
+            checkpoint: checkpoint_status,
+            rollback_checked,
+            cenvelopes,
+            device_envelopes,
+            rotations,
+            epoch_links,
+            grants,
+        })
+    }
+
+    /// Writes staged successor records, then compare-and-swap commits the head
+    /// and appends it to the checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] when `old_state` is unchecked,
+    /// [`StorageError::Castle`] for an invalid successor, [`StorageError::Conflict`]
+    /// for a stale head CAS, and adapter/checkpoint errors.
+    pub async fn update_head<A, H>(
+        adapter: &A,
+        trust_pin: &TownTrustPin,
+        head_store: &H,
+        old_state: &CheckedCastleState<'_>,
+        update: CastleUpdate<'_>,
+    ) -> Result<(), StorageError>
+    where
+        A: StorageAdapter,
+        H: CastleHeadStore + ?Sized,
+    {
+        let old_head = old_state.head().verified(trust_pin)?;
+        let new_verified = update.head.verified(trust_pin)?;
+        new_verified.check_successor(&old_head)?;
+        for rotation in update.rotations {
+            rotation.verify(trust_pin, &new_verified)?;
+        }
+        for envelope in update.device_envelopes {
+            envelope.verify(trust_pin, &new_verified)?;
+        }
+        for envelope in update.cenvelopes {
+            envelope.verify(trust_pin, &new_verified)?;
+        }
+        for link in update.epoch_links {
+            link.verify(trust_pin, &new_verified)?;
+        }
+
+        for rotation in update.rotations {
+            create_castle_record(
+                adapter,
+                PUK_ROTATION_TYPE,
+                rotation.rkey().to_text(),
+                rotation,
+            )
+            .await?;
+        }
+        for envelope in update.device_envelopes {
+            create_castle_record(
+                adapter,
+                DEVICE_ENVELOPE_TYPE,
+                envelope.rkey().to_text(),
+                envelope,
+            )
+            .await?;
+        }
+        for link in update.epoch_links {
+            create_castle_record(adapter, CASTLE_EPOCH_LINK_TYPE, link.rkey().to_text(), link)
+                .await?;
+        }
+        for envelope in update.cenvelopes {
+            create_castle_record(adapter, CENVELOPE_TYPE, envelope.rkey().to_text(), envelope)
+                .await?;
+        }
+        adapter
+            .put_record(
+                CASTLE_HEAD_TYPE,
+                SINGLETON_RKEY,
+                &serde_json::to_value(update.head)?,
+                Some(old_state.head_cid()),
+            )
+            .await?;
+        head_store
+            .append(&StoredCastleHead::new(update.head.clone())?)
+            .await
+    }
+
+    /// Verifies and creates a citem.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] for an unchecked state,
+    /// [`StorageError::Castle`] for an invalid item, and adapter errors.
+    pub async fn append_item<A: StorageAdapter>(
+        adapter: &A,
+        trust_pin: &TownTrustPin,
+        state: &CheckedCastleState<'_>,
+        item: &Citem,
+    ) -> Result<RecordRef, StorageError> {
+        item.verify(trust_pin, &state.head().verified(trust_pin)?)?;
+        create_castle_record(adapter, CITEM_TYPE, item.rkey().to_text(), item).await
+    }
+
+    /// Verifies and creates a mousehole grant for `citem`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] for an unchecked state,
+    /// [`StorageError::Castle`] for an invalid item or grant, and adapter
+    /// errors.
+    pub async fn append_grant<A: StorageAdapter>(
+        adapter: &A,
+        trust_pin: &TownTrustPin,
+        state: &CheckedCastleState<'_>,
+        citem: &Citem,
+        grant: &Grant,
+    ) -> Result<RecordRef, StorageError> {
+        let head = state.head().verified(trust_pin)?;
+        citem.verify(trust_pin, &head)?;
+        grant.verify(trust_pin, &head, citem)?;
+        create_castle_record(adapter, GRANT_TYPE, grant.rkey().to_text(), grant).await
+    }
+
+    async fn load_records<T: DeserializeOwned>(
+        adapter: &impl StorageAdapter,
+        trust_pin: &TownTrustPin,
+        limits: &CastleLoadLimits,
+        collection: &str,
+        max: usize,
+    ) -> Result<Vec<T>, StorageError> {
+        let mut records = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = BTreeSet::new();
+        loop {
+            let page = adapter
+                .list_records(collection, cursor.as_deref(), limits.page_size)
+                .await?;
+            if page.records.is_empty() {
+                if page.cursor.is_some() {
+                    return Err(StorageError::MalformedArchive);
+                }
+                break;
+            }
+            for record in page.records {
+                if records.len() >= max {
+                    return Err(StorageError::ResourceLimit);
+                }
+                records.push(parse_castle_record(
+                    &record, collection, None, true, trust_pin, limits,
+                )?);
+            }
+            match page.cursor {
+                Some(next) => {
+                    if !seen_cursors.insert(next.clone()) {
+                        return Err(StorageError::MalformedArchive);
+                    }
+                    cursor = Some(next);
+                }
+                None => break,
+            }
+        }
+        Ok(records)
+    }
+}
+
+async fn create_castle_record<A, T>(
+    adapter: &A,
+    collection: &str,
+    rkey: String,
+    record: &T,
+) -> Result<RecordRef, StorageError>
+where
+    A: StorageAdapter,
+    T: serde::Serialize,
+{
+    adapter
+        .create_record(collection, &rkey, &serde_json::to_value(record)?)
+        .await
+}
+
+fn parse_castle_record<T: DeserializeOwned>(
+    record: &StoredRecord,
+    expected_collection: &str,
+    expected_rkey: Option<&str>,
+    check_value_rkey: bool,
+    trust_pin: &TownTrustPin,
+    limits: &CastleLoadLimits,
+) -> Result<T, StorageError> {
+    let (collection, rkey) = parse_at_uri(&record.uri, trust_pin.repository_did())?;
+    if collection != expected_collection {
+        return Err(StorageError::InvalidPath);
+    }
+    if expected_rkey.is_some_and(|expected| rkey.as_str() != expected) {
+        return Err(StorageError::InvalidPath);
+    }
+    if check_value_rkey {
+        let value_rkey = record
+            .value
+            .get("rkey")
+            .and_then(Value::as_str)
+            .ok_or(StorageError::InvalidRecord)?;
+        if value_rkey != rkey.as_str() {
+            return Err(StorageError::RkeyMismatch);
+        }
+    }
+    check_record_limits(
+        &record.value,
+        limits.max_record_depth,
+        limits.max_record_nodes,
+    )?;
+    let encoded = datamodel::drisl_bytes(&record.value)?;
+    if encoded.len() > limits.max_record_bytes {
+        return Err(StorageError::ResourceLimit);
+    }
+    let computed = datamodel::record_cid(&record.value)?.to_string();
+    if computed != record.cid {
+        return Err(StorageError::CidMismatch);
+    }
+    serde_json::from_value(record.value.clone()).map_err(StorageError::Json)
+}
