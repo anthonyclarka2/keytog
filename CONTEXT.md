@@ -268,3 +268,10 @@ and any user-facing account-setup flow.
     full zone CRUD CLI with frozen exit codes, `SpacePdsAdapter` with full
     lifecycle, two-pass backup/restore with CAR commit/MST verification,
     interprocess locks, and the end-to-end restore drill.
+11. ~~Plan Phase 6 (Adversarial Harness, Production Hardening, and
+    Documentation).~~ Completed 2026-11-09 in `plans/PHASE-6.md` and
+    `plans/PHASE-6-SPLIT.md`: SPEC §17 adversarial harness + fuzz/chaos in
+    CI (Track A), OAuth/DPoP, S3 R-2, `pk_recovery` re-split ceremony and
+    backup-keys research, Space-preferred default (Track B), and
+    zone-reference docs + usability tasks + production gate with
+    `dev.keytog.*` placeholder kept (Track C). Three-track split.
