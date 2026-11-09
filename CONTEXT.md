@@ -258,3 +258,8 @@ and any user-facing account-setup flow.
    Completed 2026-11-08: Track A 3.A1–3.A7 and Track B 3.B1–3.B6, including
    vectors, the repository, object/grant path, session executor, local-replica
    integration, and an ignored live-PDS Castle smoke test.
+9. ~~Plan Phase 4 (Keep Gate & Shamir Disaster Recovery).~~ Completed
+   2026-11-09 in `plans/PHASE-4.md` and `plans/PHASE-4-SPLIT.md`:
+   principal-device-signed Keep head, genesis `K_root` → `pk_recovery` +
+   3-of-5 Shamir + zeroization, independent `K_keep_e` chain, encrypted
+   singleton index, offline access, and library crypto-shredding.
