@@ -263,3 +263,8 @@ and any user-facing account-setup flow.
    principal-device-signed Keep head, genesis `K_root` → `pk_recovery` +
    3-of-5 Shamir + zeroization, independent `K_keep_e` chain, encrypted
    singleton index, offline access, and library crypto-shredding.
+10. ~~Plan Phase 5 (Multi-Replica Sync, Spaces, Restore Drill, and CLI).~~
+    Completed 2026-11-09 in `plans/PHASE-5.md` and `plans/PHASE-5-SPLIT.md`:
+    full zone CRUD CLI with frozen exit codes, `SpacePdsAdapter` with full
+    lifecycle, two-pass backup/restore with CAR commit/MST verification,
+    interprocess locks, and the end-to-end restore drill.
