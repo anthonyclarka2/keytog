@@ -1,5 +1,6 @@
 /target
 /.worktrees/
 /.phase/
+/research/
 .DS_Store
 *.profraw
