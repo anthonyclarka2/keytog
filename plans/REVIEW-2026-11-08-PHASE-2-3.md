@@ -2,18 +2,18 @@
 
 Status: Phase 2 and Phase 3 review both executed.
 Date: 2026-11-11
-Review base: `4a83e43` (clean tree; the Phase 2/3 plan commit `d2d16a3` on top of `0f133ff`).
+Review base: `0f133ff` (the frozen code state per review plan `d2d16a3`; Phase 2 report recorded at `4a83e43`, Phase 3 completed at `7c52dfb`).
 Phase 2 code reviewed: `1ee12c9..8786fd1` in `crates/keytog-core/src/town/*`, `crates/keytog-core/src/attest.rs`, and `crates/keytog-atproto/src/{storage,local,pds,mime,anchor_store,town_repo,hostile}.rs`.
 Phase 3 code reviewed: `ef489e2..c1c6b1b` in `crates/keytog-core/src/castle/*`, `crates/keytog-core/src/keys.rs`, `crates/keytog-core/src/wrap.rs`, `crates/keytog-core/src/container.rs`, and `crates/keytog-atproto/src/{castle_repo,castle_checkpoint,castle_session,mime,hostile}.rs`.
 Constraint honored: no main-code was modified. All probes ran in throwaway test files under `.worktrees/phase-2-review-storage`, `.worktrees/phase-3-review-castle-storage`, and `.worktrees/phase-3-review-castle-core` (all detached at `0f133ff`, crate source byte-identical to HEAD `4a83e43` per `git diff 0f133ff HEAD -- crates/` empty). Probes were not committed; worktrees are discarded after the report.
 
 ## 1. Verdict
 
-Phase 2 and Phase 3 both build cleanly (`cargo check` exit 0, `cargo fmt --check` exit 0) and match the controls the plan already verified (verify-before-open, anchor `O_NOFOLLOW`, CAS manifest/head, Town load cursor/cap enforcement, Castle verify-before-open chains). Ten Phase 2/3 leads were probed; eight are CONFIRMED by runtime or clippy probes (C4 confidence), two are static/design observations (C3).
+Phase 2 and Phase 3 both build cleanly (`cargo check` exit 0, `cargo fmt --check` exit 0) and match the controls the plan already verified (verify-before-open, anchor `O_NOFOLLOW`, CAS manifest/head, Town load cursor/cap enforcement, Castle verify-before-open chains). Eleven Phase 2/3 leads were probed; nine are CONFIRMED by runtime or clippy probes (C4 confidence), three are static/design observations (C3).
 
 Confirmed defects span both phases:
 - **Phase 2 (4 confirmed):** F-01 manifest sequence skip (Medium), F-02 permanent Dead session on refresh failure (Medium), F-03 password in non-zeroizing carriers (Low), F-04 discarded directory fsync error (Low).
-- **Phase 3 (8 confirmed):** F-05 stale CheckedCastleState writes after head transition (High), F-06 update_head commits without auditor (High), F-07 reseal trusts caller key with no epoch binding (High), F-08 torn checkpoint line breaks latest() (High), F-09 checkpoint accepts unverified/forged head (Medium), F-10 stale `#[allow(dead_code)]` on test-only transitions (Medium), F-11 rotation accepts all-zero epoch key (Low), F-18 initialize not retryable, returns AlreadyExists on retry (Low).
+- **Phase 3 (9 confirmed):** F-05 stale CheckedCastleState writes after head transition (High), F-06 update_head commits without auditor (High), F-07 reseal trusts caller key with no epoch binding (High), F-08 torn checkpoint line breaks latest() (High), F-09 checkpoint accepts unverified/forged head (Medium), F-10 stale `#[allow(dead_code)]` on test-only transitions (Medium), F-11 rotation accepts all-zero epoch key (Low), F-16 initialize not retryable, returns AlreadyExists on retry (Low), F-17 VerifiedCastleHead not bound to trust pin (Medium).
 
 None is compensated by a guard at the commit point. Fixes are deferred to a separate follow-up commit per the review plan; main code is untouched.
 
@@ -25,7 +25,7 @@ Not run: live PDS test (no credentials), Semgrep (not installed), similarity-rs 
 
 Probes executed (all in worktrees detached at `0f133ff`, source identical to HEAD):
 - `.worktrees/phase-2-review-storage`: F-01, F-02, F-03 (compile probe), F-04 (clippy `let-underscore-must-use`).
-- `.worktrees/phase-3-review-castle-storage`: F-05, F-06, F-07, F-08, F-09, F-18.
+- `.worktrees/phase-3-review-castle-storage`: F-05, F-06, F-07, F-08, F-09, F-16 (L18).
 - `.worktrees/phase-3-review-castle-core`: F-10 (clippy `dead_code` after removing `#[allow]`), F-09 (static), F-11, F-14 (static).
 
 Probes were not committed; worktrees are removed after the report.
@@ -40,7 +40,7 @@ Exact commands, exit statuses, counts:
 - Probe `cargo test -p keytog-atproto --test review_probe_state` → exit 0 (Phase 2 F-01 ok, F-02 ok)
 - Probe `cargo check -p keytog-atproto --test review_probe_zeroize` → exit 101 (Phase 2 F-03: compile fails on `ZeroizeOnDrop` bound, as intended)
 - Probe `cargo clippy -p keytog-atproto --locked -- -W clippy::let-underscore-must-use` → lint fires at `anchor_store.rs:197` (Phase 2 F-04 confirmed)
-- Probe `cargo test -p keytog-atproto --test review_probe_castle_storage` → exit 0 (Phase 3 F-05 ok, F-06 ok, F-07 ok, F-08 ok, F-09 ok, F-18 ok)
+- Probe `cargo test -p keytog-atproto --test review_probe_castle_storage` → exit 0 (Phase 3 F-05 ok, F-06 ok, F-07 ok, F-08 ok, F-09 ok, F-16 ok)
 - Probe `cargo test -p keytog-core --test review_probe_castle_core` → exit 0 (Phase 3 F-10 static ok, F-09 static ok, F-11 ok, F-14 static ok)
 - Probe `cargo clippy -p keytog-core --all-targets --locked -- -D warnings` → exit 101 (Phase 3 F-10: `dead_code` fires on `with_member_removed`/`with_device_removed` after removing `#[allow]`, as intended)
 - `cargo test --workspace --locked` → not run (full execution; deferred)
@@ -62,6 +62,7 @@ Exact commands, exit statuses, counts:
 | L4/F-08 | High | State | `castle_checkpoint.rs:144-182` | CONFIRMED (C4, probe) | `review_probe_l4_torn_checkpoint_line`: latest() returned Err |
 | L5/F-09 | Medium | State | `castle_checkpoint.rs:38,49` | CONFIRMED (C4, probe) | `review_probe_l5_forged_head_accepted`: append accepted unsigned head |
 | L6/F-10 | Medium | Rust | `head.rs:431,456` | CONFIRMED (C4, clippy) | `dead_code` fires after removing `#[allow(dead_code)]` |
+| L9/F-17 | Medium | Security/Design | `head.rs:238-256`; `envelope.rs:174-205` | CONFIRMED (C3, static) | `VerifiedCastleHead` does not bind trust pin; derefs to `CastleHead`; `envelope.verify` accepts mismatched pin |
 | L10/F-11 | Low | Security | `rotation.rs:17-60`; `keys.rs:44` | CONFIRMED (C4, probe) | `review_probe_l10_all_zero_epoch_key`: rotation accepted all-zero key |
 | L13/F-12 | Low | State | `castle_repo.rs:906-908` | Not probed (C3) | Requires max_grants fixture; static analysis only |
 | L14/F-13 | Medium | State | `head.rs:27-47`, `:953-1037` | Static (C3) | `validate_static` private; public `add_member` rejects member without devices |
@@ -115,6 +116,13 @@ F-10 (L6) — Medium — Rust — `head.rs:431,456`
 - Probe: clippy probe in `.worktrees/phase-3-review-castle-core` → CONFIRMED (lint fires).
 - Counter-evidence searched: production code paths use `with_member_removed_at_new_epoch` (`head.rs:846`) and `with_device_removed_at_new_epoch` (`head.rs:892`). No production caller for the `allow`-ed methods.
 - Fix class: document/remove dead code. Window: before Phase 4. Test to add: none (static).
+
+F-17 (L9) — Medium — Security/Design — `head.rs:238-256`; `envelope.rs:174-205`
+- Claim: `VerifiedCastleHead` does not record the trust pin it was verified under, and it dereferences to `CastleHead`. A verified head can be used with a different pin.
+- Trace: verify head under pin A → verify `Cenvelope` under pin B (same vault ID and repository DID, different TAK) with head verified under pin A → `Cenvelope::verify` succeeds because sender is taken from `head` without verifying that pin B's TAK signed `head`.
+- Status: CONFIRMED (C3, static).
+- Counter-evidence searched: `VerifiedCastleHead` holds only `&'a CastleHead` (`head.rs:239`); no pin binding in type. `Cenvelope::verify` takes `(trust_pin, head)` separately (`envelope.rs:174-178`).
+- Fix class: typestate (bind `TownTrustPin` or TAK key to `VerifiedCastleHead`). Window: before Phase 4. Test to add: pin-mismatch rejection test.
 
 F-11 (L10) — Low — Security — `rotation.rs:17-60`; `keys.rs:44`
 - Claim: Rotation takes caller-supplied epoch and PUK keys; nothing requires CSPRNG output or a non-zero key. `EpochKey::from_bytes` and `Puk::from_seed` are public.
@@ -189,7 +197,7 @@ Named negative tests to map: per R6, map each spec-named negative test to a test
 
 ## 10. Follow-up order (fixes not done)
 
-Window "before Phase 4": F-01 (manifest `+1` guard), F-02 (transient refresh retry), F-04 (propagate directory fsync error), F-05 (stale state rejection), F-06 (auditor in `update_head`), F-07 (epoch-key binding), F-08 (torn-line repair), F-09 (TAK verification on append), F-12 (NotGranted vs ResourceLimit), F-14 (member-device validation). Window "documented": F-03 (zeroization carrier), F-10 (remove dead code), F-11 (key-source requirements), F-16 (idempotency). Registry/doc corrections: separate follow-up commit.
+Window "before Phase 4": F-01 (manifest `+1` guard), F-02 (transient refresh retry), F-04 (propagate directory fsync error), F-05 (stale state rejection), F-06 (auditor in `update_head`), F-07 (epoch-key binding), F-08 (torn-line repair), F-09 (TAK verification on append), F-12 (NotGranted vs ResourceLimit), F-14 (member-device validation), F-17 (pin binding on `VerifiedCastleHead`). Window "documented": F-03 (zeroization carrier), F-10 (remove dead code), F-11 (key-source requirements), F-16 (idempotency). Registry/doc corrections: separate follow-up commit.
 
 ## 11. Limits
 
@@ -197,4 +205,4 @@ Window "before Phase 4": F-01 (manifest `+1` guard), F-02 (transient refresh ret
 - Castle has no sibling implementation to check against. Only independent record CIDs and AAD vectors apply (CONTEXT.md).
 - Keep and the CLI are out of scope (Phase 2/3 review).
 - Gates `cargo deny`, `typos`, `cargo machete`, `cargo +1.90.0 check`, full `cargo test` not run.
-- Probes were run against worktrees at `0f133ff`; crate source is byte-identical to HEAD `4a83e43` (`git diff 0f133ff HEAD -- crates/` empty), so results apply to main code.
+- Probes were run against worktrees at `0f133ff`; crate source is byte-identical to HEAD `4a83e43` / `7c52dfb` (`git diff 0f133ff HEAD -- crates/` empty), so results apply to main code.
