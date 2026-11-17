@@ -1,7 +1,7 @@
 # Phase 6: Adversarial Harness, Production Hardening, and Documentation
 
 **Status:** Planned 2026-11-09. Pending execution.
-**Execution base:** the `main` commit containing this plan; both worktrees start there.
+**Execution base:** the `dev` commit containing this plan; both worktrees start there.
 **Seams under test:** Seam 1 (`keytog-core` adversarial simulation + fuzz targets), Seam 2 (`keytog-atproto` chaos + sync hardening), and the `keytog-cli` + docs seam (usability tasks, runbooks).
 
 ## Goal

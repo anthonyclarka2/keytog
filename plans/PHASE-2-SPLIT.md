@@ -45,7 +45,8 @@ No I/O, network, or terminal code. No new cryptographic primitive.
 Owns:
 
 - `crates/keytog-atproto/src/` (new modules: `storage`, `local`, `hostile`,
-  `pds`, `town_repo`, `anchor_store`, `repo_export`)
+  `pds`, `town_repo`, `anchor_store`; `PublicPdsAdapter::export_repo` is an
+  inherent method in `pds`, not a separate `repo_export` module)
 - `crates/keytog-atproto/Cargo.toml`
 - `crates/keytog-atproto/tests/` (mock PDS, live PDS, integration)
 - Root `Cargo.toml` workspace dependency lines for `reqwest`, `tokio`,
@@ -246,7 +247,10 @@ for page size, record count, encoded bytes, depth, and node count. Caller suppli
 
 `StorageAdapter::apply_writes` commits a batch atomically. PublicPdsAdapter maps
 it to `com.atproto.repo.applyWrites`; LocalReplicaAdapter uses a journaled local
-transaction. `RepoArchive` is untrusted full-repo CAR bytes returned by
+transaction. The trait also exposes `repo_revision` and `apply_writes_at`; a
+`StoreRevision` is an opaque adapter token (a repository commit CID for a PDS,
+a monotonic counter for a local or in-memory store), and a CAS batch at a stale
+revision returns `Conflict`. `RepoArchive` is untrusted full-repo CAR bytes returned by
 `PublicPdsAdapter::export_repo`; Phase 2 does not verify its commit/MST. The
 local `LocalRecordArchiveV1` is record-only, carries a versioned
 `dev.keytog.localReplicaIndex` root with vault ID, repository DID, and

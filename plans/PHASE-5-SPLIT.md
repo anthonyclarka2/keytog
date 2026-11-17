@@ -1,7 +1,7 @@
 # Phase 5 Parallel Split
 
 **Status:** Planned 2026-11-09.
-**Execution base:** the `main` commit containing the plan; both worktrees start there.
+**Execution base:** the `dev` commit containing the plan; both worktrees start there.
 **Plan:** `plans/PHASE-5.md`.
 
 ## Tracks

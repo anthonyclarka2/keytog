@@ -1,7 +1,7 @@
 # Phase 5: Multi-Replica Sync, Spaces, Restore Drill, and CLI
 
 **Status:** Planned 2026-11-09. Pending execution.
-**Execution base:** the `main` commit containing this plan; both worktrees start there.
+**Execution base:** the `dev` commit containing this plan; both worktrees start there.
 **Seams under test:** Seam 1 (`keytog-core` CAR verifier, backup inventory, CID/hash helpers), Seam 2 (`keytog-atproto` `SpacePdsAdapter`, `sync_replica`, locks, restore-drill harness), and the `keytog-cli` thin adapter (command surface, exit codes, config).
 
 ## Goal

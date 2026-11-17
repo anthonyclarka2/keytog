@@ -195,9 +195,9 @@ New `SM-*` rows for M-a..M-j (state machines the registry omits/underspecifies) 
 
 Named negative tests to map: per R6, map each spec-named negative test to a test function and flag missing ones (not enumerated in this static pass). Mutation: `cargo mutants` not run; no security-check mutant counts recorded. Probes added: F-01 through F-16 (worktree only, not committed).
 
-## 10. Follow-up order (fixes not done)
+## 10. Follow-up order (all fixed 2026-11-17; see §11)
 
-Window "before Phase 4": F-01 (manifest `+1` guard), F-02 (transient refresh retry), F-04 (propagate directory fsync error), F-05 (stale state rejection), F-06 (auditor in `update_head`), F-07 (epoch-key binding), F-08 (torn-line repair), F-09 (TAK verification on append), F-12 (NotGranted vs ResourceLimit), F-14 (member-device validation), F-17 (pin binding on `VerifiedCastleHead`). Window "documented": F-03 (zeroization carrier), F-10 (remove dead code), F-11 (key-source requirements), F-16 (idempotency). Registry/doc corrections: separate follow-up commit.
+Window "before Phase 4": F-01 (manifest `+1` guard), F-02 (transient refresh retry), F-04 (propagate directory fsync error), F-05 (stale state rejection), F-06 (auditor in `update_head`), F-07 (epoch-key binding), F-08 (torn-line repair), F-09 (TAK verification on append), F-12 (NotGranted vs ResourceLimit), F-13 (member-device validation), F-14 (observed session counts), F-15 (deduplicate blob verification), F-17 (pin binding on `VerifiedCastleHead`). Window "documented": F-03 (zeroization carrier), F-10 (remove dead code), F-11 (key-source requirements), F-16 (idempotency). Registry/doc corrections: this issue #6 follow-up.
 
 ## 11. Fix status (2026-11-17)
 
