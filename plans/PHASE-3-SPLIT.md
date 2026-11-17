@@ -30,8 +30,9 @@ Owns:
 - `crates/keytog-core/src/lib.rs` (module declarations and re-exports)
 - `crates/keytog-core/src/town/keys.rs` or the extracted private P-256 module
   (shared wrappers; Town's public API unchanged)
-- `crates/keytog-core/tests/castle.rs`, `castle_audit.rs`, `castle_cadence.rs`,
-  `castle_gates.rs`, `castle_epoch_links.rs`
+- `crates/keytog-core/tests/castle.rs`, `castle_audit.rs`, `castle_envelopes.rs`,
+  `castle_gates.rs`, `castle_items.rs`, `castle_rotation.rs`,
+  `castle_vectors.rs`
 - `crates/keytog-core/tests/vectors/castle_vectors.json`
 - `scripts/castle_vectors.mjs` (or an extension of `scripts/town_vectors.mjs`)
 - `plans/PHASE-3.md` core sections if the design changes
@@ -153,11 +154,15 @@ impl CastleHead {
     ) -> Result<VerifiedCastleHead<'a>, CastleError>;
 
     pub fn add_member(/* … */) -> Result<Self, CastleError>;
-    pub fn remove_member(/* … */) -> Result<CastleRotation, CastleError>;
     pub fn add_device(/* … */) -> Result<Self, CastleError>;
-    pub fn remove_device(/* … */) -> Result<DeviceRevocationPlan, CastleError>;
-    pub fn rotate_puk(/* … */) -> Result<PukRotationPlan, CastleError>;
     pub fn verify(&self, trust_pin: &TownTrustPin) -> Result<(), CastleError>;
+}
+
+impl VerifiedCastleHead<'_> {
+    pub fn rotate_epoch(/* params */) -> Result<CastleRotation, CastleError>;
+    pub fn revoke_member(/* params, member_id */) -> Result<CastleRotation, CastleError>;
+    pub fn revoke_device(/* params, device_id */) -> Result<DeviceRevocationPlan, CastleError>;
+    pub fn rotate_puk(/* params, member_id */) -> Result<PukRotationPlan, CastleError>;
 }
 
 impl CastleAuditor {

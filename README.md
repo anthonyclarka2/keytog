@@ -12,15 +12,18 @@ authenticated containers.
 
 ## Status
 
-Phases 0–2 complete: workspace scaffold, cryptographic known-answer harness,
+Phases 0–3 complete: workspace scaffold, cryptographic known-answer harness,
 `tck-frame/v1` container, adversary byte inspector, `StorageAdapter` adapters
 (memory, local replica, hostile PDS, public PDS), the blocking upload MIME/reseal
-gate, and the Town authenticity gate (TAK-signed manifest, delegated Publisher
+gate, the Town authenticity gate (TAK-signed manifest, delegated Publisher
 entries and `TownHead`, incremental verifier, local anchor log, and
-`TownRepository`). Phase 2 handles public Town data only; Castle and Keep are
-not implemented. Phase 2 is recorded in `plans/PHASE-2.md`. Pre-alpha: wire
-formats, record schemas, and command names may change. Principal decisions
-D1–D10 were confirmed on 2026-11-03 and are recorded in `CONTEXT.md`.
+`TownRepository`), and the Castle/Ramparts gate (TAK-signed head, PUK and epoch
+chains, envelopes, items, grants, auditor, checkpoint, repository, and
+fixed-cadence session executor). Phase 4 (Keep) is next; the user-facing CLI
+lands in Phase 5. Phase status is recorded in `plans/ROADMAP.md`. The 2026-11-17
+Phase 2/3 review fixes closed the pre-Phase-4 window. Pre-alpha: wire formats,
+record schemas, and command names may change. Principal decisions D1–D10 were
+confirmed on 2026-11-03 and are recorded in `CONTEXT.md`.
 
 ## Scope
 

@@ -1,7 +1,7 @@
 # Phase 4 Parallel Split
 
 **Status:** Planned 2026-11-09.
-**Execution base:** the `main` commit containing the plan; both worktrees start there.
+**Execution base:** `037da41` (`dev` after the Phase 2/3 review fixes); both worktrees start there.
 **Plan:** `plans/PHASE-4.md`.
 
 ## Tracks

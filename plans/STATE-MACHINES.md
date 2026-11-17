@@ -46,6 +46,41 @@ type prevents illegal states; it is **open** when callers must remember a check.
 | SM-17 | Container header, Shamir share set, archive tags | `(true/padded chunk counts, share set fields, format tag)` | all checks live inside one open/decode/import transition; fail closed. | **No action.** Contained and well tested. |
 | SM-18 | Castle item/grant authorization (`castle/item.rs`) | `(VerifiedCastleHead, citem, grant, recipient PUK generation)` | citem verifies blob profile, sender history, and signature; grant requires a mousehole citem, a sender from the citem sender's member or the principal, an active recipient at `senderHeadSeq`, the current-generation PUK when the grant claims the current head, and signature verification before HPKE unwrap. | **Encoded 2026-11-08.** Tests cover unauthorized senders, removed recipients, superseded generations, and wrong object/epoch. |
 
+## Reserved and planned IDs
+
+`SM-19`–`SM-24` are reserved for Phase 4 (Keep), `SM-25`–`SM-30` for Phase 5,
+and `SM-31`–`SM-36` for Phase 6. The 2026-11-17 review delta uses `SM-37`–
+`SM-46` so it does not collide with those planned rows.
+
+| ID | Machine / commit point | State tuple | Legal transitions and enforcement | Status |
+|---|---|---|---|---|
+| SM-19 | Keep head and device history (`keep/head.rs`, planned) | `(pkRecovery, headSeq, prev, devices, signatures)` | principal device signs `keepHead`; `VerifiedKeepHead` binds the trust pin; `pkRecovery` is immutable after genesis; additions/removals advance `headSeq` by one. | **Planned (Phase 4).** |
+| SM-20 | Keep envelope and epoch link (`keep/envelope.rs`, planned) | `(VerifiedKeepHead, kenvelope, keepEpochLink, current key)` | verify the device signature before HPKE or symmetric unwrap; follow backward links one epoch at a time; reject gaps and branches. | **Planned (Phase 4).** |
+| SM-21 | Keep index (`keep/index.rs`, planned) | `(indexSeq, KIP1 ciphertext, blobs, wrapped DEK)` | load the singleton index, verify `indexSeq` continuity, replace it with a CAS; a missing index is not an empty Keep. | **Planned (Phase 4).** |
+| SM-22 | Keep checkpoint (`keep_checkpoint.rs`, planned) | `(head, checkpoint, rollback_checked)` | verify the head before append; a direct successor is checked; a gap is unchecked and does not advance the checkpoint. | **Planned (Phase 4).** |
+| SM-23 | Keep session cadence and jitter (`keep_session.rs`, planned) | `(plan, observed uploads, citem/index writes, delay)` | run the fixed upload attempts, count observed calls, write the planned records, and apply bounded jitter; a failed attempt writes no record. | **Planned (Phase 4).** |
+| SM-24 | Keep shred (`keep/shred.rs`, planned) | `(epoch keys, recipient envelopes, deletion set)` | build a plan, delete recipient envelopes, zeroize in-memory epoch keys; irreversible by design. | **Planned (Phase 4).** |
+| SM-25–SM-30 | Phase 5 sync, Spaces, restore, and CLI | — | Planned in `plans/PHASE-5.md`. | **Planned (Phase 5).** |
+| SM-31–SM-36 | Phase 6 harness and hardening | — | Planned in `plans/PHASE-6.md`. | **Planned (Phase 6).** |
+
+## Review delta (2026-11-17)
+
+The Phase 2/3 review plan named ten underspecified machines (M-a–M-j). These
+rows make each explicit.
+
+| ID | Machine / commit point | State tuple | Legal transitions and enforcement | Status |
+|---|---|---|---|---|
+| SM-37 | M-a Castle checkpoint store (`castle_checkpoint.rs`) | `(append log, last head, trust pin)` | read complete lines only → verify CID and TAK → append direct successor → fsync; a torn final line is ignored and repaired before append; cap 16 MiB. | **Encoded 2026-11-17.** Torn-line, forged-head, CID, sequence, and cap tests. |
+| SM-38 | M-b `CheckedCastleState` lifecycle (`castle_repo.rs`) | `(VerifiedCastleHead, head CID, store revision)` | a mutation re-reads the head CID and commits with a revision CAS; a head transition invalidates stale states with `Conflict`; multiple record writes at one head remain valid. | **Encoded 2026-11-17.** Stale-state rejection test. |
+| SM-39 | M-c `update_head` staged set (`castle_repo.rs`) | `(old records, new records, new head)` | merge old and new by rkey → audit coverage → write staged records → CAS head → append checkpoint; the audit runs before the first write. | **Encoded 2026-11-17.** Missing-cenvelope rejection test. |
+| SM-40 | M-d plan-to-`CastleUpdate` assembly (`castle/rotation.rs`, `castle_repo.rs`) | `(plan, caller CastleUpdate)` | a plan carries the successor head and staged records, but the caller assembles `CastleUpdate`; `update_head` rejects missing coverage via the auditor, not by matching plan identity. | **Open.** Callers must pass the plan's records; a typed bundle would close the gap. |
+| SM-41 | M-e session executor (`castle_session.rs`) | `(plan, observed uploads, records)` | every fixed MIME attempt runs → each `upload_blob` increments the observed count → the final counts must equal the plan; a failure aborts without a citem. | **Encoded 2026-11-17.** Count tests. |
+| SM-42 | M-f PDS session (`pds.rs`) | `(Active/Dead, tokens, refresh lock)` | 400/401/403 refresh → `Dead`; 429/5xx → stay `Active` and retry; one refresh attempt per used access token. | **Encoded 2026-11-17.** Dead and transient-refresh tests. |
+| SM-43 | M-g Town manifest revision (`town_repo.rs`, `town/manifest.rs`) | `(manifestSeq, revision, head)` | require `current + 1` → verify both sides → `apply_writes_at`; PDS sends `swapCommit`. | **Encoded 2026-11-17.** Sequence-skip test. |
+| SM-44 | M-h Town writer/verifier cursors (`town/writer.rs`, `town/verify.rs`) | `(last head, expected seq, previous CID, anchor)` | writer rejects a reused head; verifier consumes `self` at `finish`; neither cursor is caller-assembled. | **Encoded.** Existing writer/verifier tests. |
+| SM-45 | M-i local replica journal (`local.rs`) | `(metadata, journal, records, blobs, revision)` | validate → durable journal → apply → delete journal; recovery rolls back; directory fsync errors propagate. | **Encoded (single-process).** Cross-process lock remains Phase 5. |
+| SM-46 | M-j anchor log (`anchor_store.rs`) | `(append log, last anchor)` | check monotonic → append line → fsync; read ignores a torn final line; append repairs it; no interprocess lock. | **Encoded (single-process).** Cross-process lock remains Phase 5. |
+
 ## Encoded reference machines
 
 These are already explicit and should stay the pattern for new state:
