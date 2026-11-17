@@ -42,8 +42,12 @@ pub fn unwrap_previous_epoch(
     new_key: &EpochKey,
     wrapped: &[u8],
     aad: &[u8],
+    previous_epoch: u64,
 ) -> Result<EpochKey, CastleError> {
-    Ok(EpochKey::from_bytes(unwrap_secret(new_key, wrapped, aad)?))
+    Ok(EpochKey::from_bytes(
+        previous_epoch,
+        unwrap_secret(new_key, wrapped, aad)?,
+    ))
 }
 
 /// Wraps an object DEK under a Castle epoch key with a fresh nonce.
@@ -163,8 +167,8 @@ mod tests {
 
     const AAD: &[u8] = b"keytog/v1/castle/epoch-link-test";
 
-    fn key(byte: u8) -> EpochKey {
-        EpochKey::from_bytes([byte; 32])
+    fn key(epoch: u64, byte: u8) -> EpochKey {
+        EpochKey::from_bytes(epoch, [byte; 32])
     }
 
     fn dek(byte: u8) -> ObjectDek {
@@ -173,10 +177,10 @@ mod tests {
 
     #[test]
     fn round_trips_and_has_the_fixed_wire_length() {
-        let wrapped = wrap_previous_epoch(&key(2), &key(1), AAD).expect("wrap");
+        let wrapped = wrap_previous_epoch(&key(2, 2), &key(1, 1), AAD).expect("wrap");
         assert_eq!(wrapped.len(), WRAPPED_KEY_LEN);
         assert_eq!(
-            unwrap_previous_epoch(&key(2), &wrapped, AAD)
+            unwrap_previous_epoch(&key(2, 2), &wrapped, AAD, 1)
                 .expect("unwrap")
                 .expose_secret(),
             &[1u8; 32]
@@ -185,21 +189,21 @@ mod tests {
 
     #[test]
     fn wrong_key_and_aad_are_rejected() {
-        let wrapped = wrap_previous_epoch(&key(2), &key(1), AAD).expect("wrap");
+        let wrapped = wrap_previous_epoch(&key(2, 2), &key(1, 1), AAD).expect("wrap");
         assert!(matches!(
-            unwrap_previous_epoch(&key(3), &wrapped, AAD),
+            unwrap_previous_epoch(&key(3, 3), &wrapped, AAD, 1),
             Err(CastleError::Authentication)
         ));
         assert!(matches!(
-            unwrap_previous_epoch(&key(2), &wrapped, b"other"),
+            unwrap_previous_epoch(&key(2, 2), &wrapped, b"other", 1),
             Err(CastleError::Authentication)
         ));
     }
 
     #[test]
     fn fresh_nonces_change_the_wrapping() {
-        let first = wrap_previous_epoch(&key(2), &key(1), AAD).expect("wrap");
-        let second = wrap_previous_epoch(&key(2), &key(1), AAD).expect("wrap");
+        let first = wrap_previous_epoch(&key(2, 2), &key(1, 1), AAD).expect("wrap");
+        let second = wrap_previous_epoch(&key(2, 2), &key(1, 1), AAD).expect("wrap");
         assert_ne!(first, second);
         assert_ne!(first[..NONCE_LEN], second[..NONCE_LEN]);
     }
@@ -207,26 +211,26 @@ mod tests {
     #[test]
     fn wrong_lengths_are_rejected() {
         assert!(matches!(
-            unwrap_previous_epoch(&key(2), &[0u8; WRAPPED_KEY_LEN - 1], AAD),
+            unwrap_previous_epoch(&key(2, 2), &[0u8; WRAPPED_KEY_LEN - 1], AAD, 1),
             Err(CastleError::InvalidEnvelope)
         ));
     }
 
     #[test]
     fn object_dek_wrap_round_trips_and_is_domain_separated() {
-        let wrapped = wrap_dek(&key(2), &dek(7), AAD).expect("wrap");
+        let wrapped = wrap_dek(&key(2, 2), &dek(7), AAD).expect("wrap");
         assert_eq!(
-            unwrap_dek(&key(2), &wrapped, AAD)
+            unwrap_dek(&key(2, 2), &wrapped, AAD)
                 .expect("unwrap")
                 .expose_secret(),
             &[7u8; 32]
         );
         assert!(matches!(
-            unwrap_previous_epoch(&key(2), &wrapped, AAD),
+            unwrap_previous_epoch(&key(2, 2), &wrapped, AAD, 1),
             Ok(opened) if opened.expose_secret() == &[7u8; 32]
         ));
         assert!(matches!(
-            unwrap_dek(&key(2), &wrapped, b"other"),
+            unwrap_dek(&key(2, 2), &wrapped, b"other"),
             Err(CastleError::Authentication)
         ));
     }
@@ -235,7 +239,7 @@ mod tests {
     fn seeded_dek_wrap_is_frozen() {
         let mut rng = ChaCha20Rng::from_seed([9u8; 32]);
         let wrapped =
-            wrap_secret_with_rng(&key(2), dek(7).expose_secret(), AAD, &mut rng).expect("wrap");
+            wrap_secret_with_rng(&key(2, 2), dek(7).expose_secret(), AAD, &mut rng).expect("wrap");
         assert_eq!(
             hex::encode(wrapped),
             "f2a76980dfc7a4924b326a129e9e7c7ee381ff8caa2e4fd1b99287ddde29584bebe36cf846ec287fea5eee5495655442b096f097ea133ec62b1f03b253e2eef213b41ab599b10dd1"

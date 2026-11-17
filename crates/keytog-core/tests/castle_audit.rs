@@ -83,7 +83,7 @@ fn records(
     members: &[&Member],
 ) -> (Vec<Cenvelope>, Vec<DeviceEnvelope>) {
     let verified = head.verified(pin).expect("head");
-    let epoch_key = EpochKey::from_bytes([0x30; 32]);
+    let epoch_key = EpochKey::from_bytes(1, [0x30; 32]);
     let mut cenvelopes = Vec::new();
     let mut device_envelopes = Vec::new();
     for member in members {
@@ -159,8 +159,8 @@ fn missing_current_envelopes_are_reported() {
 fn epoch_rotation_links_are_required_and_unique() {
     let (pin, tak, principal, second, head) = two_member_castle();
     let verified = head.verified(&pin).expect("head");
-    let current = EpochKey::from_bytes([0x30; 32]);
-    let next = EpochKey::from_bytes([0x31; 32]);
+    let current = EpochKey::from_bytes(1, [0x30; 32]);
+    let next = EpochKey::from_bytes(2, [0x31; 32]);
     let plan = verified
         .rotate_epoch(CastleRotationParams {
             trust_pin: &pin,

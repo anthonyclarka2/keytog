@@ -646,7 +646,7 @@ async fn failed_refresh_marks_the_session_dead() {
     Mock::given(method("POST"))
         .and(path("/xrpc/com.atproto.server.refreshSession"))
         .and(header("authorization", format!("Bearer {REFRESH}")))
-        .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
             "error": "InvalidToken",
             "message": "Refresh token is invalid",
         })))
@@ -662,6 +662,64 @@ async fn failed_refresh_marks_the_session_dead() {
         adapter.get_record(COLLECTION, RKEY).await,
         Err(StorageError::Auth)
     ));
+}
+
+#[tokio::test]
+async fn transient_refresh_failure_keeps_the_session_retryable() {
+    let server = MockServer::start().await;
+    let adapter = login(&server).await;
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.repo.getRecord"))
+        .and(header("authorization", format!("Bearer {ACCESS}")))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": "ExpiredToken",
+            "message": "Token has expired",
+        })))
+        .up_to_n_times(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.server.refreshSession"))
+        .and(header("authorization", format!("Bearer {REFRESH}")))
+        .respond_with(ResponseTemplate::new(503).set_body_json(json!({
+            "error": "UpstreamUnavailable",
+            "message": "Try again",
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.server.refreshSession"))
+        .and(header("authorization", format!("Bearer {REFRESH}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "accessJwt": "new-access",
+            "refreshJwt": "new-refresh",
+            "did": DID,
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.repo.getRecord"))
+        .and(header("authorization", "Bearer new-access"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "uri": format!("at://{DID}/{COLLECTION}/{RKEY}"),
+            "cid": "bafyreiezfiv2kquv52fyefq2eqg7fwbybo2dfkkjbrho72mwh5mm44u7zq",
+            "value": {"$type": "dev.keytog.entry", "seq": 1},
+        })))
+        .mount(&server)
+        .await;
+
+    assert!(matches!(
+        adapter.get_record(COLLECTION, RKEY).await,
+        Err(StorageError::Xrpc { status: 503, .. })
+    ));
+    let record = adapter
+        .get_record(COLLECTION, RKEY)
+        .await
+        .expect("retry")
+        .expect("present");
+    assert_eq!(record.value["seq"], 1);
 }
 
 #[tokio::test]

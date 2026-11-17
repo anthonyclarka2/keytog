@@ -47,7 +47,7 @@ fn device(
     (device, signing, wrapping)
 }
 
-fn v<'a>(head: &'a CastleHead, pin: &TownTrustPin) -> VerifiedCastleHead<'a> {
+fn v<'a>(head: &'a CastleHead, pin: &'a TownTrustPin) -> VerifiedCastleHead<'a> {
     head.verified(pin).expect("verified head")
 }
 
@@ -74,7 +74,7 @@ fn cenvelope_wraps_the_epoch_key_to_an_active_member() {
     let tak = TakSigningKey::from_seed(&[1u8; 32]).expect("TAK");
     let pin = pin_for(&tak);
     let (head, principal, _, puk, signing, _) = genesis(&tak, &pin);
-    let epoch_key = EpochKey::from_bytes([9u8; 32]);
+    let epoch_key = EpochKey::from_bytes(1, [9u8; 32]);
 
     let envelope = Cenvelope::seal(
         &pin,
@@ -144,7 +144,7 @@ fn only_principal_devices_may_create_cenvelopes() {
     let head = head
         .add_member(&pin, &tak, second.clone(), vec![second_device])
         .expect("add member");
-    let epoch_key = EpochKey::from_bytes([9u8; 32]);
+    let epoch_key = EpochKey::from_bytes(1, [9u8; 32]);
 
     assert!(matches!(
         Cenvelope::seal(

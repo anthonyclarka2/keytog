@@ -72,6 +72,9 @@ impl Citem {
         dek: &ObjectDek,
         blobs: Vec<BlobRef>,
     ) -> Result<Self, CastleError> {
+        if epoch_key.epoch() != head.epoch() {
+            return Err(CastleError::EpochMismatch);
+        }
         let aad = castle_dek_aad(trust_pin.vault_id(), head.epoch(), object_id);
         let wrapped = wrap_dek(epoch_key, dek, &aad)?;
         Self::build(
@@ -159,6 +162,9 @@ impl Citem {
         blobs: Vec<BlobRef>,
     ) -> Result<Self, CastleError> {
         self.verify(trust_pin, head)?;
+        if epoch_key.epoch() != self.epoch {
+            return Err(CastleError::EpochMismatch);
+        }
         if self.wrapped_dek.is_none() {
             return Err(CastleError::GrantMismatch);
         }
@@ -250,6 +256,7 @@ impl Citem {
         trust_pin: &TownTrustPin,
         head: &VerifiedCastleHead<'_>,
     ) -> Result<(), CastleError> {
+        head.ensure_trust_pin(trust_pin)?;
         check_common(
             &self.record_type,
             CITEM_TYPE,
@@ -293,6 +300,9 @@ impl Citem {
         epoch_key: &EpochKey,
     ) -> Result<ObjectDek, CastleError> {
         self.verify(trust_pin, head)?;
+        if epoch_key.epoch() != self.epoch {
+            return Err(CastleError::EpochMismatch);
+        }
         let wrapped = self.wrapped_dek.as_ref().ok_or(CastleError::NotGranted)?;
         let aad = castle_dek_aad(trust_pin.vault_id(), self.epoch, self.object_id);
         unwrap_dek(epoch_key, wrapped.as_slice(), &aad)
@@ -500,6 +510,7 @@ impl Grant {
         head: &VerifiedCastleHead<'_>,
         citem: &Citem,
     ) -> Result<(), CastleError> {
+        head.ensure_trust_pin(trust_pin)?;
         citem.verify(trust_pin, head)?;
         check_common(
             &self.record_type,
@@ -692,7 +703,7 @@ mod tests {
         let (pin, castle) = castle();
         let head = castle.head.verified(&pin).expect("head");
         let dek = ObjectDek::from_bytes([7u8; 32]);
-        let epoch_key = EpochKey::from_bytes([9u8; 32]);
+        let epoch_key = EpochKey::from_bytes(1, [9u8; 32]);
         let object_id = CastleId::from_bytes([0x77; 16]);
 
         let item = Citem::seal(
@@ -720,7 +731,7 @@ mod tests {
             Err(CastleError::Authentication)
         ));
 
-        let other_epoch = EpochKey::from_bytes([8u8; 32]);
+        let other_epoch = EpochKey::from_bytes(1, [8u8; 32]);
         assert!(matches!(
             item.open_verified(&pin, &head, &other_epoch),
             Err(CastleError::Authentication)
@@ -747,6 +758,36 @@ mod tests {
     }
 
     #[test]
+    fn reseal_rejects_a_key_bound_to_another_epoch() {
+        let (pin, castle) = castle();
+        let head = castle.head.verified(&pin).expect("head");
+        let dek = ObjectDek::from_bytes([7u8; 32]);
+        let epoch_key = EpochKey::from_bytes(1, [9u8; 32]);
+        let item = Citem::seal(
+            &pin,
+            &head,
+            &castle.second_signing,
+            CastleId::from_bytes([0x77; 16]),
+            &epoch_key,
+            &dek,
+            vec![blob(1)],
+        )
+        .expect("seal");
+        let other_epoch = EpochKey::from_bytes(2, [8u8; 32]);
+        assert!(matches!(
+            item.reseal(
+                &pin,
+                &head,
+                &castle.second_signing,
+                &other_epoch,
+                &dek,
+                vec![blob(2)]
+            ),
+            Err(CastleError::EpochMismatch)
+        ));
+    }
+
+    #[test]
     fn mousehole_item_needs_a_grant_from_an_authorized_sender() {
         let (pin, castle) = castle();
         let head = castle.head.verified(&pin).expect("head");
@@ -762,7 +803,7 @@ mod tests {
         )
         .expect("seal");
         assert!(matches!(
-            item.open_verified(&pin, &head, &EpochKey::from_bytes([9u8; 32])),
+            item.open_verified(&pin, &head, &EpochKey::from_bytes(1, [9u8; 32])),
             Err(CastleError::NotGranted)
         ));
 
@@ -804,7 +845,7 @@ mod tests {
             &head,
             &castle.second_signing,
             object_id,
-            &EpochKey::from_bytes([9u8; 32]),
+            &EpochKey::from_bytes(1, [9u8; 32]),
             &dek,
             vec![blob(1)],
         )
@@ -1034,7 +1075,7 @@ mod tests {
     fn reseal_keeps_identity_and_changes_the_record() {
         let (pin, castle) = castle();
         let head = castle.head.verified(&pin).expect("head");
-        let epoch_key = EpochKey::from_bytes([9u8; 32]);
+        let epoch_key = EpochKey::from_bytes(1, [9u8; 32]);
         let dek = ObjectDek::from_bytes([7u8; 32]);
         let object_id = CastleId::from_bytes([0x77; 16]);
         let item = Citem::seal(

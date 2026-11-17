@@ -292,16 +292,21 @@ impl PublicPdsAdapter {
             validate_writes: config.validate_writes,
         };
 
-        let body = serde_json::json!({
-            "identifier": config.identifier,
-            "password": config.app_password.as_str(),
-        });
+        #[derive(serde::Serialize)]
+        struct LoginBody<'a> {
+            identifier: &'a str,
+            password: &'a str,
+        }
+        let body = Zeroizing::new(serde_json::to_vec(&LoginBody {
+            identifier: &config.identifier,
+            password: config.app_password.as_str(),
+        })?);
         let response = adapter
             .send_unauth(
                 Method::POST,
                 CREATE_SESSION,
                 &[],
-                Some(&body),
+                Some(body.as_slice()),
                 adapter.limits.max_json_bytes,
             )
             .await;
@@ -446,15 +451,17 @@ impl PublicPdsAdapter {
         method: Method,
         xrpc: &str,
         query: &[(&str, &str)],
-        body: Option<&Value>,
+        body: Option<&[u8]>,
         max_bytes: usize,
     ) -> Result<Vec<u8>, StorageError> {
         let request = self
             .client
             .request(method, self.xrpc_url(xrpc, query)?)
             .header(CONTENT_TYPE, "application/json");
+        // The caller owns the zeroizing body buffer. `reqwest` takes one copy
+        // for the transport; that copy cannot be zeroized after `send`.
         let request = if let Some(body) = body {
-            request.body(serde_json::to_vec(body)?)
+            request.body(body.to_vec())
         } else {
             request
         };
@@ -586,12 +593,14 @@ impl PublicPdsAdapter {
                 *session = replacement;
                 Ok(())
             }
-            Err(error) => {
-                // A failed refresh is terminal for this session. Further calls
-                // fail fast instead of retrying the same dead credentials.
+            Err(StorageError::Auth) => {
+                // Only a permanent authentication failure is terminal. A
+                // transient refresh failure leaves the session Active so the
+                // next call can retry the same credentials.
                 session.state = SessionState::Dead;
-                Err(error)
+                Err(StorageError::Auth)
             }
+            Err(error) => Err(error),
         }
     }
 
@@ -607,7 +616,20 @@ impl PublicPdsAdapter {
         let status = response.status();
         let bytes = Zeroizing::new(read_bounded(response, self.limits.max_json_bytes).await?);
         if !status.is_success() {
-            return Err(StorageError::Auth);
+            // 400/401/403 mean the refresh token is no longer usable. Other
+            // statuses (429, 5xx) are transient and must not burn the session.
+            if matches!(status.as_u16(), 400 | 401 | 403) {
+                return Err(StorageError::Auth);
+            }
+            let (code, message) = parse_xrpc_error(&bytes);
+            return Err(redact_error(
+                StorageError::Xrpc {
+                    status: status.as_u16(),
+                    code,
+                    message,
+                },
+                &[refresh],
+            ));
         }
         let session: SessionResponse =
             serde_json::from_slice(bytes.as_slice()).map_err(|_| StorageError::Auth)?;

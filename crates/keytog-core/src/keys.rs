@@ -100,9 +100,78 @@ secret32_newtype! {
     RootSeed
 }
 
-secret32_newtype! {
-    /// A zone epoch key. Epoch keys are rotated on membership changes.
-    EpochKey
+/// A zone epoch key bound to the epoch it belongs to.
+///
+/// The epoch binding prevents a caller from re-sealing an old item with the
+/// current epoch key: `seal` and `reseal` reject a key whose epoch does not
+/// match the item's creation epoch.
+pub struct EpochKey {
+    epoch: u64,
+    key: Zeroizing<[u8; 32]>,
+}
+
+impl EpochKey {
+    /// Copies a secret from a slice and binds it to `epoch`.
+    #[must_use]
+    pub fn from_bytes(epoch: u64, bytes: [u8; 32]) -> Self {
+        Self {
+            epoch,
+            key: Zeroizing::new(bytes),
+        }
+    }
+
+    /// Generates a new secret from the operating system CSPRNG for `epoch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KeyError::Entropy`] when the operating system CSPRNG fails.
+    pub fn generate(epoch: u64) -> Result<Self, KeyError> {
+        let mut key = Zeroizing::new([0u8; 32]);
+        getrandom::fill(key.as_mut_slice()).map_err(|_| KeyError::Entropy)?;
+        Ok(Self { epoch, key })
+    }
+
+    /// Returns the epoch this key belongs to.
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Returns whether the key material is all zero.
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
+        self.key.iter().all(|byte| *byte == 0)
+    }
+
+    /// Borrows the secret bytes.
+    ///
+    /// Callers must not copy, log, or persist these bytes without an explicit
+    /// cryptographic purpose.
+    #[must_use]
+    pub fn expose_secret(&self) -> &[u8; 32] {
+        &self.key
+    }
+}
+
+impl fmt::Debug for EpochKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "EpochKey([REDACTED])")
+    }
+}
+
+impl Zeroize for EpochKey {
+    fn zeroize(&mut self) {
+        self.key.zeroize();
+        self.epoch = 0;
+    }
+}
+
+impl ZeroizeOnDrop for EpochKey {}
+
+impl fmt::Display for EpochKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
 }
 
 secret32_newtype! {
@@ -205,7 +274,7 @@ mod tests {
     #[test]
     fn secret_newtypes_redact_debug_and_display() {
         let root = RootSeed::from_bytes([0xAB; 32]);
-        let epoch = EpochKey::from_bytes([0xCD; 32]);
+        let epoch = EpochKey::from_bytes(1, [0xCD; 32]);
         let dek = ObjectDek::from_bytes([0xEF; 32]);
 
         assert_eq!(format!("{root:?}"), "RootSeed([REDACTED])");
@@ -235,7 +304,7 @@ mod tests {
     #[test]
     fn explicit_zeroize_clears_backing_memory() {
         let mut root = RootSeed::from_bytes([0xAB; 32]);
-        let mut epoch = EpochKey::from_bytes([0xCD; 32]);
+        let mut epoch = EpochKey::from_bytes(1, [0xCD; 32]);
         let mut dek = ObjectDek::from_bytes([0xEF; 32]);
 
         root.zeroize();

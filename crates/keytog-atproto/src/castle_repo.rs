@@ -26,8 +26,8 @@ use zeroize::Zeroizing;
 
 use crate::castle_checkpoint::{CastleHeadStore, StoredCastleHead};
 use crate::storage::{
-    RecordRef, StorageAdapter, StorageError, StoredRecord, check_record_limits, parse_at_uri,
-    validate_limit,
+    RecordRef, RecordWrite, StorageAdapter, StorageError, StoredRecord, check_record_limits,
+    parse_at_uri, validate_limit,
 };
 
 /// Required bounds for a Castle load.
@@ -333,6 +333,11 @@ impl CastleRepository {
     /// failure after creation returns an error while the head remains visible;
     /// a later load can establish the baseline.
     ///
+    /// Initialization is not idempotent. A partial failure may leave staged
+    /// envelopes, and retrying against the same store can return
+    /// [`StorageError::AlreadyExists`]. Recover by loading the visible head or
+    /// by using a fresh store; the head is the only commit point.
+    ///
     /// # Errors
     ///
     /// Returns [`StorageError::Castle`] for an invalid head or record,
@@ -402,7 +407,7 @@ impl CastleRepository {
             )
             .await?;
         head_store
-            .append(&StoredCastleHead::new(head.clone())?)
+            .append(&StoredCastleHead::new(head.clone(), trust_pin)?)
             .await
     }
 
@@ -540,7 +545,7 @@ impl CastleRepository {
         .require_clean()?;
         let checkpoint_status = report.checkpoint();
         let rollback_checked = report.rollback_checked();
-        let stored = StoredCastleHead::new(head.clone())?;
+        let stored = StoredCastleHead::new(head.clone(), trust_pin)?;
         match checkpoint_status {
             CastleCheckpointStatus::NoCheckpoint => {
                 head_store.append(&stored).await?;
@@ -601,6 +606,42 @@ impl CastleRepository {
             link.verify(trust_pin, &new_verified)?;
         }
 
+        // Audit the post-commit record set before writing anything. Old
+        // records remain valid across most transitions; new records replace
+        // any same-rkey entry. This catches a staged set that would commit a
+        // head without current-epoch coverage.
+        let old = old_state.state();
+        let mut cenvelopes = old.cenvelopes().to_vec();
+        for envelope in update.cenvelopes {
+            cenvelopes.retain(|existing| existing.rkey() != envelope.rkey());
+            cenvelopes.push(envelope.clone());
+        }
+        let mut device_envelopes = old.device_envelopes().to_vec();
+        for envelope in update.device_envelopes {
+            device_envelopes.retain(|existing| existing.rkey() != envelope.rkey());
+            device_envelopes.push(envelope.clone());
+        }
+        let mut rotations = old.rotations().to_vec();
+        for rotation in update.rotations {
+            rotations.retain(|existing| existing.rkey() != rotation.rkey());
+            rotations.push(rotation.clone());
+        }
+        let mut epoch_links = old.epoch_links().to_vec();
+        for link in update.epoch_links {
+            epoch_links.retain(|existing| existing.rkey() != link.rkey());
+            epoch_links.push(link.clone());
+        }
+        CastleAuditor::audit(
+            trust_pin,
+            &new_verified,
+            None,
+            &cenvelopes,
+            &device_envelopes,
+            &rotations,
+            &epoch_links,
+        )?
+        .require_clean()?;
+
         for rotation in update.rotations {
             create_castle_record(
                 adapter,
@@ -636,7 +677,7 @@ impl CastleRepository {
             )
             .await?;
         head_store
-            .append(&StoredCastleHead::new(update.head.clone())?)
+            .append(&StoredCastleHead::new(update.head.clone(), trust_pin)?)
             .await
     }
 
@@ -654,7 +695,15 @@ impl CastleRepository {
     ) -> Result<RecordRef, StorageError> {
         item.verify(trust_pin, &state.head().verified(trust_pin)?)?;
         verify_item_blobs(adapter, item).await?;
-        create_castle_record(adapter, CITEM_TYPE, item.rkey().to_text(), item).await
+        create_castle_record_at(
+            adapter,
+            trust_pin,
+            state.head_cid(),
+            CITEM_TYPE,
+            item.rkey().to_text(),
+            item,
+        )
+        .await
     }
 
     /// Verifies and creates a mousehole grant for `citem`.
@@ -674,7 +723,15 @@ impl CastleRepository {
         let head = state.head().verified(trust_pin)?;
         citem.verify(trust_pin, &head)?;
         grant.verify(trust_pin, &head, citem)?;
-        create_castle_record(adapter, GRANT_TYPE, grant.rkey().to_text(), grant).await
+        create_castle_record_at(
+            adapter,
+            trust_pin,
+            state.head_cid(),
+            GRANT_TYPE,
+            grant.rkey().to_text(),
+            grant,
+        )
+        .await
     }
 
     /// Lists and verifies every citem under the configured item cap.
@@ -769,7 +826,7 @@ impl CastleRepository {
         )?;
         item.verify(trust_pin, &head)?;
         let chunks = load_blob_chunks(adapter, &item, limits).await?;
-        let dek = open_item_dek(trust_pin, &head, state, key_source, &item, limits).await?;
+        let dek = open_item_dek(trust_pin, &head, state, key_source, &item).await?;
         let context = ObjectContext {
             vault_id: trust_pin.vault_id(),
             zone_id: ZoneId::Castle,
@@ -833,12 +890,7 @@ async fn verify_item_blobs<A: StorageAdapter>(
 ) -> Result<(), StorageError> {
     for blob in item.blobs() {
         let bytes = adapter.get_blob(&blob.cid).await?;
-        if bytes.len() as u64 != blob.size || blob.size != CASTLE_BLOB_LEN {
-            return Err(StorageError::SizeMismatch);
-        }
-        if atproto_dasl::compute_raw_cid(&bytes).to_string() != blob.cid {
-            return Err(StorageError::CidMismatch);
-        }
+        crate::mime::verify_blob_bytes(blob, &bytes, Some(CASTLE_BLOB_LEN))?;
     }
     Ok(())
 }
@@ -857,12 +909,7 @@ async fn load_blob_chunks<A: StorageAdapter>(
             return Err(StorageError::ResourceLimit);
         }
         let bytes = adapter.get_blob(&blob.cid).await?;
-        if bytes.len() as u64 != blob.size || blob.size != CASTLE_BLOB_LEN {
-            return Err(StorageError::SizeMismatch);
-        }
-        if atproto_dasl::compute_raw_cid(&bytes).to_string() != blob.cid {
-            return Err(StorageError::CidMismatch);
-        }
+        crate::mime::verify_blob_bytes(blob, &bytes, Some(CASTLE_BLOB_LEN))?;
         chunks.push(bytes);
     }
     Ok(chunks)
@@ -874,11 +921,10 @@ async fn open_item_dek(
     state: &CastleState,
     key_source: &CastleKeySource<'_>,
     item: &Citem,
-    limits: &CastleLoadLimits,
 ) -> Result<keytog_core::keys::ObjectDek, StorageError> {
     if item.wrapped_dek().is_some() {
         let epoch_key = if item.epoch() == state.head().epoch() {
-            EpochKey::from_bytes(*key_source.epoch_key.expose_secret())
+            EpochKey::from_bytes(item.epoch(), *key_source.epoch_key.expose_secret())
         } else {
             resolve_epoch(
                 trust_pin,
@@ -903,9 +949,6 @@ async fn open_item_dek(
     if let Some(error) = last_error {
         return Err(error.into());
     }
-    if state.grants().len() >= limits.max_grants {
-        return Err(StorageError::ResourceLimit);
-    }
     Err(keytog_core::castle::CastleError::NotGranted.into())
 }
 
@@ -922,6 +965,54 @@ where
     adapter
         .create_record(collection, &rkey, &serde_json::to_value(record)?)
         .await
+}
+
+async fn create_castle_record_at<A, T>(
+    adapter: &A,
+    trust_pin: &TownTrustPin,
+    expected_head_cid: &str,
+    collection: &str,
+    rkey: String,
+    record: &T,
+) -> Result<RecordRef, StorageError>
+where
+    A: StorageAdapter,
+    T: serde::Serialize,
+{
+    // Capture the revision before reading the head. A head transition after
+    // this point advances the revision and fails the CAS; our own prior item
+    // writes are already included in this revision.
+    let revision = adapter.repo_revision().await?.ok_or(StorageError::Config(
+        "Castle mutations require a revision-capable adapter",
+    ))?;
+    let current = adapter
+        .get_record(CASTLE_HEAD_TYPE, SINGLETON_RKEY)
+        .await?
+        .ok_or(StorageError::NotFound)?;
+    if current.cid != expected_head_cid {
+        return Err(StorageError::Conflict);
+    }
+    let value = serde_json::to_value(record)?;
+    let cid = datamodel::record_cid(&value)?.to_string();
+    adapter
+        .apply_writes_at(
+            Some(&revision),
+            &[RecordWrite::Create {
+                collection: collection.to_string(),
+                rkey: rkey.clone(),
+                value,
+            }],
+        )
+        .await?;
+    Ok(RecordRef {
+        uri: format!(
+            "at://{}/{}/{}",
+            trust_pin.repository_did(),
+            collection,
+            rkey
+        ),
+        cid,
+    })
 }
 
 fn parse_castle_record<T: DeserializeOwned>(

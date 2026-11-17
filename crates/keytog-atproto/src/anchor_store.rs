@@ -63,7 +63,7 @@ impl FileAnchorPublisher {
                 }
                 let file = options.open(path).await?;
                 file.sync_all().await?;
-                sync_directory(parent).await;
+                sync_directory(parent).await?;
             }
             Err(error) => return Err(error.into()),
         }
@@ -158,7 +158,7 @@ impl FileAnchorPublisher {
             .map_or(0, |index| index + 1);
         file.set_len(complete_len as u64).await?;
         file.sync_all().await?;
-        sync_directory(self.path.parent().ok_or(StorageError::InvalidPath)?).await;
+        sync_directory(self.path.parent().ok_or(StorageError::InvalidPath)?).await?;
         Ok(())
     }
 }
@@ -192,9 +192,21 @@ impl AnchorPublisher for FileAnchorPublisher {
     }
 }
 
-pub(crate) async fn sync_directory(path: &Path) {
-    if let Ok(directory) = tokio::fs::File::open(path).await {
-        let _ = directory.sync_all().await;
+pub(crate) async fn sync_directory(path: &Path) -> Result<(), StorageError> {
+    let directory = tokio::fs::File::open(path).await?;
+    match directory.sync_all().await {
+        Ok(()) => Ok(()),
+        // Some platforms do not support fsync on a directory. A file in that
+        // directory was still synced; only the platform limitation is ignored.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
     }
 }
 

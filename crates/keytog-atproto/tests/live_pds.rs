@@ -161,7 +161,7 @@ async fn castle_smoke(
         1,
     );
     let head = CastleHead::genesis(&pin, &tak, principal.clone(), vec![device.clone()])?;
-    let epoch_key = EpochKey::generate()?;
+    let epoch_key = EpochKey::generate(1)?;
     let verified = head.verified(&pin)?;
     let cenvelopes = vec![Cenvelope::seal(
         &pin,
@@ -181,7 +181,7 @@ async fn castle_smoke(
         "keytog-live-castle-{}-{now}.jsonl",
         std::process::id()
     ));
-    let checkpoint = FileCastleHeadStore::open(&checkpoint_path).await?;
+    let checkpoint = FileCastleHeadStore::open(&checkpoint_path, &pin).await?;
     CastleRepository::initialize(
         adapter,
         &pin,
@@ -220,7 +220,7 @@ async fn castle_smoke(
     )?;
     CastleRepository::append_item(adapter, &pin, &checked, &item).await?;
 
-    let next_key = EpochKey::from_bytes([0x57; 32]);
+    let next_key = EpochKey::from_bytes(2, [0x57; 32]);
     let plan = verified.rotate_epoch(CastleRotationParams {
         trust_pin: &pin,
         tak: &tak,

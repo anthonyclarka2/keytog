@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use keytog_core::castle::{CastleError, CastleHead};
+use keytog_core::town::TownTrustPin;
 use serde::{Deserialize, Serialize};
 use tokio::fs::OpenOptions;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -30,23 +31,31 @@ pub struct StoredCastleHead {
 }
 
 impl StoredCastleHead {
-    /// Computes the record CID and wraps a head for storage.
+    /// Verifies the head against the pinned TAK, computes its record CID, and
+    /// wraps it for storage.
     ///
     /// # Errors
     ///
-    /// Returns a Castle encoding error when the head cannot be hashed.
-    pub fn new(head: CastleHead) -> Result<Self, CastleError> {
+    /// Returns a Castle verification or encoding error when the head is not
+    /// signed by the pinned TAK or cannot be hashed.
+    pub fn new(head: CastleHead, trust_pin: &TownTrustPin) -> Result<Self, CastleError> {
+        head.verify(trust_pin)?;
         let cid = head.record_cid()?.to_string();
         Ok(Self { head, cid })
     }
 
-    /// Wraps a head and an externally supplied CID after checking the binding.
+    /// Verifies a head against the pinned TAK and an externally supplied CID.
     ///
     /// # Errors
     ///
     /// Returns [`CastleError::InvalidCid`] when `cid` is malformed or does not
-    /// match the head.
-    pub fn from_parts(head: CastleHead, cid: impl Into<String>) -> Result<Self, CastleError> {
+    /// match the head, or the verification errors from [`CastleHead::verify`].
+    pub fn from_parts(
+        head: CastleHead,
+        cid: impl Into<String>,
+        trust_pin: &TownTrustPin,
+    ) -> Result<Self, CastleError> {
+        head.verify(trust_pin)?;
         let cid = cid.into();
         if cid != head.record_cid()?.to_string() {
             return Err(CastleError::InvalidCid);
@@ -89,19 +98,22 @@ pub trait CastleHeadStore: Send + Sync {
 pub struct FileCastleHeadStore {
     path: PathBuf,
     lock: Mutex<()>,
+    trust_pin: TownTrustPin,
 }
 
 impl FileCastleHeadStore {
     /// Opens or creates a checkpoint at `path`.
     ///
     /// The file is created owner-only on Unix, opened with `O_NOFOLLOW`, and
-    /// fsynced on append. A malformed or partial line fails closed.
+    /// fsynced on append. Every stored head is verified against `trust_pin`
+    /// before use. A malformed line fails closed; a torn final line is ignored
+    /// on read and repaired before the next append.
     ///
     /// # Errors
     ///
     /// Returns [`StorageError::InvalidPath`] when the parent or file is a
     /// symlink, and the usual I/O errors otherwise.
-    pub async fn open(path: &Path) -> Result<Self, StorageError> {
+    pub async fn open(path: &Path, trust_pin: &TownTrustPin) -> Result<Self, StorageError> {
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -123,13 +135,14 @@ impl FileCastleHeadStore {
                 }
                 let file = options.open(path).await?;
                 file.sync_all().await?;
-                sync_directory(parent).await;
+                sync_directory(parent).await?;
             }
             Err(error) => return Err(error.into()),
         }
         Ok(Self {
             path: path.to_path_buf(),
             lock: Mutex::new(()),
+            trust_pin: trust_pin.clone(),
         })
     }
 
@@ -162,14 +175,21 @@ impl FileCastleHeadStore {
             return Err(StorageError::ResourceLimit);
         }
         let text = String::from_utf8(bytes).map_err(|_| StorageError::MalformedArchive)?;
+        // A crash during append can leave a final line without its newline. It
+        // was never acknowledged, so ignore it on read; append repairs it.
+        let complete = match text.rfind('\n') {
+            Some(index) => &text[..=index],
+            None => "",
+        };
         let mut heads: Vec<StoredCastleHead> = Vec::new();
-        for line in text.lines() {
+        for line in complete.lines() {
             if line.trim().is_empty() {
                 continue;
             }
             let stored: StoredCastleHead =
                 serde_json::from_str(line).map_err(|_| StorageError::MalformedArchive)?;
             stored.validate()?;
+            stored.head.verify(&self.trust_pin)?;
             if stored.head.vault_id() != vault_id {
                 continue;
             }
@@ -188,6 +208,39 @@ impl FileCastleHeadStore {
     /// Returns the same errors as [`Self::heads`].
     pub async fn latest(&self, vault_id: &str) -> Result<Option<StoredCastleHead>, StorageError> {
         Ok(self.heads(vault_id).await?.pop())
+    }
+
+    async fn repair_partial_line(&self) -> Result<(), StorageError> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        #[cfg(unix)]
+        {
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = match options.open(&self.path).await {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(MAX_CASTLE_HEAD_LOG_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .await?;
+        if bytes.len() as u64 > MAX_CASTLE_HEAD_LOG_BYTES {
+            return Err(StorageError::ResourceLimit);
+        }
+        if bytes.last() == Some(&b'\n') {
+            return Ok(());
+        }
+        let complete_len = bytes
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |index| index + 1);
+        file.set_len(complete_len as u64).await?;
+        file.sync_all().await?;
+        sync_directory(self.path.parent().ok_or(StorageError::InvalidPath)?).await?;
+        Ok(())
     }
 }
 
@@ -223,6 +276,8 @@ impl CastleHeadStore for FileCastleHeadStore {
     async fn append(&self, head: &StoredCastleHead) -> Result<(), StorageError> {
         let _guard = self.lock.lock().await;
         head.validate()?;
+        head.head.verify(&self.trust_pin)?;
+        self.repair_partial_line().await?;
         if let Some(previous) = self.latest(head.head.vault_id()).await? {
             check_successor(&previous, head)?;
             if previous.cid == head.cid {
@@ -337,8 +392,8 @@ mod tests {
         }
     }
 
-    fn stored(head: CastleHead) -> StoredCastleHead {
-        StoredCastleHead::new(head).expect("stored head")
+    fn stored(castle: &Castle, head: CastleHead) -> StoredCastleHead {
+        StoredCastleHead::new(head, &castle.pin).expect("stored head")
     }
 
     fn vault_text(castle: &Castle) -> &str {
@@ -362,12 +417,16 @@ mod tests {
         let dir = TestDir::new();
         let path = dir.0.join("castle-heads.jsonl");
         let castle = castle();
-        let head = stored(castle.head.clone());
-        let store = FileCastleHeadStore::open(&path).await.expect("open");
+        let head = stored(&castle, castle.head.clone());
+        let store = FileCastleHeadStore::open(&path, &castle.pin)
+            .await
+            .expect("open");
         store.append(&head).await.expect("append");
         drop(store);
 
-        let store = FileCastleHeadStore::open(&path).await.expect("reopen");
+        let store = FileCastleHeadStore::open(&path, &castle.pin)
+            .await
+            .expect("reopen");
         let latest = store
             .latest(vault_text(&castle))
             .await
@@ -378,12 +437,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn torn_final_line_is_ignored_and_repaired() {
+        let dir = TestDir::new();
+        let path = dir.0.join("castle-heads.jsonl");
+        let castle = castle();
+        let head = stored(&castle, castle.head.clone());
+        let store = FileCastleHeadStore::open(&path, &castle.pin)
+            .await
+            .expect("open");
+        store.append(&head).await.expect("append");
+        drop(store);
+
+        let mut file = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .await
+            .expect("open torn");
+        tokio::io::AsyncWriteExt::write_all(&mut file, b"{\"head\":")
+            .await
+            .expect("write torn");
+        tokio::io::AsyncWriteExt::flush(&mut file)
+            .await
+            .expect("flush torn");
+        drop(file);
+
+        let store = FileCastleHeadStore::open(&path, &castle.pin)
+            .await
+            .expect("reopen");
+        let latest = store
+            .latest(vault_text(&castle))
+            .await
+            .expect("latest")
+            .expect("head");
+        assert_eq!(latest.cid(), head.cid());
+
+        store
+            .append(&stored(&castle, successor(&castle)))
+            .await
+            .expect("append after repair");
+        let text = tokio::fs::read_to_string(&path).await.expect("read");
+        assert!(text.ends_with('\n'));
+        assert_eq!(
+            store.heads(vault_text(&castle)).await.expect("heads").len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn append_rejects_a_deserialized_forged_head() {
+        let dir = TestDir::new();
+        let path = dir.0.join("castle-heads.jsonl");
+        let castle = castle();
+        let store = FileCastleHeadStore::open(&path, &castle.pin)
+            .await
+            .expect("open");
+        let mut value = serde_json::to_value(&castle.head).expect("head value");
+        value["signatures"] = serde_json::json!([]);
+        let forged: CastleHead = serde_json::from_value(value).expect("forged head");
+        let cid = forged.record_cid().expect("cid");
+        let stored: StoredCastleHead = serde_json::from_value(serde_json::json!({
+            "head": forged,
+            "cid": cid.to_string(),
+        }))
+        .expect("stored head");
+        assert!(matches!(
+            store.append(&stored).await,
+            Err(StorageError::Castle(CastleError::MissingSignatures))
+        ));
+    }
+
+    #[tokio::test]
     async fn equal_sequence_requires_equal_cid() {
         let dir = TestDir::new();
         let path = dir.0.join("castle-heads.jsonl");
         let castle = castle();
-        let head = stored(castle.head.clone());
-        let store = FileCastleHeadStore::open(&path).await.expect("open");
+        let head = stored(&castle, castle.head.clone());
+        let store = FileCastleHeadStore::open(&path, &castle.pin)
+            .await
+            .expect("open");
         store.append(&head).await.expect("first");
         store.append(&head).await.expect("idempotent");
         assert_eq!(
@@ -392,6 +523,7 @@ mod tests {
         );
 
         let fork = stored(
+            &castle,
             CastleHead::genesis(
                 &castle.pin,
                 &castle.tak,
@@ -419,9 +551,11 @@ mod tests {
         let dir = TestDir::new();
         let path = dir.0.join("castle-heads.jsonl");
         let castle = castle();
-        let store = FileCastleHeadStore::open(&path).await.expect("open");
+        let store = FileCastleHeadStore::open(&path, &castle.pin)
+            .await
+            .expect("open");
         store
-            .append(&stored(castle.head.clone()))
+            .append(&stored(&castle, castle.head.clone()))
             .await
             .expect("genesis");
         let head2 = successor(&castle);
@@ -448,7 +582,7 @@ mod tests {
             )
             .expect("head3");
         assert!(matches!(
-            store.append(&stored(head3.clone())).await,
+            store.append(&stored(&castle, head3.clone())).await,
             Err(StorageError::Castle(CastleError::SequenceGap))
         ));
         // A different genesis has the same sequence but the wrong prev for the
@@ -477,22 +611,24 @@ mod tests {
             )
             .expect("fork head2");
         assert!(matches!(
-            store.append(&stored(fork_head2)).await,
+            store.append(&stored(&castle, fork_head2)).await,
             Err(StorageError::Castle(CastleError::PrevMismatch))
         ));
 
-        store.append(&stored(head2)).await.expect("head2");
-        store.append(&stored(head3)).await.expect("head3");
+        store.append(&stored(&castle, head2)).await.expect("head2");
+        store.append(&stored(&castle, head3)).await.expect("head3");
     }
 
     #[tokio::test]
-    async fn lower_epoch_and_malformed_lines_fail_closed() {
+    async fn invalid_epoch_and_malformed_lines_fail_closed() {
         let dir = TestDir::new();
         let path = dir.0.join("castle-heads.jsonl");
         let castle = castle();
-        let store = FileCastleHeadStore::open(&path).await.expect("open");
+        let store = FileCastleHeadStore::open(&path, &castle.pin)
+            .await
+            .expect("open");
         store
-            .append(&stored(castle.head.clone()))
+            .append(&stored(&castle, castle.head.clone()))
             .await
             .expect("genesis");
 
@@ -501,8 +637,8 @@ mod tests {
         value["epoch"] = serde_json::json!(0);
         let lower: CastleHead = serde_json::from_value(value).expect("head");
         assert!(matches!(
-            store.append(&stored(lower)).await,
-            Err(StorageError::Castle(CastleError::EpochRegression))
+            StoredCastleHead::new(lower, &castle.pin),
+            Err(CastleError::InvalidEpoch)
         ));
 
         let mut file = tokio::fs::OpenOptions::new()
@@ -528,8 +664,10 @@ mod tests {
         let dir = TestDir::new();
         let path = dir.0.join("castle-heads.jsonl");
         let castle = castle();
-        let head = stored(castle.head.clone());
-        let store = FileCastleHeadStore::open(&path).await.expect("open");
+        let head = stored(&castle, castle.head.clone());
+        let store = FileCastleHeadStore::open(&path, &castle.pin)
+            .await
+            .expect("open");
         store.append(&head).await.expect("append");
         let text = tokio::fs::read_to_string(&path).await.expect("read");
         let tampered = text.replace(
@@ -546,7 +684,9 @@ mod tests {
         tokio::fs::write(&big, vec![b' '; (MAX_CASTLE_HEAD_LOG_BYTES as usize) + 1])
             .await
             .expect("write big");
-        let store = FileCastleHeadStore::open(&big).await.expect("open big");
+        let store = FileCastleHeadStore::open(&big, &castle.pin)
+            .await
+            .expect("open big");
         assert!(matches!(
             store.latest(vault_text(&castle)).await,
             Err(StorageError::ResourceLimit)
@@ -559,8 +699,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = TestDir::new();
+        let castle = castle();
         let path = dir.0.join("castle-heads.jsonl");
-        let store = FileCastleHeadStore::open(&path).await.expect("open");
+        let store = FileCastleHeadStore::open(&path, &castle.pin)
+            .await
+            .expect("open");
         let mode = tokio::fs::metadata(&path)
             .await
             .expect("metadata")
@@ -573,7 +716,7 @@ mod tests {
         let link = dir.0.join("link.jsonl");
         std::os::unix::fs::symlink(&path, &link).expect("symlink");
         assert!(matches!(
-            FileCastleHeadStore::open(&link).await,
+            FileCastleHeadStore::open(&link, &castle.pin).await,
             Err(StorageError::InvalidPath)
         ));
     }
@@ -584,7 +727,8 @@ mod tests {
         assert!(matches!(
             StoredCastleHead::from_parts(
                 castle.head,
-                "bafyreiezfiv2kquv52fyefq2eqg7fwbybo2dfkkjbrho72mwh5mm44u7zq"
+                "bafyreiezfiv2kquv52fyefq2eqg7fwbybo2dfkkjbrho72mwh5mm44u7zq",
+                &castle.pin
             ),
             Err(CastleError::InvalidCid)
         ));

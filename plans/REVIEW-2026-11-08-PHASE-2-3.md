@@ -199,7 +199,36 @@ Named negative tests to map: per R6, map each spec-named negative test to a test
 
 Window "before Phase 4": F-01 (manifest `+1` guard), F-02 (transient refresh retry), F-04 (propagate directory fsync error), F-05 (stale state rejection), F-06 (auditor in `update_head`), F-07 (epoch-key binding), F-08 (torn-line repair), F-09 (TAK verification on append), F-12 (NotGranted vs ResourceLimit), F-14 (member-device validation), F-17 (pin binding on `VerifiedCastleHead`). Window "documented": F-03 (zeroization carrier), F-10 (remove dead code), F-11 (key-source requirements), F-16 (idempotency). Registry/doc corrections: separate follow-up commit.
 
-## 11. Limits
+## 11. Fix status (2026-11-17)
+
+All findings in the "before Phase 4" and "documented" windows are addressed on
+`fix/pre-phase4-review-fixes` (issue #5). Regression test names are workspace
+tests unless marked otherwise.
+
+| Finding | Status | Regression coverage |
+| --- | --- | --- |
+| F-01 | Fixed: `update_manifest` requires exactly `current + 1`. | `manifest_update_rejects_a_sequence_skip` |
+| F-02 | Fixed: only 400/401/403 refresh failures mark the session `Dead`; 429/5xx remain retryable. | `transient_refresh_failure_keeps_the_session_retryable`, `failed_refresh_marks_the_session_dead` |
+| F-03 | Fixed: the login body is serialized into a `Zeroizing` buffer from a borrowed password. `reqwest` still owns one transport copy, documented at the send site. | Static |
+| F-04 | Fixed: directory fsync errors propagate; unsupported-platform `InvalidInput`/`Unsupported` remain explicit. | `cargo clippy` gate |
+| F-05 | Fixed: item/grant writes re-check the head CID and commit with a store-revision CAS. | `stale_checked_state_cannot_append_after_a_head_transition` |
+| F-06 | Fixed: `update_head` audits the merged pre/post record set before writing. | `update_head_rejects_a_missing_current_epoch_cenvelope` |
+| F-07 | Fixed: `EpochKey` carries its epoch; seal, reseal, open, epoch links, and resolution reject mismatches. | `reseal_rejects_a_key_bound_to_another_epoch` |
+| F-08 | Fixed: a torn final checkpoint line is ignored on read and repaired before append. | `torn_final_line_is_ignored_and_repaired` |
+| F-09 | Fixed: `StoredCastleHead::new`/`from_parts` and the file store verify the TAK; stored lines are re-verified on read. | `append_rejects_a_deserialized_forged_head` |
+| F-10 | Fixed: test-only transitions are `#[cfg(test)]`; the stale `allow(dead_code)` is gone. | `cargo clippy` gate |
+| F-11 | Fixed: rotations reject all-zero epoch keys and PUK seeds; the API documents caller key sources. | `rotation_rejects_all_zero_epoch_keys` |
+| F-12 | Fixed: a completed grant scan returns `NotGranted`, not `ResourceLimit`. | `a_missing_grant_is_not_reported_as_a_resource_limit` |
+| F-13 | Fixed: active members require an active device, and caller history limits have hard ceilings. | `active_members_require_an_active_device`, `caller_history_limits_have_a_hard_ceiling` |
+| F-14 | Fixed: the session counts observed `upload_blob` calls, not plan arithmetic. | `session_sends_exactly_the_planned_uploads_and_records` |
+| F-15 | Fixed: blob size/CID checks use shared `verify_blob_reference`/`verify_blob_bytes` helpers. | Existing blob-gate tests |
+| F-16 | Documented: `initialize` is not idempotent; the head is the only commit point. | Doc-only |
+| F-17 | Fixed: `VerifiedCastleHead` binds the TAK `did:key` and every record/rotation/audit path checks the pin. | `verified_head_is_bound_to_the_trust_pin` |
+
+Residual: F-03's transport copy is inside `reqwest`; eliminating it needs a
+custom request body. The error text and application-side buffers are zeroized.
+
+## 12. Limits
 
 - This is an engineering review, not a cryptographic proof or external audit.
 - Castle has no sibling implementation to check against. Only independent record CIDs and AAD vectors apply (CONTEXT.md).

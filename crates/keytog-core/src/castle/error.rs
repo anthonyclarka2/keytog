@@ -51,6 +51,9 @@ pub enum CastleError {
     /// A Castle epoch is zero.
     #[error("Castle epoch must be at least 1")]
     InvalidEpoch,
+    /// A rotation input is all-zero key material.
+    #[error("Castle rotation key material must not be all zero")]
+    InsecureKeyMaterial,
     /// A Castle epoch exceeds the ATProto safe-integer range.
     #[error("Castle epoch is outside the supported range")]
     EpochOutOfRange,
@@ -96,6 +99,9 @@ pub enum CastleError {
     /// Removing a device would leave its member with no active device.
     #[error("cannot remove a member's last active device")]
     LastDevice,
+    /// An active member has no active device in the head.
+    #[error("an active Castle member has no active device")]
+    ActiveMemberWithoutDevice,
     /// The head exceeds a configured member, device, or history bound.
     #[error("Castle history exceeds the configured limit")]
     HistoryLimit,
