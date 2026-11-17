@@ -71,8 +71,9 @@ chunked authenticated containers).
   newline-delimited anchor log; `TownRepository` owns initialize, manifest
   revision, atomic append, and paginated load. `plans/PHASE-2.md` and
   `plans/PHASE-2-SPLIT.md` record the slices and the execution base (`1ee12c9`).
-  The default suite is 243 tests plus one ignored live-PDS test; all Phase 2
-  gates pass, including MSRV 1.90 and `cargo deny check`.
+  Phase 2 completed with 243 tests plus one ignored live-PDS test; the current
+  workspace suite is 401 passed plus one ignored live-PDS test after Phase 3.
+  All Phase 2 gates pass, including MSRV 1.90 and `cargo deny check`.
 - Phase 2 post-completion hardening (2026-11-06): PDS uploads verify that the
   returned blob CID equals the local raw CID; the XRPC client enforces
   configurable connect/request timeouts (10 s / 60 s defaults); error messages
@@ -103,18 +104,28 @@ chunked authenticated containers).
 - State-machine review fixes (2026-11-08): SM-1 through SM-7 and SM-10 are
   fixed, including a `VerifiedCastleHead` typestate, Town writer cursor and
   store-revision CAS, PDS session states, and anchor partial-line repair.
-  SM-7/SM-8 cross-process locks and SM-16 (Castle checkpoint/revocation/cadence)
-  remain. `plans/STATE-MACHINES.md` is the registry.
+  SM-7/SM-8 cross-process locks remain before multi-process use. SM-16 is
+  encoded: the Castle repository head-pins item/grant writes, audits before
+  `update_head`, and the checkpoint verifies the TAK and repairs torn lines.
+  `plans/STATE-MACHINES.md` is the registry.
+- Phase 2/3 review fixes (2026-11-17, `037da41`): all pre-Phase-4 findings in
+  `plans/REVIEW-2026-11-08-PHASE-2-3.md` are closed. Manifest revisions require
+  `+1`; transient PDS refresh failures stay retryable; `EpochKey` is bound to its
+  epoch; item/grant writes re-check the head CID and CAS commit; the checkpoint
+  verifies the TAK and repairs torn lines; `VerifiedCastleHead` binds the TAK
+  pin; active members require an active device; rotation rejects all-zero key
+  material; the session counts observed uploads. The next work is Phase 4
+  (Keep).
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key
   hierarchy, `hpke 0.15.1` (`XWing` PQ KEM), `badge.blue` attestations, PDS
   MIME-sniffing (`file-type`), Spaces blob isolation, and Keybase server
   feasibility.
-- No open architectural questions block Phase 3 execution. D2 remains the
+- No open architectural questions block Phase 4 execution. D2 remains the
   placeholder `dev.keytog.*` NSID namespace; production Town records stay blocked
-  until it is replaced with the production reverse-DNS domain. Phase 3 choices
-  are recorded in the decisions table below.
+  until it is replaced with the production reverse-DNS domain. Phase 3 and
+  Phase 4 choices are recorded in the decisions table below.
 
 ## Non-negotiables
 
@@ -275,3 +286,10 @@ and any user-facing account-setup flow.
     backup-keys research, Space-preferred default (Track B), and
     zone-reference docs + usability tasks + production gate with
     `dev.keytog.*` placeholder kept (Track C). Three-track split.
+12. ~~Apply the Phase 2/3 review pre-Phase-4 fixes.~~ Completed 2026-11-17
+    (`037da41`); see `plans/REVIEW-2026-11-08-PHASE-2-3.md` §11.
+13. Execute `plans/PHASE-4.md` (Keep gate) from `037da41`.
+14. Execute `plans/PHASE-5.md` (multi-replica sync, Spaces, restore drill, and
+    CLI).
+15. Execute `plans/PHASE-6.md` (adversarial harness, production hardening, and
+    documentation).

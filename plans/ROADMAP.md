@@ -1,19 +1,21 @@
 # Roadmap: `keytog` (ATProto Town / Castle / Keep)
 
-**Status:** Active. Principal decisions D1–D10 confirmed 2026-11-03. Phases 0–2
-are complete: scaffold and KAT harness, `tck-frame/v1` and adversary inspector,
-then the storage seam, MIME gate, Town gate, local anchor log, and
-`TownRepository`. Phase 2 is recorded in `plans/PHASE-2.md`. Phase 3 (Castle /
-Ramparts) completed 2026-11-08: Track A (head, envelopes, epoch links, items,
-grants, auditor, cadence, vectors, and gate-chain tests) and Track B (fixed
-MIME gate, checkpoint, hostile mutations, repository, object/grant path, and
-session executor) are in place. Phase 4 is next. Phase 2
-post-completion hardening (2026-11-06) adds upload CID verification, XRPC
-timeouts, error redaction, append/update verification, and anchor `O_NOFOLLOW`;
-`SECURITY.md` records the pre-alpha posture and known limitations. Post-review
-fixes (2026-11-03) are recorded in `plans/RESEARCH-atproto-keybase.md` Revision
-2.1 and in each phase file. D2 remains the `dev.keytog.*` placeholder;
-production Town records remain blocked until it is replaced.
+**Status:** Active. Principal decisions D1–D10 confirmed 2026-11-03.
+**Phase status:** Phases 0–3 complete; Phase 4 (Keep) is next; Phases 5–6 are
+planned. Phase 0 built the scaffold and KAT harness; Phase 1 added
+`tck-frame/v1` and the adversary inspector; Phase 2 added the storage seam, MIME
+gate, Town gate, local anchor log, and `TownRepository`; Phase 3 completed
+Castle/Ramparts on 2026-11-08 (Track A: head, envelopes, epoch links, items,
+grants, auditor, cadence, vectors, and gate-chain tests; Track B: fixed MIME
+gate, checkpoint, hostile mutations, repository, object/grant path, and session
+executor). The 2026-11-17 Phase 2/3 review fixes closed the pre-Phase-4 window
+(see `plans/REVIEW-2026-11-08-PHASE-2-3.md` §11). Phase 2 post-completion
+hardening (2026-11-06) added upload CID verification, XRPC timeouts, error
+redaction, append/update verification, and anchor `O_NOFOLLOW`; `SECURITY.md`
+records the pre-alpha posture and known limitations. Post-review fixes
+(2026-11-03) are recorded in `plans/RESEARCH-atproto-keybase.md` Revision 2.1
+and in each phase file. D2 remains the `dev.keytog.*` placeholder; production
+Town records remain blocked until it is replaced.
 **Architecture & Evidence:** `plans/RESEARCH-atproto-keybase.md`.
 **User Safety Input:** `plans/USER-MISTAKES.md`. Apply the CLI foundation
 guardrails before the first user-facing CLI flow, and the phase-specific
@@ -188,19 +190,18 @@ crash-point tests for concurrent batches and journals, and `trybuild`
 compile-fail tests only for security-critical typestates such as
 `VerifiedCastleHead` and checked checkpoints.
 
-Status from the registry (2026-11-08):
+Status from the registry (2026-11-17):
 
-1. **Fixed:** `SM-1`, `SM-2`, `SM-3`, `SM-4`, `SM-5`, `SM-6`, and `SM-10`.
-   Storage batches are guarded, Castle records require `VerifiedCastleHead`,
-   Town writes use a writer cursor and store revision, PDS sessions have an
-   explicit state, and Town manifests require genesis sequence 1.
+1. **Fixed:** `SM-1` through `SM-6`, `SM-10`, and `SM-16`. Storage batches are
+   guarded, Castle records require a pin-bound `VerifiedCastleHead`, Town writes
+   use a writer cursor and store revision, PDS sessions separate transient from
+   permanent refresh failures, and Town manifests require genesis sequence 1
+   and `+1` revisions. Castle item/grant writes are head-pinned and CAS
+   committed; `update_head` audits before writing; the checkpoint verifies the
+   TAK and repairs torn lines.
 2. **Partially fixed:** `SM-7` (same-instance reader/writer lock) and `SM-8`
    (partial-line repair). Interprocess locks remain before multi-process use.
-3. **Partially fixed:** `SM-16`. A5 added `compare_checkpoint`, the rotation,
-   PUK-rotation, and device-revocation plans, and the auditor. A6 added the
-   validated cadence and session plan. Track B still needs the typed repository
-   state.
-4. **Documented:** `SM-11` through `SM-13` in `SECURITY.md`. No local check can
+3. **Documented:** `SM-11` through `SM-13` in `SECURITY.md`. No local check can
    substitute for trusted time or a trusted append-only log.
 
 ## Code-quality backlog

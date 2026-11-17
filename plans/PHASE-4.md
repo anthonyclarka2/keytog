@@ -1,10 +1,13 @@
 # Phase 4: The Keep Gate
 
 **Status:** Planned 2026-11-09. Pending execution.
-**Execution base:** the `main` commit containing this plan; both worktrees start there.
+**Execution base:** `037da41` (`dev` after the Phase 2/3 review fixes); both
+worktrees start there.
 **Seams under test:** Seam 1 (`keytog-core` Keep model, crypto, verifier, and
 auditor) and Seam 2 (`keytog-atproto` Keep repository, checkpoint, and session
 executor).
+**State machines:** SM-19–SM-24 in `plans/STATE-MACHINES.md` (head, envelopes and
+epoch links, index, checkpoint, session cadence, and shred).
 
 ## Goal
 

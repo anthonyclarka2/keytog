@@ -700,8 +700,8 @@ steps, stale heads, wrong-width wraps, signature-before-unwrap on the
 `cenvelope`, `deviceEnvelope`, `pukRotation`, and `castleEpochLink` paths,
 rotation seal binding, generation gaps, and chain branches. Epoch-link cases
 build their epoch-2/3 heads with a white-box re-signed fixture because
-`CastleHead::rotate_epoch` (3.A5) is the only public epoch transition; replace
-that fixture once 3.A5 lands. The `to_epoch > head.epoch()` filter in
+`VerifiedCastleHead::rotate_epoch` (3.A5) is the only public epoch transition;
+the fixture remains for white-box cases that need an unsigned intermediate head. The `to_epoch > head.epoch()` filter in
 `resolve_epoch` and the `head_seq > head.head_seq()` filter in `resolve_puk`
 are redundant with per-record `verify`: the walk never retrieves such a record,
 or `verify` rejects it. They stay as defense-in-depth and are not separately

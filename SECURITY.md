@@ -83,8 +83,9 @@ bounty.
   yet take an interprocess lock.
 - PDS repo CAR commit/MST verification is deferred to Phase 5.
   `PublicPdsAdapter::export_repo` returns untrusted bytes.
-- Castle/Keep sender authentication, fixed write cadence, and timing jitter are
-  Phases 3/4. Town timestamps are public by design.
+- Castle sender authentication, fixed write cadence, and timing jitter landed in
+  Phase 3. Keep sender authentication, fixed write cadence, and timing jitter are
+  Phase 4. Town timestamps are public by design.
 - Town payloads are public and caller-supplied. There is no EXIF or location
   scrubber; a future media writer must add one.
 - `dev.keytog.*` NSIDs are placeholders. Production Town writes are blocked by
