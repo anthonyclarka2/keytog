@@ -16,19 +16,29 @@ and open questions.
 
 ## Verification
 
-Run these after Rust changes, once the crate exists:
+Run these after Rust changes and report the fresh output:
 
 ```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo check
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo check --workspace --all-targets --locked
 ```
 
-Do not claim completion without fresh output. Every bug fix gets a regression
-test. Crypto behavior gets a known-answer vector from a spec or a sibling
-implementation; a round trip through our own code proves consistency, not
-compatibility.
+Do not claim completion without fresh output. When a change touches the CLI,
+run the binary or its entry point and confirm it starts.
+
+## Testing
+
+- Work test-first (`tdd`); read `testing-patterns` before choosing test shape.
+- Every behavior change starts with a failing test. Every bug fix gets a
+  regression test. Every feature gets unit tests plus an end-to-end or
+  integration test at its seam.
+- Crypto behavior gets a known-answer vector from a spec or a sibling
+  implementation; a round trip through our own code proves consistency, not
+  compatibility.
+- A task is complete only when every affected test passes and the application
+  still starts and works.
 
 ## Crypto rules
 
@@ -42,11 +52,61 @@ compatibility.
 - Add a dependency only when it removes more risk than it introduces; note the
   choice in `CONTEXT.md`.
 
-## Workflow
+## Subagents
 
-- Use `rust-skills`, `tdd`, `codebase-design`, and `caveman` for this repo. Use
-  `writing-for-agents` when editing this file or `CONTEXT.md`.
-- Prefer small, targeted changes. Read a file before writing it.
-- Keep `plans/ROADMAP.md` and `plans/PHASE-*.md` current once plans exist; a
-  behavior or decision change updates them and `CONTEXT.md`.
-- Commit after a task with a descriptive message.
+- Use subagents where possible, especially for independent research, mechanical
+  edits, and parallel tracks.
+- Include subagent use in plans.
+- Give every writing subagent its own worktree under `./.worktrees/`.
+
+## Communication
+
+- Say "I will", not "let me".
+
+## Git
+
+- `dev` is the base branch. Create or reuse a task branch in a worktree under
+  `./.worktrees/`; task changes never land directly on `dev`.
+- Update the task branch from the latest `dev` before starting.
+- After verification, commit, push, and open a pull request targeting `dev`.
+  Check for merge conflicts and fix them.
+- Merge the pull request only when the user has explicitly authorized auto-merge;
+  otherwise report the pull request and let the user merge. Merges to `main`
+  always require explicit approval.
+- After the pull request merges, delete the task branch and its worktree.
+- End every commit message with this trailer on its own line, preceded by a
+  blank line:
+
+  `Co-authored-by: <harness> $MODELNAME <5565189+anthonyclarka2@users.noreply.github.com>`
+
+  `<harness>` is the name of the agent you are running as, for example
+  `OpenCode v2`, `albedo`, or `maki`. `$MODELNAME` is the model that did the
+  work. The GitHub noreply form links the co-author to the account; the bare
+  `username@` form does not resolve. Never substitute another identity.
+
+## Issue workflow
+
+1. Read the issue from GitHub.
+2. Comment that the issue is in progress.
+3. Create the task worktree and branch from the latest `dev`.
+4. Meet the testing requirements above.
+5. Commit, push, and open a pull request targeting `dev`.
+6. Check for merge conflicts and fix them before continuing.
+7. Comment on the issue with an implementation summary and the pull request link.
+8. Inform the user. They merge unless they explicitly authorized auto-merge.
+9. After the pull request merges, delete the stale branch and worktree.
+10. Confirm the pull request merged, then update and close the issue.
+11. Report what changed and confirm the workflow is complete.
+
+## Feature workflow
+
+1. Read the plan documents: `CONTEXT.md`, `plans/ROADMAP.md`, and the relevant
+   `plans/PHASE-*.md`.
+2. Check GitHub issues for the feature. If none exists, create one that documents
+   the feature.
+3. Follow the issue workflow with that issue.
+
+## Planning documents
+
+A behavior or decision change updates the affected `plans/PHASE-*.md`,
+`plans/ROADMAP.md`, and `CONTEXT.md`. Keep them current.
