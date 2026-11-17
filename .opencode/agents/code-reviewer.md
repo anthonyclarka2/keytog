@@ -1,7 +1,7 @@
 ---
 description: Reviews changed code for real defects and writes evidenced findings in a fixed schema. Never edits or fixes code.
 mode: subagent
-model: opencode-go/gemini-4-argon
+model: opencode-go/glm-5.3
 permissions:
   - action: edit
     resource: "*"
