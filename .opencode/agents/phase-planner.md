@@ -1,7 +1,7 @@
 ---
 description: Plans the implementation of a roadmap phase into concrete, ordered tasks. Writes a plan; never writes code.
 mode: subagent
-model: opencode-go/deepseek-v4.1-flash
+model: google/antigravity-gemini-4-argon-medium
 permissions:
   - action: edit
     resource: "*"

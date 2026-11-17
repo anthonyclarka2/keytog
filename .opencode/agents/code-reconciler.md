@@ -1,7 +1,7 @@
 ---
 description: Reviews changed code independently, then adjudicates every finding from an existing review into a single merged fix list.
 mode: subagent
-model: opencode-go/gpt-6-luna
+model: openai/gpt-6.1-sol
 permissions:
   - action: edit
     resource: "*"

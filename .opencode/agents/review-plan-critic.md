@@ -1,7 +1,7 @@
 ---
 description: Reviews a review plan against the actual change and writes a corrected review plan. Does not review code.
 mode: subagent
-model: opencode-go/gpt-6-luna
+model: openai/gpt-6.1-sol
 permissions:
   - action: edit
     resource: "*"

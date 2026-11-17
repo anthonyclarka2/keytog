@@ -1,7 +1,7 @@
 ---
 description: Reviews an implementation plan for factual errors against the actual codebase and writes a corrected plan. Never implements.
 mode: subagent
-model: opencode-go/gpt-6-luna
+model: openai/gpt-6.1-sol
 permissions:
   - action: edit
     resource: "*"

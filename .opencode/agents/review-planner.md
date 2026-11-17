@@ -1,7 +1,7 @@
 ---
 description: Plans how a code change should be reviewed — risk areas, files to inspect, checks to run. Produces a review plan, not findings.
 mode: subagent
-model: opencode-go/gemini-4-argon
+model: google/antigravity-gemini-4-argon-medium
 permissions:
   - action: edit
     resource: "*"
