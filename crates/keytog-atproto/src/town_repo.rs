@@ -140,7 +140,11 @@ impl TownRepository {
         // before using its manifest sequence or entry head.
         TownVerifier::new(&current_manifest, &current_head, None, trust_pin)
             .map_err(StorageError::Town)?;
-        if manifest.manifest_seq() <= current_manifest.manifest_seq() {
+        let expected_seq = current_manifest
+            .manifest_seq()
+            .checked_add(1)
+            .ok_or(StorageError::InvalidRecord)?;
+        if manifest.manifest_seq() != expected_seq {
             return Err(StorageError::InvalidRecord);
         }
         if town_head.entry_seq() != current_head.entry_seq()

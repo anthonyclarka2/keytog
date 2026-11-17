@@ -94,11 +94,11 @@ fn anonymous_scraper_cannot_open_whole_castle_or_mousehole_items() {
     )
     .expect("genesis");
     let head = head.verified(&pin).expect("head");
-    let epoch_key = EpochKey::from_bytes([9u8; 32]);
+    let epoch_key = EpochKey::from_bytes(1, [9u8; 32]);
     let (whole, _, _) = item(&pin, &head, &principal.signing, &epoch_key);
 
     assert!(matches!(
-        whole.open_verified(&pin, &head, &EpochKey::from_bytes([8u8; 32])),
+        whole.open_verified(&pin, &head, &EpochKey::from_bytes(1, [8u8; 32])),
         Err(CastleError::Authentication)
     ));
 
@@ -142,7 +142,7 @@ fn hostile_pds_tampering_and_relocation_are_rejected() {
         &pin,
         &head,
         &principal.signing,
-        &EpochKey::from_bytes([9u8; 32]),
+        &EpochKey::from_bytes(1, [9u8; 32]),
     );
     item.verify(&pin, &head).expect("honest record verifies");
 
@@ -194,8 +194,8 @@ fn compliant_and_removed_members_follow_the_epoch_link() {
         )
         .expect("add removed");
     let old_head = head.verified(&pin).expect("head");
-    let current = EpochKey::from_bytes([0x30; 32]);
-    let next = EpochKey::from_bytes([0x31; 32]);
+    let current = EpochKey::from_bytes(1, [0x30; 32]);
+    let next = EpochKey::from_bytes(2, [0x31; 32]);
     let (old_item, _, _) = item(&pin, &old_head, &compliant.signing, &current);
 
     let plan = old_head
@@ -240,7 +240,7 @@ fn compliant_and_removed_members_follow_the_epoch_link() {
     let new_item = item(&pin, &new_head, &compliant.signing, &next);
     assert!(matches!(
         new_item.0.open_verified(&pin, &new_head, &current),
-        Err(CastleError::Authentication)
+        Err(CastleError::EpochMismatch)
     ));
     let _ = removed.puk;
     let _ = removed.signing;
@@ -274,8 +274,8 @@ fn compromised_device_loses_the_next_epoch_and_new_grants() {
         .add_member(&pin, &tak, extra.member, vec![extra.device])
         .expect("add member");
     let old_head = head.verified(&pin).expect("head");
-    let current = EpochKey::from_bytes([0x30; 32]);
-    let next = EpochKey::from_bytes([0x31; 32]);
+    let current = EpochKey::from_bytes(1, [0x30; 32]);
+    let next = EpochKey::from_bytes(2, [0x31; 32]);
     let new_puk = Puk::from_seed(&[0x40; 32]);
     let plan = old_head
         .revoke_device(

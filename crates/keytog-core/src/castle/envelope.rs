@@ -59,6 +59,9 @@ impl Cenvelope {
         member_id: CastleId,
         epoch_key: &EpochKey,
     ) -> Result<Self, CastleError> {
+        if epoch_key.epoch() != head.epoch() {
+            return Err(CastleError::EpochMismatch);
+        }
         let sender = signing_device(head, &signer.did_key())?;
         if !head.is_principal_device_active_at(sender.device_id(), head.head_seq()) {
             return Err(CastleError::UnauthorizedSender);
@@ -176,6 +179,7 @@ impl Cenvelope {
         trust_pin: &TownTrustPin,
         head: &VerifiedCastleHead<'_>,
     ) -> Result<(), CastleError> {
+        head.ensure_trust_pin(trust_pin)?;
         check_common(
             &self.record_type,
             CENVELOPE_TYPE,
@@ -235,7 +239,7 @@ impl Cenvelope {
         );
         let envelope = KeyEnvelope::from_bytes(self.wrapped.as_slice())?;
         let secret = open_secret(&puk.private_key(), &envelope, &aad)?;
-        Ok(EpochKey::from_bytes(*secret))
+        Ok(EpochKey::from_bytes(self.epoch, *secret))
     }
 }
 
@@ -398,6 +402,7 @@ impl DeviceEnvelope {
         trust_pin: &TownTrustPin,
         head: &VerifiedCastleHead<'_>,
     ) -> Result<(), CastleError> {
+        head.ensure_trust_pin(trust_pin)?;
         check_common(
             &self.record_type,
             DEVICE_ENVELOPE_TYPE,
@@ -629,6 +634,7 @@ impl PukRotation {
         trust_pin: &TownTrustPin,
         head: &VerifiedCastleHead<'_>,
     ) -> Result<(), CastleError> {
+        head.ensure_trust_pin(trust_pin)?;
         check_common(
             &self.record_type,
             PUK_ROTATION_TYPE,
@@ -732,6 +738,9 @@ impl CastleEpochLink {
             .checked_sub(1)
             .filter(|epoch| *epoch >= 1)
             .ok_or(CastleError::EpochMismatch)?;
+        if previous_key.epoch() != from_epoch || new_key.epoch() != head.epoch() {
+            return Err(CastleError::EpochMismatch);
+        }
         let sender = signing_device(head, &signer.did_key())?;
         if !head.is_principal_device_active_at(sender.device_id(), head.head_seq()) {
             return Err(CastleError::UnauthorizedSender);
@@ -827,6 +836,7 @@ impl CastleEpochLink {
         trust_pin: &TownTrustPin,
         head: &VerifiedCastleHead<'_>,
     ) -> Result<(), CastleError> {
+        head.ensure_trust_pin(trust_pin)?;
         check_common(
             &self.record_type,
             CASTLE_EPOCH_LINK_TYPE,
@@ -874,7 +884,12 @@ impl CastleEpochLink {
             self.sender_device_id,
             self.sender_head_seq,
         );
-        unwrap_previous_epoch(new_key, self.wrapped_previous.as_slice(), &aad)
+        unwrap_previous_epoch(
+            new_key,
+            self.wrapped_previous.as_slice(),
+            &aad,
+            self.from_epoch,
+        )
     }
 }
 
@@ -893,11 +908,15 @@ pub fn resolve_epoch(
     current_key: &EpochKey,
     target_epoch: u64,
 ) -> Result<EpochKey, CastleError> {
-    if target_epoch == 0 || target_epoch > head.epoch() {
+    head.ensure_trust_pin(trust_pin)?;
+    if target_epoch == 0 || target_epoch > head.epoch() || current_key.epoch() != head.epoch() {
         return Err(CastleError::EpochMismatch);
     }
     if target_epoch == head.epoch() {
-        return Ok(EpochKey::from_bytes(*current_key.expose_secret()));
+        return Ok(EpochKey::from_bytes(
+            target_epoch,
+            *current_key.expose_secret(),
+        ));
     }
 
     let mut by_from = BTreeMap::new();
@@ -911,7 +930,7 @@ pub fn resolve_epoch(
     }
 
     let mut epoch = head.epoch();
-    let mut key = EpochKey::from_bytes(*current_key.expose_secret());
+    let mut key = EpochKey::from_bytes(head.epoch(), *current_key.expose_secret());
     let mut visited = BTreeSet::new();
     while epoch > target_epoch {
         if !visited.insert(epoch) {
@@ -989,7 +1008,7 @@ mod tests {
 
     const REPOSITORY: &str = "did:plc:abcdefghijklmnopqrstuvwx";
 
-    fn v<'a>(head: &'a CastleHead, pin: &TownTrustPin) -> VerifiedCastleHead<'a> {
+    fn v<'a>(head: &'a CastleHead, pin: &'a TownTrustPin) -> VerifiedCastleHead<'a> {
         head.verified(pin).expect("verified head")
     }
 
@@ -1094,9 +1113,9 @@ mod tests {
         let tak = tak();
         let pin = pin_for(&tak);
         let (head1, _, _, _, signing, _) = genesis(&tak, &pin);
-        let key1 = EpochKey::from_bytes([1u8; 32]);
-        let key2 = EpochKey::from_bytes([2u8; 32]);
-        let key3 = EpochKey::from_bytes([3u8; 32]);
+        let key1 = EpochKey::from_bytes(1, [1u8; 32]);
+        let key2 = EpochKey::from_bytes(2, [2u8; 32]);
+        let key3 = EpochKey::from_bytes(3, [3u8; 32]);
 
         let head2 = successor_with_epoch(&v(&head1, &pin), &tak, &pin, 2);
         let link1 =
@@ -1148,8 +1167,8 @@ mod tests {
         let pin = pin_for(&tak);
         let (head1, _, _, _, signing, _) = genesis(&tak, &pin);
         let head2 = successor_with_epoch(&v(&head1, &pin), &tak, &pin, 2);
-        let key1 = EpochKey::from_bytes([1u8; 32]);
-        let key2 = EpochKey::from_bytes([2u8; 32]);
+        let key1 = EpochKey::from_bytes(1, [1u8; 32]);
+        let key2 = EpochKey::from_bytes(2, [2u8; 32]);
         let mut link =
             CastleEpochLink::seal(&pin, &v(&head2, &pin), &signing, &key1, &key2).expect("link");
 
@@ -1222,7 +1241,7 @@ mod tests {
             puk1.public_key().to_bytes()
         );
 
-        let epoch_key = EpochKey::from_bytes([9u8; 32]);
+        let epoch_key = EpochKey::from_bytes(1, [9u8; 32]);
         let old_envelope = Cenvelope::seal(
             &pin,
             &v(&head1, &pin),
@@ -1342,7 +1361,7 @@ mod tests {
         let head = head
             .add_member(&pin, &tak, second.clone(), vec![second_device.clone()])
             .expect("add member");
-        let epoch_key = EpochKey::from_bytes([9u8; 32]);
+        let epoch_key = EpochKey::from_bytes(1, [9u8; 32]);
 
         let forged = forge_cenvelope(
             &pin,
@@ -1385,7 +1404,7 @@ mod tests {
         let tak = tak();
         let pin = pin_for(&tak);
         let (head, principal, _, puk, signing, _) = genesis(&tak, &pin);
-        let key = EpochKey::from_bytes([9u8; 32]);
+        let key = EpochKey::from_bytes(1, [9u8; 32]);
         let mut envelope =
             Cenvelope::seal(&pin, &v(&head, &pin), &signing, principal.member_id(), &key)
                 .expect("cenvelope");
@@ -1409,6 +1428,24 @@ mod tests {
         ));
     }
     #[test]
+    fn verified_head_is_bound_to_the_trust_pin() {
+        let tak = tak();
+        let pin = pin_for(&tak);
+        let (head, principal, _, _, signing, _) = genesis(&tak, &pin);
+        let key = EpochKey::from_bytes(1, [9u8; 32]);
+        let envelope =
+            Cenvelope::seal(&pin, &v(&head, &pin), &signing, principal.member_id(), &key)
+                .expect("cenvelope");
+
+        let other_tak = TakSigningKey::from_seed(&[9u8; 32]).expect("other TAK");
+        let other_pin = pin_for(&other_tak);
+        assert!(matches!(
+            envelope.verify(&other_pin, &v(&head, &pin)),
+            Err(CastleError::TakSignerMismatch)
+        ));
+    }
+
+    #[test]
     fn epoch_link_rejects_unauthorized_and_removed_senders() {
         let tak = tak();
         let pin = pin_for(&tak);
@@ -1418,13 +1455,13 @@ mod tests {
         let head2 = head1
             .add_member(&pin, &tak, second, vec![second_device])
             .expect("add member");
-        let key2 = EpochKey::from_bytes([2u8; 32]);
-        let key3 = EpochKey::from_bytes([3u8; 32]);
+        let key1 = EpochKey::from_bytes(1, [1u8; 32]);
+        let key2 = EpochKey::from_bytes(2, [2u8; 32]);
 
         // A member device is not a principal device.
         let head2 = successor_with_epoch(&v(&head2, &pin), &tak, &pin, 2);
         assert!(matches!(
-            CastleEpochLink::seal(&pin, &v(&head2, &pin), &second_signing, &key2, &key3),
+            CastleEpochLink::seal(&pin, &v(&head2, &pin), &second_signing, &key1, &key2),
             Err(CastleError::UnauthorizedSender)
         ));
 
@@ -1438,12 +1475,12 @@ mod tests {
 
         // A removed principal device cannot seal against the later head.
         assert!(matches!(
-            CastleEpochLink::seal(&pin, &v(&head4, &pin), &extra_signing, &key2, &key3),
+            CastleEpochLink::seal(&pin, &v(&head4, &pin), &extra_signing, &key1, &key2),
             Err(CastleError::UnauthorizedSender)
         ));
 
         // A link signed before removal still verifies at its own sequence.
-        let mut link = CastleEpochLink::seal(&pin, &v(&head3, &pin), &extra_signing, &key2, &key3)
+        let mut link = CastleEpochLink::seal(&pin, &v(&head3, &pin), &extra_signing, &key1, &key2)
             .expect("link");
         link.verify(&pin, &v(&head4, &pin))
             .expect("historical sender stays verifiable");
@@ -1469,9 +1506,9 @@ mod tests {
         let (head1, _, _, _, signing, _) = genesis(&tak, &pin);
         let head2 = successor_with_epoch(&v(&head1, &pin), &tak, &pin, 2);
         let head3 = successor_with_epoch(&v(&head2, &pin), &tak, &pin, 3);
-        let key1 = EpochKey::from_bytes([1u8; 32]);
-        let key2 = EpochKey::from_bytes([2u8; 32]);
-        let key3 = EpochKey::from_bytes([3u8; 32]);
+        let key1 = EpochKey::from_bytes(1, [1u8; 32]);
+        let key2 = EpochKey::from_bytes(2, [2u8; 32]);
+        let key3 = EpochKey::from_bytes(3, [3u8; 32]);
 
         let link =
             CastleEpochLink::seal(&pin, &v(&head2, &pin), &signing, &key1, &key2).expect("link");
@@ -1533,9 +1570,9 @@ mod tests {
         let (head1, _, _, _, signing, _) = genesis(&tak, &pin);
         let head2 = successor_with_epoch(&v(&head1, &pin), &tak, &pin, 2);
         let head3 = successor_with_epoch(&v(&head2, &pin), &tak, &pin, 3);
-        let key1 = EpochKey::from_bytes([1u8; 32]);
-        let key2 = EpochKey::from_bytes([2u8; 32]);
-        let key3 = EpochKey::from_bytes([3u8; 32]);
+        let key1 = EpochKey::from_bytes(1, [1u8; 32]);
+        let key2 = EpochKey::from_bytes(2, [2u8; 32]);
+        let key3 = EpochKey::from_bytes(3, [3u8; 32]);
         let link1 =
             CastleEpochLink::seal(&pin, &v(&head2, &pin), &signing, &key1, &key2).expect("link 1");
         let link2 =

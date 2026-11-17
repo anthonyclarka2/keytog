@@ -144,7 +144,7 @@ impl<'a> CastleSessionExecutor<'a> {
                 epoch: state.head().epoch(),
                 object_id: ObjectId::new(*object.object_id.as_bytes()),
             };
-            let blobs = self
+            let (blobs, observed) = self
                 .upload_object(
                     adapter,
                     object.plaintext,
@@ -155,7 +155,7 @@ impl<'a> CastleSessionExecutor<'a> {
                     jitter,
                 )
                 .await?;
-            uploads += padded * usize::from(attempts);
+            uploads += observed;
             let item = Citem::seal(
                 trust_pin,
                 &head,
@@ -179,7 +179,7 @@ impl<'a> CastleSessionExecutor<'a> {
                 epoch: object.item.epoch(),
                 object_id: ObjectId::new(*object.item.object_id().as_bytes()),
             };
-            let blobs = self
+            let (blobs, observed) = self
                 .upload_object(
                     adapter,
                     object.plaintext,
@@ -190,7 +190,7 @@ impl<'a> CastleSessionExecutor<'a> {
                     jitter,
                 )
                 .await?;
-            uploads += padded * usize::from(attempts);
+            uploads += observed;
             let item = object.item.reseal(
                 trust_pin,
                 &head,
@@ -234,8 +234,9 @@ impl<'a> CastleSessionExecutor<'a> {
         padded: usize,
         attempts: u8,
         jitter: &JitterPolicy,
-    ) -> Result<Vec<BlobRef>, StorageError> {
+    ) -> Result<(Vec<BlobRef>, usize), StorageError> {
         let mut accepted = None;
+        let mut observed = 0usize;
         for _ in 0..attempts {
             let sealed = seal_object_with_min_padding(
                 plaintext,
@@ -251,12 +252,8 @@ impl<'a> CastleSessionExecutor<'a> {
             for chunk in sealed.chunks() {
                 self.delay.delay(jitter.sample()?).await;
                 let reference = adapter.upload_blob(chunk, GENERIC_MIME).await?;
-                if reference.size != chunk.len() as u64 {
-                    return Err(StorageError::SizeMismatch);
-                }
-                if reference.cid != atproto_dasl::compute_raw_cid(chunk).to_string() {
-                    return Err(StorageError::CidMismatch);
-                }
+                observed += 1;
+                crate::mime::verify_blob_reference(&reference, chunk)?;
                 if reference.mime_type != GENERIC_MIME {
                     all_generic = false;
                 }
@@ -266,6 +263,8 @@ impl<'a> CastleSessionExecutor<'a> {
                 accepted = Some(references);
             }
         }
-        accepted.ok_or(StorageError::MimeNotGeneric)
+        accepted
+            .map(|references| (references, observed))
+            .ok_or(StorageError::MimeNotGeneric)
     }
 }

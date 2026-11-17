@@ -71,7 +71,7 @@ fn fixture() -> Fixture {
     );
     let head =
         CastleHead::genesis(&pin, &tak, principal.clone(), vec![device.clone()]).expect("genesis");
-    let epoch_key = EpochKey::from_bytes([0x30; 32]);
+    let epoch_key = EpochKey::from_bytes(1, [0x30; 32]);
     let verified = head.verified(&pin).expect("head");
     let cenvelopes = vec![
         Cenvelope::seal(&pin, &verified, &signing, principal.member_id(), &epoch_key)
@@ -102,7 +102,7 @@ struct Open {
 
 async fn initialized(fixture: &Fixture) -> Open {
     let dir = TestDir::new();
-    let store = FileCastleHeadStore::open(&dir.0.join("heads.jsonl"))
+    let store = FileCastleHeadStore::open(&dir.0.join("heads.jsonl"), &fixture.pin)
         .await
         .expect("store");
     let adapter = MemoryAdapter::new(REPOSITORY).expect("memory");
@@ -423,7 +423,7 @@ async fn historical_epoch_objects_follow_the_signed_link() {
         .await
         .expect("append");
 
-    let next_key = EpochKey::from_bytes([0x31; 32]);
+    let next_key = EpochKey::from_bytes(2, [0x31; 32]);
     let plan = fixture
         .head
         .verified(&fixture.pin)
@@ -566,5 +566,105 @@ async fn list_items_enforces_the_item_cap() {
     assert!(matches!(
         CastleRepository::list_items(&open.adapter, &fixture.pin, &state, &limits).await,
         Err(StorageError::ResourceLimit)
+    ));
+}
+
+#[tokio::test]
+async fn a_missing_grant_is_not_reported_as_a_resource_limit() {
+    let fixture = fixture();
+    let open = initialized(&fixture).await;
+    let state = CastleRepository::load_state(
+        &open.adapter,
+        &fixture.pin,
+        &open.store,
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("state");
+    let checked = state.require_checked().expect("checked");
+
+    let granted_id = CastleId::from_bytes([0x7a; 16]);
+    let granted_dek = ObjectDek::from_bytes([0x0a; 32]);
+    let granted_blobs = upload_chunks(
+        &open.adapter,
+        &seal_payload(
+            &CastlePayloadHeader::from_unix(1_700_000_000, "file").expect("header"),
+            b"granted",
+            &granted_dek,
+            &context(&fixture, granted_id, 1),
+        ),
+    )
+    .await;
+    let granted = Citem::seal_mousehole(
+        &fixture.pin,
+        &fixture.head.verified(&fixture.pin).expect("head"),
+        &fixture.signing,
+        granted_id,
+        granted_blobs,
+    )
+    .expect("granted item");
+    CastleRepository::append_item(&open.adapter, &fixture.pin, &checked, &granted)
+        .await
+        .expect("append granted item");
+    let grant = keytog_core::castle::Grant::seal(
+        &fixture.pin,
+        &fixture.head.verified(&fixture.pin).expect("head"),
+        &fixture.signing,
+        &granted,
+        fixture.principal.member_id(),
+        &granted_dek,
+    )
+    .expect("grant");
+    CastleRepository::append_grant(&open.adapter, &fixture.pin, &checked, &granted, &grant)
+        .await
+        .expect("append grant");
+
+    let missing_id = CastleId::from_bytes([0x7b; 16]);
+    let missing_dek = ObjectDek::from_bytes([0x0b; 32]);
+    let missing_blobs = upload_chunks(
+        &open.adapter,
+        &seal_payload(
+            &CastlePayloadHeader::from_unix(1_700_000_000, "file").expect("header"),
+            b"missing",
+            &missing_dek,
+            &context(&fixture, missing_id, 1),
+        ),
+    )
+    .await;
+    let missing = Citem::seal_mousehole(
+        &fixture.pin,
+        &fixture.head.verified(&fixture.pin).expect("head"),
+        &fixture.signing,
+        missing_id,
+        missing_blobs,
+    )
+    .expect("missing item");
+    CastleRepository::append_item(&open.adapter, &fixture.pin, &checked, &missing)
+        .await
+        .expect("append missing item");
+
+    let limits = CastleLoadLimits {
+        max_grants: 1,
+        ..CastleLoadLimits::default()
+    };
+    let state = CastleRepository::load_state(&open.adapter, &fixture.pin, &open.store, &limits)
+        .await
+        .expect("bounded state");
+    let key_source = CastleKeySource {
+        epoch_key: &fixture.epoch_key,
+        member_id: fixture.principal.member_id(),
+        puk: &fixture.puk,
+    };
+    assert!(matches!(
+        CastleRepository::load_object(
+            &open.adapter,
+            &fixture.pin,
+            &state,
+            &missing.rkey().to_text(),
+            &key_source,
+            &limits,
+        )
+        .await,
+        Err(StorageError::Castle(CastleError::NotGranted))
     ));
 }

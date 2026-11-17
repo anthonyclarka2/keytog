@@ -75,7 +75,7 @@ fn fixture() -> Fixture {
     );
     let head =
         CastleHead::genesis(&pin, &tak, principal.clone(), vec![device.clone()]).expect("genesis");
-    let epoch_key = EpochKey::from_bytes([0x30; 32]);
+    let epoch_key = EpochKey::from_bytes(1, [0x30; 32]);
     let verified = head.verified(&pin).expect("head");
     let cenvelopes = vec![
         Cenvelope::seal(&pin, &verified, &signing, principal.member_id(), &epoch_key)
@@ -127,7 +127,9 @@ impl CastleHeadStore for FailStore {
 async fn initialized(fixture: &Fixture) -> (MemoryAdapter, FileCastleHeadStore, TestDir) {
     let dir = TestDir::new();
     let path = dir.0.join("castle-heads.jsonl");
-    let store = FileCastleHeadStore::open(&path).await.expect("checkpoint");
+    let store = FileCastleHeadStore::open(&path, &fixture.pin)
+        .await
+        .expect("checkpoint");
     let adapter = MemoryAdapter::new(REPOSITORY).expect("memory");
     CastleRepository::initialize(
         &adapter,
@@ -196,7 +198,7 @@ async fn checkpoint_failure_after_head_creation_leaves_it_visible() {
     );
 
     let dir = TestDir::new();
-    let store = FileCastleHeadStore::open(&dir.0.join("heads.jsonl"))
+    let store = FileCastleHeadStore::open(&dir.0.join("heads.jsonl"), &fixture.pin)
         .await
         .expect("store");
     let state =
@@ -237,7 +239,7 @@ async fn updated_head_is_cas_committed_and_checkpointed() {
         .expect("checked");
     let checked = checked_state.require_checked().expect("checked state");
     let old_head = checked.head().verified(&fixture.pin).expect("head");
-    let next_key = EpochKey::from_bytes([0x31; 32]);
+    let next_key = EpochKey::from_bytes(2, [0x31; 32]);
     let plan = old_head
         .rotate_epoch(CastleRotationParams {
             trust_pin: &fixture.pin,
@@ -272,7 +274,7 @@ async fn updated_head_is_cas_committed_and_checkpointed() {
 
     // A second update based on the stale head writes fresh staged records and
     // then fails the head CAS.
-    let other_key = EpochKey::from_bytes([0x32; 32]);
+    let other_key = EpochKey::from_bytes(2, [0x32; 32]);
     let stale_plan = old_head
         .rotate_epoch(CastleRotationParams {
             trust_pin: &fixture.pin,
@@ -325,7 +327,7 @@ async fn mutations_require_a_checked_state() {
     .await
     .expect_err("checkpoint failure");
     let dir = TestDir::new();
-    let store = FileCastleHeadStore::open(&dir.0.join("heads.jsonl"))
+    let store = FileCastleHeadStore::open(&dir.0.join("heads.jsonl"), &fixture.pin)
         .await
         .expect("store");
     let limits = CastleLoadLimits::default();
@@ -409,7 +411,7 @@ async fn unhealthy_initialization_writes_no_head() {
     let fixture = fixture();
     let adapter = MemoryAdapter::new(REPOSITORY).expect("memory");
     let dir = TestDir::new();
-    let store = FileCastleHeadStore::open(&dir.0.join("heads.jsonl"))
+    let store = FileCastleHeadStore::open(&dir.0.join("heads.jsonl"), &fixture.pin)
         .await
         .expect("store");
     assert!(
@@ -604,4 +606,109 @@ async fn missing_envelope_and_relocated_head_fail_closed() {
 fn audit_error_is_a_castle_error() {
     let error: StorageError = CastleError::MissingSignatures.into();
     assert!(matches!(error, StorageError::Castle(_)));
+}
+
+#[tokio::test]
+async fn stale_checked_state_cannot_append_after_a_head_transition() {
+    let fixture = fixture();
+    let (adapter, store, _dir) = initialized(&fixture).await;
+    let state =
+        CastleRepository::load_state(&adapter, &fixture.pin, &store, &CastleLoadLimits::default())
+            .await
+            .expect("state");
+    let checked = state.require_checked().expect("checked");
+    let next_key = EpochKey::from_bytes(2, [0x31; 32]);
+    let plan = fixture
+        .head
+        .verified(&fixture.pin)
+        .expect("head")
+        .rotate_epoch(CastleRotationParams {
+            trust_pin: &fixture.pin,
+            tak: &fixture.tak,
+            principal_signer: &fixture.signing,
+            current_epoch_key: &fixture.epoch_key,
+            next_epoch_key: &next_key,
+        })
+        .expect("rotation");
+    CastleRepository::update_head(
+        &adapter,
+        &fixture.pin,
+        &store,
+        &checked,
+        CastleUpdate {
+            head: plan.head(),
+            cenvelopes: plan.cenvelopes(),
+            device_envelopes: &[],
+            rotations: &[],
+            epoch_links: std::slice::from_ref(plan.epoch_link()),
+        },
+    )
+    .await
+    .expect("head update");
+
+    let stale_head = fixture.head.verified(&fixture.pin).expect("old head");
+    let item = Citem::seal(
+        &fixture.pin,
+        &stale_head,
+        &fixture.signing,
+        CastleId::from_bytes([0x77; 16]),
+        &fixture.epoch_key,
+        &ObjectDek::from_bytes([7u8; 32]),
+        vec![blob(1)],
+    )
+    .expect("item");
+    adapter
+        .upload_blob(&vec![1u8; 1_048_576], CASTLE_BLOB_MIME)
+        .await
+        .expect("blob");
+    assert!(matches!(
+        CastleRepository::append_item(&adapter, &fixture.pin, &checked, &item).await,
+        Err(StorageError::Conflict)
+    ));
+}
+
+#[tokio::test]
+async fn update_head_rejects_a_missing_current_epoch_cenvelope() {
+    let fixture = fixture();
+    let (adapter, store, _dir) = initialized(&fixture).await;
+    let state =
+        CastleRepository::load_state(&adapter, &fixture.pin, &store, &CastleLoadLimits::default())
+            .await
+            .expect("state");
+    let checked = state.require_checked().expect("checked");
+    let next_key = EpochKey::from_bytes(2, [0x31; 32]);
+    let plan = fixture
+        .head
+        .verified(&fixture.pin)
+        .expect("head")
+        .rotate_epoch(CastleRotationParams {
+            trust_pin: &fixture.pin,
+            tak: &fixture.tak,
+            principal_signer: &fixture.signing,
+            current_epoch_key: &fixture.epoch_key,
+            next_epoch_key: &next_key,
+        })
+        .expect("rotation");
+    assert!(
+        CastleRepository::update_head(
+            &adapter,
+            &fixture.pin,
+            &store,
+            &checked,
+            CastleUpdate {
+                head: plan.head(),
+                cenvelopes: &[],
+                device_envelopes: &[],
+                rotations: &[],
+                epoch_links: std::slice::from_ref(plan.epoch_link()),
+            },
+        )
+        .await
+        .is_err()
+    );
+    let state =
+        CastleRepository::load_state(&adapter, &fixture.pin, &store, &CastleLoadLimits::default())
+            .await
+            .expect("state after rejected update");
+    assert_eq!(state.head().head_seq(), 1);
 }

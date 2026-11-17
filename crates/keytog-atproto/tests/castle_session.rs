@@ -97,7 +97,7 @@ fn fixture() -> Fixture {
     );
     let head =
         CastleHead::genesis(&pin, &tak, principal.clone(), vec![device.clone()]).expect("genesis");
-    let epoch_key = EpochKey::from_bytes([0x30; 32]);
+    let epoch_key = EpochKey::from_bytes(1, [0x30; 32]);
     let verified = head.verified(&pin).expect("head");
     let cenvelopes = vec![
         Cenvelope::seal(&pin, &verified, &signing, principal.member_id(), &epoch_key)
@@ -121,7 +121,7 @@ fn fixture() -> Fixture {
 
 async fn setup(fixture: &Fixture) -> (MemoryAdapter, FileCastleHeadStore, TestDir) {
     let dir = TestDir::new();
-    let store = FileCastleHeadStore::open(&dir.0.join("heads.jsonl"))
+    let store = FileCastleHeadStore::open(&dir.0.join("heads.jsonl"), &fixture.pin)
         .await
         .expect("store");
     let adapter = MemoryAdapter::new(REPOSITORY).expect("memory");
@@ -381,7 +381,7 @@ async fn local_replica_round_trips_a_castle_object() {
     let replica = LocalReplicaAdapter::open(&dir.0, REPOSITORY, fixture.pin.vault_id_text())
         .await
         .expect("replica");
-    let store = FileCastleHeadStore::open(&dir.0.join("heads.jsonl"))
+    let store = FileCastleHeadStore::open(&dir.0.join("heads.jsonl"), &fixture.pin)
         .await
         .expect("store");
     CastleRepository::initialize(

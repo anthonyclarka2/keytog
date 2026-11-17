@@ -16,6 +16,43 @@ pub const GENERIC_MIME: &str = "application/octet-stream";
 /// Default number of upload attempts, including the first.
 pub const DEFAULT_MIME_ATTEMPTS: usize = 3;
 
+/// Checks a store-reported blob reference against the uploaded bytes.
+///
+/// # Errors
+///
+/// Returns [`StorageError::SizeMismatch`] or [`StorageError::CidMismatch`].
+pub(crate) fn verify_blob_reference(reference: &BlobRef, bytes: &[u8]) -> Result<(), StorageError> {
+    if reference.size != bytes.len() as u64 {
+        return Err(StorageError::SizeMismatch);
+    }
+    if reference.cid != atproto_dasl::compute_raw_cid(bytes).to_string() {
+        return Err(StorageError::CidMismatch);
+    }
+    Ok(())
+}
+
+/// Checks fetched bytes against a stored blob reference and an optional exact
+/// size.
+///
+/// # Errors
+///
+/// Returns [`StorageError::SizeMismatch`] or [`StorageError::CidMismatch`].
+pub(crate) fn verify_blob_bytes(
+    blob: &BlobRef,
+    bytes: &[u8],
+    required_size: Option<u64>,
+) -> Result<(), StorageError> {
+    if required_size.is_some_and(|size| blob.size != size || bytes.len() as u64 != size)
+        || blob.size != bytes.len() as u64
+    {
+        return Err(StorageError::SizeMismatch);
+    }
+    if blob.cid != atproto_dasl::compute_raw_cid(bytes).to_string() {
+        return Err(StorageError::CidMismatch);
+    }
+    Ok(())
+}
+
 /// Uploads sealed bytes, re-sealing when the store reports a non-generic MIME.
 ///
 /// The sealer must draw a fresh nonce on every call. Every attempt uploads with
@@ -39,9 +76,7 @@ pub async fn store_blob_with_mime_gate<A: StorageAdapter>(
     for attempt in 0..max_attempts {
         let bytes = seal()?;
         let reference = adapter.upload_blob(&bytes, GENERIC_MIME).await?;
-        if reference.size != bytes.len() as u64 {
-            return Err(StorageError::SizeMismatch);
-        }
+        verify_blob_reference(&reference, &bytes)?;
         if reference.mime_type == GENERIC_MIME {
             return Ok(reference);
         }
@@ -93,12 +128,7 @@ where
         let mut all_generic = true;
         for chunk in &chunks {
             let reference = adapter.upload_blob(chunk, GENERIC_MIME).await?;
-            if reference.size != chunk.len() as u64 {
-                return Err(StorageError::SizeMismatch);
-            }
-            if reference.cid != atproto_dasl::compute_raw_cid(chunk).to_string() {
-                return Err(StorageError::CidMismatch);
-            }
+            verify_blob_reference(&reference, chunk)?;
             if reference.mime_type != GENERIC_MIME {
                 all_generic = false;
             }

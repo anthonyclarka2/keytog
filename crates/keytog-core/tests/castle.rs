@@ -192,7 +192,7 @@ fn castle_secrets_redact_and_zeroize() {
 #[test]
 fn castle_keyring_holds_keys_and_redacts_secrets() {
     let mut keyring = CastleKeyring::new();
-    keyring.insert_epoch(1, EpochKey::from_bytes([0x11; 32]));
+    keyring.insert_epoch(1, EpochKey::from_bytes(1, [0x11; 32]));
     keyring.insert_puk(
         CastleId::from_bytes([0x22; 16]),
         Puk::from_seed(&[0x33; 32]),

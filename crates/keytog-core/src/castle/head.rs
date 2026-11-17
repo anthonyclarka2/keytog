@@ -22,6 +22,12 @@ pub const DEFAULT_MAX_MEMBERS: usize = 256;
 /// Default maximum device history entries in one head.
 pub const DEFAULT_MAX_DEVICES: usize = 1024;
 
+/// Hard ceiling for a caller-selected member history bound.
+pub const MAX_HISTORY_MEMBERS: usize = 4096;
+
+/// Hard ceiling for a caller-selected device history bound.
+pub const MAX_HISTORY_DEVICES: usize = 16_384;
+
 /// Caller-selected bounds for Castle history validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CastleHistoryLimits {
@@ -237,6 +243,7 @@ pub struct CastleHead {
 #[derive(Clone, Copy)]
 pub struct VerifiedCastleHead<'a> {
     head: &'a CastleHead,
+    tak_did_key: &'a str,
 }
 
 impl<'a> VerifiedCastleHead<'a> {
@@ -244,6 +251,20 @@ impl<'a> VerifiedCastleHead<'a> {
     #[must_use]
     pub fn head(&self) -> &'a CastleHead {
         self.head
+    }
+
+    /// Returns whether this head was verified under `trust_pin`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CastleError::TakSignerMismatch`] when the pin names a
+    /// different TAK. Record verification calls this before trusting the head.
+    pub fn ensure_trust_pin(&self, trust_pin: &TownTrustPin) -> Result<(), CastleError> {
+        if self.tak_did_key == trust_pin.tak_did_key() {
+            Ok(())
+        } else {
+            Err(CastleError::TakSignerMismatch)
+        }
     }
 }
 
@@ -271,12 +292,15 @@ impl CastleHead {
     /// # Errors
     ///
     /// Returns the same errors as [`Self::verify`].
-    pub fn verified(
-        &self,
-        trust_pin: &TownTrustPin,
-    ) -> Result<VerifiedCastleHead<'_>, CastleError> {
+    pub fn verified<'a>(
+        &'a self,
+        trust_pin: &'a TownTrustPin,
+    ) -> Result<VerifiedCastleHead<'a>, CastleError> {
         self.verify(trust_pin)?;
-        Ok(VerifiedCastleHead { head: self })
+        Ok(VerifiedCastleHead {
+            head: self,
+            tak_did_key: trust_pin.tak_did_key(),
+        })
     }
 
     /// Verifies this head with explicit history limits and returns a value that
@@ -287,11 +311,14 @@ impl CastleHead {
     /// Returns the same errors as [`Self::verify_with_limits`].
     pub fn verified_with_limits<'a>(
         &'a self,
-        trust_pin: &TownTrustPin,
+        trust_pin: &'a TownTrustPin,
         limits: &CastleHistoryLimits,
     ) -> Result<VerifiedCastleHead<'a>, CastleError> {
         self.verify_with_limits(trust_pin, limits)?;
-        Ok(VerifiedCastleHead { head: self })
+        Ok(VerifiedCastleHead {
+            head: self,
+            tak_did_key: trust_pin.tak_did_key(),
+        })
     }
 }
 
@@ -428,7 +455,7 @@ impl CastleHead {
     /// [`CastleError::InvalidHistory`] when the member is already removed,
     /// [`CastleError::PrincipalRemoval`] for the principal, or a
     /// signature/encoding error.
-    #[allow(dead_code)] // Phase 3.A5 revocation plans compose this head transition.
+    #[cfg(test)]
     pub(crate) fn with_member_removed(
         &self,
         trust_pin: &TownTrustPin,
@@ -453,7 +480,7 @@ impl CastleHead {
     /// pinned TAK, [`CastleError::UnknownDevice`] for an absent device,
     /// [`CastleError::InvalidHistory`] when the device is already removed, or
     /// [`CastleError::LastDevice`] when no other device for that member remains.
-    #[allow(dead_code)] // Phase 3.A5 revocation plans compose this head transition.
+    #[cfg(test)]
     pub(crate) fn with_device_removed(
         &self,
         trust_pin: &TownTrustPin,
@@ -985,7 +1012,11 @@ impl CastleHead {
                 parse_record_cid(prev).map_err(|_| CastleError::InvalidCid)?;
             }
         }
-        if self.members.len() > limits.max_members || self.devices.len() > limits.max_devices {
+        if limits.max_members > MAX_HISTORY_MEMBERS
+            || limits.max_devices > MAX_HISTORY_DEVICES
+            || self.members.len() > limits.max_members
+            || self.devices.len() > limits.max_devices
+        {
             return Err(CastleError::HistoryLimit);
         }
 
@@ -1033,6 +1064,18 @@ impl CastleHead {
             XWingPublicKey::try_from(device.wrap_key.as_slice())
                 .map_err(|_| CastleError::InvalidPublicKey)?;
         }
+
+        for member in self
+            .members
+            .iter()
+            .filter(|member| member.is_active_at(self.head_seq))
+        {
+            if !self.devices.iter().any(|device| {
+                device.member_id == member.member_id && device.is_active_at(self.head_seq)
+            }) {
+                return Err(CastleError::ActiveMemberWithoutDevice);
+            }
+        }
         Ok(())
     }
 }
@@ -1062,6 +1105,7 @@ fn remove_member_entries(
     Ok(())
 }
 
+#[cfg(test)]
 fn remove_device_entries(
     devices: &mut [CastleDevice],
     next_seq: u64,
@@ -1142,6 +1186,41 @@ mod tests {
             &Puk::from_seed(&[device_seed.wrapping_add(100); 32]).public_key(),
             added_at_seq,
         )
+    }
+
+    #[test]
+    fn active_members_require_an_active_device() {
+        let tak = TakSigningKey::from_seed(&[1u8; 32]).expect("TAK");
+        let pin = pin(&tak);
+        let principal = member(1, 2, 1);
+        let principal_device = device(3, &principal, 1);
+        let mut head = CastleHead::genesis(&pin, &tak, principal, vec![principal_device.clone()])
+            .expect("genesis");
+        head.devices
+            .retain(|device| device.device_id != principal_device.device_id());
+        head.sign_in_place(&tak, REPOSITORY).expect("sign");
+        assert!(matches!(
+            head.verify(&pin),
+            Err(CastleError::ActiveMemberWithoutDevice)
+        ));
+    }
+
+    #[test]
+    fn caller_history_limits_have_a_hard_ceiling() {
+        let tak = TakSigningKey::from_seed(&[1u8; 32]).expect("TAK");
+        let pin = pin(&tak);
+        let principal = member(1, 2, 1);
+        let head = CastleHead::genesis(
+            &pin,
+            &tak,
+            principal.clone(),
+            vec![device(3, &principal, 1)],
+        )
+        .expect("genesis");
+        assert!(matches!(
+            head.verify_with_limits(&pin, &CastleHistoryLimits::new(usize::MAX, usize::MAX)),
+            Err(CastleError::HistoryLimit)
+        ));
     }
 
     #[test]

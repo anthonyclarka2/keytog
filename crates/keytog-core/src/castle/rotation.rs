@@ -77,8 +77,15 @@ impl CastleRotation {
         current_epoch_key: &EpochKey,
         next_epoch_key: &EpochKey,
     ) -> Result<Self, CastleError> {
+        previous.ensure_trust_pin(trust_pin)?;
         if previous.epoch().checked_add(1) != Some(head.epoch()) {
             return Err(CastleError::EpochGap);
+        }
+        if current_epoch_key.epoch() != previous.epoch() || next_epoch_key.epoch() != head.epoch() {
+            return Err(CastleError::EpochMismatch);
+        }
+        if current_epoch_key.is_zero() || next_epoch_key.is_zero() {
+            return Err(CastleError::InsecureKeyMaterial);
         }
         if current_epoch_key.expose_secret() == next_epoch_key.expose_secret() {
             return Err(CastleError::EpochMismatch);
@@ -113,7 +120,10 @@ impl CastleRotation {
         }
         Ok(Self {
             head,
-            next_epoch_key: EpochKey::from_bytes(*next_epoch_key.expose_secret()),
+            next_epoch_key: EpochKey::from_bytes(
+                next_epoch_key.epoch(),
+                *next_epoch_key.expose_secret(),
+            ),
             cenvelopes,
             epoch_link,
         })
@@ -181,6 +191,10 @@ impl PukRotationPlan {
         current_puk: &Puk,
         next_puk: &Puk,
     ) -> Result<Self, CastleError> {
+        previous.ensure_trust_pin(trust_pin)?;
+        if current_puk.is_zero() || next_puk.is_zero() {
+            return Err(CastleError::InsecureKeyMaterial);
+        }
         let verified = head.verified(trust_pin)?;
         verified.check_successor(previous.head())?;
         let previous_member = previous
@@ -309,6 +323,7 @@ impl VerifiedCastleHead<'_> {
         &self,
         params: CastleRotationParams<'_>,
     ) -> Result<CastleRotation, CastleError> {
+        self.ensure_trust_pin(params.trust_pin)?;
         let next_head = self
             .head()
             .with_epoch_rotated(params.trust_pin, params.tak)?;
@@ -333,6 +348,7 @@ impl VerifiedCastleHead<'_> {
         params: CastleRotationParams<'_>,
         member_id: CastleId,
     ) -> Result<CastleRotation, CastleError> {
+        self.ensure_trust_pin(params.trust_pin)?;
         let next_head = self.head().with_member_removed_at_new_epoch(
             params.trust_pin,
             params.tak,
@@ -361,6 +377,7 @@ impl VerifiedCastleHead<'_> {
         params: PukRotationParams<'_>,
         member_id: CastleId,
     ) -> Result<PukRotationPlan, CastleError> {
+        self.ensure_trust_pin(params.trust_pin)?;
         let new_puk_id = CastleId::generate()?;
         let next_head = self.head().with_puk_rotated(
             params.trust_pin,
@@ -399,6 +416,7 @@ impl VerifiedCastleHead<'_> {
         params: DeviceRevocationParams<'_>,
         device_id: CastleId,
     ) -> Result<DeviceRevocationPlan, CastleError> {
+        self.ensure_trust_pin(params.epoch.trust_pin)?;
         let device = self.device(device_id).ok_or(CastleError::UnknownDevice)?;
         let member_id = device.member_id();
         let new_puk_id = CastleId::generate()?;
