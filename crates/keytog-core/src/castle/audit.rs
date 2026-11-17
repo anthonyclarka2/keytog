@@ -219,6 +219,10 @@ impl CastleAuditor {
         rotations: &[PukRotation],
         epoch_links: &[CastleEpochLink],
     ) -> Result<CastleAuditReport, CastleError> {
+        head.ensure_trust_pin(trust_pin)?;
+        if let Some(checkpoint) = checkpoint {
+            checkpoint.ensure_trust_pin(trust_pin)?;
+        }
         let checkpoint_status = compare_checkpoint(head, checkpoint)?;
         let rollback_checked = checkpoint_status.is_checked();
 
@@ -569,7 +573,7 @@ mod tests {
 
     fn records(fixture: &Fixture, head: &CastleHead) -> (Vec<Cenvelope>, Vec<DeviceEnvelope>) {
         let verified = head.verified(&fixture.pin).expect("head");
-        let epoch_key = EpochKey::from_bytes([0x30; 32]);
+        let epoch_key = EpochKey::from_bytes(1, [0x30; 32]);
         let mut cenvelopes = Vec::new();
         for member in [&fixture.principal, &fixture.second] {
             cenvelopes.push(
@@ -682,8 +686,8 @@ mod tests {
     fn envelope_for_a_revoked_member_is_stale() {
         let fixture = fixture();
         let verified = fixture.head.verified(&fixture.pin).expect("head");
-        let current = EpochKey::from_bytes([0x30; 32]);
-        let next = EpochKey::from_bytes([0x31; 32]);
+        let current = EpochKey::from_bytes(1, [0x30; 32]);
+        let next = EpochKey::from_bytes(2, [0x31; 32]);
         let plan = verified
             .revoke_member(
                 CastleRotationParams {
@@ -726,8 +730,8 @@ mod tests {
     fn envelope_for_a_revoked_device_at_the_new_generation_is_stale() {
         let fixture = fixture();
         let verified = fixture.head.verified(&fixture.pin).expect("head");
-        let current = EpochKey::from_bytes([0x30; 32]);
-        let next = EpochKey::from_bytes([0x31; 32]);
+        let current = EpochKey::from_bytes(1, [0x30; 32]);
+        let next = EpochKey::from_bytes(2, [0x31; 32]);
         let new_puk = Puk::from_seed(&[0x40; 32]);
         let plan = verified
             .revoke_device(

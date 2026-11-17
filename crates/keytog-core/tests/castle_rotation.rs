@@ -94,6 +94,47 @@ fn rotation_params<'a>(
 }
 
 #[test]
+fn rotation_rejects_all_zero_epoch_keys() {
+    let tak = TakSigningKey::from_seed(&[1u8; 32]).expect("TAK");
+    let pin = pin_for(&tak);
+    let principal = make_member(1, 2, 1, &[3]);
+    let head = CastleHead::genesis(
+        &pin,
+        &tak,
+        principal.member.clone(),
+        vec![principal.devices[0].device.clone()],
+    )
+    .expect("genesis");
+    let verified = head.verified(&pin).expect("head");
+
+    let zero_current = EpochKey::from_bytes(1, [0u8; 32]);
+    let next = EpochKey::from_bytes(2, [1u8; 32]);
+    assert!(matches!(
+        verified.rotate_epoch(rotation_params(
+            &pin,
+            &tak,
+            &principal.devices[0].signing,
+            &zero_current,
+            &next,
+        )),
+        Err(CastleError::InsecureKeyMaterial)
+    ));
+
+    let current = EpochKey::from_bytes(1, [1u8; 32]);
+    let zero_next = EpochKey::from_bytes(2, [0u8; 32]);
+    assert!(matches!(
+        verified.rotate_epoch(rotation_params(
+            &pin,
+            &tak,
+            &principal.devices[0].signing,
+            &current,
+            &zero_next,
+        )),
+        Err(CastleError::InsecureKeyMaterial)
+    ));
+}
+
+#[test]
 fn revoking_one_of_five_members_rotates_the_epoch() {
     let tak = TakSigningKey::from_seed(&[1u8; 32]).expect("TAK");
     let pin = pin_for(&tak);
@@ -125,8 +166,8 @@ fn revoking_one_of_five_members_rotates_the_epoch() {
     }
     assert_eq!(head.head_seq(), 5);
     let verified = head.verified(&pin).expect("head");
-    let current = EpochKey::from_bytes([0x30; 32]);
-    let next = EpochKey::from_bytes([0x31; 32]);
+    let current = EpochKey::from_bytes(1, [0x30; 32]);
+    let next = EpochKey::from_bytes(2, [0x31; 32]);
     let removed = members[4].member.member_id();
 
     let plan = verified
@@ -199,7 +240,7 @@ fn revoking_one_of_five_members_rotates_the_epoch() {
         .expect("old key opens");
     assert!(matches!(
         item.open_verified(&pin, &verified, &next),
-        Err(CastleError::Authentication)
+        Err(CastleError::EpochMismatch)
     ));
 }
 
@@ -229,8 +270,8 @@ fn revoking_a_device_rotates_the_member_puk_and_the_epoch() {
         )
         .expect("add member");
     let verified = head.verified(&pin).expect("head");
-    let current = EpochKey::from_bytes([0x30; 32]);
-    let next = EpochKey::from_bytes([0x31; 32]);
+    let current = EpochKey::from_bytes(1, [0x30; 32]);
+    let next = EpochKey::from_bytes(2, [0x31; 32]);
     let new_puk = Puk::from_seed(&[0x40; 32]);
 
     let plan = verified
@@ -364,8 +405,8 @@ fn removing_a_members_last_device_requires_member_removal() {
     )
     .expect("genesis");
     let verified = head.verified(&pin).expect("head");
-    let current = EpochKey::from_bytes([0x30; 32]);
-    let next = EpochKey::from_bytes([0x31; 32]);
+    let current = EpochKey::from_bytes(1, [0x30; 32]);
+    let next = EpochKey::from_bytes(2, [0x31; 32]);
     let new_puk = Puk::from_seed(&[0x40; 32]);
 
     assert!(matches!(

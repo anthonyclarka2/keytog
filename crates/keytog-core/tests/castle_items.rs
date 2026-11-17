@@ -107,7 +107,7 @@ fn context(object_id: CastleId) -> ObjectContext {
 fn whole_castle_item_carries_an_encrypted_header() {
     let (pin, castle) = castle();
     let head: VerifiedCastleHead<'_> = castle.head.verified(&pin).expect("head");
-    let epoch_key = EpochKey::from_bytes([9u8; 32]);
+    let epoch_key = EpochKey::from_bytes(1, [9u8; 32]);
     let dek = ObjectDek::from_bytes([7u8; 32]);
     let object_id = CastleId::from_bytes([0x77; 16]);
 
@@ -173,7 +173,7 @@ fn mousehole_item_opens_only_with_its_grant() {
     )
     .expect("seal");
     assert!(matches!(
-        item.open_verified(&pin, &head, &EpochKey::from_bytes([9u8; 32])),
+        item.open_verified(&pin, &head, &EpochKey::from_bytes(1, [9u8; 32])),
         Err(CastleError::NotGranted)
     ));
 

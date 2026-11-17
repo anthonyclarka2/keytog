@@ -655,6 +655,34 @@ async fn manifest_update_preserves_the_entry_head() {
 }
 
 #[tokio::test]
+async fn manifest_update_rejects_a_sequence_skip() {
+    let (adapter, fixture, heads) = town_with_entries(1).await;
+    let revised_once = fixture
+        .manifest
+        .revise(&fixture.pin, NOW + 50, &fixture.tak, Vec::new())
+        .expect("revise once");
+    let revised_twice = revised_once
+        .revise(&fixture.pin, NOW + 100, &fixture.tak, Vec::new())
+        .expect("revise twice");
+    assert_eq!(revised_twice.manifest_seq(), 3);
+    let head = heads.last().expect("head");
+    let updated_head = TownHead::for_manifest(
+        &revised_twice,
+        &fixture.pin,
+        head.entry_head(),
+        head.entry_seq(),
+        NOW + 100,
+        &fixture.tak,
+    )
+    .expect("updated head");
+    assert!(matches!(
+        TownRepository::update_manifest(&adapter, &fixture.pin, &revised_twice, &updated_head)
+            .await,
+        Err(StorageError::InvalidRecord)
+    ));
+}
+
+#[tokio::test]
 async fn manifest_update_rejects_an_unverified_current_head() {
     let (adapter, fixture, heads) = town_with_entries(1).await;
     let head = heads.last().expect("head");

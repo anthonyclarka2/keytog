@@ -976,7 +976,7 @@ async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
     file.sync_all().await?;
     drop(file);
     tokio::fs::rename(&temp, path).await?;
-    sync_directory(parent).await;
+    sync_directory(parent).await?;
     Ok(())
 }
 
@@ -987,16 +987,26 @@ async fn remove_file_durable(path: &Path) -> Result<(), StorageError> {
         Err(error) => return Err(error.into()),
     }
     if let Some(parent) = path.parent() {
-        sync_directory(parent).await;
+        sync_directory(parent).await?;
     }
     Ok(())
 }
 
-async fn sync_directory(path: &Path) {
-    // Directory fsync is best-effort: some platforms refuse to open or sync a
-    // directory. The file itself is already synced.
-    if let Ok(file) = File::open(path).await {
-        let _ = file.sync_all().await;
+async fn sync_directory(path: &Path) -> Result<(), StorageError> {
+    let directory = File::open(path).await?;
+    match directory.sync_all().await {
+        Ok(()) => Ok(()),
+        // Some platforms do not support fsync on a directory. The file itself
+        // was synced; only the platform limitation is ignored.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
     }
 }
 

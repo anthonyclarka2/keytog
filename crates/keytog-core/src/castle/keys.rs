@@ -68,6 +68,12 @@ impl Puk {
         XWingPrivateKey::from_seed_bytes(&self.0)
     }
 
+    /// Returns whether the PUK seed is all zero.
+    #[must_use]
+    pub(crate) fn is_zero(&self) -> bool {
+        self.0.iter().all(|byte| *byte == 0)
+    }
+
     pub(crate) fn expose_secret(&self) -> &[u8; 32] {
         &self.0
     }
