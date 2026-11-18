@@ -1,110 +1,149 @@
 # Phase 6 Parallel Split
 
-**Status:** Planned 2026-11-09.
-**Execution base:** the `dev` commit containing the plan; both worktrees start there.
-**Plan:** `plans/PHASE-6.md`.
+**Status:** Planned 2026-11-09; revised 2026-11-18 after adversarial review.
+**Execution base:** `dev` containing this revised plan; all three worktrees start there.
+**Plan:** `plans/PHASE-6.md` and `plans/REVIEW-2026-11-18-PHASE-6-PLAN.md`.
 
 ## Tracks
 
 | Track | Branch | Worktree | Owns |
 | --- | --- | --- | --- |
-| Adversarial harness + fuzz/chaos | `phase-6-harness` | `.worktrees/phase-6-harness` | `keytog-core` adversarial simulation, `keytog-atproto` chaos harness, fuzz targets/corpora, CI wiring |
-| Production hardening | `phase-6-hardening` | `.worktrees/phase-6-hardening` | OAuth/DPoP, S3 R-2 adapter, `pk_recovery` re-split, backup-keys research, Space-preferred default |
-| Docs / usability / readiness | `phase-6-docs` | `.worktrees/phase-6-docs` | Zone-reference docs, runbooks, usability task suite, production-readiness gate |
+| Adversarial harness + fuzz/chaos | `phase-6-harness` | `.worktrees/phase-6-harness` | `keytog-core::adversary` snapshot analyzer, `keytog-atproto::chaos` deployment simulator & chaos runner, `HostileMutation::CorruptBlob`, `fuzz/` targets & corpora, `.github/workflows/harness.yml` |
+| Production hardening | `phase-6-hardening` | `.worktrees/phase-6-hardening` | OAuth 2.1/DPoP (`SessionV2`), `S3ReplicaAdapter` (SigV4 + conditional-PUT journal), `pk_recovery` re-split (`SM-35`), `BACKUP-KEYS-RESEARCH.md`, `SpaceCompatStatus` & `--allow-placeholder-namespace` CLI guards |
+| Docs / usability / readiness | `phase-6-docs` | `.worktrees/phase-6-docs` | Zone-reference docs, leak-assumption docs, incident runbooks, 7 USER-MISTAKES usability task tests, `.github/workflows/release.yml` |
 
-Track A lands the adversarial harness core first. Track B may start OAuth/S3
-research scaffolding and the Spaces compat-matrix refresh in parallel. Track C
-may start docs and usability-task scaffolding first, then wires `doctor` /
-runbook outputs once B's `SpaceCompat` and session types stabilize.
+Track A lands the Seam 1 and Seam 2 adversarial harness and `fuzz/` scaffolding
+first. Track B starts the Spaces compat matrix (`6.B1`) and backup-keys
+research doc (`6.B5`) in parallel, then lands OAuth/DPoP (`6.B2`), S3 R-2
+(`6.B3`), and `pk_recovery` re-split (`6.B4`). Track C lands the zone-reference
+and leak-assumption docs (`6.C1`–`6.C2`) in parallel, then lands runbooks,
+usability tests, and `.github/workflows/release.yml` (`6.C3`–`6.C5`) after
+Track B's CLI flags merge.
 
 ## Track A — Adversarial harness + fuzz/chaos
 
 Owns:
 
+- `Cargo.toml` (`exclude = ["fuzz"]` only; no workspace dependency additions)
 - `crates/keytog-core/src/adversary.rs` (extend: `AttackerView`,
-  `AdversaryReport`, `simulate`, countermeasure toggling)
-- `crates/keytog-core/tests/adversary_suite.rs` (new: §17.1–17.4 matrix)
-- `crates/keytog-atproto/src/chaos.rs` (new: test-only chaos planner + runner)
-- `crates/keytog-atproto/tests/chaos.rs` (new)
-- `fuzz/` (new: `cargo-fuzz` targets + seed corpora)
+  `Countermeasures`, `AdversaryReport`, `analyze_view`)
+- `crates/keytog-core/src/lib.rs` (adversary re-exports)
+- `crates/keytog-core/tests/adversary_suite.rs`, `fuzz_corpus.rs` (new: Seam 1
+  ablations, §17.2 truth table, §17.3 crypto negative tests, and deterministic
+  Seam 1 corpus replay)
+- `crates/keytog-atproto/src/hostile.rs` (add `HostileMutation::CorruptBlob`
+  and cap observation logs to close `SM-15`)
+- `crates/keytog-atproto/src/chaos.rs` (new: `TestDeployment`,
+  `simulate_deployment`, `ChaosPlan`, `ChaosReport`, `run_chaos`)
+- `crates/keytog-atproto/src/lib.rs` (`pub mod chaos`)
+- `crates/keytog-atproto/tests/chaos.rs`, `fuzz_corpus.rs` (new: Seam 2
+  deployment ablations, chaos runs, §17.4 resilience drills, and deterministic
+  Seam 2 corpus replay)
+- `fuzz/` (new standalone crate: `fuzz/Cargo.toml`, `fuzz/fuzz_targets/*.rs`,
+  `fuzz/corpus/*`, `fuzz/regressions/*`)
 - `.github/workflows/harness.yml` (new: harness on merge, fuzz smoke nightly)
 - `plans/PHASE-6.md` harness sections if the design changes
 
 Implements slices 6.A1–6.A4:
 
-1. Deployment builder, attacker-view builder, `AdversaryReport`,
-   countermeasure-ablation runs.
-2. Full §17.2 truth table + §17.3 negative tests + §17.4 resilience tests as
-   `cargo test` cases with the summary report checked in.
-3. Fuzz targets for `verify_repo_car`, record decoders, `CKP1`/`KBP1`/
-   `KIP1`, `LocalRecordArchiveV1` import, backup import, Space JSON; seed
-   corpora checked in.
-4. CI wiring: harness on every merge, fuzz smoke nightly, crash→regression
-   promotion in PR bodies.
+1. Seam 1 `analyze_view` + Seam 2 `TestDeployment`, `simulate_deployment`,
+   `HostileMutation::CorruptBlob`, bounded `HostilePdsAdapter` logs (`SM-15`),
+   and countermeasure-ablation runs.
+2. Full 8-row §17.2 truth table + §17.3 negative tests + §17.4 resilience drills
+   as `cargo test` suites asserting `AdversaryReport`.
+3. `fuzz/` targets for `verify_repo_car`, record decoders, `CKP1`/`KBP1`/
+   `KIP1`, `LocalRecordArchiveV1` import, `BackupManifest` import, and
+   Space/OAuth JSON, plus deterministic corpus-replay tests in `keytog-core`
+   and `keytog-atproto`.
+4. CI wiring: harness + corpus replay on every merge, `cargo-fuzz` smoke
+   nightly.
 
-No new runtime dependency. Fuzz deps are dev-only / `fuzz/Cargo.toml` only.
+No new runtime dependency. `fuzz/Cargo.toml` is excluded from the workspace
+lockfile.
 
 ## Track B — Production hardening
 
 Owns:
 
-- `crates/keytog-atproto/src/pds.rs` (DPoP/PKCE session extension, `SessionV2`)
-- `crates/keytog-atproto/src/space.rs` (compat matrix + Space-preferred default)
-- `crates/keytog-atproto/src/s3.rs` (new: `S3ReplicaAdapter`, `S3ReplicaConfig`)
-- `crates/keytog-atproto/src/backup.rs` (S3 pairing via existing `sync_replica`)
-- `crates/keytog-core/src/keep/recovery.rs` (re-split: `ResplitPlan`, `plan_resplit`)
+- `crates/keytog-core/src/keep/head.rs`, `recovery.rs`, `auditor.rs`,
+  `error.rs`, `mod.rs` (`SupersededRecoveryKey`, `supersededPkRecovery` on
+  `KeepHead`, `VerifiedKeepHead::check_resplit_successor`, `ResplitPlan`,
+  `plan_resplit`)
+- `crates/keytog-atproto/src/pds.rs` (OAuth 2.1 + RFC 9449 DPoP: `DpopKey`,
+  `PdsAuth`, `SessionV2` with per-origin `as_nonce`/`pds_nonce` and
+  `use_dpop_nonce` retry)
+- `crates/keytog-atproto/src/space.rs` (`SpaceCompat`, `SpaceCompatStatus`,
+  `space_compat_for`)
+- `crates/keytog-atproto/src/s3.rs` (new: `S3ReplicaAdapter`,
+  `S3ReplicaConfig`, AWS SigV4 signer + KATs, conditional-PUT journal + ETag
+  CAS)
+- `crates/keytog-atproto/src/keep_repo.rs`, `keep_checkpoint.rs`
+  (`KeepRepository::resplit_recovery`, resplit checkpoint continuity)
+- `crates/keytog-atproto/src/lib.rs` (`pub mod s3` and re-exports)
+- `crates/keytog-atproto/tests/s3_replica.rs`, `oauth_dpop.rs`, `live_pds.rs`
+  (new offline mock suites + ignored live probes)
+- `crates/keytog-cli/src/vault.rs`, `doctor.rs`, `keep.rs`, `cli.rs`
+  (Space-preferred default with `SpaceCompatStatus`, `keep resplit`,
+  `--allow-placeholder-namespace` config guard)
 - `plans/BACKUP-KEYS-RESEARCH.md` (new: key-backup methods review)
-- `crates/keytog-cli/src/vault.rs`, `doctor.rs` (Space-preferred default + compat reporting)
-- `crates/keytog-atproto/tests/live_pds.rs` (OAuth live probes, ignored)
 - `plans/PHASE-6.md` hardening sections if the design changes
 
 Implements slices 6.B1–6.B5:
 
-1. Spaces Q2 refresh: pin branch commit, re-check methods/defaults/isolation,
-   `space_compat_for` + `vault init --storage space|public` defaulting.
-2. OAuth/DPoP: `DpopKey`, `SessionV2`, mock-PDS full write/read cycle,
-   app-password migration path kept working.
-3. S3 R-2: `S3ReplicaAdapter` with journalled CAS, MinIO/S3 mock tests,
-   `sync_replica` convergence Local ↔ S3 ↔ Public.
-4. `pk_recovery` re-split: `ResplitPlan`, head/index re-issue, old pin
-   rejection, holder-roster CLI output.
-5. Backup-keys research: compare Shamir, encrypted-container, hardware,
-   network-synced methods; record the recommendation. Code change only if the
-   research mandates it.
+1. Spaces Q2 refresh: pin branch commit/date in `SpaceCompat`, implement
+   `space_compat_for` (`Supported`, `StaleMatrix`, `UnsupportedHost`), and wire
+   `vault init --storage space|public` + `doctor`.
+2. OAuth 2.1 / DPoP (`SM-33`): `DpopKey`, `PdsAuth`, `SessionV2`, ES256 DPoP
+   proofs (`ath`, query-stripped `htu`, `jti`, `iat`, `nonce`), `use_dpop_nonce`
+   single retry on reads/writes/refresh, mock AS/PDS full write/read cycle,
+   and `PdsAuth::AppPassword` compatibility.
+3. S3 R-2 (`SM-34`): `S3ReplicaAdapter` over `reqwest` + AWS SigV4 (with
+   official AWS SigV4 KAT vectors), conditional-PUT `journal.json` + ETag CAS
+   on `replica.json` and records, mock S3/MinIO tests, and `sync_replica`
+   convergence (`Local` ↔ `S3` ↔ `Public`).
+4. `pk_recovery` re-split (`SM-35`): `SupersededRecoveryKey`, `ResplitPlan`,
+   `plan_resplit` (fresh `RootSeed` + mandatory epoch rotation to `e + 1`),
+   `check_resplit_successor`, `KeepRepository::resplit_recovery` (head-pinned
+   CAS + old recovery-envelope deletion), and `keep resplit` CLI command.
+5. Backup-keys research: `plans/BACKUP-KEYS-RESEARCH.md` comparing Shamir,
+   encrypted-container, hardware, and network-synced methods.
 
-No new cryptographic primitive. New runtime deps limited to the S3 client
-(pinned after backend verification) and DPoP/PKCE plumbing reusing `reqwest` +
-`p256`. `keytog-core` stays free of HTTP/S3/CLI code.
+No new cryptographic primitive and no new external crate required (`reqwest`,
+`p256`, `sha2`, `hex`, `data-encoding`, and `time` are already in the
+workspace). `keytog-core` stays free of HTTP/S3/CLI code.
 
 ## Track C — Docs / usability / production readiness
 
 Owns:
 
-- `docs/` (new: zone-reference docs, leak-assumption docs, runbooks)
-- `README.md`, `SECURITY.md` (production-readiness section, posture)
-- `ONTOLOGY.md` (lifecycle entries for OAuth session, re-split, S3 replica)
+- `docs/` (zone-reference docs, leak-assumption docs, incident runbooks)
+- `README.md`, `SECURITY.md` (production-readiness section, posture, re-split
+  forward-only note)
+- `ONTOLOGY.md` (lifecycle entries for OAuth/DPoP session, re-split, S3
+  replica)
 - `plans/USER-MISTAKES.md` (usability task suite results, Q&A log)
-- `xtests/` or `crates/keytog-cli/tests/usability.rs` (task harness)
-- `.github/workflows/release.yml` (new: namespace gate, `cargo deny`, MSRV,
-  reproducible-build note)
+- `crates/keytog-cli/tests/usability.rs` (new: 7 USER-MISTAKES task harness)
+- `.github/workflows/release.yml` (new: `DEFAULT_NAMESPACE` tag gate,
+  `cargo deny`, MSRV 1.90, reproducible-build check)
 - `plans/PHASE-6.md` docs sections if the description changes
 
 Implements slices 6.C1–6.C5:
 
 1. Zone-reference docs (Town/Castle/Keep), each answering "who can read this?"
    from the doc alone.
-2. Leak-assumption statements (timing leak, forward-only revocation,
-   crypto-shred irreversibility, computational recovery) and production
-   posture docs.
-3. Incident runbooks: lost device, lost share, compromised Publisher,
-   compromised TAK, PDS-in-`rotationKeys` detection/remediation.
-4. Task-based usability suite: the 7 USER-MISTAKES tasks, observed with
-   technical non-experts, findings recorded.
-5. Release gate: namespace placeholder hard-block (not by convention),
-   pinned deps, MSRV, reproducible-build note, version-tag policy. The
-   production `dev.keytog.*` replacement itself is deferred past Phase 6.
-
-No code behavior changes beyond wiring docs-generated `doctor` outputs.
+2. Leak-assumption statements (timing leak, forward-only revocation including
+   re-split, crypto-shred irreversibility, computational recovery) and
+   production posture docs.
+3. Incident runbooks: lost device, lost share (via active-device
+   `keep resplit`), compromised Publisher (in-band `manifestSeq + 1`
+   revocation), compromised TAK (vault supersession to a new `vaultId'`; Keep
+   unaffected under R2), and PDS-in-`rotationKeys` detection/remediation.
+4. Task-based usability suite: the 7 USER-MISTAKES tasks in
+   `crates/keytog-cli/tests/usability.rs` and observed findings in
+   `plans/USER-MISTAKES.md`.
+5. Release gate: `.github/workflows/release.yml` enforcing the
+   `dev.keytog.*` tag block, `cargo deny check`, MSRV 1.90, and reproducible
+   build notes.
 
 ## Agreed interfaces
 
@@ -112,77 +151,201 @@ These are the cross-track contracts. Change a contract in the same commit as
 its implementation and tests.
 
 ```rust
-// keytog-core::adversary (extended)
-pub struct AttackerView { /* CAR bytes, firehose, blobs, DID, anchors */ }
-pub struct AdversaryReport { /* plaintext_bytes, exact_sizes,
-                               equality_classes, count_buckets,
-                               timestamps_jittered, signature_failures */ }
-pub struct Countermeasures { /* padding, jitter, mime_gate, audit, … */ }
-pub fn simulate(deployment: &TestDeployment, cm: Countermeasures) -> AdversaryReport;
+// keytog-core::adversary (Seam 1 — pure snapshot & transcript analyzer)
+pub struct AttackerView<'a> {
+    pub blobs: Vec<BlobInput<'a>>,
+    pub records: Vec<serde_json::Value>,
+    pub firehose_commit_times_ms: Vec<u64>,
+    pub repo_car_bytes: Option<&'a [u8]>,
+    pub did_document: Option<serde_json::Value>,
+    pub local_anchors_present: bool,
+}
 
-// keytog-atproto::chaos (new, test-only)
-pub struct ChaosPlan { /* mutation sequence for hostile adapter */ }
-pub struct ChaosReport { /* outcomes per mutation */ }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Countermeasures {
+    pub encryption: bool,
+    pub bucket_padding: bool,
+    pub jitter: bool,
+    pub mime_gate: bool,
+    pub audit_and_signatures: bool,
+}
 
-// keytog-atproto::space (extended)
-pub struct SpaceCompat { /* branch commit, checked date, methods,
-                            publicRead, publishMembers, isolation, tokenLifetime */ }
-pub fn space_compat_for(pds_url: &str) -> Option<SpaceCompat>;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AdversaryReport {
+    pub plaintext_bytes_recovered: u64,
+    pub exact_sizes_recovered: u64,
+    pub equality_classes_found: u64,
+    pub mime_sniff_matches: u64,
+    pub mime_label_leaks: u64,
+    pub distinct_count_buckets: u64,
+    pub non_power_of_two_object_counts: u64,
+    pub plaintext_private_timestamps: u64,
+    pub timestamps_jittered: bool,
+    pub signature_failures_detected: u64,
+    pub audit_failures_detected: u64,
+}
 
-// keytog-atproto::pds (extended)
-pub struct DpopKey { /* zeroizing P-256 private key + public JWK */ }
-pub enum SessionV2 { Active { access: DpopBoundToken, refresh: RefreshToken,
-                               serverGeneration: u64 }, Dead }
+pub fn analyze_view(
+    view: &AttackerView<'_>,
+    known_plaintexts: &[&[u8]],
+) -> Result<AdversaryReport, AdversaryError>;
 
-// keytog-atproto::s3 (new)
-pub struct S3ReplicaConfig { /* endpoint, bucket, prefix, credentials file, region */ }
-pub struct S3ReplicaAdapter; // StorageAdapter impl, journal+ CAS
+// keytog-atproto::chaos (Seam 2 — deployment simulation, ablations, chaos & §17.4 resilience)
+pub struct TestDeployment { /* seeded Town + Castle + Keep across R-1/R-2/R-3 adapters */ }
+pub struct ChaosPlan { /* sequence of HostileMutation + resilience faults */ }
+pub struct ChaosReport { /* per-step detection and recovery outcomes */ }
 
-// keytog-core::keep::recovery (extended)
-pub struct ResplitPlan { /* new pkRecovery, head, envelopes, history, checkpoint */ }
+pub async fn simulate_deployment(
+    seed: u64,
+    countermeasures: Countermeasures,
+) -> Result<AdversaryReport, StorageError>;
+
+pub async fn run_chaos<A: StorageAdapter>(
+    adapter: &A,
+    plan: ChaosPlan,
+) -> Result<ChaosReport, StorageError>;
+
+// keytog-atproto::space (extended, SM-36)
+pub struct SpaceCompat {
+    pub branch_commit: &'static str,
+    pub checked_date: &'static str,
+    pub checked_unix: i64,
+    pub max_age_seconds: i64,
+    pub methods: &'static [&'static str],
+    pub public_read_default: bool,
+    pub publish_members_default: bool,
+    pub blob_isolation_verified: bool,
+    pub token_lifetime_seconds: u64,
+}
+
+pub enum SpaceCompatStatus {
+    Supported(SpaceCompat),
+    StaleMatrix(SpaceCompat),
+    UnsupportedHost,
+}
+
+pub fn space_compat_for(pds_url: &str, now_unix: i64) -> SpaceCompatStatus;
+
+// keytog-atproto::pds (extended for OAuth 2.1 + RFC 9449 DPoP, SM-33)
+pub struct DpopKey { /* zeroizing P-256 signing key + public ES256 JWK */ }
+
+pub enum PdsAuth {
+    AppPassword {
+        identifier: String,
+        app_password: Zeroizing<String>,
+    },
+    OAuthDpop {
+        client_id: String,
+        token_endpoint: String,
+        dpop_key: DpopKey,
+        initial_access_token: Zeroizing<String>,
+        initial_refresh_token: Zeroizing<String>,
+        as_nonce: Option<String>,
+        pds_nonce: Option<String>,
+    },
+}
+
+pub enum SessionV2 {
+    ActiveBearer {
+        access_jwt: Zeroizing<String>,
+        refresh_jwt: Zeroizing<String>,
+        server_generation: u64,
+    },
+    ActiveDpop {
+        access_token: Zeroizing<String>,
+        refresh_token: Zeroizing<String>,
+        token_endpoint: String,
+        dpop_key: DpopKey,
+        as_nonce: Option<String>,
+        pds_nonce: Option<String>,
+        server_generation: u64,
+    },
+    Dead,
+}
+
+// keytog-atproto::s3 (new, SM-34)
+pub struct S3ReplicaConfig { /* endpoint, bucket, prefix, credentials_file, region,
+                                repository_did, vault_id, limits, timeouts */ }
+pub struct S3ReplicaAdapter { /* private */ } // implements StorageAdapter
+
+// keytog-core::keep (extended for pk_recovery re-split, SM-35)
+pub struct SupersededRecoveryKey {
+    pub pk_recovery: XWingPublicKey,
+    pub superseded_at_seq: u64,
+    pub superseded_at_epoch: u64,
+}
+
+pub struct ResplitPlan {
+    pub new_trust_pin: KeepTrustPin,
+    pub new_shares: Vec<Share>,
+    pub next_epoch_key: EpochKey,
+    pub updated_head: KeepHead,
+    pub envelopes: Vec<Kenvelope>,
+    pub epoch_link: KeepEpochLink,
+    pub delete_recovery_envelope_rkeys: Vec<KeepId>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn plan_resplit(
-    old_head: &VerifiedKeepHead, reconstructed: &RootSeed,
-    new_threshold: u8, new_count: u8,
+    old_head: &VerifiedKeepHead<'_>,
+    old_trust_pin: &KeepTrustPin,
+    signer: &DeviceSigningKey,
+    previous_head_cid: &CidCore,
+    current_epoch_key: &EpochKey,
+    next_epoch_key: EpochKey,
+    new_root_seed: &RootSeed,
+    old_envelopes: &[Kenvelope],
+    new_threshold: u8,
+    new_count: u8,
 ) -> Result<ResplitPlan, KeepError>;
 ```
 
-`AdversaryReport` is the single CI artifact; a test fails if plaintext/exact/
-equality targets are non-zero for Castle/Keep with countermeasures enabled.
-Each countermeasure ablation is a separate harness run in the same report.
+`AdversaryReport` is the CI summary artifact; tests fail if any Castle/Keep
+leak metric (`plaintext_bytes_recovered`, `exact_sizes_recovered`,
+`equality_classes_found`, `mime_label_leaks`, `non_power_of_two_object_counts`,
+`plaintext_private_timestamps`) is non-zero with countermeasures enabled, and
+each single-countermeasure ablation asserts that disabling the countermeasure
+raises its corresponding metric.
 
-`space_compat_for` is the only gate for the Space-preferred default. The
-matrix records the branch commit and check date; CI re-pins it on schedule.
-When it returns `None`, `vault init` falls back to public and `doctor` says
-why.
+`space_compat_for` returns `SpaceCompatStatus`. When `--storage` is omitted on
+`vault init`, `Supported` selects `space`, `StaleMatrix` fails closed with exit
+code `2` (`config`), and `UnsupportedHost` falls back to `public` with a warning
+recorded for `doctor`.
 
-`SessionV2` is an extension of the SM-6 session machine with a DPoP-bound
-branch. Bearer sessions keep working; DPoP-bound tokens prove possession of a
-client-held DPoP key never sent to the PDS.
+`SessionV2` extends `SM-6`/`SM-42` with `ActiveDpop` and per-origin
+`use_dpop_nonce` single-retry transitions. No automatic downgrade from
+`OAuthDpop` to Bearer is permitted.
 
-`S3ReplicaAdapter` mirrors `LocalReplicaAdapter`'s journaled CAS (`swap_cid`)
-semantics. Its commit point is a conditional S3 write; cross-process writers
-remain unsupported (SM-34).
+`S3ReplicaAdapter` implements `StorageAdapter` over `reqwest` + AWS SigV4 using
+conditional writes (`If-None-Match: "*"` on `journal.json` and `create_record`;
+`If-Match: "<etag>"` on `replica.json` and `put_record`).
 
-`plan_resplit` produces only a plan. The commit point is the head/index CAS
-migration; old `pkRecovery` is rejected after the commit. Backup-keys research
-(`plans/BACKUP-KEYS-RESEARCH.md`) must land before any backup code change
-beyond Owner-only manifest + encrypted indexes.
+`plan_resplit` requires an active principal device and `current_epoch_key`,
+takes a fresh `new_root_seed`, rotates the Keep epoch to `e + 1`, and appends
+the old key to `keepHead.supersededPkRecovery`. `KeepRepository::resplit_recovery`
+commits the new records, old recovery-envelope deletions, and `keepHead` CAS in
+one head-pinned store-revision batch.
 
 ## Shared files and merge order
 
 All three tracks may touch `plans/PHASE-6.md`. Commit narrative-only plan edits
 separately; commit a wire or interface change with its plan contract and tests.
-No workspace `Cargo.lock` change beyond the S3 client (Track B) and dev-only
-fuzz deps.
 
-1. Track A merges 6.A1: harness core + deployment/attacker builders.
-2. Track B rebases and merges 6.B1 (Spaces compat matrix refresh) + 6.B5
-   backup-keys research doc (no code yet).
-3. Track C rebases and merges 6.C1–6.C2: zone docs + leak-assumption docs.
-4. Track A merges 6.A2–6.A4: §17.2/17.3/17.4 matrix, fuzz targets, CI wiring.
-5. Track B merges 6.B2–6.B4: DPoP session, S3 R-2, re-split ceremony.
-6. Track C merges 6.C3–6.C5: runbooks, usability suite, release gate.
-7. All tracks re-run the full gates on `main` before the phase is declared
+1. Track A merges 6.A1: Seam 1 `analyze_view` + Seam 2 `TestDeployment`,
+   `simulate_deployment`, `HostileMutation::CorruptBlob`, and `SM-15` log caps.
+2. Track B rebases and merges 6.B1 (`SpaceCompatStatus` + `vault init`
+   defaulting + `--allow-placeholder-namespace` CLI guard) and 6.B5
+   (`plans/BACKUP-KEYS-RESEARCH.md`).
+3. Track C rebases and merges 6.C1–6.C2: zone-reference docs + leak-assumption
+   docs.
+4. Track A rebases and merges 6.A2–6.A4: §17.2/17.3/17.4 matrix, `fuzz/`
+   targets + deterministic corpus replay, `.github/workflows/harness.yml`.
+5. Track B rebases and merges 6.B2–6.B4: OAuth 2.1/DPoP session,
+   `S3ReplicaAdapter`, and `pk_recovery` re-split ceremony.
+6. Track C rebases and merges 6.C3–6.C5: incident runbooks, 7 USER-MISTAKES
+   usability task tests, and `.github/workflows/release.yml`.
+7. All tracks re-run the full gates on `dev` before the phase is declared
    complete.
 
 Run after every merge:
@@ -201,12 +364,14 @@ cargo +1.90.0 check --workspace --all-targets --locked
 
 - Never run two agents in one worktree.
 - Do not sync `target/`; each worktree builds locally.
-- Track B waits on Track A only for harness test fixtures (chaos plans) and
-  the Spaces matrix (6.B1).
+- Track B lands `crates/keytog-atproto/src/lib.rs` (`pub mod s3`) after Track A
+  lands 6.A1 (`pub mod chaos`), and Track C lands `crates/keytog-cli/tests/usability.rs`
+  after Track B lands 6.B1–6.B4 CLI flags.
 - Live OAuth/Space/S3 tests are `#[ignore]`; they never run in CI and never
   read credentials from argv, environment, or shell history. The environment
   supplies a path to a protected credential file.
-- Fuzz crashes become checked-in regression tests before the fix lands.
+- Fuzz crashes are checked into `fuzz/regressions/<target>/` and replayed by
+  `cargo test --workspace --locked` before the fix lands.
 - If a Space wire method, OAuth token binding, or exit code changes, update
   `plans/PHASE-6.md`, this split contract, and the affected tests in the same
   commit.
