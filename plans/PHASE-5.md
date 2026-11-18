@@ -67,6 +67,7 @@ Owner-only JSON (versioned). Pinned values come from `vault init`/enrollment, ne
   "pdsUrl": "https://bsky.social",
   "namespace": "dev.keytog",
   "takDidKey": "did:key:…",
+  "principalDeviceDidKey": "did:key:…",
   "pkRecovery": "<hex-or-base64 XWing public key>",
   "replicaPath": "/abs/path/to/replica",
   "anchorPath": "/abs/path/to/anchors.jsonl",
