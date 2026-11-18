@@ -1,13 +1,15 @@
 # Phase 4: The Keep Gate
 
-**Status:** Planned 2026-11-09. Pending execution.
+**Status:** Planned 2026-11-09; revised 2026-11-18 after adversarial review. Pending execution.
 **Execution base:** `037da41` (`dev` after the Phase 2/3 review fixes); both
-worktrees start there.
+worktrees start from the latest `dev` containing this revised plan.
 **Seams under test:** Seam 1 (`keytog-core` Keep model, crypto, verifier, and
-auditor) and Seam 2 (`keytog-atproto` Keep repository, checkpoint, and session
+auditor) and Seam 2 (`keytog-atproto` Keep repository, checkpoints, and session
 executor).
 **State machines:** SM-19–SM-24 in `plans/STATE-MACHINES.md` (head, envelopes and
-epoch links, index, checkpoint, session cadence, and shred).
+epoch links, index, checkpoints, session cadence, and shred), incorporating the
+SM-37–SM-41 review lessons from Phase 3 and the findings in
+`plans/REVIEW-2026-11-18-PHASE-4-PLAN.md`.
 
 ## Goal
 
@@ -15,33 +17,36 @@ Replace the Phase 3 R2 placeholder (`castle_gates.rs` checks only that
 `ZoneId::Castle` AAD does not open a `ZoneId::Keep` frame) with real Keep
 independence:
 
-- Genesis `K_root` (random 256-bit, never stored on a device or the PDS)
-  derives `pk_recovery` via `XWing::derive_keypair(K_root)` and is split
-  3-of-5 via Shamir (`shamir::split`/`combine` already exist and check the
-  reconstructed seed against `pk_recovery`). `K_root` and `sk_recovery` are
-  zeroized on the genesis device.
-- An independent `K_keep_e` chain. Each epoch is a fresh random 256-bit key
-  from the OS CSPRNG on an active principal device. `K_keep_e` is
-  HPKE-wrapped (`XWing` + `ChaCha20Poly1305`) to each active principal device
-  and to `pk_recovery`; `K_keep_{e-1}` is AEAD-wrapped under `K_keep_e`
-  (backward chain).
+- Genesis `K_root` (random 256-bit `RootSeed`, non-zero, never stored on a
+  device or the PDS) derives `pk_recovery` via
+  `XWingPrivateKey::from_root_seed(&K_root)` (and
+  `shamir::recovery_public_key(&K_root)`) and is split 3-of-5 via Shamir
+  (`shamir::split`/`combine` already exist and check the reconstructed seed
+  against `pk_recovery`). `K_root` and `sk_recovery` are zeroized on the
+  genesis device.
+- An independent `K_keep_e` chain. Each epoch is a fresh random 256-bit
+  `EpochKey` bound to `e` (`EpochKey::generate(e)`, non-zero) from the OS CSPRNG
+  on an active principal device. `K_keep_e` is HPKE-wrapped (`XWing` +
+  `ChaCha20Poly1305`) to each active principal device and to `pk_recovery`;
+  `K_keep_{e-1}` is AEAD-wrapped under `K_keep_e` (backward chain).
 - Zero Castle-side wrap (D3 strict R2). No `K_castle_e`, no PUK, and no grant
   ever wraps a Keep key.
-- A sealed encrypted Keep index, offline `LocalReplicaAdapter` access, and a
-  library crypto-shred operation.
+- A sealed encrypted Keep index (`KIP1`), offline `LocalReplicaAdapter` access,
+  index crash-recovery rebuild, and a whole-Keep terminal library crypto-shred
+  operation.
 
 No new cryptographic primitive and no new Cargo dependency (see the index-key
 note below).
 
-## Confirmed Phase 4 choices (2026-11-09)
+## Confirmed Phase 4 choices (2026-11-09, revised 2026-11-18)
 
 | Choice | Decision |
 | --- | --- |
-| Keep head authority | Principal devices sign `keepHead`, `kenvelope`, `keepEpochLink`, `kitem`, and the index. No TAK. The trust pin is `pk_recovery` + `vaultId` + repository DID, from enrollment or caller configuration, never from the PDS. `pk_recovery` is immutable after genesis. |
-| Recovery | Default 3-of-5 (`DEFAULT_THRESHOLD=3`, `DEFAULT_SHARE_COUNT=5`, max 10). `combine` requires exactly `k` shares; more than `k` is `WrongShareCount`. Fewer-than-`k` shares alone leak 0 bits; with the public `pk_recovery`, recovery security is computational (~128-bit PQ against XWing inversion), not information-theoretic (D8). |
-| Keep index | A singleton sealed `tck-frame/v1` object (`KIP1`), encrypted under a fresh random DEK wrapped under `K_keep_e`. Not a header scan and not HKDF-derived (see dependencies). |
-| Crypto-shredding | Library operation: a core shred plan plus `KeepRepository::shred` that deletes recipient `kenvelope`s and zeroizes in-memory epoch keys. CLI typed confirmation is Phase 5. Shredding is irreversible by design. |
-| Epoch/key custody | `K_keep_e` lives only in device memory and as wrapped ciphertext. Recovered `K_root` reconstructs `sk_recovery` for unwrapping only; recovery never exposes prior `K_root` to the PDS. |
+| Keep head authority | Principal devices sign `keepHead`, `kenvelope`, `keepEpochLink`, `kitem`, and `keepIndex`. No TAK. `KeepTrustPin` pins `vault_id`, `pk_recovery`, `repository_did`, and the enrolled `principal_device_did_key` (`DevicePublicKey`), from enrollment or caller configuration, never from the PDS. Genesis (`headSeq = 1`) must be signed by the pinned `principal_device_did_key`. Every successor head (`headSeq + 1`) must be signed by a device that was already active in the previous verified head at `headSeq`, so a newly added device cannot sign the head that enrolls itself and a revoked device cannot sign after removal. On an uncheckpointed load (`NoCheckpoint`) or across a sequence gap (`Gap`) at `headSeq > 1`, the head must be signed by the pinned `principal_device_did_key` (still active with `addedAtSeq == 1`) until a contiguous checkpoint chain establishes successor device authority. `pk_recovery` is immutable after genesis. |
+| Recovery | Default 3-of-5 (`DEFAULT_THRESHOLD=3`, `DEFAULT_SHARE_COUNT=5`, max 10). `combine` requires exactly `k` shares; more than `k` is `WrongShareCount`. `Share` exposes `set_id()`, `threshold()`, and `count()` getters alongside `id()` for ceremony and `doctor` inspection. Fewer-than-`k` shares alone leak 0 bits; with the public `pk_recovery`, recovery security is computational (~128-bit PQ against XWing inversion), not information-theoretic (D8). |
+| Keep index & cadence | A singleton sealed `tck-frame/v1` object (`KIP1`), encrypted under a fresh random `ObjectDek` wrapped under `K_keep_e`. Not a header scan and not HKDF-derived. Its 16-byte `ObjectContext.object_id` is `b"keepidx1" \|\| index_seq.to_be_bytes()`. Every Keep session ends with 1 trailing `keepIndex` CAS write at `indexSeq + 1` under a fresh DEK (incorporating new `kitem`s if any were written, or re-sealing the existing entry list as a no-op if not). `KeepRepository` provides `append_item`, `put_index`, and `rebuild_index` (the crash-recovery path when a write stops between `kitem` and `keepIndex`). |
+| Crypto-shredding | Whole-Keep terminal library operation: `KeepShredPlan` (requiring `confirmed = true`) plus `KeepRepository::shred` (requiring `&CheckedKeepState<'_>` and `&mut KeepKeyring`) deletes all `kenvelope` records, all `keepEpochLink` records, and `keepIndex` for the vault under a head-pinned store-revision CAS, and zeroizes all in-memory epoch keys in `KeepKeyring`. CLI typed confirmation is Phase 5. Shredding is irreversible by design. |
+| Epoch/key custody | `K_keep_e` lives only in device memory (`EpochKey` bound to `e`, rejecting all-zero bytes) and as wrapped ciphertext. Recovered `K_root` reconstructs `sk_recovery` for unwrapping only and is zeroized immediately; recovery never exposes `K_root` to the PDS. |
 | Work split | **Two tracks**: Track A core (`keytog-core`) and Track B storage/integration (`keytog-atproto`). See `plans/PHASE-4-SPLIT.md`. |
 
 ## Scope
@@ -49,18 +54,28 @@ note below).
 ### In scope
 
 - Keep genesis (`K_root` generation, `pk_recovery` derivation, Shamir split,
-  zeroization), 3-of-5 recovery, and `pk_recovery` pinning.
-- `keepHead` with principal-device history, `kenvelope`, `keepEpochLink`,
-  backward epoch chain, device add/revoke, and epoch rotation.
+  zeroization), 3-of-5 recovery, `Share` metadata getters, and `KeepTrustPin`
+  pinning (`vaultId`, `pkRecovery`, `repositoryDid`, `principalDeviceDidKey`).
+- `keepHead` with bounded principal-device history (`MAX_HISTORY_DEVICES`
+  ceiling, at least one active device), pin-bound `VerifiedKeepHead<'a>`,
+  `kenvelope` (with `deviceId: Option<KeepId>` distinguishing device vs recovery
+  recipients), `keepEpochLink`, backward epoch chain, device add/revoke, and
+  epoch rotation.
 - Whole-Keep `kitem` with an inline wrapped DEK and `KBP1` encrypted header.
 - Sender authentication before every HPKE or symmetric unwrap.
-- Encrypted singleton Keep index (`KIP1`) with `indexSeq` continuity.
-- Keep Auditor and local head/index checkpoint (rollback detection).
+- Encrypted singleton Keep index (`KIP1`) with `indexSeq` continuity, frozen
+  `b"keepidx1" || index_seq.to_be_bytes()` chunk-AAD `ObjectId`, `put_index`,
+  and `rebuild_index` crash recovery.
+- Keep Auditor (invoked on `load_state`, `initialize`, and pre-commit in
+  `update_head`) and local head/index checkpoints with signature verification,
+  torn-line repair, and directory `fsync` propagation.
 - Random Keep record keys, signed `rkey` relocation defense, fixed
-  upload-attempt cadence, and jitter.
-- `KeepRepository` over `StorageAdapter`, hostile-PDS Keep mutations, offline
-  local-replica round-trip, library crypto-shred, full §17.2 gate-chain truth
-  table, and `keep_vectors.json`.
+  upload-attempt cadence with a mandatory trailing index write per session,
+  observed-upload counting, and jitter.
+- `KeepRepository` over `StorageAdapter` with head-pinned store-revision CAS on
+  item, index, and shred mutations, hostile-PDS Keep mutations, offline
+  local-replica round-trip, whole-Keep library crypto-shred, full 8-row §17.2
+  gate-chain truth table, and `keep_vectors.json`.
 
 ### Out of scope
 
@@ -68,38 +83,42 @@ note below).
 - Backup/restore sync, R-2/R-3 replication, restore drill, CLI, and exit-code
   contract (Phase 5).
 - `pk_recovery` rotation or re-split. Genesis fixes `pk_recovery`; changing
-  it needs a new split ceremony (future work).
+  it needs a new split ceremony (Phase 6).
 - External timestamping or anchoring of the Keep head/index.
 - Media-specific ingestion, EXIF scrubbing, or plaintext Keep payloads.
-- Secret-sharing changes: the existing v1 44-byte share format and
-  key-verified `combine` stay as-is.
+- Secret-sharing wire changes: the existing v1 44-byte share format and
+  key-verified `combine` stay as-is (only read-only getters are added to
+  `Share`).
 
 ## New dependencies and boundaries
 
 No new Cargo dependency and no new cryptographic primitive.
 
-- `keytog-core` adds a `keep` module tree mirroring `castle` (identifiers,
-  head, keys, envelopes, epoch links, items, payload header, zone wrap,
-  auditor, cadence, errors, genesis/recovery, index).
-- Reuse `castle::zone::wrap_previous_epoch`/`unwrap_previous_epoch`,
-  `wrap_dek`/`unwrap_dek`, `CastleId`/`DeviceSigningKey`/`DeviceWrapKey`, and
-  `CastleCadence`/`JitterPolicy` shapes. Extraction into shared modules is
-  permitted when both call sites need them, with Town/Castle public APIs
-  unchanged.
-- Reuse `keytog-core::wrap::seal_secret`/`open_secret` and
-  `KeyEnvelope::to_bytes`/`from_bytes` (1,168-byte wire form) for `kenvelope`.
-- Reuse `container::seal_object`/`open_object` with `ZoneId::Keep` and
-  `seal_object_with_min_padding` for cadence buckets.
+- `keytog-core` adds a `keep` module tree mirroring `castle` (`id`, `head`,
+  `keys`, `genesis`, `recovery`, `envelope`, `item`, `payload`, `index`, `zone`,
+  `auditor`, `cadence`, `shred`, `error`, `aad`, `record`).
+- Reuse or extract shared symmetric-wrap helpers from
+  `castle::zone::{wrap_previous_epoch, unwrap_previous_epoch, wrap_dek, unwrap_dek}`
+  (including the 4-argument `unwrap_previous_epoch` that binds
+  `previous_epoch: u64`), `CastleId`/`DeviceSigningKey`/`DevicePublicKey`/`DeviceWrapKey`,
+  and `JitterPolicy`. Extraction into crate-private shared modules is permitted
+  when both call sites need them, with Town/Castle public APIs unchanged.
+- Reuse `keytog-core::wrap::{seal_secret, open_secret}` and
+  `KeyEnvelope::{to_bytes, from_bytes}` (1,168-byte wire form) for `kenvelope`.
+- Reuse `container::{seal_object, open_object, seal_object_with_min_padding}`
+  with `ZoneId::Keep`.
+- Reuse `castle_session::{SessionDelay, TokioSessionDelay}` and
+  `mime::{ store_object_with_fixed_mime_attempts, verify_blob_reference, verify_blob_bytes }`
+  in `keytog-atproto`.
 - The Research `K_keep_index_e = HKDF-SHA256(K_keep_e, vaultId, ...)` sketch is
   **not** implemented. The index uses a fresh random `ObjectDek` per index
-  version wrapped under `K_keep_e` via the existing `CastleDek`-shaped AEAD
-  wrap. This avoids a new `hkdf` dependency, reuses the vetted
-  `XChaCha20Poly1305` composition, and provides equivalent confidentiality.
-  A future HKDF derivation can be added without changing the wire shape if a
-  reason appears.
-- `keytog-core` never imports `keytog-atproto`. `TownTrustPin` binds the
-  repository DID and `vaultId`; the Keep `pk_recovery` pin is a separate
-  `KeepTrustPin` from the same enrollment input, never from Keep records.
+  version wrapped under `K_keep_e` via the `XChaCha20Poly1305` DEK wrap with
+  `KeepIndexAad`. This avoids a new `hkdf` dependency, reuses the vetted AEAD
+  composition, and provides equivalent confidentiality.
+- `keytog-core` never imports `keytog-atproto`. `KeepTrustPin` binds the
+  repository DID, `vaultId`, `pk_recovery`, and enrolled
+  `principal_device_did_key` from trusted enrollment input, never from Keep
+  records.
 
 ## Keep wire shapes
 
@@ -108,13 +127,13 @@ unknown fields, and carry no plaintext `createdAt` or `issuedAt`. Keep
 signatures use timestamp-free metadata; logical times live only inside
 ciphertext.
 
-Per-object identifiers (`deviceId`, `objectId`, `indexSeq` carrier) are 16
-random bytes encoded as 26 lowercase base32 characters (`[a-z2-7]`, no
-padding), reusing the Castle generator. Per-object record rkeys use the same
-generator. Singleton records use `rkey = "self"`. Every per-object Keep
-record carries its own random `rkey` inside the signed value; the repository
-rejects an AT-URI whose rkey does not match. This closes record relocation
-for Keep at the record layer, matching the Castle rule.
+Per-object identifiers (`deviceId`, `objectId`) and per-object record `rkey`s
+are 16 random bytes encoded as 26 lowercase base32 characters (`[a-z2-7]`, no
+padding), reusing the Castle generator. Singleton records (`keepHead`,
+`keepIndex`) use `rkey = "self"`. Every per-object Keep record (`kenvelope`,
+`keepEpochLink`, `kitem`) carries its own random `rkey` inside the signed
+value; the repository rejects an AT-URI whose rkey does not match. This closes
+record relocation for Keep at the record layer, matching the Castle rule.
 
 ### `dev.keytog.keepHead` — singleton `rkey = "self"`
 
@@ -143,16 +162,35 @@ for Keep at the record layer, matching the Castle rule.
 }
 ```
 
-- `headSeq` starts at 1. `epoch` starts at 1 and never decreases.
-  `prev` is the previous head's ATProto Record CID; `null` at genesis.
-- Removed devices stay with `removedAtSeq`. Active iff `removedAtSeq == null`.
-  A device is active at sequence `s` when `addedAtSeq <= s` and
-  (`removedAtSeq` is null or `s < removedAtSeq`).
-- `pkRecovery` must equal the pinned value on every head. A head that changes
-  it is rejected. There is no re-split in Phase 4.
-- The head is signed by an active principal device. It is the only signed
-  source of device membership and current epoch. Envelopes never define
-  membership.
+- `headSeq` starts at 1 and increments by 1. `epoch` starts at 1 and never
+  decreases. `prev` is the previous head's ATProto Record CID; `null` at
+  genesis (`headSeq == 1`) and required when `headSeq > 1`.
+- Removed devices stay in `devices` with `removedAtSeq`. A device is active at
+  sequence `s` when `addedAtSeq <= s` and (`removedAtSeq` is `null` or
+  `s < removedAtSeq`). Every valid head requires at least one currently active
+  device (`removedAtSeq == null`), no duplicate `deviceId`, `signingKey`, or
+  `wrapKey`, and `devices.len() <= limits.max_devices <= MAX_HISTORY_DEVICES`
+  (`16_384`).
+- `pkRecovery` must equal `trust_pin.pk_recovery()` on every head. A head that
+  changes it is rejected. There is no re-split in Phase 4.
+- Signer authorization:
+  - At `headSeq == 1` (genesis), the head must be signed by
+    `trust_pin.principal_device_did_key()`, which must be an active device in
+    `devices` with `addedAtSeq == 1`.
+  - On any head transition (`check_successor` from `previous` at `headSeq` to
+    `next` at `headSeq + 1`), `next` must be signed by a device that is active
+    in `next` at `headSeq + 1` **and was already active in `previous` at
+    `headSeq`**. A newly added device (`addedAtSeq == headSeq + 1`) cannot sign
+    the head that adds itself, and a device removed at `headSeq + 1` cannot
+    sign the head that removes it.
+  - When verifying a head at `headSeq > 1` without a verified predecessor
+    (`NoCheckpoint` or `Gap`), static `KeepHead::verify` requires the signer to
+    be `trust_pin.principal_device_did_key()` (still active in `devices` with
+    `addedAtSeq == 1`). A head signed by a later-added device is accepted only
+    when verified through a contiguous `check_successor` chain rooted at the
+    pinned principal device key.
+- The head is the only signed source of device membership and current epoch.
+  Envelopes never define membership.
 
 ### `dev.keytog.kenvelope` — random rkey
 
@@ -163,6 +201,7 @@ for Keep at the record layer, matching the Castle rule.
   "zone": "keep",
   "rkey": "…",
   "epoch": 3,
+  "deviceId": "…",
   "wrapped": { "$bytes": "<1120-byte enc || 48-byte ciphertext>" },
   "senderDeviceId": "…",
   "senderHeadSeq": 7,
@@ -170,9 +209,19 @@ for Keep at the record layer, matching the Castle rule.
 }
 ```
 
-`wrapped` is an XWing HPKE envelope carrying `K_keep_e`. Its AAD distinguishes
-device vs recovery recipients (see below); both are verified before
-`open_secret` runs, and the sender must be active at `senderHeadSeq`.
+- `deviceId` is `Some(KeepId)` (`"deviceId": "…"`) for a principal-device
+  recipient and `None` (`"deviceId": null`) for the recovery recipient
+  (`pk_recovery`).
+- `wrapped` is an XWing HPKE envelope carrying the 32-byte `K_keep_e`.
+  - When `deviceId` is `Some(id)`, its AAD is `KenvelopeAad` (binding `id`),
+    and `Kenvelope::verify` checks that `id` exists in `head.devices()` and was
+    active at `senderHeadSeq`.
+  - When `deviceId` is `None`, its AAD is `KenvelopeRecoveryAad`, wrapped to
+    `head.pk_recovery()`.
+- In both cases, `1 <= epoch <= head.epoch()`, `1 <= senderHeadSeq <= head.head_seq()`,
+  the sender device must be active at `senderHeadSeq`, and the signature is
+  verified before `open_secret` runs. The opened key is returned as an
+  `EpochKey` bound to `self.epoch` (and rejected if all-zero).
 
 ### `dev.keytog.keepEpochLink` — random rkey
 
@@ -191,9 +240,12 @@ device vs recovery recipients (see below); both are verified before
 }
 ```
 
-`wrappedPrevious` is XChaCha20-Poly1305 under `K_keep_toEpoch` and contains
-`K_keep_fromEpoch`. Require `toEpoch = fromEpoch + 1`. One accepted link per
-transition. The sender device signs; verify before unwrapping.
+`wrappedPrevious` is XChaCha20-Poly1305 under `K_keep_toEpoch` (`EpochKey`
+bound to `toEpoch`) and contains `K_keep_fromEpoch` (`EpochKey` bound to
+`fromEpoch`). Require `fromEpoch >= 1`, `toEpoch == fromEpoch + 1`,
+`toEpoch <= head.epoch()`, and `1 <= senderHeadSeq <= head.head_seq()`. One
+accepted link per transition. The sender device signs; verify the signature
+before unwrapping.
 
 ### `dev.keytog.kitem` — random rkey
 
@@ -219,7 +271,11 @@ transition. The sender device signs; verify before unwrapping.
 ```
 
 - `blobs` has 1–64 entries, each exactly 1 MiB, generic MIME, blessed CIDv1.
-- `wrappedDek` is never null. There are no grants in Keep.
+- `wrappedDek` is never null (72 bytes, XChaCha20-Poly1305 under the item's
+  creation-epoch `EpochKey` with `KeepDekAad`). There are no grants in Keep.
+- `Kitem::seal`, `Kitem::reseal`, and `Kitem::open_verified` verify that
+  `epoch_key.epoch() == self.epoch` (`KeepError::EpochMismatch` otherwise) and
+  reject all-zero keys.
 - The container header's padded count must equal `blobs.len()` after opening
   chunk 0.
 - Plaintext begins with `"KBP1" || header_len (u32 BE) || JSON header ||
@@ -235,7 +291,12 @@ transition. The sender device signs; verify before unwrapping.
   "zone": "keep",
   "indexSeq": 12,
   "epoch": 3,
-  "blobs": [{ "$type": "blob", "ref": { "$link": "…" }, "mimeType": "application/octet-stream", "size": 1048576 }],
+  "blobs": [{
+    "$type": "blob",
+    "ref": { "$link": "…" },
+    "mimeType": "application/octet-stream",
+    "size": 1048576
+  }],
   "wrappedDek": { "$bytes": "<24-byte nonce || 32-byte ct || 16-byte tag>" },
   "senderDeviceId": "…",
   "senderHeadSeq": 7,
@@ -243,13 +304,28 @@ transition. The sender device signs; verify before unwrapping.
 }
 ```
 
-The index plaintext is `"KIP1" || index_len (u32 BE) || JSON`, where JSON is
-a list of `{objectId, rkey}` with `deny_unknown_fields`. `indexSeq` starts at
-1 and increments by one per successful index update. The index is sealed with
-`ZoneId::Keep`, its `objectId` derived from `indexSeq` bytes for AAD binding,
-and its DEK wrapped under the creation epoch key. The index enumerates
-Keep objects without scanning; `list_objects` reads only the index, while
-`load_object` still verifies the `kitem` itself.
+- The index plaintext is `"KIP1" || index_len (u32 BE) || JSON`, where JSON is
+  an object `{"entries": [{"objectId": "…", "rkey": "…"}]}` (or list of
+  `KeepIndexEntry { object_id, rkey }`) with `deny_unknown_fields` and no
+  duplicate `objectId` or `rkey`.
+- `indexSeq` starts at 1 and increments by 1 per successful index update.
+- `KeepIndex::verify` requires `indexSeq >= 1`, `1 <= epoch <= head.epoch()`,
+  `1 <= senderHeadSeq <= head.head_seq()`, valid 1 MiB generic-MIME blessed
+  CIDv1 `blobs` (`1..=64`), 72-byte `wrappedDek`, and a valid low-S signature by
+  a device active at `senderHeadSeq`. Note that `index.epoch() < head.epoch()`
+  is legal after a head epoch rotation before the next session writes the
+  index; sealing a new index requires `epoch_key.epoch() == head.epoch()`, and
+  consecutive index versions must satisfy `next.index_seq() == prev.index_seq() + 1`
+  and `next.epoch() >= prev.epoch()`.
+- The index chunks are sealed with `ZoneId::Keep`, `epoch = index.epoch()`, and
+  a deterministic 16-byte `ObjectId` derived from `indexSeq`:
+  `KeepIndex::object_id(index_seq) = ObjectId::new(*b"keepidx1" || index_seq.to_be_bytes())`
+  (8 ASCII bytes `"keepidx1"` followed by 8 big-endian bytes of `index_seq`).
+  Its per-version `ObjectDek` is wrapped under `K_keep_epoch` with
+  `KeepIndexAad`.
+- The index enumerates Keep objects without scanning the collection on routine
+  reads: `list_objects` decrypts and parses the singleton `keepIndex`, while
+  `load_object` still loads and verifies the target `kitem` itself.
 
 ### `dev.keytog.keepSignature`
 
@@ -293,9 +369,15 @@ KeepIndexAad = "keytog/v1/keep/index-dek-wrap\0"
   || vaultId[16] || zone[1] || epoch[8] || indexSeq[8]
 ```
 
-Tests pin exact AAD bytes and deterministic HPKE/AEAD outputs. The
-implementation uses shared encoders; it must not reconstruct AAD at call
-sites.
+And for `KeepIndex` `tck-frame/v1` chunks, `ObjectContext.object_id` is:
+
+```text
+KeepIndexObjectId = "keepidx1" (8 bytes ASCII) || indexSeq[8] (u64 BE)
+```
+
+Tests pin exact AAD bytes, `KeepIndexObjectId`, and deterministic HPKE/AEAD
+outputs. The implementation uses shared encoders; it must not reconstruct AAD
+at call sites.
 
 ## Key hierarchy
 
@@ -303,9 +385,10 @@ sites.
 KEEP
   K_root (never stored) ──derives──> (sk_recovery, pk_recovery)
   K_root ──split 3-of-5──> offline shares; K_root/sk_recovery zeroized
-  principal device ──signs──> keepHead, kenvelope, keepEpochLink, kitem, index
-  K_root ──combine 3 shares──> sk_recovery ──unlocks──> K_keep_e (recovery envelope)
-  device XWing key ──unlocks──> K_keep_e (device envelope)
+  pinned principal device ──signs──> genesis keepHead (headSeq=1)
+  active device in head_s ──signs──> keepHead (headSeq=s+1), kenvelope, keepEpochLink, kitem, keepIndex
+  K_root ──combine 3 shares──> sk_recovery ──unlocks──> K_keep_e (recovery kenvelope, deviceId=null)
+  device XWing key ──unlocks──> K_keep_e (device kenvelope, deviceId=Some)
   K_keep_e ──opens signed link──> K_keep_{e-1} ──…──> K_keep_1
   K_keep_e ──wraps──> object DEK (kitem.wrappedDek)
   K_keep_e ──wraps──> index DEK (keepIndex.wrappedDek)
@@ -319,132 +402,249 @@ pinned `pk_recovery` check.
 
 ### Genesis
 
-1. Generate `K_root` from the OS CSPRNG (`RootSeed::generate`).
-2. Derive `pk_recovery` via `XWingPrivateKey::from_root_seed(&K_root)`.
-3. Split `K_root` 3-of-5 (caller-supplied threshold/count, defaults 3/5).
-4. Generate `K_keep_1` and the principal device(s).
-5. Create one `kenvelope` per device plus one recovery `kenvelope`, signed by
-   the principal device.
-6. Create `keepHead` (`headSeq=1`, `epoch=1`, `prev=null`, pinned
-   `pkRecovery`). Create the genesis index (`indexSeq=1`, empty list).
-7. Write envelopes first, then the head, then the index. The head is the
-   commit point; orphan envelopes before it are ignored. Zeroize `K_root`
-   and `sk_recovery` after step 6.
+1. Generate non-zero `K_root` from the OS CSPRNG (`RootSeed::generate`).
+2. Derive `pk_recovery` via `XWingPrivateKey::from_root_seed(&K_root)` (and
+   `shamir::recovery_public_key(&K_root)`).
+3. Split `K_root` 3-of-5 (`shamir::split`, caller-supplied threshold/count,
+   defaults 3/5).
+4. Generate `K_keep_1` (`EpochKey::generate(1)`, non-zero) and register the
+   initial principal device(s), including the pinned
+   `trust_pin.principal_device_did_key()`.
+5. Create `keepHead` (`headSeq=1`, `epoch=1`, `prev=null`, pinned
+   `pkRecovery`), signed by the pinned principal device key, and obtain
+   `VerifiedKeepHead`.
+6. Create one device `kenvelope` (`deviceId = Some(id)`) per initial device
+   plus one recovery `kenvelope` (`deviceId = None`), signed by the pinned
+   principal device.
+7. Seal the genesis `keepIndex` (`indexSeq=1`, `epoch=1`, empty entry list)
+   with a fresh `ObjectDek` and upload its 1 MiB chunk through the MIME gate.
+8. Run `KeepAuditor::audit` on the genesis set before writing records. Write
+   envelopes first, then `keepHead`, then `keepIndex`, and append both
+   `StoredKeepHead` and `StoredKeepIndex` to the local checkpoints. `keepHead`
+   is the vault commit point; orphan envelopes before it are ignored. Zeroize
+   `K_root` and `sk_recovery` before returning the genesis plan.
+   `KeepRepository::initialize` is not idempotent: a retry after partial
+   `create_record` staging returns `AlreadyExists`.
 
-The API returns a genesis plan (head, envelopes, index, shares) so tests can
-assert zeroization. No function stores `K_root` on disk or in a record.
+The core API returns `KeepGenesis` (head, envelopes, shares, and initial
+`EpochKey`) while `K_root` and `sk_recovery` are zeroized inside `KeepGenesis::generate`.
+No function stores `K_root` on disk or in a record.
 
 ### Add device
 
-1. An active device wraps the current `K_keep_e` to the new device
-   (`kenvelope`) and signs. A replacement device gets a fresh `deviceId`.
-2. The new head adds the device. Envelopes are written first; the head CAS
-   (`swap_cid`) is the commit point. Failure before the head leaves an
-   envelope for an unknown device, which readers ignore.
-3. The new device opens the current envelope, then follows backward
+1. Start from a `VerifiedKeepHead<'_>` with `rollback_checked = true`.
+2. An existing active device builds the successor head (`headSeq + 1`, same
+   `epoch`, `prev = old_head_cid`) adding the new device (`addedAtSeq = headSeq + 1`),
+   and signs the new head. The signer must have been active in the old head.
+   A replacement device gets a fresh `deviceId`.
+3. The active device wraps the current `K_keep_e` to the new device's
+   `wrapKey` in a `kenvelope` (`deviceId = Some(new_id)`,
+   `senderHeadSeq = headSeq + 1`) and signs it.
+4. `KeepRepository::update_head` merges the old and new record sets, runs
+   `KeepAuditor::audit(...).require_clean()?` before writing, writes the new
+   `kenvelope`, then updates `keepHead` with `swap_cid = Some(old_head_cid)`
+   (commit point), and appends the new head to `KeepHeadStore`. Failure before
+   the head CAS leaves an envelope for an unknown device, which readers ignore.
+5. The new device opens the current envelope, then follows backward
    `keepEpochLink` records for historical objects.
 
 ### Revoke device
 
-1. Verify the head with `rollback_checked = true`. Reject removal of the
-   principal's last active device without a same-transition genesis reset.
-2. Generate `K_keep_{e+1}`; create the signed `keepEpochLink`; create one
-   `kenvelope` per remaining device plus a fresh recovery `kenvelope`. Never
-   create a `kenvelope` for the removed device.
-3. The new head is `headSeq+1`/`epoch+1` with the removed device's
-   `removedAtSeq`. Write link + envelopes first; head CAS commits.
-4. The removed device keeps `K_keep_e` and old objects but cannot open the
-   new epoch or future index versions.
+1. Start from a `VerifiedKeepHead<'_>` with `rollback_checked = true`. Reject
+   removal of the principal's last active device.
+2. Generate non-zero `K_keep_{e+1}` (`EpochKey::generate(e + 1)`).
+3. Using a surviving device that was active in the old head, sign the new head
+   (`headSeq + 1`, `epoch + 1`, `prev = old_head_cid`) with the removed
+   device's `removedAtSeq = headSeq + 1`. The removed device itself cannot sign
+   this transition.
+4. Create the signed `keepEpochLink` (`fromEpoch = e`, `toEpoch = e + 1`,
+   `senderHeadSeq = headSeq + 1`), one device `kenvelope` per remaining active
+   device, and one fresh recovery `kenvelope` (`deviceId = None`). Never create
+   a `kenvelope` for the removed device.
+5. `KeepRepository::update_head` audits the merged post-transition set before
+   writing, stages the link and envelopes first, commits `keepHead` via
+   `swap_cid`, and checkpoints the head.
+6. The removed device keeps `K_keep_e` and old objects (forward-only) but
+   cannot open `K_keep_{e+1}`, future objects, or future index versions sealed
+   under `e + 1`.
 
 ### Rotate Keep epoch
 
-Same as revoke-device minus the device removal. New `K_keep_e` chain link +
-fresh device/recovery envelopes. No Shamir ceremony.
+Same as revoke-device without removing a device: a current active device
+generates non-zero `K_keep_{e+1}`, signs `keepHead` (`headSeq + 1`,
+`epoch + 1`), signs the `keepEpochLink` (`e -> e + 1`), and signs fresh device
+and recovery `kenvelope`s. No Shamir ceremony.
 
-### Keep write
+### Keep write and session cadence
 
-1. Generate a random object DEK and `objectId`.
+1. Generate a random non-zero `ObjectDek` and `objectId` (`KeepId`).
 2. Build the `KBP1` header + content; seal with `ZoneId::Keep` and the current
-   epoch.
-3. Wrap the DEK under the epoch key (`KeepDekAad`).
+   head epoch (`epoch_key.epoch() == head.epoch()`).
+3. Wrap the DEK under the current `EpochKey` (`KeepDekAad`).
 4. Upload every chunk through the fixed-attempt MIME gate. Every attempt
    re-seals the whole object with fresh nonces.
-5. Write the `kitem` only after all blobs pass. Then `put` the singleton
-   index with `swap_cid` (new `indexSeq` listing the new `objectId`).
-   Both uploads and the index update consume the session cadence budget.
+5. Write the `kitem` via `KeepRepository::append_item` (which re-checks the
+   current `keepHead` CID and commits with a store-revision CAS) only after all
+   blobs pass.
+6. In `KeepSessionExecutor`, after all planned real and no-op `kitem` writes in
+   the session succeed, build the updated `KIP1` index at `indexSeq + 1` under
+   the current head epoch and a fresh `ObjectDek`, upload its chunks through
+   the fixed-attempt MIME gate, and commit it via `KeepRepository::put_index`
+   with `swap_cid = Some(old_index_cid)` and checkpoint it in `KeepIndexStore`.
+   If a session has zero real `kitem` writes, the trailing index write is a
+   no-op rewrite of the existing entry list at `indexSeq + 1` under a fresh
+   `ObjectDek` and fresh nonces.
+7. If a crash occurs after a `kitem` write and before `put_index` commits,
+   `KeepRepository::rebuild_index` scans verified `kitem` records in the
+   repository, reconstructs the `(objectId, rkey)` entry list, seals a new
+   `KeepIndex` at `indexSeq + 1`, and commits it with `swap_cid`.
 
 ### Recovery
 
 1. Supply exactly `k` shares from one set (set ID must match).
-2. `shamir::combine(shares, pinned_pk_recovery)` → `K_root`; derive
-   `sk_recovery`. Mismatch is `RecoveryKeyMismatch`, never a wrong seed.
-3. Open the latest-epoch recovery `kenvelope`, then walk `keepEpochLink`
-   backward. Verify every signature before every unwrap.
-4. Zeroize `K_root`/`sk_recovery` after unwrapping. Do not auto-open objects.
+2. `shamir::combine(shares, trust_pin.pk_recovery())` → `K_root`; derive
+   `sk_recovery = XWingPrivateKey::from_root_seed(&K_root)`. Mismatch is
+   `RecoveryKeyMismatch`, never a wrong seed.
+3. Verify `keepHead` (`VerifiedKeepHead`) and verify the latest-epoch recovery
+   `kenvelope` (`deviceId == None`) before unwrapping `K_keep_e` with
+   `sk_recovery`.
+4. Walk `keepEpochLink` backward (`e -> e - 1 -> ... -> 1`) via
+   `resolve_epoch` / `recover_all_epochs`, verifying every link signature
+   before every symmetric unwrap.
+5. Zeroize `K_root` and `sk_recovery` immediately after unwrapping the latest
+   epoch key. Do not auto-open objects.
 
-### Crypto-shred (library)
+### Crypto-shred (library, whole-Keep terminal)
 
-1. Build a shred plan requiring an explicit `confirmed = true` guard (the
-   library analogue of a typed confirmation; CLI enforces the phrase).
-2. `KeepRepository::shred` deletes every `kenvelope` for the vault and returns
-   a destroy list for in-memory epoch keys; the caller zeroizes them.
-3. Tests prove surviving `kitem` blobs fail with `Authentication` after shred.
-   Shredding one epoch does not imply older epochs are unrecoverable if their
-   keys survive — the plan names the exact epoch(s) destroyed.
+1. Build a `KeepShredPlan` from the verified `KeepHead`, current `kenvelope`s,
+   `keepEpochLink`s, and `keepIndex`, requiring an explicit `confirmed = true`
+   guard (`KeepError::ShredNotConfirmed` when `false`; the CLI enforces the
+   typed confirmation phrase in Phase 5).
+2. `KeepRepository::shred(adapter, trust_pin, state, &plan, &mut keyring)`
+   requires `&CheckedKeepState<'_>` (`rollback_checked = true`), re-checks the
+   current `keepHead` CID on the adapter, deletes every `kenvelope`, every
+   `keepEpochLink`, and the singleton `keepIndex` in a store-revision CAS
+   batch (`apply_writes_at(Some(&revision), ...)`), and calls `keyring.shred()`
+   to zeroize and clear all in-memory epoch keys.
+3. Because both the recovery/device `kenvelope`s and the backward
+   `keepEpochLink` chain are deleted and in-memory keys are zeroized, no epoch
+   key can be resolved from the repository and surviving `kitem` blobs cannot
+   be opened (key lookup returns `None`; unwrapping with a zeroized key fails
+   with `KeepError::Authentication`; repository state load after shred fails
+   with missing envelopes/index).
 
 ## Freshness and the Keep Auditor
 
 `FileKeepHeadStore` is a local append-only JSONL log of verified
-device-signed heads and their Record CIDs. `FileKeepIndexStore` is the index
-checkpoint. Neither is a PDS record.
+device-signed heads and their Record CIDs. `FileKeepIndexStore` is the local
+append-only JSONL log of verified `keepIndex` records and their Record CIDs.
+Neither is a PDS record.
 
-- Owner-only, `O_NOFOLLOW`, fsync before success, 16 MiB read cap.
-- Head store rejects malformed lines, non-contiguous `headSeq`, `prev`
-  mismatch, epoch regression, equal-seq CID disagreement, and `pkRecovery`
-  change.
-- `load_state` semantics mirror Castle: no checkpoint → baseline with
-  `rollback_checked = false`; equal seq requires equal CIDs; exactly +1 seq
-  must link `prev` to the checkpoint; >+1 seq stays unchecked and does not
-  advance the checkpoint. Mutations require `rollback_checked = true`.
-- The index store requires `indexSeq` monotonicity and epoch non-regression;
-  a `put` that does not CAS the pinned index CID is rejected.
+- Owner-only (`0600` on Unix), `O_NOFOLLOW` on every open, file + parent
+  directory `fsync` (`sync_directory`) with errors propagated, 16 MiB read cap.
+- Both stores ignore a torn trailing line (missing final `\n`) on read and
+  truncate/repair it (`repair_partial_line`) before the next append, matching
+  the `SM-37` Castle checkpoint contract.
+- `StoredKeepHead::new` / `from_parts` and `FileKeepHeadStore` verify the head
+  signature and Record CID against `KeepTrustPin` on construction, before
+  append, and on every line read from disk. The head store enforces monotonic
+  contiguous `headSeq`, `prev == previous.cid`, non-decreasing `epoch`,
+  equal-sequence CID equality, `pkRecovery` stability, and `check_successor`
+  (including the prior-head active-signer rule) across consecutive lines.
+- `StoredKeepIndex::new` / `from_parts` verify the index signature against
+  `KeepTrustPin` and `&VerifiedKeepHead<'_>` and verify the Record CID.
+  `FileKeepIndexStore` validates the Record CID, `vaultId`, `indexSeq`
+  monotonicity (equal `indexSeq` requires equal CID; advancing `indexSeq` in
+  the store requires `+1`), and epoch non-regression (`next.epoch >= prev.epoch`)
+  on every line, and `KeepRepository::load_state` verifies the checkpointed
+  index signature against the verified head.
+- `load_state` checkpoint comparison runs independently for the head and the
+  index:
+  - No checkpoint → append baseline after full verification and audit, report
+    status `NoCheckpoint` (`is_checked = false`).
+  - Equal sequence → require equal Record CIDs and epochs (`Current`,
+    `is_checked = true`).
+  - Exactly `+1` sequence → for head, require `prev == checkpoint.cid` and
+    `check_successor` against the checkpointed head; for index, require
+    `epoch >= checkpoint.epoch`. Append and fsync before reporting `Advanced`
+    (`is_checked = true`).
+  - `>+1` sequence → report `Gap` (`is_checked = false`) and leave that
+    checkpoint unchanged.
+  - Lower sequence, equal-sequence CID mismatch, broken `prev`, or epoch
+    regression → fail closed (`KeepError::HeadRollback`,
+    `KeepError::HeadEquivocation`, `KeepError::IndexRollback`,
+    `KeepError::IndexEquivocation`).
+- `KeepState::rollback_checked()` is `true` iff **both** head and index
+  checkpoint comparisons are checked (`Current` or `Advanced`). Mutations
+  (`update_head`, `append_item`, `put_index`, `rebuild_index`, `shred`, and
+  `KeepSessionExecutor::execute`) require `&CheckedKeepState<'_>`, obtained
+  only via `KeepState::require_checked()`.
 
-The auditor checks: head pin/vault/zone/`headSeq`/`epoch` bounds, duplicate
-devices/keys, every active device has a current-epoch `kenvelope`, recovery
-envelope present for the current epoch, no current-epoch envelope for a removed
-device, `keepEpochLink` gap-free chain from the head epoch to 1, every
-envelope's sender was active at `senderHeadSeq` with a valid low-S signature,
-`pkRecovery` equality, and index `indexSeq` continuity. The report includes
-`rollback_checked`, coverage, and stale/missing counts.
+The `KeepAuditor` checks:
+
+1. Head pin (`vaultId`, `zone == "keep"`, `pkRecovery`, repository DID, and
+   signer authority), `headSeq`/`epoch` bounds, history limits, at least one
+   active device, and no duplicate device IDs, signing keys, or wrap keys.
+2. Every currently active device has a current-epoch `kenvelope`
+   (`deviceId == Some(device_id)`).
+3. A current-epoch recovery `kenvelope` (`deviceId == None`) is present.
+4. No current- or future-epoch `kenvelope` exists for a removed device (or an
+   unknown `deviceId`). Old-epoch envelopes for devices active at that old
+   `senderHeadSeq` are historical and allowed.
+5. `keepEpochLink` records form one unique, gap-free backward chain from
+   `head.epoch()` down to `1` (`toEpoch = fromEpoch + 1`).
+6. Every envelope and epoch link has an active sender device at
+   `senderHeadSeq <= head.head_seq()` with a valid low-S P-256 signature.
+7. The `keepIndex` record verifies against `head`, has `1 <= index.epoch() <= head.epoch()`,
+   and satisfies checkpoint continuity when an index checkpoint is supplied.
+8. Both `KeepRepository::initialize` and `KeepRepository::update_head` run
+   `KeepAuditor::audit(...)?.require_clean()?` before writing any record to the
+   adapter (`SM-39`).
 
 Accepted limits: a PDS can withhold a link or blob; checkpoint gaps stay
 unchecked; a local writer can rewrite the logs; a device-signing holder can
-equivocate at equal sequence.
+equivocate at equal sequence before a checkpoint is recorded.
 
 ## Write cadence and jitter
 
 ```rust
 pub struct KeepCadence {
-    pub upload_chunks_per_session: u16, // actual calls, 1..=192
-    pub records_per_session: u8,        // kitem + index writes, at most 64
+    pub upload_chunks_per_session: u16, // actual upload_blob calls, 1..=192
+    pub records_per_session: u8,        // kitem writes + 1 trailing keepIndex write, 1..=64
     pub mime_attempts_per_object: u8,   // fixed 1..=3
     pub jitter: JitterPolicy,
 }
 ```
 
-Rules mirror Castle cadence: `plan_session` produces exactly
-`records_per_session` writes and exactly `upload_chunks_per_session` uploads
-on a successful session. Each object (including the index) consumes
-`padded_chunk_count * mime_attempts`. Remaining budget is filled by no-op
-rewrites under fresh nonces, including no-op index rewrites under a fresh
-DEK. Unsatisfiable budgets fail before I/O.
+Rules mirror Castle cadence with a mandatory trailing index write:
 
-`KeepSessionExecutor` in `keytog-atproto` runs every fixed MIME attempt,
-uses the first complete all-generic attempt, applies `SessionDelay` jitter
-between uploads/writes (injectable; `tokio::time::sleep` in production), and
-updates the index last with `swap_cid`. Jitter blurs when in a window a
-session happened; it does not hide that one happened. Commit `rev` and
-firehose `time` are accepted leaks.
+- Every successful Keep session performs `records_per_session` total record
+  writes (`1..=64`): `0..=(records_per_session - 1)` `kitem` writes (real
+  creates followed by no-op `kitem` rewrites) plus **exactly 1 trailing
+  `keepIndex` CAS write** (`indexSeq + 1` under a fresh `ObjectDek` and current
+  head epoch).
+- Every object (each real `kitem`, each no-op `kitem`, and the trailing
+  `keepIndex`) consumes `padded_chunk_count * mime_attempts_per_object` actual
+  `upload_blob` calls.
+- `KeepCadence::plan_session(real_items: &[u32], existing_items: &[u32], index_chunks: u32)`
+  validates all power-of-two chunk costs (`1..=64`), reserves 1 record slot and
+  `index_chunks * mime_attempts_per_object` upload slots for the trailing
+  `keepIndex`, subtracts `real_items`, and fills the remaining
+  `records_per_session - 1 - real_items.len()` record slots and remaining
+  upload slots using `existing_items`. If `real_items` is empty, the trailing
+  `keepIndex` write is a no-op index rewrite at `indexSeq + 1` under a fresh
+  DEK. Unsatisfiable budgets fail with `KeepError::CadenceUnsatisfiable` before
+  any I/O.
+- `KeepSessionExecutor` in `keytog-atproto` runs every fixed MIME attempt for
+  each `kitem` and for the trailing `keepIndex`, counts actual observed
+  `adapter.upload_blob` calls (`SM-41`), verifies every returned `BlobRef` with
+  `mime::verify_blob_reference`, uses the first complete all-generic attempt,
+  applies `SessionDelay` jitter between uploads and record writes, and commits
+  the trailing `keepIndex` last via `KeepRepository::put_index` (updating both
+  the adapter with `swap_cid` and `KeepIndexStore`).
+
+Jitter blurs when in a window a session happened; it does not hide that one
+happened. Commit `rev` and firehose `time` are accepted leaks.
 
 ## Track A — Keep core (`keytog-core`, Seam 1)
 
@@ -456,16 +656,19 @@ firehose `time` are accepted leaks.
   `rkey` is rejected; AT-URI/rkey mismatch rejected before decryption.
 - `KeepSignature` content CIDs match the data-model vector; no time field;
   `createdAt`/`issuedAt` in a Keep record is rejected.
-- `KeepKeyring` redacts `Debug`, zeroizes on drop; no secret bytes in error
-  text.
-- `pk_recovery` length 1,216 bytes enforced; wrong-length pin rejected.
+- `KeepKeyring` stores `EpochKey`s by epoch, redacts `Debug`, zeroizes on drop
+  and on `shred()`; no secret bytes in error text.
+- `KeepTrustPin` enforces 1,216-byte `pk_recovery`, valid `VaultId`, non-empty
+  `repository_did`, and valid P-256 `principal_device_did_key`.
+- All five AAD encoders and `KeepIndex::object_id(index_seq)` (`b"keepidx1" || index_seq.to_be_bytes()`)
+  match fixed byte vectors.
 - Panic openers prove signatures run **before** `open_secret`/symmetric
   unwrap on every Keep path.
 
 **Implementation (Green):**
 
 - `keep` module tree, `KeepId` alias/wrapper, `KeepSignature`,
-  `KeepTrustPin`, `KeepError`, shared-encoder AAD builders.
+  `KeepTrustPin`, `KeepKeyring`, `KeepError`, shared-encoder AAD builders.
 
 ### Slice 4.A2 — Genesis and recovery
 
@@ -474,96 +677,140 @@ firehose `time` are accepted leaks.
 - Genesis from `RootSeed::generate` yields `pk_recovery` checkable against
   `recovery_public_key`; 3-of-5 recovers `K_root`; wrong `pk_recovery` fails
   with `RecoveryKeyMismatch`.
+- `Share` exposes `set_id()`, `threshold()`, and `count()` without changing the
+  pinned 44-byte v1 encoding.
 - Two shares alone remain consistent with every candidate byte
   (information-theoretic witness, reusing `shamir` candidate tests).
 - Mixed sets, wrong counts, wrong `k`, duplicate IDs, forged share with valid
   CRC all rejected.
+- All-zero `RootSeed` or `EpochKey` rejected (`InsecureKeyMaterial`).
 - Genesis zeroizes `K_root`/`sk_recovery` (memory assertions + no record
   contains them).
 
 **Implementation (Green):**
 
-- `KeepGenesis::generate`, recovery `unlock_latest_epoch`, zeroizing
-  orchestration. No persistence of `K_root`.
+- `Share::{set_id, threshold, count}` getters in `shamir.rs`.
+- `KeepGenesis::generate`, `recover_latest_epoch`, `recover_all_epochs`,
+  zeroizing orchestration. No persistence of `K_root`.
 
 ### Slice 4.A3 — Head, `kenvelope`, and epoch links
 
 **Test (Red):**
 
-- Genesis head `headSeq=1`/`epoch=1`/`prev=null`; `pkRecovery` pin enforced.
-- Head transition rejects `pkRecovery` change, epoch regression, duplicate
-  device/key, vault/zone/`$type` mismatch, non-pinned head signer.
-- Each transition has exactly one signed `keepEpochLink`; a new device opens
-  a pre-join object via the backward chain.
+- Genesis head `headSeq=1`/`epoch=1`/`prev=null` signed by
+  `trust_pin.principal_device_did_key()`; `pkRecovery` pin enforced; at least
+  one active device required; `MAX_HISTORY_DEVICES` ceiling enforced.
+- `VerifiedKeepHead<'a>` binds `&'a KeepTrustPin`; using a `VerifiedKeepHead`
+  with a mismatched `KeepTrustPin` fails with `PrincipalSignerMismatch` /
+  `RecoveryKeyMismatch` / `VaultMismatch`.
+- Head transition (`VerifiedKeepHead::{add_device, revoke_device, rotate_epoch}`
+  and `check_successor`) rejects `pkRecovery` change, epoch regression,
+  duplicate device/key, vault/zone/`$type` mismatch, a signer that was not
+  active in the *previous* head (e.g. a newly added device signing its own
+  addition), or a removed signer.
+- Uncheckpointed head at `headSeq > 1` signed by a non-pinned device is
+  rejected by static `KeepHead::verify`.
+- `Kenvelope` with `deviceId = Some(id)` uses `KenvelopeAad` and checks `id`
+  against head devices; `deviceId = None` uses `KenvelopeRecoveryAad` and
+  unwraps with `sk_recovery`.
+- Each epoch transition has exactly one signed `keepEpochLink`; a new device
+  opens a pre-join object via the backward chain; `EpochKey` epoch mismatch is
+  rejected.
 - Forged/removed sender rejected; AAD swaps (vault/epoch/device/senderSeq)
   rejected on both device and recovery paths.
 
 **Implementation (Green):**
 
-- `KeepHead`, `KeepDevice`, `VerifiedKeepHead` typestate, `kenvelope`,
-  `keepEpochLink` types, `resolve_epoch`, verify-before-open openers.
+- `KeepHead`, `KeepDevice`, `KeepHistoryLimits`, pin-bound `VerifiedKeepHead<'a>`
+  typestate, `Kenvelope` (device + recovery), `KeepEpochLink`,
+  `resolve_epoch`, verify-before-open openers.
 
 ### Slice 4.A4 — `kitem`, `KBP1`, and index
 
 **Test (Red):**
 
-- `kitem` round-trip; tampered `wrappedDek`/wrong epoch/object/vault rejected.
+- `kitem` round-trip; tampered `wrappedDek`, wrong `EpochKey` epoch
+  (`EpochMismatch`), wrong object/vault, or all-zero key rejected.
+- `Kitem::reseal` requires `epoch_key.epoch() == item.epoch()` (creation epoch).
 - `KBP1` header round-trip; no header bytes in the public record; blobs must
   be 1 MiB/generic/blessed CIDv1.
-- Index `KIP1` round-trip; `indexSeq` bounds; index DEK wrap AAD binding.
-- Cross-zone: Castle epoch key cannot open a Keep `kitem` (and vice versa).
+- Index `KIP1` round-trip (`KeepIndex::seal` / `open_verified`); `indexSeq`
+  bounds; `KeepIndex::object_id(index_seq)` AAD binding; index DEK wrap AAD
+  binding (`KeepIndexAad`); duplicate entry rejection.
+- Cross-zone: Castle epoch key cannot open a Keep `kitem` or `keepIndex` (and
+  vice versa).
 
 **Implementation (Green):**
 
-- `Kitem`, `KeepPayloadHeader` (`KBP1`), `KeepIndex`, `KeepIndexEntry` types.
+- `Kitem`, `KeepPayloadV1` (`KBP1`), `KeepIndex`, `KeepIndexPayloadV1` (`KIP1`),
+  `KeepIndexEntry` types.
 
 ### Slice 4.A5 — Rotation, revocation, auditor, shred plan
 
 **Test (Red):**
 
 - Revoking one of N devices stages N-1 device envelopes + 1 recovery envelope
-  + 1 epoch link; staged bytes below a documented bound.
+  + 1 epoch link; staged bytes below a documented bound; removing the last
+  active device is rejected.
 - Removed device opens old-epoch objects, fails on new ones and new indexes.
-- Auditor rejects stale envelope, rolled-back/equivocating head, missing
-  device/recovery envelope, missing/branched epoch link, removed-recipient
-  envelope, duplicate keys, unknown sender, `pkRecovery` change.
-- Gap `rollback_checked=false` and does not advance the checkpoint.
-- Shred plan requires explicit confirmation; after shred, old `kitem`s fail.
+- Auditor rejects stale envelope, rolled-back/equivocating head or index,
+  missing device/recovery envelope, missing/branched epoch link,
+  removed-recipient envelope, duplicate keys, unknown sender, `pkRecovery`
+  change, or `index.epoch() > head.epoch()`.
+- Auditor accepts `index.epoch() < head.epoch()` when a head rotation occurred
+  after the last index write.
+- Gap returns `rollback_checked=false` and does not advance the checkpoint.
+- `KeepShredPlan::build` requires `confirmed = true`, enumerates all
+  `kenvelope`s, all `keepEpochLink`s, and `keepIndex`, and names all epochs
+  `1..=head.epoch()`; `KeepKeyring::shred` zeroizes and removes all keys.
 
 **Implementation (Green):**
 
-- `revoke_device`, `rotate_epoch`, `KeepAuditor`, `compare_checkpoint`,
+- `VerifiedKeepHead::{add_device, revoke_device, rotate_epoch}`, `KeepRotation`,
+  `KeepAuditor`, `compare_head_checkpoint`, `compare_index_checkpoint`,
   `KeepShredPlan`.
 
 ### Slice 4.A6 — Cadence and padding
 
 **Test (Red):**
 
-- `KeepCadence` validation, exact upload/record counts including index
-  writes, unsatisfiable budgets, `JitterPolicy` bounds, minimum-bucket
-  alignment via `seal_object_with_min_padding`.
+- `KeepCadence` validation, exact upload/record counts including the mandatory
+  trailing `keepIndex` write (both when `real_items` is non-empty and when
+  `real_items` is empty so the index write is a no-op rewrite at `indexSeq + 1`),
+  unsatisfiable budgets, `JitterPolicy` bounds, minimum-bucket alignment via
+  `seal_object_with_min_padding`.
 
 **Implementation (Green):**
 
-- `KeepCadence`, `SessionPlan` integration, shared jitter sampler.
+- `KeepCadence`, `KeepSessionPlan`, reuse of `JitterPolicy`.
 
 ### Slice 4.A7 — Vectors and gate-chain tests
 
 **Test (Red):**
 
-- `keep_vectors.json`: ATProto content CIDs for every Keep type, repository
-  binding, multi-sig `kitem`, all five frozen AADs, fixed `vaultId` hex, base32
-  ↔ raw ID pins.
-- Full §17.2 table: anonymous scraper, honest/hostile PDS, compliant device,
-  compromised device, principal (all others offline), 2-of-5 holder.
+- `keep_vectors.json`: ATProto record and content CIDs for `keepHead`,
+  device `kenvelope`, recovery `kenvelope`, `keepEpochLink`, multi-sig `kitem`,
+  and `keepIndex`, repository binding, all five frozen AADs,
+  `KeepIndexObjectId`, fixed `vaultId` hex, base32 ↔ raw ID pins.
+- Full 8-row SPEC §17.2 truth table:
+  1. Anonymous scraper with full PDS contents (Town read; Castle/Keep 0 bits)
+  2. Honest PDS operator (Town read; Castle/Keep 0 bits)
+  3. Hostile PDS operator (Town read + tamper detected; Castle/Keep 0 bits)
+  4. Compliant Castle member holding `PUK_m` + `K_castle_e` + mousehole `grant`
+     (Town read; Castle read; Keep 0 bits)
+  5. Compromised Castle member device after revocation (Town read; Castle old
+     epoch/granted only, new epoch blocked; Keep 0 bits)
+  6. Principal on own enrolled device (Town/Castle/Keep read+write)
+  7. Principal with all other devices and PDS offline via local replica (Town
+     read/write; Keep read/write)
+  8. Holder of 2-of-5 recovery shares (Town read; Castle/Keep 0 bits)
 - R2: no Castle key (PUK, `K_castle_e`, `cenvelope` content, grant) opens Keep;
   no Keep key opens Castle; recovery shares are not Castle material.
 
 **Implementation (Green):**
 
-- `scripts/keep_vectors.mjs` (or extension of `castle_vectors.mjs`) with
-  `@atproto/lex-json`/`@atproto/lex-cbor` 0.1.7; checked-in fixture with
-  reference versions noted.
+- `scripts/keep_vectors.mjs` with `@atproto/lex-json`/`@atproto/lex-cbor` 0.1.7
+  and `multiformats` 13.4.2; checked-in fixture with reference versions noted.
 
 ## Track B — Keep storage (`keytog-atproto`, Seam 2)
 
@@ -571,34 +818,39 @@ firehose `time` are accepted leaks.
 
 **Test (Red):**
 
-- `store_object_with_fixed_mime_attempts` covers `kitem` and index objects;
-  per-object fixed attempts; no `kitem`/index on failure; size/CID failures
-  do not retry.
+- `store_object_with_fixed_mime_attempts` and `verify_blob_reference` /
+  `verify_blob_bytes` cover `kitem` and `keepIndex` objects; per-object fixed
+  attempts; no `kitem`/index written on failure; size/CID failures do not retry.
 
-**Implementation (Green):** No new gate; reuse Castle B1 code for Keep zones.
+**Implementation (Green):** No new gate; reuse `mime.rs` helpers for Keep zones
+and add `StorageError::Keep(#[from] KeepError)`.
 
 ### Slice 4.B2 — Keep head + index checkpoints
 
 **Test (Red):**
 
-- Reopen preserves heads; monotonic sequences; equal-seq CID equality;
-  `pkRecovery` stability; `O_NOFOLLOW`, owner-only, fsync, caps; index
-  `indexSeq` monotonicity.
+- Reopen preserves heads and indexes; monotonic contiguous sequences; equal-seq
+  CID equality; `pkRecovery` stability; prior-head active-signer check across
+  stored heads; `O_NOFOLLOW`, owner-only, file + directory `fsync` error
+  propagation, 16 MiB cap; torn trailing line ignored on read and repaired
+  before append; forged/unverified head or index rejected on `new`/`from_parts`,
+  `append`, and read.
 
 **Implementation (Green):**
 
-- `KeepHeadStore` + `FileKeepHeadStore`, `KeepIndexStore` +
-  `FileKeepIndexStore`.
+- `StoredKeepHead`, `KeepHeadStore`, `FileKeepHeadStore`; `StoredKeepIndex`,
+  `KeepIndexStore`, `FileKeepIndexStore`.
 
 ### Slice 4.B3 — Hostile Keep mutations
 
 **Test (Red):**
 
-- Delete/mutate a `kenvelope`, stale PUK/Castle envelope served as Keep
-  material, rollback head, truncate epoch chain, relocate `kitem` rkey,
-  override MIME, substitute `pkRecovery` head, swap index.
-- Each fails with the expected `KeepError`/`StorageError`; relocated `kitem`
-  fails `RkeyMismatch`.
+- Delete/mutate a device or recovery `kenvelope`, serve a Castle `cenvelope` /
+  `deviceEnvelope` as Keep material, rollback head or index, truncate epoch
+  chain, relocate `kitem`/`kenvelope`/`keepEpochLink` rkey, override MIME,
+  substitute `pkRecovery` or unpinned signer in head, swap index.
+- Each fails with the expected `KeepError`/`StorageError`; relocated records
+  fail with `RkeyMismatch`.
 
 **Implementation (Green):**
 
@@ -608,87 +860,123 @@ firehose `time` are accepted leaks.
 
 **Test (Red):**
 
-- `initialize` writes envelopes → head → index, then checkpoints; failure
-  before head leaves no visible Keep.
+- `initialize` audits the genesis set, writes envelopes → head → index, then
+  appends both checkpoints; failure before head leaves no visible Keep; retry
+  after partial staging returns `AlreadyExists` (documented non-idempotent).
 - `load_state` validates AT-URIs, collections, rkeys, signatures, limits;
-  loads head, current `kenvelope`s, full epoch chain, and index.
-- `update_head` requires a checked checkpoint, `swap_cid`, `headSeq+1`.
-- Only `CheckedKeepState` can write. Two concurrent heads cannot both commit.
+  loads head, current `kenvelope`s, full epoch chain, and `keepIndex`; runs
+  `KeepAuditor::audit`; sets `rollback_checked = true` only when **both** head
+  and index checkpoints are checked.
+- `update_head` requires `&CheckedKeepState<'_>`, merges old and new records,
+  runs `KeepAuditor::audit` before writing any record (`SM-39`), stages
+  envelopes/links first, CAS-updates `keepHead` with `swap_cid`, and appends
+  to `KeepHeadStore`.
+- Only `CheckedKeepState` can mutate. A stale `CheckedKeepState` after a head
+  transition is rejected (`SM-38`). Two concurrent heads cannot both commit.
 - Interrupted revocation leaves the old epoch current.
 
 **Implementation (Green):**
 
-- `KeepRepository`, `KeepLoadLimits`, staged writes with head/index commits.
+- `KeepRepository`, `KeepLoadLimits`, `KeepState`, `CheckedKeepState`,
+  `KeepUpdate`, staged writes with pre-commit audit and head/index commits.
 
-### Slice 4.B5 — Object and index path
+### Slice 4.B5 — Object, index, and crash-recovery rebuild path
 
 **Test (Red):**
 
-- All blobs upload before `kitem`; index `put` CASes after `kitem`.
-- `list_objects` follows the index, stops at `max_objects`, rejects cursor
-  loops; `load_object` verifies CIDs/sizes/AAD/count/`objectId` and resolves
-  historical epochs via verified links.
+- `append_item` verifies all blobs exist with exact size and raw CID before
+  writing `kitem`, re-checks `keepHead` CID == `state.head_cid()`, and commits
+  with a store-revision CAS (`apply_writes_at`).
+- `put_index` verifies `keepIndex` and its blobs, requires
+  `indexSeq == state.index().index_seq() + 1` and `epoch == state.head().epoch()`,
+  re-checks `keepHead` CID == `state.head_cid()`, CAS-updates `keepIndex` with
+  `swap_cid = Some(state.index_cid())`, and appends to `KeepIndexStore`.
+- `rebuild_index` recovers from a simulated crash between `append_item` and
+  `put_index`: scans all verified `kitem`s, rebuilds the `KIP1` entry list at
+  `indexSeq + 1`, commits via `put_index`, and restores `list_objects` parity.
+- `list_objects` decrypts the singleton `keepIndex` (resolving historical epoch
+  keys if the head rotated after the last index write) and returns verified
+  `KeepIndexEntry` items; `load_object` verifies `kitem` CIDs/sizes/AAD/count/`objectId`
+  and resolves historical epochs via verified `keepEpochLink`s.
 - No plaintext name/timestamp in records or blob metadata.
 
 **Implementation (Green):**
 
-- `append_item`, `load_object`, `list_objects`, `KBP1`/`KIP1` parsing.
+- `append_item`, `put_index`, `rebuild_index`, `load_object`, `list_objects`,
+  `KBP1`/`KIP1` integration.
 
 ### Slice 4.B6 — Session executor, offline, shred, integration
 
 **Test (Red):**
 
-- Exact upload/record counts including index writes and no-op rewrites;
-  jitter recorded in bounds; all-attempts-fail writes nothing; transport/size/
-  CID failure aborts without a `kitem`.
+- Exact observed `upload_blob` and record counts (`kitem`s + 1 trailing
+  `keepIndex` CAS write, including no-op `kitem` rewrites at creation epoch and
+  no-op trailing `keepIndex` rewrite at `indexSeq + 1`); jitter recorded in
+  bounds; all-attempts-fail writes nothing; transport/size/CID failure aborts
+  without writing a record.
 - `LocalReplicaAdapter` round-trips Keep records/blobs fully offline.
-- `shred` deletes `kenvelope`s; post-shred `load_object` fails.
-- Ignored live-PDS test writes/loads a valid head, envelopes, epoch link,
-  fixed-attempt `kitem`, index, and blob.
+- `KeepRepository::shred` requires `CheckedKeepState`, re-checks head CID,
+  deletes all `kenvelope`s, all `keepEpochLink`s, and `keepIndex`, and zeroizes
+  `KeepKeyring`; post-shred `load_state` and `load_object` fail.
+- Ignored live-PDS test writes/loads a valid head, device + recovery envelopes,
+  epoch link, fixed-attempt `kitem`, `keepIndex`, and blob.
 
 **Implementation (Green):**
 
-- `KeepSessionExecutor`, `SessionDelay`, integration + live tests.
+- `KeepSessionExecutor` (reusing `SessionDelay` and `TokioSessionDelay`),
+  `KeepRepository::shred`, integration + live tests.
 
 ## Completion criterion
 
 All of the following pass:
 
 1. Principal-device-signed genesis, device, and epoch changes verify against
-   the pinned `pk_recovery` and `TownTrustPin`; `pk_recovery` cannot change.
+   `KeepTrustPin` (`vault_id`, `pk_recovery`, `repository_did`,
+   `principal_device_did_key`); `pk_recovery` cannot change, and every
+   `headSeq + 1` signer must have been active in `headSeq`.
 2. Revoking one of N devices stages N-1 device `kenvelope`s, one recovery
-   `kenvelope`, and one `keepEpochLink`; one CAS head update commits.
+   `kenvelope`, and one `keepEpochLink`; `update_head` audits the merged set
+   before writing, and one CAS head update commits.
 3. A compromised/removed device cannot open future epochs or future
    indexes. Survivors open old objects via the backward chain. A new device
    opens pre-join objects without a grant (Keep has no grants).
 4. The Keep Auditor rejects stale Keep envelopes, Castle-envelope
-   substitution, broken head/epoch continuity, missing device/recovery
-   coverage, revoked-recipient envelopes, duplicate keys, unknown senders,
-   and `pk_recovery` changes.
+   substitution, broken head/epoch/index continuity, missing device/recovery
+   coverage, revoked-recipient envelopes, duplicate keys, unknown or
+   self-enrolling senders, and `pk_recovery` changes.
 5. Every HPKE/symmetric unwrap follows signature verification. Cross-zone
-   opens (Castle↔Keep) fail; the full §17.2 truth table passes.
+   opens (Castle↔Keep) fail; the full 8-row SPEC §17.2 truth table passes.
 6. 3-of-5 recovery reconstructs all epochs; wrong `pk_recovery`, wrong count,
    or mixed sets fail. Fewer-than-`k` shares alone leak 0 bits in the
    candidate-consistency witness; the public `pk_recovery` keeps recovery
    computational.
-7. Exactly the configured blob-upload requests (every MIME attempt,
-   including index) and `kitem`/index writes occur per successful session;
-   jitter is bounded. Relocated Keep records fail; no Keep record carries
-   plaintext `createdAt`/`issuedAt`; rkeys are random base32.
-8. Offline `LocalReplicaAdapter` Keep read/write works with the PDS and
-   Castle offline; library shred makes surviving blobs unopenable.
-9. Independent reference vectors cover every Keep type and all five AADs.
+7. Exactly the configured observed blob-upload requests (every MIME attempt,
+   including the trailing index) and `kitem` + trailing `keepIndex` writes
+   occur per successful session; jitter is bounded. Relocated Keep records
+   fail; no Keep record carries plaintext `createdAt`/`issuedAt`; per-object
+   rkeys are random base32.
+8. Offline `LocalReplicaAdapter` Keep read/write and `rebuild_index` recovery
+   work with the PDS and Castle offline; whole-Keep library `shred` deletes all
+   `kenvelope`s, `keepEpochLink`s, and `keepIndex`, zeroizes `KeepKeyring`, and
+   makes surviving blobs unopenable.
+9. Independent reference vectors cover every Keep record type,
+   `KeepIndexObjectId`, and all five AADs.
 10. No default test performs network I/O. The live-PDS Keep test is ignored
     and uses a protected password file.
 
 ## Risks and follow-ups
 
 - Single-process contract inherited from SM-7/SM-8: cross-process Keep head
-  or index writes need interprocess locking (Phase 5).
-- The singleton index is a second commit point after `kitem`; a crash between
-  them leaves a `kitem` absent from the index. Recovery re-scans `kitem`s to
-  rebuild the index; document this in `STATE-MACHINES.md` as the commit-point
-  pair.
-- `pk_recovery` immutability means a lost share set is unrecoverable by
-  design. Re-split ceremonies and `SECURITY.md` runbooks are follow-ups, not
-  Phase 4 deliverables.
+  or index writes need interprocess locking (Phase 5, SM-25).
+- The singleton index (`keepIndex`) is a second commit point after `kitem`; a
+  crash between `append_item` and `put_index` leaves a `kitem` on the adapter
+  that is not yet listed in `keepIndex`. `KeepRepository::rebuild_index` is the
+  explicit recovery transition (`SM-21`).
+- Uncheckpointed loads (`NoCheckpoint` or `Gap`) at `headSeq > 1` require the
+  pinned `principal_device_did_key` to remain the active signer until a
+  contiguous checkpoint chain exists. Replacing the genesis principal device
+  therefore requires an intact checkpoint chain (or a Phase 6 recovery/re-pin
+  ceremony).
+- `pk_recovery` immutability means a lost share set is unrecoverable in Phase 4
+  by design. Re-split ceremonies (`SM-35`) and `SECURITY.md` runbooks ship in
+  Phase 6.
