@@ -1,7 +1,7 @@
 ---
 description: Plans the implementation of a roadmap phase into concrete, ordered tasks. Writes a plan; never writes code.
 mode: subagent
-model: google/antigravity-gemini-4-neon-medium
+model: google/gemini-4-neon
 permissions:
   - action: edit
     resource: "*"

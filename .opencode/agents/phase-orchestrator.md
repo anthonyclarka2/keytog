@@ -10,10 +10,10 @@ permissions:
     resource: ".phase/**"
     effect: allow
   - action: subagent
-    resource: "phase-planner"       # google/antigravity-gemini-4-neon-medium
+    resource: "phase-planner"       # google/gemini-4-neon
     effect: allow
   - action: subagent
-    resource: "plan-critic"         # openai/gpt-6.1-sol
+    resource: "plan-critic"         # openai/gpt-6.2-sol
     effect: allow
   - action: subagent
     resource: "phase-implementer"   # opencode-go/deepseek-v4.1-flash
@@ -22,7 +22,7 @@ permissions:
     resource: "code-reviewer"       # opencode-go/glm-5.3
     effect: allow
   - action: subagent
-    resource: "code-reconciler"     # openai/gpt-6.1-sol
+    resource: "code-reconciler"     # openai/gpt-6.2-sol
     effect: allow
   - action: subagent
     resource: "phase-fixer"         # opencode-go/deepseek-v4.1-flash
