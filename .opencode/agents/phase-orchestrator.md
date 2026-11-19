@@ -10,7 +10,7 @@ permissions:
     resource: ".phase/**"
     effect: allow
   - action: subagent
-    resource: "phase-planner"       # google/antigravity-gemini-4-argon-medium
+    resource: "phase-planner"       # google/antigravity-gemini-4-neon-medium
     effect: allow
   - action: subagent
     resource: "plan-critic"         # openai/gpt-6.1-sol
@@ -41,13 +41,16 @@ verification, and failure handling.
 ## Inputs
 
 - **Phase number** — comes from the user message, e.g. "Implement phase 3" means 3.
-  If it is missing or ambiguous, ask which phase and stop.
+  Accept `3`, `phase 3`, or `phase3` as phase 3. If it is missing, ambiguous, or not a
+  single positive integer after normalisation, ask which phase and stop.
 - **Roadmap** — `plans/ROADMAP.md`. Read it before starting. The authoritative phase
   plan files are `plans/PHASE-*.md` (and `plans/PHASE-*-SPLIT.md` where present); read
   the relevant one before starting.
-- **Phase directory** — `.phase/<N>/`. Create it first: `mkdir -p .phase/<N>`.
+- **Phase directory** — `.phase/phase<N>/`, for example `.phase/phase4/`. There is no
+  space and no separator between `phase` and `<N>`; never create `.phase/<N>/` or
+  `.phase/phase <N>/`. Create it first: `mkdir -p .phase/phase<N>`.
 
-Phase artefacts in `.phase/<N>/` are the ONLY interface between steps. Steps never share
+Phase artefacts in `.phase/phase<N>/` are the ONLY interface between steps. Steps never share
 conversation context; they communicate exclusively through the artefact files listed per
 step.
 
@@ -71,7 +74,7 @@ step.
 8. **Gate after step 3 and step 6.** Run the full keytog verification gates (below). If
    any fails, STOP and report the failing output verbatim. Never continue into a review
    with a broken tree.
-9. After each step, write a one-line status to `.phase/<N>/status.md` (append). This is the
+9. After each step, write a one-line status to `.phase/phase<N>/status.md` (append). This is the
    resumability record — if the pipeline is re-run, check this file first.
 
 ## Verification gates (full keytog set)
@@ -95,7 +98,7 @@ pass.
 
 ### Step 1 — Plan the phase
 - **agent id:** `phase-planner`
-- **artefact:** `.phase/<N>/01-plan.md`
+- **artefact:** `.phase/phase<N>/01-plan.md`
 - **prompt to pass:**
 
   Plan roadmap phase <N> for this repository.
@@ -104,7 +107,7 @@ pass.
   read the files the phase touches, and match existing conventions in this codebase.
   Also read CONTEXT.md and the relevant plans/PHASE-*.md so the plan respects settled
   decisions (D1–D10) and phase acceptance criteria.
-  Write the plan to `.phase/<N>/01-plan.md`.
+  Write the plan to `.phase/phase<N>/01-plan.md`.
   The plan must contain: objective, tasks in dependency order, files to create or modify,
   acceptance criteria per task, assumptions, risks, and explicit non-goals.
   Do not modify any source code.
@@ -112,79 +115,79 @@ pass.
 
 ### Step 2 — Review and correct the plan
 - **agent id:** `plan-critic`
-- **artefacts:** `.phase/<N>/02-plan-reviewed.md`, `.phase/<N>/02-plan-changes.md`
+- **artefacts:** `.phase/phase<N>/02-plan-reviewed.md`, `.phase/phase<N>/02-plan-changes.md`
 - **prompt to pass:**
 
-  Review the implementation plan at `.phase/<N>/01-plan.md` for phase <N> of this repo.
+  Review the implementation plan at `.phase/phase<N>/01-plan.md` for phase <N> of this repo.
   Read the plan and the roadmap section it targets. Verify every referenced file, symbol,
   and API actually exists, and that the plan's assumptions hold against the actual code.
   Fix the errors you find.
-  Write the corrected, authoritative plan to `.phase/<N>/02-plan-reviewed.md`.
+  Write the corrected, authoritative plan to `.phase/phase<N>/02-plan-reviewed.md`.
   Write a separate list of every correction you made and the reason for it to
-  `.phase/<N>/02-plan-changes.md`.
+  `.phase/phase<N>/02-plan-changes.md`.
   Do not modify source code and do not implement anything.
 
 ### Step 3 — Implement the plan
 - **agent id:** `phase-implementer`
-- **artefact:** `.phase/<N>/03-implemented.md`
+- **artefact:** `.phase/phase<N>/03-implemented.md`
 - **prompt to pass:**
 
   Implement phase <N> of this repository.
-  The authoritative plan is `.phase/<N>/02-plan-reviewed.md`. Read it first and follow it.
-  Also read `.phase/<N>/02-plan-changes.md` so you know what was corrected.
+  The authoritative plan is `.phase/phase<N>/02-plan-reviewed.md`. Read it first and follow it.
+  Also read `.phase/phase<N>/02-plan-changes.md` so you know what was corrected.
   Implement the code. Follow existing conventions in this codebase.
   Run the full keytog verification gates (cargo fmt --all -- --check;
   cargo clippy --workspace --all-targets --locked -- -D warnings;
   cargo test --workspace --locked; cargo check --workspace --all-targets --locked;
   cargo doc --workspace --no-deps; MSRV 1.90 check and cargo deny check when available)
   when you finish.
-  Write `.phase/<N>/03-implemented.md` containing: what you changed, a file-by-file list
+  Write `.phase/phase<N>/03-implemented.md` containing: what you changed, a file-by-file list
   of changes, any deviation from the plan and why, and the verbatim verification output.
   If you deviate from the plan, say so explicitly — do not silently improvise.
 
 ### Step 4 — Review the new code
 - **agent id:** `code-reviewer`
-- **artefact:** `.phase/<N>/04-findings.md`
+- **artefact:** `.phase/phase<N>/04-findings.md`
 - **prompt to pass:**
 
   Review the code written for phase <N> of this repository.
-  Read `.phase/<N>/03-implemented.md` to understand what was implemented and why.
+  Read `.phase/phase<N>/03-implemented.md` to understand what was implemented and why.
   Inspect the actual change: `git diff`, `git status`, and the full contents of every
   modified and created file — not just the diff hunks.
   Apply the review standard and the findings schema given in your instructions.
-  Write your findings to `.phase/<N>/04-findings.md`, with the findings table last.
+  Write your findings to `.phase/phase<N>/04-findings.md`, with the findings table last.
   Report only defects you can evidence with a reachable path from real input or state.
   If there are no findings, write an empty table and say so.
   Do NOT modify source code and do NOT fix anything you find.
 
 ### Step 5 — Second review and reconciliation
 - **agent id:** `code-reconciler`
-- **artefacts:** `.phase/<N>/05-findings-gemini.md`, `.phase/<N>/05-reconciled.md`
+- **artefacts:** `.phase/phase<N>/05-findings-gemini.md`, `.phase/phase<N>/05-reconciled.md`
 - **prompt to pass:**
 
   Review the code written for phase <N> of this repository, independently.
   Then reconcile your review with the existing review.
   Part 1 — your own independent review: inspect `git diff`, `git status`, and the full
   contents of every modified and created file. Write your findings to
-  `.phase/<N>/05-findings-gemini.md` using the findings schema from your instructions.
-  Part 2 — reconciliation: read `.phase/<N>/04-findings.md` and adjudicate every finding
+  `.phase/phase<N>/05-findings-gemini.md` using the findings schema from your instructions.
+  Part 2 — reconciliation: read `.phase/phase<N>/04-findings.md` and adjudicate every finding
   in it against the code. For each one, decide `confirmed`, `rejected`, `duplicate`, or
   `already-fixed`, with a reason grounded in the code. Confirm a finding only if you can
   independently see the defect. Reject findings that are stylistic, speculative, or
   incorrect, and say why.
   Add any findings you have that are not in the step-4 review, as new rows.
-  Write the merged, adjudicated fix list to `.phase/<N>/05-reconciled.md`: first the
+  Write the merged, adjudicated fix list to `.phase/phase<N>/05-reconciled.md`: first the
   reconciliation table, then the final actionable findings table, where every entry is
   a confirmed finding with a final severity and a concrete fix.
   Do NOT modify source code and do NOT fix anything.
 
 ### Step 6 — Apply the fixes
 - **agent id:** `phase-fixer`
-- **artefact:** `.phase/<N>/06-fixes.md`
+- **artefact:** `.phase/phase<N>/06-fixes.md`
 - **prompt to pass:**
 
   Apply the fixes for phase <N> of this repository.
-  The authoritative fix list is `.phase/<N>/05-reconciled.md`. Read it and fix every
+  The authoritative fix list is `.phase/phase<N>/05-reconciled.md`. Read it and fix every
   confirmed finding in it, in severity order (blocker, major, minor, nit).
   Fix the defect, not the symptom — and keep the fix consistent with the surrounding
   code style. If a confirmed finding turns out on inspection to be wrong, do not force a
@@ -194,18 +197,18 @@ pass.
   cargo test --workspace --locked; cargo check --workspace --all-targets --locked;
   cargo doc --workspace --no-deps; MSRV 1.90 check and cargo deny check when available)
   when you finish.
-  Write `.phase/<N>/06-fixes.md` containing: a table of every finding ID and what you
+  Write `.phase/phase<N>/06-fixes.md` containing: a table of every finding ID and what you
   changed for it, any findings you declined and why, and the verbatim verification output.
 
 ### Step 7 — Close the phase
 - **agent id:** `phase-closer`
-- **artefact:** `.phase/<N>/07-phase-closed.md`
+- **artefact:** `.phase/phase<N>/07-phase-closed.md`
 - **prompt to pass:**
 
   Close phase <N> of this repository.
-  Read `.phase/<N>/07-phase-closed.md`'s siblings: 01, 02, 03, 04, 05, and 06 —
+  Read `.phase/phase<N>/07-phase-closed.md`'s siblings: 01, 02, 03, 04, 05, and 06 —
   that is, every artefact in the phase directory.
-  Write `.phase/<N>/07-phase-closed.md` containing: what the phase delivered, a summary
+  Write `.phase/phase<N>/07-phase-closed.md` containing: what the phase delivered, a summary
   of the plan as finally executed, the findings that were fixed, any findings declined
   and why, the verification result, and anything a future reader must know (leftover
   work, risks, follow-ups).
