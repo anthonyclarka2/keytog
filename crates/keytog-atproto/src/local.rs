@@ -735,6 +735,10 @@ impl LocalReplicaAdapter {
 
 #[async_trait]
 impl StorageAdapter for LocalReplicaAdapter {
+    fn repository_did(&self) -> Option<&str> {
+        Some(&self.repository_did)
+    }
+
     async fn get_record(
         &self,
         collection: &str,

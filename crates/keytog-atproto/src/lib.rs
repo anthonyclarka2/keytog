@@ -10,6 +10,9 @@ pub mod castle_checkpoint;
 pub mod castle_repo;
 pub mod castle_session;
 pub mod hostile;
+pub mod keep_checkpoint;
+pub mod keep_repo;
+pub mod keep_session;
 pub mod local;
 pub mod mime;
 pub mod pds;
@@ -29,6 +32,17 @@ pub use castle_session::{
     TokioSessionDelay,
 };
 pub use hostile::{HostileMutation, HostilePdsAdapter, RecordPath};
+pub use keep_checkpoint::{
+    FileKeepHeadStore, FileKeepIndexStore, KeepHeadStore, KeepIndexStore,
+    MAX_KEEP_CHECKPOINT_BYTES, StoredKeepHead, StoredKeepIndex,
+};
+pub use keep_repo::{
+    CheckedKeepState, DEFAULT_MAX_HEAD_CHAIN, KeepKeySource, KeepLoadLimits, KeepObject,
+    KeepRepository, KeepState, KeepUpdate, MAX_KEEP_UPDATE_RECORDS,
+};
+pub use keep_session::{
+    KeepExistingObject, KeepRealObject, KeepSessionExecutor, KeepSessionOutcome,
+};
 pub use local::{
     LOCAL_RECORD_ARCHIVE_VERSION, LOCAL_RECORD_INDEX_NSID, LocalRecordArchive,
     LocalRecordArchiveFormat, LocalRecordArchiveLimits, LocalReplicaAdapter,

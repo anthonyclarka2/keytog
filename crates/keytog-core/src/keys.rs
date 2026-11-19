@@ -70,6 +70,15 @@ macro_rules! secret32_newtype {
             pub fn expose_secret(&self) -> &[u8; 32] {
                 &self.0
             }
+
+            /// Returns whether the secret material is all zero.
+            ///
+            /// Generators draw from the OS CSPRNG without rejecting a zero
+            /// draw; callers that require usable key material check this.
+            #[must_use]
+            pub fn is_zero(&self) -> bool {
+                self.0.iter().all(|byte| *byte == 0)
+            }
         }
 
         impl fmt::Debug for $name {

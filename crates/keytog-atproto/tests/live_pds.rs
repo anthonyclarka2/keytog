@@ -20,8 +20,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use keytog_atproto::{
     AnchorPublisher, BlobRef, CastleKeySource, CastleLoadLimits, CastleRepository, CastleUpdate,
-    FileAnchorPublisher, FileCastleHeadStore, PdsConfig, PublicPdsAdapter, ResponseLimits,
-    StorageAdapter, StorageError, TownLoadLimits, TownRepository, store_blob_with_mime_gate,
+    FileAnchorPublisher, FileCastleHeadStore, FileKeepHeadStore, FileKeepIndexStore, KeepKeySource,
+    KeepLoadLimits, KeepRepository, PdsConfig, PublicPdsAdapter, ResponseLimits, StorageAdapter,
+    StorageError, TownLoadLimits, TownRepository, store_blob_with_mime_gate,
     store_object_with_fixed_mime_attempts,
 };
 use keytog_core::castle::{
@@ -378,5 +379,216 @@ fn check_password_file(path: &std::path::Path) -> Result<(), Box<dyn Error>> {
             .into());
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires KEYTOG_TEST_PDS_* and a dedicated test account"]
+async fn live_pds_keep_smoke() -> Result<(), Box<dyn Error>> {
+    let Some(url) = std::env::var("KEYTOG_TEST_PDS_URL").ok() else {
+        eprintln!("skip: KEYTOG_TEST_PDS_URL is unset");
+        return Ok(());
+    };
+    let Some(identifier) = std::env::var("KEYTOG_TEST_PDS_IDENTIFIER").ok() else {
+        eprintln!("skip: KEYTOG_TEST_PDS_IDENTIFIER is unset");
+        return Ok(());
+    };
+    let Some(expected_did) = std::env::var("KEYTOG_TEST_PDS_EXPECTED_DID").ok() else {
+        eprintln!("skip: KEYTOG_TEST_PDS_EXPECTED_DID is unset");
+        return Ok(());
+    };
+    let Some(password_path) = std::env::var("KEYTOG_TEST_PDS_APP_PASSWORD_FILE").ok() else {
+        eprintln!("skip: KEYTOG_TEST_PDS_APP_PASSWORD_FILE is unset");
+        return Ok(());
+    };
+    let password_path = PathBuf::from(password_path);
+    check_password_file(&password_path)?;
+    let password = Zeroizing::new(std::fs::read_to_string(&password_path)?.trim().to_string());
+    if password.is_empty() {
+        return Err("app password file is empty".into());
+    }
+    let limits = ResponseLimits::new(8 * 1024 * 1024, 4 * 1024 * 1024, 64 * 1024 * 1024)?;
+    let adapter = PublicPdsAdapter::login(PdsConfig::new(
+        &url,
+        &identifier,
+        password.as_str(),
+        &expected_did,
+        limits,
+        false,
+    )?)
+    .await?;
+    keep_smoke(&adapter, &expected_did).await
+}
+
+async fn keep_smoke(
+    adapter: &PublicPdsAdapter,
+    repository_did: &str,
+) -> Result<(), Box<dyn Error>> {
+    use keytog_core::keep::{
+        KEEP_HEAD_TYPE, KEEP_INDEX_TYPE, KENVELOPE_TYPE, KeepDevice, KeepGenesis, KeepId,
+        KeepIndex, KeepIndexEntry, KeepIndexPayloadV1, KeepPayloadHeader, Kitem, SINGLETON_RKEY,
+    };
+
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let vault = VaultId::new([0x46; 16]);
+    let principal = DeviceSigningKey::generate()?;
+    let wrapping = DeviceWrapKey::generate()?;
+    let device = KeepDevice::new(
+        KeepId::generate()?,
+        &principal.public_key(),
+        &wrapping.public_key(),
+        1,
+    );
+    let plan = KeepGenesis::generate(repository_did, vault, &principal, vec![device])?;
+    let pin = plan.pin().clone();
+    let epoch_key =
+        EpochKey::from_bytes(plan.epoch_key().epoch(), *plan.epoch_key().expose_secret());
+    let verified = plan.head().verified(&pin)?;
+
+    // The genesis index is an empty KIP1 object through the fixed-attempt gate.
+    let index_dek = ObjectDek::generate()?;
+    let plaintext = KeepIndexPayloadV1::encode(Vec::new())?;
+    let context = ObjectContext {
+        vault_id: vault,
+        zone_id: ZoneId::Keep,
+        epoch: 1,
+        object_id: KeepIndex::object_id(1),
+    };
+    let blobs = store_object_with_fixed_mime_attempts(
+        adapter,
+        || {
+            let sealed = seal_object(&plaintext, &index_dek, &context)
+                .map_err(|_| StorageError::Config("keep index sealing failed"))?;
+            Ok(sealed.into_chunks())
+        },
+        3,
+    )
+    .await?;
+    let index = KeepIndex::seal(
+        &pin, &verified, &principal, 1, &epoch_key, &index_dek, blobs,
+    )?;
+
+    let head_path = std::env::temp_dir().join(format!(
+        "keytog-live-keep-heads-{}-{now}.jsonl",
+        std::process::id()
+    ));
+    let index_path = std::env::temp_dir().join(format!(
+        "keytog-live-keep-index-{}-{now}.jsonl",
+        std::process::id()
+    ));
+    let head_store = FileKeepHeadStore::open(&head_path, &pin).await?;
+    let index_store = FileKeepIndexStore::open(&index_path, &pin).await?;
+    let envelopes = plan.envelopes().into_iter().cloned().collect::<Vec<_>>();
+    KeepRepository::initialize(
+        adapter,
+        &pin,
+        &head_store,
+        &index_store,
+        plan.head(),
+        &envelopes,
+        &index,
+    )
+    .await?;
+    let limits = KeepLoadLimits::default();
+    let state =
+        KeepRepository::load_state(adapter, &pin, &head_store, &index_store, &limits).await?;
+    let checked = state.require_checked()?;
+    assert_eq!(checked.head().head_seq(), 1);
+
+    // One fixed-attempt kitem, then one trailing index version.
+    let item_dek = ObjectDek::generate()?;
+    let object_id = KeepId::generate()?;
+    let header = KeepPayloadHeader::from_unix(now, "note")?;
+    let item_plaintext = header.encode_with_content(b"live keep")?;
+    let item_context = ObjectContext {
+        vault_id: vault,
+        zone_id: ZoneId::Keep,
+        epoch: 1,
+        object_id: ObjectId::new(*object_id.as_bytes()),
+    };
+    let item_blobs = store_object_with_fixed_mime_attempts(
+        adapter,
+        || {
+            let sealed = seal_object(&item_plaintext, &item_dek, &item_context)
+                .map_err(|_| StorageError::Config("keep item sealing failed"))?;
+            Ok(sealed.into_chunks())
+        },
+        3,
+    )
+    .await?;
+    let item = Kitem::seal(
+        &pin, &verified, &principal, object_id, &epoch_key, &item_dek, item_blobs,
+    )?;
+    KeepRepository::append_item(adapter, &pin, &checked, &item).await?;
+
+    let next_dek = ObjectDek::generate()?;
+    let entries = vec![KeepIndexEntry::new(object_id, item.rkey())];
+    let entries_plaintext = KeepIndexPayloadV1::encode(entries)?;
+    let index_context = ObjectContext {
+        vault_id: vault,
+        zone_id: ZoneId::Keep,
+        epoch: 1,
+        object_id: KeepIndex::object_id(2),
+    };
+    let index_blobs = store_object_with_fixed_mime_attempts(
+        adapter,
+        || {
+            let sealed = seal_object(&entries_plaintext, &next_dek, &index_context)
+                .map_err(|_| StorageError::Config("keep index sealing failed"))?;
+            Ok(sealed.into_chunks())
+        },
+        3,
+    )
+    .await?;
+    let next_index = KeepIndex::seal(
+        &pin,
+        &verified,
+        &principal,
+        2,
+        &epoch_key,
+        &next_dek,
+        index_blobs,
+    )?;
+    KeepRepository::put_index(adapter, &pin, &index_store, &checked, &next_index).await?;
+
+    let state =
+        KeepRepository::load_state(adapter, &pin, &head_store, &index_store, &limits).await?;
+    let key_source = KeepKeySource {
+        epoch_key: &epoch_key,
+    };
+    let objects = KeepRepository::list_objects(adapter, &pin, &state, &key_source, &limits).await?;
+    assert_eq!(objects.len(), 1);
+    let object = KeepRepository::load_object(
+        adapter,
+        &pin,
+        &state,
+        &item.rkey().to_text(),
+        &key_source,
+        &limits,
+    )
+    .await?;
+    assert_eq!(object.content(), b"live keep");
+
+    // Cleanup: delete every Keep record for this vault and the local logs.
+    for envelope in state.envelopes() {
+        let _ = adapter
+            .delete_record(KENVELOPE_TYPE, &envelope.rkey().to_text())
+            .await;
+    }
+    for link in state.epoch_links() {
+        let _ = adapter
+            .delete_record(
+                keytog_core::keep::KEEP_EPOCH_LINK_TYPE,
+                &link.rkey().to_text(),
+            )
+            .await;
+    }
+    let _ = adapter.delete_record(KEEP_INDEX_TYPE, SINGLETON_RKEY).await;
+    let _ = adapter
+        .delete_record(keytog_core::keep::KITEM_TYPE, &item.rkey().to_text())
+        .await;
+    let _ = adapter.delete_record(KEEP_HEAD_TYPE, SINGLETON_RKEY).await;
+    let _ = std::fs::remove_file(head_path);
+    let _ = std::fs::remove_file(index_path);
     Ok(())
 }

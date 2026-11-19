@@ -42,6 +42,7 @@ pub use model::{
     InlineSignature, PublisherDelegation, TownAnchor, TownEntry, TownHead, TownManifest,
 };
 pub use pin::TownTrustPin;
+pub(crate) use timestamp::parse_timestamp_nanos;
 pub use timestamp::{format_timestamp, parse_timestamp};
 pub use vault::{vault_id_from_string, vault_id_to_string};
 pub use verifier::{TownSummary, TownVerifier};

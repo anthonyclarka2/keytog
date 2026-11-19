@@ -1,5 +1,8 @@
 //! Castle gate-chain roles: scraper, hostile PDS, compliant member, compromised
-//! device, principal, removed member, and the Keep placeholder.
+//! device, principal, removed member, and the Castle/Keep frame-AAD regression.
+//!
+//! The full SPEC §17.2 Keep truth table and R2 independence live in
+//! `tests/keep_gates.rs`.
 
 use keytog_core::castle::{
     CASTLE_BLOB_MIME, CastleDevice, CastleError, CastleHead, CastleId, CastleMember,
@@ -338,8 +341,8 @@ fn compromised_device_loses_the_next_epoch_and_new_grants() {
 
 #[test]
 fn castle_and_keep_zone_aad_are_separated() {
-    // R2 placeholder for Phase 4: a Castle-zone object key must not open a
-    // Keep-zone frame, and recovery shares are not Castle key material.
+    // Frame-AAD regression: a Castle-zone object key must not open a Keep-zone
+    // frame. Phase 4's real R2 gate-chain coverage is in `keep_gates.rs`.
     let dek = ObjectDek::from_bytes([7u8; 32]);
     let castle = ObjectContext {
         vault_id: VaultId::new([0x11; 16]),

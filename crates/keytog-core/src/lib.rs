@@ -9,6 +9,7 @@ pub mod castle;
 pub mod container;
 pub mod datamodel;
 mod entropy;
+pub mod keep;
 pub mod keys;
 mod nonce;
 mod p256;
