@@ -1,0 +1,106 @@
+{
+  "lexicon": 1,
+  "id": "dev.keytog.keepHead",
+  "description": "Singleton principal-device-signed Keep head. The head is the only signed source of Keep device membership and the current epoch.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "literal:self",
+      "record": {
+        "type": "object",
+        "required": [
+          "vaultId",
+          "zone",
+          "headSeq",
+          "prev",
+          "epoch",
+          "pkRecovery",
+          "devices"
+        ],
+        "properties": {
+          "vaultId": {
+            "type": "string",
+            "minLength": 36,
+            "maxLength": 36,
+            "description": "UUID-shaped Keep vault identifier."
+          },
+          "zone": {
+            "type": "string",
+            "const": "keep"
+          },
+          "headSeq": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "prev": {
+            "type": "string",
+            "format": "cid"
+          },
+          "epoch": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "pkRecovery": {
+            "type": "bytes",
+            "maxLength": 1216
+          },
+          "devices": {
+            "type": "array",
+            "minLength": 1,
+            "maxLength": 16384,
+            "items": {
+              "type": "ref",
+              "ref": "#device"
+            }
+          },
+          "signatures": {
+            "type": "array",
+            "minLength": 1,
+            "items": {
+              "type": "ref",
+              "ref": "dev.keytog.keepSignature"
+            }
+          }
+        },
+        "nullable": [
+          "prev"
+        ]
+      }
+    },
+    "device": {
+      "type": "object",
+      "required": [
+        "deviceId",
+        "signingKey",
+        "wrapKey",
+        "addedAtSeq",
+        "removedAtSeq"
+      ],
+      "properties": {
+        "deviceId": {
+          "type": "string",
+          "format": "record-key"
+        },
+        "signingKey": {
+          "type": "string",
+          "format": "did"
+        },
+        "wrapKey": {
+          "type": "bytes",
+          "maxLength": 1216
+        },
+        "addedAtSeq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "removedAtSeq": {
+          "type": "integer",
+          "minimum": 2
+        }
+      },
+      "nullable": [
+        "removedAtSeq"
+      ]
+    }
+  }
+}

@@ -101,6 +101,9 @@ pub enum StorageError {
     /// Castle verification failed.
     #[error(transparent)]
     Castle(#[from] keytog_core::castle::CastleError),
+    /// Keep verification failed.
+    #[error(transparent)]
+    Keep(#[from] keytog_core::keep::KeepError),
     /// Castle container opening failed.
     #[error(transparent)]
     Container(#[from] keytog_core::container::ContainerError),
@@ -212,6 +215,15 @@ impl RecordWrite {
 /// return each [`RecordPage`] ordered by record key. `limit` is `1..=100`.
 #[async_trait]
 pub trait StorageAdapter: Send + Sync {
+    /// Returns the repository DID this adapter writes, when it knows one.
+    ///
+    /// Keep bootstrap requires a bound DID so a signed genesis cannot be
+    /// provisioned into a different repository. Adapters without a single bound
+    /// repository leave this as `None`.
+    fn repository_did(&self) -> Option<&str> {
+        None
+    }
+
     /// Reads one record. Missing records return `Ok(None)`.
     async fn get_record(
         &self,
@@ -322,6 +334,10 @@ impl MemoryAdapter {
 
 #[async_trait]
 impl StorageAdapter for MemoryAdapter {
+    fn repository_did(&self) -> Option<&str> {
+        Some(&self.repository_did)
+    }
+
     async fn get_record(
         &self,
         collection: &str,

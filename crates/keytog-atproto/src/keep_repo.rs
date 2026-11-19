@@ -1,0 +1,1591 @@
+//! I/O-to-pure adapter for loading, writing, and shredding a Keep.
+//!
+//! [`KeepRepository`] validates AT-URIs, signed rkeys, record CIDs, and
+//! configured limits before converting records to core types. The repository
+//! DID, vault ID, recovery key, and pinned principal device key come only from
+//! the caller-supplied [`KeepTrustPin`].
+//!
+//! `keepHead` is the vault commit point for device and epoch changes; `kitem`
+//! writes are head-pinned store-revision CAS writes, and every session ends with
+//! one `keepIndex` CAS write. A crash between `append_item` and `put_index` is
+//! recovered by [`KeepRepository::rebuild_index`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use keytog_core::container::{ObjectContext, ZoneId, open_object};
+use keytog_core::datamodel;
+use keytog_core::keep::{
+    KEEP_BLOB_LEN, KEEP_EPOCH_LINK_TYPE, KEEP_HEAD_TYPE, KEEP_INDEX_TYPE, KEEP_ZONE,
+    KENVELOPE_TYPE, KITEM_TYPE, KeepAuditReport, KeepAuditor, KeepCheckpointStatus, KeepEpochLink,
+    KeepError, KeepHead, KeepHistoryLimits, KeepIndex, KeepIndexEntry, KeepIndexPayloadV1,
+    KeepPayloadHeader, KeepShredPlan, KeepTrustPin, Kenvelope, Kitem, SINGLETON_RKEY,
+    VerifiedKeepHead, resolve_epoch,
+};
+use keytog_core::keys::{EpochKey, ObjectDek};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use zeroize::Zeroizing;
+
+use crate::keep_checkpoint::{KeepHeadStore, KeepIndexStore, StoredKeepHead, StoredKeepIndex};
+use crate::storage::{
+    RecordRef, RecordWrite, StorageAdapter, StorageError, StoredRecord, check_record_limits,
+    parse_at_uri, validate_limit,
+};
+
+/// Maximum records in one atomic Keep head update.
+pub const MAX_KEEP_UPDATE_RECORDS: usize = 512;
+
+/// Default maximum retained heads used to replay a non-principal tip.
+pub const DEFAULT_MAX_HEAD_CHAIN: usize = 1024;
+
+/// Required bounds for a Keep load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeepLoadLimits {
+    /// Records requested per page, `1..=100`.
+    pub page_size: u8,
+    /// Maximum serialized head bytes.
+    pub max_head_bytes: usize,
+    /// Maximum retained device history entries.
+    pub max_devices: usize,
+    /// Maximum envelope records to scan.
+    pub max_envelopes: usize,
+    /// Maximum epoch-link records to scan.
+    pub max_epoch_links: usize,
+    /// Maximum `kitem` records to scan.
+    pub max_objects: usize,
+    /// Maximum JSON bytes in one Keep record.
+    pub max_record_bytes: usize,
+    /// Maximum total object bytes for one item or index.
+    pub max_object_bytes: usize,
+    /// Maximum JSON depth of any record.
+    pub max_record_depth: usize,
+    /// Maximum JSON node count of any record.
+    pub max_record_nodes: usize,
+    /// Maximum local heads replayed to verify a non-principal tip.
+    pub max_head_chain: usize,
+}
+
+impl Default for KeepLoadLimits {
+    fn default() -> Self {
+        Self {
+            page_size: 50,
+            max_head_bytes: 4 * 1024 * 1024,
+            max_devices: 1024,
+            max_envelopes: 4096,
+            max_epoch_links: 1024,
+            max_objects: 4096,
+            max_record_bytes: 4 * 1024 * 1024,
+            max_object_bytes: 64 * 1024 * 1024,
+            max_record_depth: 32,
+            max_record_nodes: 100_000,
+            max_head_chain: DEFAULT_MAX_HEAD_CHAIN,
+        }
+    }
+}
+
+impl KeepLoadLimits {
+    /// Checks every cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] for a zero cap or an invalid page size.
+    pub fn validate(&self) -> Result<(), StorageError> {
+        validate_limit(self.page_size)?;
+        if self.max_head_bytes == 0
+            || self.max_devices == 0
+            || self.max_envelopes == 0
+            || self.max_epoch_links == 0
+            || self.max_objects == 0
+            || self.max_record_bytes == 0
+            || self.max_object_bytes == 0
+            || self.max_record_depth == 0
+            || self.max_record_nodes == 0
+            || self.max_head_chain == 0
+        {
+            return Err(StorageError::Config("Keep limits must be positive"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn history_limits(&self) -> KeepHistoryLimits {
+        KeepHistoryLimits::new(self.max_devices)
+    }
+}
+
+/// A validated Keep head, index, and the records loaded for them.
+#[derive(Clone, Debug)]
+pub struct KeepState {
+    head: KeepHead,
+    head_cid: String,
+    head_status: KeepCheckpointStatus,
+    index: KeepIndex,
+    index_cid: String,
+    index_status: KeepCheckpointStatus,
+    rollback_checked: bool,
+    envelopes: Vec<Kenvelope>,
+    epoch_links: Vec<KeepEpochLink>,
+    chain: Vec<KeepHead>,
+    limits: KeepLoadLimits,
+}
+
+impl KeepState {
+    /// Returns the verified head.
+    #[must_use]
+    pub fn head(&self) -> &KeepHead {
+        &self.head
+    }
+
+    /// Returns the head's record CID.
+    #[must_use]
+    pub fn head_cid(&self) -> &str {
+        &self.head_cid
+    }
+
+    /// Returns the head checkpoint relation.
+    #[must_use]
+    pub const fn head_status(&self) -> KeepCheckpointStatus {
+        self.head_status
+    }
+
+    /// Returns the current index.
+    #[must_use]
+    pub fn index(&self) -> &KeepIndex {
+        &self.index
+    }
+
+    /// Returns the index's record CID.
+    #[must_use]
+    pub fn index_cid(&self) -> &str {
+        &self.index_cid
+    }
+
+    /// Returns the index checkpoint relation.
+    #[must_use]
+    pub const fn index_status(&self) -> KeepCheckpointStatus {
+        self.index_status
+    }
+
+    /// Returns whether both head and index continuity back to the local
+    /// checkpoints are proven.
+    #[must_use]
+    pub const fn rollback_checked(&self) -> bool {
+        self.rollback_checked
+    }
+
+    /// Returns the loaded envelopes.
+    #[must_use]
+    pub fn envelopes(&self) -> &[Kenvelope] {
+        &self.envelopes
+    }
+
+    /// Returns the loaded epoch links.
+    #[must_use]
+    pub fn epoch_links(&self) -> &[KeepEpochLink] {
+        &self.epoch_links
+    }
+
+    /// Returns a verified view of the head, replaying the validated local chain.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Keep verification error if the stored chain no longer verifies.
+    pub fn verified_head<'a>(
+        &'a self,
+        trust_pin: &'a KeepTrustPin,
+    ) -> Result<VerifiedKeepHead<'a>, StorageError> {
+        verified_chain(&self.chain, trust_pin, &self.limits.history_limits())
+    }
+
+    /// Requires proven continuity back to both local checkpoints.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] when the state is unchecked.
+    pub fn require_checked(&self) -> Result<CheckedKeepState<'_>, StorageError> {
+        if self.rollback_checked {
+            Ok(CheckedKeepState { state: self })
+        } else {
+            Err(StorageError::Config(
+                "Keep mutations require a checked state",
+            ))
+        }
+    }
+
+    pub(crate) const fn limits(&self) -> &KeepLoadLimits {
+        &self.limits
+    }
+}
+
+/// A Keep state that proved continuity back to both local checkpoints.
+///
+/// Mutation APIs take this type instead of a boolean, so an unchecked state
+/// cannot reach a head, item, index, session, or shred write.
+#[derive(Clone, Copy, Debug)]
+pub struct CheckedKeepState<'a> {
+    state: &'a KeepState,
+}
+
+impl<'a> CheckedKeepState<'a> {
+    /// Returns the underlying state.
+    #[must_use]
+    pub const fn state(&self) -> &'a KeepState {
+        self.state
+    }
+
+    /// Returns the verified head.
+    #[must_use]
+    pub fn head(&self) -> &'a KeepHead {
+        self.state.head()
+    }
+
+    /// Returns the head's record CID.
+    #[must_use]
+    pub fn head_cid(&self) -> &'a str {
+        self.state.head_cid()
+    }
+
+    /// Returns the current index.
+    #[must_use]
+    pub fn index(&self) -> &'a KeepIndex {
+        self.state.index()
+    }
+
+    /// Returns the index's record CID.
+    #[must_use]
+    pub fn index_cid(&self) -> &'a str {
+        self.state.index_cid()
+    }
+
+    /// Returns the loaded envelopes.
+    #[must_use]
+    pub fn envelopes(&self) -> &'a [Kenvelope] {
+        self.state.envelopes()
+    }
+
+    /// Returns the loaded epoch links.
+    #[must_use]
+    pub fn epoch_links(&self) -> &'a [KeepEpochLink] {
+        self.state.epoch_links()
+    }
+
+    /// Returns a verified view of the head.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Keep verification error if the stored chain no longer verifies.
+    pub fn verified_head<'b>(
+        &'b self,
+        trust_pin: &'b KeepTrustPin,
+    ) -> Result<VerifiedKeepHead<'b>, StorageError> {
+        self.state.verified_head(trust_pin)
+    }
+
+    /// Returns the checkpoint relation.
+    #[must_use]
+    pub const fn head_status(&self) -> KeepCheckpointStatus {
+        self.state.head_status()
+    }
+
+    /// Returns the index checkpoint relation.
+    #[must_use]
+    pub const fn index_status(&self) -> KeepCheckpointStatus {
+        self.state.index_status()
+    }
+}
+
+/// Staged successor records for one head update.
+#[derive(Clone, Copy, Debug)]
+pub struct KeepUpdate<'a> {
+    /// The successor head.
+    pub head: &'a KeepHead,
+    /// New envelopes.
+    pub envelopes: &'a [Kenvelope],
+    /// New epoch links.
+    pub epoch_links: &'a [KeepEpochLink],
+}
+
+/// The one epoch key the caller holds for opening Keep objects.
+#[derive(Clone, Copy, Debug)]
+pub struct KeepKeySource<'a> {
+    /// The caller's current Keep epoch key.
+    pub epoch_key: &'a EpochKey,
+}
+
+/// An opened Keep object.
+pub struct KeepObject {
+    item: Kitem,
+    header: KeepPayloadHeader,
+    content: Zeroizing<Vec<u8>>,
+}
+
+impl KeepObject {
+    /// Returns the `kitem` that names the object.
+    #[must_use]
+    pub fn item(&self) -> &Kitem {
+        &self.item
+    }
+
+    /// Returns the decrypted logical header.
+    #[must_use]
+    pub fn header(&self) -> &KeepPayloadHeader {
+        &self.header
+    }
+
+    /// Returns the object content.
+    #[must_use]
+    pub fn content(&self) -> &[u8] {
+        &self.content
+    }
+
+    /// Consumes the object and returns the zeroizing content buffer.
+    #[must_use]
+    pub fn into_content(self) -> Zeroizing<Vec<u8>> {
+        self.content
+    }
+}
+
+impl fmt::Debug for KeepObject {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("KeepObject")
+            .field("item", &self.item)
+            .field("header", &"[REDACTED]")
+            .field("content", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Reads and writes Keep records through a [`StorageAdapter`].
+#[derive(Debug)]
+pub struct KeepRepository;
+
+impl KeepRepository {
+    /// Audits and writes a genesis Keep set.
+    ///
+    /// Records are created in dependency order: envelopes, `keepHead`, then
+    /// `keepIndex`. Both remote singletons exist before either local checkpoint,
+    /// so a checkpoint failure is repaired by a verified load. The head is the
+    /// vault commit point; a failure before it leaves no visible Keep, and a
+    /// failure after it leaves a head whose index already exists.
+    ///
+    /// Initialization is not idempotent. A retry after partial staging returns
+    /// [`StorageError::AlreadyExists`]. The adapter's bound repository DID must
+    /// match the pin, and every returned record reference is validated.
+    ///
+    /// The empty `KIP1` entry list is a caller contract: `initialize` receives a
+    /// signed index and no DEK, so it cannot decrypt the contents. Verify the
+    /// empty fixture at the sealing seam.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Keep verification error, [`StorageError::ResourceLimit`] for a
+    /// bad blob, and adapter/checkpoint errors.
+    pub async fn initialize<A, H, I>(
+        adapter: &A,
+        trust_pin: &KeepTrustPin,
+        head_store: &H,
+        index_store: &I,
+        head: &KeepHead,
+        envelopes: &[Kenvelope],
+        index: &KeepIndex,
+    ) -> Result<(), StorageError>
+    where
+        A: StorageAdapter,
+        H: KeepHeadStore + ?Sized,
+        I: KeepIndexStore + ?Sized,
+    {
+        if head.head_seq() != 1 || head.epoch() != 1 || head.prev().is_some() {
+            return Err(KeepError::InvalidSequence.into());
+        }
+        if index.index_seq() != 1 || index.epoch() != 1 {
+            return Err(KeepError::IndexSequence.into());
+        }
+        match adapter.repository_did() {
+            Some(did) if did == trust_pin.repository_did() => {}
+            Some(_) => {
+                return Err(StorageError::Config(
+                    "adapter repository does not match the Keep pin",
+                ));
+            }
+            None => {
+                return Err(StorageError::Config(
+                    "adapter does not expose its repository DID",
+                ));
+            }
+        }
+        let verified = head.verified(trust_pin)?;
+        if index.epoch() > verified.epoch() {
+            return Err(KeepError::EpochMismatch.into());
+        }
+        for envelope in envelopes {
+            envelope.verify(trust_pin, &verified)?;
+        }
+        index.verify(trust_pin, &verified)?;
+        verify_blobs(adapter, index.blobs()).await?;
+        KeepAuditor::audit(trust_pin, &verified, None, None, envelopes, &[], index)?
+            .require_clean()?;
+
+        for envelope in envelopes {
+            let value = serde_json::to_value(envelope)?;
+            let reference = adapter
+                .create_record(KENVELOPE_TYPE, &envelope.rkey().to_text(), &value)
+                .await?;
+            verify_created_record(
+                &reference,
+                trust_pin,
+                KENVELOPE_TYPE,
+                &envelope.rkey().to_text(),
+                &value,
+            )?;
+        }
+        let head_value = serde_json::to_value(head)?;
+        let head_reference = adapter
+            .create_record(KEEP_HEAD_TYPE, SINGLETON_RKEY, &head_value)
+            .await?;
+        verify_created_record(
+            &head_reference,
+            trust_pin,
+            KEEP_HEAD_TYPE,
+            SINGLETON_RKEY,
+            &head_value,
+        )?;
+        let index_value = serde_json::to_value(index)?;
+        let index_reference = adapter
+            .create_record(KEEP_INDEX_TYPE, SINGLETON_RKEY, &index_value)
+            .await?;
+        verify_created_record(
+            &index_reference,
+            trust_pin,
+            KEEP_INDEX_TYPE,
+            SINGLETON_RKEY,
+            &index_value,
+        )?;
+
+        // Both remote singletons exist before either local checkpoint, so a
+        // checkpoint failure leaves a verified load able to repair the baseline.
+        let head_cid = head.record_cid()?.to_string();
+        head_store
+            .append(&StoredKeepHead::from_parts(
+                head.clone(),
+                head_cid,
+                trust_pin,
+            )?)
+            .await?;
+        let index_cid = index.record_cid()?.to_string();
+        index_store
+            .append(
+                &StoredKeepIndex::from_parts(index.clone(), index_cid, trust_pin, &verified)?,
+                &verified,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Loads the head, envelopes, epoch links, and index, audits them, and
+    /// advances the local checkpoints.
+    ///
+    /// A clean head exactly one sequence newer than the checkpoint is appended
+    /// after a successful full audit. A gap is valid but unchecked and does not
+    /// advance the head checkpoint. A missing index is [`StorageError::NotFound`];
+    /// it is never an empty Keep.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::NotFound`] when the head or index is missing,
+    /// [`StorageError::ResourceLimit`] when a cap is exceeded,
+    /// [`StorageError::RkeyMismatch`] for a relocated record, and a Keep
+    /// verification error for an invalid record or unclean audit.
+    pub async fn load_state<A, H, I>(
+        adapter: &A,
+        trust_pin: &KeepTrustPin,
+        head_store: &H,
+        index_store: &I,
+        limits: &KeepLoadLimits,
+    ) -> Result<KeepState, StorageError>
+    where
+        A: StorageAdapter,
+        H: KeepHeadStore + ?Sized,
+        I: KeepIndexStore + ?Sized,
+    {
+        limits.validate()?;
+        let Some((head, head_cid)) = load_head_record(adapter, trust_pin, limits).await? else {
+            return Err(StorageError::NotFound);
+        };
+        let local = head_store.chain(trust_pin.vault_id_text()).await?;
+        if local.len() > limits.max_head_chain {
+            return Err(StorageError::ResourceLimit);
+        }
+        let chain = build_chain(&local, &head, &head_cid, trust_pin, limits)?;
+        if chain.len() > limits.max_head_chain {
+            return Err(StorageError::ResourceLimit);
+        }
+        let verified = verified_chain(&chain, trust_pin, &limits.history_limits())?;
+
+        let envelopes: Vec<Kenvelope> = load_records(
+            adapter,
+            trust_pin,
+            limits,
+            KENVELOPE_TYPE,
+            limits.max_envelopes,
+        )
+        .await?;
+        let epoch_links: Vec<KeepEpochLink> = load_records(
+            adapter,
+            trust_pin,
+            limits,
+            KEEP_EPOCH_LINK_TYPE,
+            limits.max_epoch_links,
+        )
+        .await?;
+        for envelope in &envelopes {
+            envelope.verify(trust_pin, &verified)?;
+        }
+        for link in &epoch_links {
+            link.verify(trust_pin, &verified)?;
+        }
+
+        let index_record = adapter
+            .get_record(KEEP_INDEX_TYPE, SINGLETON_RKEY)
+            .await?
+            .ok_or(StorageError::NotFound)?;
+        let index: KeepIndex = parse_keep_record(
+            &index_record,
+            KEEP_INDEX_TYPE,
+            Some(SINGLETON_RKEY),
+            false,
+            trust_pin,
+            limits,
+        )?;
+        let index_cid = index.record_cid()?.to_string();
+        if index_cid != index_record.cid {
+            return Err(StorageError::CidMismatch);
+        }
+        index.verify(trust_pin, &verified)?;
+
+        let head_checkpoint = local.last().map(StoredKeepHead::checkpoint);
+        let stored_index = index_store
+            .latest(trust_pin.vault_id_text(), &verified)
+            .await?;
+        if let Some(stored) = &stored_index {
+            stored.verify(trust_pin, &verified)?;
+        }
+        let index_checkpoint = stored_index.as_ref().map(StoredKeepIndex::checkpoint);
+        let report: KeepAuditReport = KeepAuditor::audit(
+            trust_pin,
+            &verified,
+            head_checkpoint.as_ref(),
+            index_checkpoint.as_ref(),
+            &envelopes,
+            &epoch_links,
+            &index,
+        )?
+        .require_clean()?;
+
+        let head_status = report.head_status();
+        let index_status = report.index_status();
+        let rollback_checked = report.rollback_checked();
+
+        let stored_head = StoredKeepHead::from_verified(head.clone(), head_cid.clone(), &verified)?;
+        match head_status {
+            KeepCheckpointStatus::NoCheckpoint | KeepCheckpointStatus::Advanced => {
+                head_store.append(&stored_head).await?;
+            }
+            KeepCheckpointStatus::Current | KeepCheckpointStatus::Gap => {}
+            _ => {}
+        }
+        match index_status {
+            KeepCheckpointStatus::NoCheckpoint | KeepCheckpointStatus::Advanced => {
+                index_store
+                    .append(
+                        &StoredKeepIndex::from_parts(
+                            index.clone(),
+                            index_cid.clone(),
+                            trust_pin,
+                            &verified,
+                        )?,
+                        &verified,
+                    )
+                    .await?;
+            }
+            KeepCheckpointStatus::Current | KeepCheckpointStatus::Gap => {}
+            _ => {}
+        }
+
+        Ok(KeepState {
+            head,
+            head_cid,
+            head_status,
+            index,
+            index_cid,
+            index_status,
+            rollback_checked,
+            envelopes,
+            epoch_links,
+            chain,
+            limits: *limits,
+        })
+    }
+
+    /// Verifies a successor head, audits the merged record set before writing,
+    /// then commits ordered creates plus the `keepHead` `Put` in one revision-CAS
+    /// batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] for an unchecked state or a
+    /// revision-less adapter, [`StorageError::Conflict`] for a stale head or
+    /// index, a Keep verification error for an invalid successor or unclean
+    /// audit, [`StorageError::ResourceLimit`] for an oversized transition, and
+    /// adapter/checkpoint errors.
+    pub async fn update_head<A, H>(
+        adapter: &A,
+        trust_pin: &KeepTrustPin,
+        head_store: &H,
+        old_state: &CheckedKeepState<'_>,
+        update: KeepUpdate<'_>,
+    ) -> Result<(), StorageError>
+    where
+        A: StorageAdapter,
+        H: KeepHeadStore + ?Sized,
+    {
+        let old = old_state.state();
+        let old_verified = old.verified_head(trust_pin)?;
+        let new_verified = update.head.verified_successor(trust_pin, &old_verified)?;
+        for envelope in update.envelopes {
+            envelope.verify(trust_pin, &new_verified)?;
+        }
+        for link in update.epoch_links {
+            link.verify(trust_pin, &new_verified)?;
+        }
+
+        let mut envelopes = old.envelopes.to_vec();
+        for envelope in update.envelopes {
+            envelopes.retain(|existing| existing.rkey() != envelope.rkey());
+            envelopes.push(envelope.clone());
+        }
+        let mut epoch_links = old.epoch_links.to_vec();
+        for link in update.epoch_links {
+            epoch_links.retain(|existing| existing.rkey() != link.rkey());
+            epoch_links.push(link.clone());
+        }
+        KeepAuditor::audit(
+            trust_pin,
+            &new_verified,
+            None,
+            None,
+            &envelopes,
+            &epoch_links,
+            &old.index,
+        )?
+        .require_clean()?;
+
+        let new_cid = update.head.record_cid()?.to_string();
+        let local = head_store.chain(trust_pin.vault_id_text()).await?;
+        let already_stored = local.last().is_some_and(|stored| stored.cid() == new_cid);
+        if !already_stored
+            && local.len().saturating_add(1) > old_state.state().limits().max_head_chain
+        {
+            return Err(StorageError::ResourceLimit);
+        }
+
+        let writes = update_writes(update, &new_verified)?;
+        let revision = adapter.repo_revision().await?.ok_or(StorageError::Config(
+            "Keep mutations require a revision-capable adapter",
+        ))?;
+        ensure_live_records(adapter, old.head_cid(), old.index_cid()).await?;
+        adapter.apply_writes_at(Some(&revision), &writes).await?;
+
+        head_store
+            .append(&StoredKeepHead::from_verified(
+                update.head.clone(),
+                new_cid,
+                &new_verified,
+            )?)
+            .await
+    }
+
+    /// Verifies and creates one `kitem`, re-checking the head and index CIDs and
+    /// committing with a store-revision CAS.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] for a revision-less adapter,
+    /// [`StorageError::Conflict`] for a stale head or index, a Keep
+    /// verification error, or an adapter error.
+    pub async fn append_item<A: StorageAdapter>(
+        adapter: &A,
+        trust_pin: &KeepTrustPin,
+        state: &CheckedKeepState<'_>,
+        item: &Kitem,
+    ) -> Result<RecordRef, StorageError> {
+        let verified = state.verified_head(trust_pin)?;
+        item.verify(trust_pin, &verified)?;
+        if item.epoch() != verified.epoch() {
+            return Err(KeepError::EpochMismatch.into());
+        }
+        verify_blobs(adapter, item.blobs()).await?;
+        let revision = adapter.repo_revision().await?.ok_or(StorageError::Config(
+            "Keep mutations require a revision-capable adapter",
+        ))?;
+        ensure_live_records(adapter, state.head_cid(), state.index_cid()).await?;
+        let value = serde_json::to_value(item)?;
+        let cid = datamodel::record_cid(&value)?.to_string();
+        let collector = KITEM_TYPE.to_string();
+        let rkey = item.rkey().to_text();
+        adapter
+            .apply_writes_at(
+                Some(&revision),
+                &[RecordWrite::Create {
+                    collection: collector.clone(),
+                    rkey: rkey.clone(),
+                    value,
+                }],
+            )
+            .await?;
+        Ok(RecordRef {
+            uri: at_uri(trust_pin, &collector, &rkey),
+            cid,
+        })
+    }
+
+    /// Verifies and replaces one existing `kitem` (the no-op rewrite path).
+    ///
+    /// The live record must match `expected_cid` and a recomputed record CID,
+    /// and the replacement must retain its record key, object ID, and creation
+    /// epoch. The batch is head-and-index pinned by revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Conflict`] for a stale head, index, or item,
+    /// [`StorageError::NotFound`] for a missing item,
+    /// [`KeepError::ReplacementMismatch`] when identity or epoch changes, a
+    /// Keep verification error, or an adapter error.
+    pub async fn replace_item<A: StorageAdapter>(
+        adapter: &A,
+        trust_pin: &KeepTrustPin,
+        state: &CheckedKeepState<'_>,
+        item: &Kitem,
+        expected_cid: &str,
+    ) -> Result<RecordRef, StorageError> {
+        let verified = state.verified_head(trust_pin)?;
+        item.verify(trust_pin, &verified)?;
+        verify_blobs(adapter, item.blobs()).await?;
+        let revision = adapter.repo_revision().await?.ok_or(StorageError::Config(
+            "Keep mutations require a revision-capable adapter",
+        ))?;
+        ensure_live_records(adapter, state.head_cid(), state.index_cid()).await?;
+        let current = adapter
+            .get_record(KITEM_TYPE, &item.rkey().to_text())
+            .await?
+            .ok_or(StorageError::NotFound)?;
+        if current.cid != expected_cid {
+            return Err(StorageError::Conflict);
+        }
+        let current_cid = datamodel::record_cid(&current.value)?.to_string();
+        if current_cid != current.cid {
+            return Err(StorageError::CidMismatch);
+        }
+        let current_item: Kitem =
+            serde_json::from_value(current.value).map_err(StorageError::Json)?;
+        current_item.verify(trust_pin, &verified)?;
+        if current_item.rkey() != item.rkey()
+            || current_item.object_id() != item.object_id()
+            || current_item.epoch() != item.epoch()
+        {
+            return Err(KeepError::ReplacementMismatch.into());
+        }
+        let value = serde_json::to_value(item)?;
+        let cid = datamodel::record_cid(&value)?.to_string();
+        let rkey = item.rkey().to_text();
+        adapter
+            .apply_writes_at(
+                Some(&revision),
+                &[RecordWrite::Put {
+                    collection: KITEM_TYPE.to_string(),
+                    rkey: rkey.clone(),
+                    value,
+                }],
+            )
+            .await?;
+        Ok(RecordRef {
+            uri: at_uri(trust_pin, KITEM_TYPE, &rkey),
+            cid,
+        })
+    }
+
+    /// Verifies and commits one index version with a head-and-index-pinned
+    /// revision CAS, then appends it to the local index checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Conflict`] for a stale head or index, a Keep
+    /// verification or sequence error, [`StorageError::ResourceLimit`] for a bad
+    /// blob, or an adapter/checkpoint error.
+    pub async fn put_index<A, I>(
+        adapter: &A,
+        trust_pin: &KeepTrustPin,
+        index_store: &I,
+        state: &CheckedKeepState<'_>,
+        index: &KeepIndex,
+    ) -> Result<RecordRef, StorageError>
+    where
+        A: StorageAdapter,
+        I: KeepIndexStore + ?Sized,
+    {
+        let verified = state.verified_head(trust_pin)?;
+        index.verify(trust_pin, &verified)?;
+        let expected = state.index().index_seq().checked_add(1);
+        if expected != Some(index.index_seq()) {
+            return Err(KeepError::IndexSequence.into());
+        }
+        if index.epoch() != verified.epoch() {
+            return Err(KeepError::EpochMismatch.into());
+        }
+        verify_blobs(adapter, index.blobs()).await?;
+        let revision = adapter.repo_revision().await?.ok_or(StorageError::Config(
+            "Keep mutations require a revision-capable adapter",
+        ))?;
+        ensure_live_records(adapter, state.head_cid(), state.index_cid()).await?;
+        let value = serde_json::to_value(index)?;
+        let cid = datamodel::record_cid(&value)?.to_string();
+        adapter
+            .apply_writes_at(
+                Some(&revision),
+                &[RecordWrite::Put {
+                    collection: KEEP_INDEX_TYPE.to_string(),
+                    rkey: SINGLETON_RKEY.to_string(),
+                    value,
+                }],
+            )
+            .await?;
+        index_store
+            .append(
+                &StoredKeepIndex::from_parts(index.clone(), cid.clone(), trust_pin, &verified)?,
+                &verified,
+            )
+            .await?;
+        Ok(RecordRef {
+            uri: at_uri(trust_pin, KEEP_INDEX_TYPE, SINGLETON_RKEY),
+            cid,
+        })
+    }
+
+    /// Rebuilds the singleton index from verified `kitem` records.
+    ///
+    /// The revision is captured before scanning and reused for the final CAS, so
+    /// an insertion during the scan fails the commit instead of being silently
+    /// omitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns a scan, verification, upload, sequence, or CAS error. Unreferenced
+    /// blobs from a losing upload may remain on the adapter.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rebuild_index<A, I>(
+        adapter: &A,
+        trust_pin: &KeepTrustPin,
+        index_store: &I,
+        state: &CheckedKeepState<'_>,
+        signer: &keytog_core::castle::DeviceSigningKey,
+        current_epoch_key: &EpochKey,
+        index_dek: &ObjectDek,
+        limits: &KeepLoadLimits,
+    ) -> Result<KeepIndex, StorageError>
+    where
+        A: StorageAdapter,
+        I: KeepIndexStore + ?Sized,
+    {
+        limits.validate()?;
+        let verified = state.verified_head(trust_pin)?;
+        if current_epoch_key.epoch() != verified.epoch() {
+            return Err(KeepError::EpochMismatch.into());
+        }
+        if current_epoch_key.is_zero() || index_dek.is_zero() {
+            return Err(KeepError::InsecureKeyMaterial.into());
+        }
+        let revision = adapter.repo_revision().await?.ok_or(StorageError::Config(
+            "Keep mutations require a revision-capable adapter",
+        ))?;
+        ensure_live_records(adapter, state.head_cid(), state.index_cid()).await?;
+
+        let items = list_verified_items(adapter, trust_pin, &verified, limits).await?;
+        let mut entries = BTreeMap::new();
+        for stored in &items {
+            verify_blobs(adapter, stored.item.blobs()).await?;
+            let object_id = stored.item.object_id();
+            if let Some(existing) = entries.insert(object_id, stored.item.rkey())
+                && existing != stored.item.rkey()
+            {
+                return Err(KeepError::IndexSequence.into());
+            }
+        }
+        let entries: Vec<KeepIndexEntry> = entries
+            .into_iter()
+            .map(|(object_id, rkey)| KeepIndexEntry::new(object_id, rkey))
+            .collect();
+        let plaintext = KeepIndexPayloadV1::encode(entries)?;
+        let index_seq = state
+            .index()
+            .index_seq()
+            .checked_add(1)
+            .ok_or(KeepError::IndexSequence)?;
+        let context = ObjectContext {
+            vault_id: trust_pin.vault_id(),
+            zone_id: ZoneId::Keep,
+            epoch: verified.epoch(),
+            object_id: KeepIndex::object_id(index_seq),
+        };
+        let references = upload_plaintext_index(
+            adapter,
+            &plaintext,
+            index_dek,
+            &context,
+            crate::mime::DEFAULT_MIME_ATTEMPTS,
+        )
+        .await?;
+        let index = KeepIndex::seal(
+            trust_pin,
+            &verified,
+            signer,
+            index_seq,
+            current_epoch_key,
+            index_dek,
+            references,
+        )?;
+        let value = serde_json::to_value(&index)?;
+        let cid = datamodel::record_cid(&value)?.to_string();
+        adapter
+            .apply_writes_at(
+                Some(&revision),
+                &[RecordWrite::Put {
+                    collection: KEEP_INDEX_TYPE.to_string(),
+                    rkey: SINGLETON_RKEY.to_string(),
+                    value,
+                }],
+            )
+            .await?;
+        index_store
+            .append(
+                &StoredKeepIndex::from_parts(index.clone(), cid, trust_pin, &verified)?,
+                &verified,
+            )
+            .await?;
+        Ok(index)
+    }
+
+    /// Decrypts and parses the singleton index entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::NotFound`] for a missing or unreachable blob,
+    /// [`StorageError::ResourceLimit`] past the byte cap, a Keep verification or
+    /// authentication error, or an adapter error.
+    pub async fn list_objects<A: StorageAdapter>(
+        adapter: &A,
+        trust_pin: &KeepTrustPin,
+        state: &KeepState,
+        key_source: &KeepKeySource<'_>,
+        limits: &KeepLoadLimits,
+    ) -> Result<Vec<KeepIndexEntry>, StorageError> {
+        limits.validate()?;
+        ensure_live_records(adapter, state.head_cid(), state.index_cid()).await?;
+        let verified = state.verified_head(trust_pin)?;
+        open_index(adapter, trust_pin, &verified, state, key_source, limits).await
+    }
+
+    /// Loads, verifies, decrypts, and parses one Keep object.
+    ///
+    /// When the decrypted index lists the item's record key, the indexed object
+    /// ID must equal the signed item's object ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::NotFound`] for a missing record or blob,
+    /// [`StorageError::RkeyMismatch`] for a relocated record,
+    /// [`StorageError::CidMismatch`] or [`StorageError::SizeMismatch`] for bad
+    /// blob bytes, a Keep verification or authentication error, and container
+    /// errors for a bad frame.
+    pub async fn load_object<A: StorageAdapter>(
+        adapter: &A,
+        trust_pin: &KeepTrustPin,
+        state: &KeepState,
+        item_rkey: &str,
+        key_source: &KeepKeySource<'_>,
+        limits: &KeepLoadLimits,
+    ) -> Result<KeepObject, StorageError> {
+        limits.validate()?;
+        ensure_live_records(adapter, state.head_cid(), state.index_cid()).await?;
+        let verified = state.verified_head(trust_pin)?;
+        let item = load_kitem(adapter, trust_pin, &verified, item_rkey, limits).await?;
+        let entries = open_index(adapter, trust_pin, &verified, state, key_source, limits).await?;
+        if let Some(entry) = entries
+            .iter()
+            .find(|entry| entry.rkey().to_text() == item_rkey)
+            && entry.object_id() != item.object_id()
+        {
+            return Err(KeepError::IndexMismatch.into());
+        }
+        let chunks = load_blob_chunks(adapter, item.blobs(), limits).await?;
+        let epoch_key = resolve_item_epoch(
+            trust_pin,
+            &verified,
+            state.epoch_links(),
+            key_source.epoch_key,
+            item.epoch(),
+        )?;
+        let dek = item.open_verified(trust_pin, &verified, &epoch_key)?;
+        let context = ObjectContext {
+            vault_id: trust_pin.vault_id(),
+            zone_id: ZoneId::Keep,
+            epoch: item.epoch(),
+            object_id: keytog_core::container::ObjectId::new(*item.object_id().as_bytes()),
+        };
+        let plaintext = open_object(&chunks, &dek, &context)?;
+        let (header, content) = KeepPayloadHeader::decode(&plaintext)?;
+        Ok(KeepObject {
+            item,
+            header,
+            content: Zeroizing::new(content.to_vec()),
+        })
+    }
+
+    /// Deletes every key record and the singleton index under a head-pinned
+    /// revision CAS, then zeroizes the supplied keyring.
+    ///
+    /// The plan must match the complete pin, head CID, and index CID, and both
+    /// key-record inventories are compared by record key and record CID under
+    /// the captured revision. The `keepHead` record itself remains so a later
+    /// read can prove the index is missing rather than empty. Other processes,
+    /// replicas, devices, and a history-retaining PDS may keep copies; this
+    /// operation destroys only the current vault inventory and the supplied
+    /// in-memory keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] for an unchecked state or revision-less
+    /// adapter, [`KeepError::ShredMismatch`] for inventory drift,
+    /// [`StorageError::Conflict`] for a concurrent write,
+    /// [`StorageError::ResourceLimit`] for an oversized deletion batch, or an
+    /// adapter error.
+    pub async fn shred<A: StorageAdapter>(
+        adapter: &A,
+        trust_pin: &KeepTrustPin,
+        state: &CheckedKeepState<'_>,
+        plan: &KeepShredPlan,
+        keyring: &mut keytog_core::keep::KeepKeyring,
+    ) -> Result<(), StorageError> {
+        if !plan.matches_pin(trust_pin)
+            || plan.head_seq() != state.head().head_seq()
+            || plan.head_cid() != state.head_cid()
+            || plan.index_cid() != state.index_cid()
+        {
+            return Err(KeepError::ShredMismatch.into());
+        }
+        let revision = adapter.repo_revision().await?.ok_or(StorageError::Config(
+            "Keep mutations require a revision-capable adapter",
+        ))?;
+        ensure_live_records(adapter, state.head_cid(), state.index_cid()).await?;
+        let envelopes: Vec<Kenvelope> = load_records(
+            adapter,
+            trust_pin,
+            &KeepLoadLimits::default(),
+            KENVELOPE_TYPE,
+            keytog_core::keep::MAX_KEEP_SHRED_RECORDS,
+        )
+        .await?;
+        let epoch_links: Vec<KeepEpochLink> = load_records(
+            adapter,
+            trust_pin,
+            &KeepLoadLimits::default(),
+            KEEP_EPOCH_LINK_TYPE,
+            keytog_core::keep::MAX_KEEP_SHRED_RECORDS,
+        )
+        .await?;
+
+        // Bind both record key and record CID: a same-rkey substitution is a
+        // different snapshot even though the key set is unchanged.
+        let mut live_envelopes = BTreeSet::new();
+        for envelope in &envelopes {
+            live_envelopes.insert((envelope.rkey().to_text(), typed_record_cid(envelope)?));
+        }
+        let mut live_links = BTreeSet::new();
+        for link in &epoch_links {
+            live_links.insert((link.rkey().to_text(), typed_record_cid(link)?));
+        }
+        let planned_envelopes: BTreeSet<(String, String)> = plan
+            .envelope_rkeys()
+            .iter()
+            .cloned()
+            .zip(plan.envelope_cids().iter().cloned())
+            .collect();
+        let planned_links: BTreeSet<(String, String)> = plan
+            .epoch_link_rkeys()
+            .iter()
+            .cloned()
+            .zip(plan.epoch_link_cids().iter().cloned())
+            .collect();
+        if live_envelopes != planned_envelopes || live_links != planned_links {
+            return Err(KeepError::ShredMismatch.into());
+        }
+
+        let mut writes = Vec::with_capacity(envelopes.len() + epoch_links.len() + 1);
+        for envelope in &envelopes {
+            writes.push(RecordWrite::Delete {
+                collection: KENVELOPE_TYPE.to_string(),
+                rkey: envelope.rkey().to_text(),
+            });
+        }
+        for link in &epoch_links {
+            writes.push(RecordWrite::Delete {
+                collection: KEEP_EPOCH_LINK_TYPE.to_string(),
+                rkey: link.rkey().to_text(),
+            });
+        }
+        // The checked path always includes the singleton index.
+        writes.push(RecordWrite::Delete {
+            collection: KEEP_INDEX_TYPE.to_string(),
+            rkey: SINGLETON_RKEY.to_string(),
+        });
+        if writes.len() > MAX_KEEP_UPDATE_RECORDS * 8 {
+            return Err(StorageError::ResourceLimit);
+        }
+        adapter.apply_writes_at(Some(&revision), &writes).await?;
+        keyring.shred();
+        Ok(())
+    }
+}
+
+fn at_uri(trust_pin: &KeepTrustPin, collection: &str, rkey: &str) -> String {
+    format!("at://{}/{collection}/{rkey}", trust_pin.repository_did())
+}
+
+fn verified_chain<'a>(
+    chain: &'a [KeepHead],
+    trust_pin: &'a KeepTrustPin,
+    limits: &KeepHistoryLimits,
+) -> Result<VerifiedKeepHead<'a>, StorageError> {
+    let mut previous: Option<VerifiedKeepHead<'a>> = None;
+    for head in chain {
+        previous = Some(match &previous {
+            None => head.verified_with_limits(trust_pin, limits)?,
+            Some(verified) => head.verified_successor_with_limits(trust_pin, verified, limits)?,
+        });
+    }
+    previous.ok_or(StorageError::NotFound)
+}
+
+fn build_chain(
+    local: &[StoredKeepHead],
+    remote: &KeepHead,
+    remote_cid: &str,
+    trust_pin: &KeepTrustPin,
+    limits: &KeepLoadLimits,
+) -> Result<Vec<KeepHead>, StorageError> {
+    if local.is_empty() {
+        // With no local baseline the remote head must verify statically.
+        remote.verified_with_limits(trust_pin, &limits.history_limits())?;
+        return Ok(vec![remote.clone()]);
+    }
+    let local_heads: Vec<KeepHead> = local.iter().map(|stored| stored.head().clone()).collect();
+    let tail = local.last().ok_or(StorageError::NotFound)?;
+    let remote_seq = remote.head_seq();
+    let tail_seq = tail.head().head_seq();
+    if remote_seq < tail_seq {
+        return Err(KeepError::HeadRollback.into());
+    }
+    if remote_seq == tail_seq {
+        if remote_cid != tail.head().record_cid()?.to_string() {
+            return Err(KeepError::HeadEquivocation.into());
+        }
+        return Ok(local_heads);
+    }
+    if tail_seq.checked_add(1) == Some(remote_seq) {
+        {
+            // Bind the successor proof before the chain is moved.
+            let tail_verified = verified_chain(&local_heads, trust_pin, &limits.history_limits())?;
+            remote.verified_successor_with_limits(
+                trust_pin,
+                &tail_verified,
+                &limits.history_limits(),
+            )?;
+        }
+        let mut chain = local_heads;
+        chain.push(remote.clone());
+        return Ok(chain);
+    }
+    // A gap is only trustworthy when the pinned principal signed the head; a
+    // later-added signer needs a contiguous local chain.
+    remote.verified_with_limits(trust_pin, &limits.history_limits())?;
+    Ok(vec![remote.clone()])
+}
+
+async fn ensure_live_records(
+    adapter: &impl StorageAdapter,
+    head_cid: &str,
+    index_cid: &str,
+) -> Result<(), StorageError> {
+    let head = adapter
+        .get_record(KEEP_HEAD_TYPE, SINGLETON_RKEY)
+        .await?
+        .ok_or(StorageError::NotFound)?;
+    if head.cid != head_cid {
+        return Err(StorageError::Conflict);
+    }
+    let index = adapter
+        .get_record(KEEP_INDEX_TYPE, SINGLETON_RKEY)
+        .await?
+        .ok_or(StorageError::NotFound)?;
+    if index.cid != index_cid {
+        return Err(StorageError::Conflict);
+    }
+    Ok(())
+}
+
+fn update_writes(
+    update: KeepUpdate<'_>,
+    verified: &VerifiedKeepHead<'_>,
+) -> Result<Vec<RecordWrite>, StorageError> {
+    let mut writes = Vec::with_capacity(update.envelopes.len() + update.epoch_links.len() + 1);
+    for envelope in update.envelopes {
+        envelope.verify(verified.trust_pin(), verified)?;
+        writes.push(RecordWrite::Create {
+            collection: KENVELOPE_TYPE.to_string(),
+            rkey: envelope.rkey().to_text(),
+            value: serde_json::to_value(envelope)?,
+        });
+    }
+    for link in update.epoch_links {
+        link.verify(verified.trust_pin(), verified)?;
+        writes.push(RecordWrite::Create {
+            collection: KEEP_EPOCH_LINK_TYPE.to_string(),
+            rkey: link.rkey().to_text(),
+            value: serde_json::to_value(link)?,
+        });
+    }
+    if writes.len() >= MAX_KEEP_UPDATE_RECORDS {
+        return Err(StorageError::ResourceLimit);
+    }
+    writes.push(RecordWrite::Put {
+        collection: KEEP_HEAD_TYPE.to_string(),
+        rkey: SINGLETON_RKEY.to_string(),
+        value: serde_json::to_value(update.head)?,
+    });
+    Ok(writes)
+}
+
+fn typed_record_cid<T: serde::Serialize>(record: &T) -> Result<String, StorageError> {
+    let value = serde_json::to_value(record)?;
+    Ok(datamodel::record_cid(&value)?.to_string())
+}
+
+fn verify_created_record(
+    reference: &RecordRef,
+    trust_pin: &KeepTrustPin,
+    collection: &str,
+    rkey: &str,
+    value: &Value,
+) -> Result<(), StorageError> {
+    let (returned_collection, returned_rkey) =
+        parse_at_uri(&reference.uri, trust_pin.repository_did())?;
+    if returned_collection != collection || returned_rkey != rkey {
+        return Err(StorageError::InvalidPath);
+    }
+    let cid = datamodel::record_cid(value)?.to_string();
+    if reference.cid != cid {
+        return Err(StorageError::CidMismatch);
+    }
+    Ok(())
+}
+
+async fn load_head_record(
+    adapter: &impl StorageAdapter,
+    trust_pin: &KeepTrustPin,
+    limits: &KeepLoadLimits,
+) -> Result<Option<(KeepHead, String)>, StorageError> {
+    let Some(record) = adapter.get_record(KEEP_HEAD_TYPE, SINGLETON_RKEY).await? else {
+        return Ok(None);
+    };
+    let encoded = datamodel::drisl_bytes(&record.value)?;
+    if encoded.len() > limits.max_head_bytes {
+        return Err(StorageError::ResourceLimit);
+    }
+    let head: KeepHead = parse_keep_record(
+        &record,
+        KEEP_HEAD_TYPE,
+        Some(SINGLETON_RKEY),
+        false,
+        trust_pin,
+        limits,
+    )?;
+    if head.devices().len() > limits.max_devices {
+        return Err(StorageError::ResourceLimit);
+    }
+    let computed = head.record_cid()?.to_string();
+    if computed != record.cid {
+        return Err(StorageError::CidMismatch);
+    }
+    Ok(Some((head, computed)))
+}
+
+async fn load_records<T: DeserializeOwned>(
+    adapter: &impl StorageAdapter,
+    trust_pin: &KeepTrustPin,
+    limits: &KeepLoadLimits,
+    collection: &str,
+    max: usize,
+) -> Result<Vec<T>, StorageError> {
+    let mut records = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors = BTreeSet::new();
+    loop {
+        let page = adapter
+            .list_records(collection, cursor.as_deref(), limits.page_size)
+            .await?;
+        if page.records.is_empty() {
+            if page.cursor.is_some() {
+                return Err(StorageError::MalformedArchive);
+            }
+            break;
+        }
+        for record in page.records {
+            if records.len() >= max {
+                return Err(StorageError::ResourceLimit);
+            }
+            records.push(parse_keep_record(
+                &record, collection, None, true, trust_pin, limits,
+            )?);
+        }
+        match page.cursor {
+            Some(next) => {
+                if !seen_cursors.insert(next.clone()) {
+                    return Err(StorageError::MalformedArchive);
+                }
+                cursor = Some(next);
+            }
+            None => break,
+        }
+    }
+    Ok(records)
+}
+
+fn parse_keep_record<T: DeserializeOwned>(
+    record: &StoredRecord,
+    expected_collection: &str,
+    expected_rkey: Option<&str>,
+    check_value_rkey: bool,
+    trust_pin: &KeepTrustPin,
+    limits: &KeepLoadLimits,
+) -> Result<T, StorageError> {
+    let (collection, rkey) = parse_at_uri(&record.uri, trust_pin.repository_did())?;
+    if collection != expected_collection {
+        return Err(StorageError::InvalidPath);
+    }
+    if expected_rkey.is_some_and(|expected| rkey.as_str() != expected) {
+        return Err(StorageError::InvalidPath);
+    }
+    if check_value_rkey {
+        let value_rkey = record
+            .value
+            .get("rkey")
+            .and_then(Value::as_str)
+            .ok_or(StorageError::InvalidRecord)?;
+        if value_rkey != rkey.as_str() {
+            return Err(StorageError::RkeyMismatch);
+        }
+    }
+    check_record_limits(
+        &record.value,
+        limits.max_record_depth,
+        limits.max_record_nodes,
+    )?;
+    let encoded = datamodel::drisl_bytes(&record.value)?;
+    if encoded.len() > limits.max_record_bytes {
+        return Err(StorageError::ResourceLimit);
+    }
+    let computed = datamodel::record_cid(&record.value)?.to_string();
+    if computed != record.cid {
+        return Err(StorageError::CidMismatch);
+    }
+    let zone = record.value.get("zone").and_then(Value::as_str);
+    if zone.is_some_and(|zone| zone != KEEP_ZONE) {
+        return Err(StorageError::InvalidRecord);
+    }
+    serde_json::from_value(record.value.clone()).map_err(StorageError::Json)
+}
+
+async fn verify_blobs(
+    adapter: &impl StorageAdapter,
+    blobs: &[keytog_core::wire::BlobRef],
+) -> Result<(), StorageError> {
+    for blob in blobs {
+        let bytes = adapter.get_blob(&blob.cid).await?;
+        crate::mime::verify_blob_bytes(blob, &bytes, Some(KEEP_BLOB_LEN))?;
+        if blob.mime_type != crate::mime::GENERIC_MIME {
+            return Err(StorageError::MimeNotGeneric);
+        }
+    }
+    Ok(())
+}
+
+async fn load_blob_chunks(
+    adapter: &impl StorageAdapter,
+    blobs: &[keytog_core::wire::BlobRef],
+    limits: &KeepLoadLimits,
+) -> Result<Vec<Vec<u8>>, StorageError> {
+    let mut total = 0usize;
+    let mut chunks = Vec::with_capacity(blobs.len());
+    for blob in blobs {
+        let size = usize::try_from(blob.size).map_err(|_| StorageError::ResourceLimit)?;
+        total = total.saturating_add(size);
+        if total > limits.max_object_bytes {
+            return Err(StorageError::ResourceLimit);
+        }
+        let bytes = adapter.get_blob(&blob.cid).await?;
+        crate::mime::verify_blob_bytes(blob, &bytes, Some(KEEP_BLOB_LEN))?;
+        chunks.push(bytes);
+    }
+    Ok(chunks)
+}
+
+fn resolve_item_epoch(
+    trust_pin: &KeepTrustPin,
+    head: &VerifiedKeepHead<'_>,
+    epoch_links: &[KeepEpochLink],
+    current_key: &EpochKey,
+    target_epoch: u64,
+) -> Result<EpochKey, StorageError> {
+    if target_epoch == head.epoch() {
+        if current_key.epoch() != head.epoch() {
+            return Err(KeepError::EpochMismatch.into());
+        }
+        if current_key.is_zero() {
+            return Err(KeepError::InsecureKeyMaterial.into());
+        }
+        return Ok(EpochKey::from_bytes(
+            target_epoch,
+            *current_key.expose_secret(),
+        ));
+    }
+    resolve_epoch(trust_pin, head, epoch_links, current_key, target_epoch)
+        .map_err(StorageError::Keep)
+}
+
+async fn load_kitem(
+    adapter: &impl StorageAdapter,
+    trust_pin: &KeepTrustPin,
+    head: &VerifiedKeepHead<'_>,
+    item_rkey: &str,
+    limits: &KeepLoadLimits,
+) -> Result<Kitem, StorageError> {
+    let record = adapter
+        .get_record(KITEM_TYPE, item_rkey)
+        .await?
+        .ok_or(StorageError::NotFound)?;
+    let item: Kitem = parse_keep_record(
+        &record,
+        KITEM_TYPE,
+        Some(item_rkey),
+        true,
+        trust_pin,
+        limits,
+    )?;
+    item.verify(trust_pin, head)?;
+    Ok(item)
+}
+
+async fn list_verified_items(
+    adapter: &impl StorageAdapter,
+    trust_pin: &KeepTrustPin,
+    head: &VerifiedKeepHead<'_>,
+    limits: &KeepLoadLimits,
+) -> Result<Vec<StoredKitem>, StorageError> {
+    let mut items = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors = BTreeSet::new();
+    loop {
+        let page = adapter
+            .list_records(KITEM_TYPE, cursor.as_deref(), limits.page_size)
+            .await?;
+        if page.records.is_empty() {
+            if page.cursor.is_some() {
+                return Err(StorageError::MalformedArchive);
+            }
+            break;
+        }
+        for record in page.records {
+            if items.len() >= limits.max_objects {
+                return Err(StorageError::ResourceLimit);
+            }
+            let item: Kitem =
+                parse_keep_record(&record, KITEM_TYPE, None, true, trust_pin, limits)?;
+            item.verify(trust_pin, head)?;
+            items.push(StoredKitem {
+                item,
+                cid: record.cid,
+            });
+        }
+        match page.cursor {
+            Some(next) => {
+                if !seen_cursors.insert(next.clone()) {
+                    return Err(StorageError::MalformedArchive);
+                }
+                cursor = Some(next);
+            }
+            None => break,
+        }
+    }
+    Ok(items)
+}
+
+struct StoredKitem {
+    item: Kitem,
+    #[allow(dead_code)]
+    cid: String,
+}
+
+async fn open_index(
+    adapter: &impl StorageAdapter,
+    trust_pin: &KeepTrustPin,
+    head: &VerifiedKeepHead<'_>,
+    state: &KeepState,
+    key_source: &KeepKeySource<'_>,
+    limits: &KeepLoadLimits,
+) -> Result<Vec<KeepIndexEntry>, StorageError> {
+    let index = state.index();
+    let epoch_key = resolve_item_epoch(
+        trust_pin,
+        head,
+        state.epoch_links(),
+        key_source.epoch_key,
+        index.epoch(),
+    )?;
+    let dek = index.open_verified(trust_pin, head, &epoch_key)?;
+    let chunks = load_blob_chunks(adapter, index.blobs(), limits).await?;
+    let context = ObjectContext {
+        vault_id: trust_pin.vault_id(),
+        zone_id: ZoneId::Keep,
+        epoch: index.epoch(),
+        object_id: KeepIndex::object_id(index.index_seq()),
+    };
+    let plaintext = open_object(&chunks, &dek, &context)?;
+    KeepIndexPayloadV1::decode(plaintext.as_slice()).map_err(|error| error.into())
+}
+
+async fn upload_plaintext_index(
+    adapter: &impl StorageAdapter,
+    plaintext: &[u8],
+    dek: &ObjectDek,
+    context: &ObjectContext,
+    attempts: usize,
+) -> Result<Vec<keytog_core::wire::BlobRef>, StorageError> {
+    crate::mime::store_object_with_fixed_mime_attempts(
+        adapter,
+        || {
+            let sealed = keytog_core::container::seal_object(plaintext, dek, context)?;
+            Ok(sealed.into_chunks())
+        },
+        attempts,
+    )
+    .await
+}

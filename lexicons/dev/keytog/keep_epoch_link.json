@@ -1,0 +1,68 @@
+{
+  "lexicon": 1,
+  "id": "dev.keytog.keepEpochLink",
+  "description": "Principal-device-signed backward Keep epoch link wrapping the previous epoch key under the newer one.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "required": [
+          "vaultId",
+          "zone",
+          "rkey",
+          "fromEpoch",
+          "toEpoch",
+          "wrappedPrevious",
+          "senderDeviceId",
+          "senderHeadSeq"
+        ],
+        "properties": {
+          "vaultId": {
+            "type": "string",
+            "minLength": 36,
+            "maxLength": 36,
+            "description": "UUID-shaped Keep vault identifier."
+          },
+          "zone": {
+            "type": "string",
+            "const": "keep"
+          },
+          "rkey": {
+            "type": "string",
+            "format": "record-key"
+          },
+          "fromEpoch": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "toEpoch": {
+            "type": "integer",
+            "minimum": 2
+          },
+          "wrappedPrevious": {
+            "type": "bytes",
+            "maxLength": 72
+          },
+          "senderDeviceId": {
+            "type": "string",
+            "format": "record-key"
+          },
+          "senderHeadSeq": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "signatures": {
+            "type": "array",
+            "minLength": 1,
+            "items": {
+              "type": "ref",
+              "ref": "dev.keytog.keepSignature"
+            }
+          }
+        }
+      }
+    }
+  }
+}

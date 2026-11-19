@@ -1,6 +1,6 @@
 # Phase 4: The Keep Gate
 
-**Status:** Planned 2026-11-09; revised 2026-11-18 after adversarial review. Pending execution.
+**Status:** Planned 2026-11-09; revised 2026-11-18 after adversarial review. Implemented 2026-11-19.
 **Execution base:** `037da41` (`dev` after the Phase 2/3 review fixes); both
 worktrees start from the latest `dev` containing this revised plan.
 **Seams under test:** Seam 1 (`keytog-core` Keep model, crypto, verifier, and
@@ -10,6 +10,34 @@ executor).
 epoch links, index, checkpoints, session cadence, and shred), incorporating the
 SM-37–SM-41 review lessons from Phase 3 and the findings in
 `plans/REVIEW-2026-11-18-PHASE-4-PLAN.md`.
+
+## Implementation notes (2026-11-19)
+
+The reviewed plan holds. The following interface clarifications were needed to
+satisfy its own Gate 2/Gate 4 requirements and are recorded in the split
+contract:
+
+1. `KeepIndexStore::append`/`latest` take `&VerifiedKeepHead<'_>` so every
+   complete index line is signature-checked against a verified head, as Gate 4
+   requires; the earlier two-argument form could only check the tip.
+2. `KeepHeadStore` exposes `chain(vault_id)` in addition to `latest`, so a valid
+   non-principal tip is replayed from the statically verified baseline instead of
+   being reverified statically. `StoredKeepHead::from_successor` /
+   `from_verified` are the matching trust-transfer constructors.
+3. `KeepLoadLimits` adds `max_head_chain` to bound that replay; a repository
+   state stores the validated chain and lends `VerifiedKeepHead` views from it.
+4. `KeepRepository::replace_item` is the authenticated no-op rewrite path
+   (creation epoch and identity retained, expected old item CID pinned).
+5. `KeepKeyring::insert_epoch` takes `&EpochKey`; insertion is keyed by the
+   contained epoch and rejects all-zero material.
+6. Keep Lexicon declarations were added under `lexicons/dev/keytog/`
+   (`keep_head`, `kenvelope`, `keep_epoch_link`, `kitem`, `keep_index`,
+   `keep_signature`); per-object records declare `key: "any"` and the singletons
+   declare `literal:self`. They are not published in this phase.
+7. The ignored live check is the separate `live_pds_keep_smoke` test, which
+   shares the existing dedicated-account and password-file preconditions.
+8. `plans/ROADMAP.md` status is updated by the phase-closer, not by this
+   implementation pass.
 
 ## Goal
 

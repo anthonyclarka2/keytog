@@ -64,6 +64,16 @@ pub fn parse_timestamp(text: &str) -> Result<i64, TownError> {
     Ok(primitive.assume_utc().unix_timestamp())
 }
 
+/// Parses a canonical Town timestamp and returns Unix nanoseconds.
+///
+/// Keep uses this where ordering within one second matters: the canonical wire
+/// format is millisecond-precise, but [`parse_timestamp`] truncates to seconds.
+pub(crate) fn parse_timestamp_nanos(text: &str) -> Result<i128, TownError> {
+    let primitive =
+        PrimitiveDateTime::parse(text, FORMAT).map_err(|_| TownError::InvalidTimestamp)?;
+    Ok(primitive.assume_utc().unix_timestamp_nanos())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

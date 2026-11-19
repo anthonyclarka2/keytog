@@ -295,11 +295,24 @@ impl StoredKeepIndex {
 pub trait KeepHeadStore: Send + Sync {
     async fn append(&self, head: &StoredKeepHead) -> Result<(), StorageError>;
     async fn latest(&self, vault_id: &str) -> Result<Option<StoredKeepHead>, StorageError>;
+    // Every stored head in append order, replayed from the statically verified
+    // first entry (needed to lend a verified view of a non-principal tip).
+    async fn chain(&self, vault_id: &str) -> Result<Vec<StoredKeepHead>, StorageError>;
 }
 
 pub trait KeepIndexStore: Send + Sync {
-    async fn append(&self, index: &StoredKeepIndex) -> Result<(), StorageError>;
-    async fn latest(&self, vault_id: &str) -> Result<Option<StoredKeepIndex>, StorageError>;
+    // Both methods carry the verified head so every complete index line is
+    // signature-checked, not only the tip.
+    async fn append(
+        &self,
+        index: &StoredKeepIndex,
+        head: &VerifiedKeepHead<'_>,
+    ) -> Result<(), StorageError>;
+    async fn latest(
+        &self,
+        vault_id: &str,
+        head: &VerifiedKeepHead<'_>,
+    ) -> Result<Option<StoredKeepIndex>, StorageError>;
 }
 
 pub struct FileKeepHeadStore { /* JSONL, KeepTrustPin, owner-only, O_NOFOLLOW,
@@ -319,6 +332,7 @@ pub struct KeepLoadLimits {
     pub max_object_bytes: usize,
     pub max_record_depth: usize,
     pub max_record_nodes: usize,
+    pub max_head_chain: usize,     // replay bound for a non-principal tip
 }
 
 pub struct KeepRepository;
@@ -355,6 +369,14 @@ impl KeepRepository {
         trust_pin: &KeepTrustPin,
         state: &CheckedKeepState<'_>,
         item: &Kitem,
+    ) -> Result<RecordRef, StorageError>;
+
+    pub async fn replace_item<A: StorageAdapter>(
+        adapter: &A,
+        trust_pin: &KeepTrustPin,
+        state: &CheckedKeepState<'_>,
+        item: &Kitem,
+        expected_cid: &str,
     ) -> Result<RecordRef, StorageError>;
 
     pub async fn put_index<A: StorageAdapter, I: KeepIndexStore>(
@@ -403,6 +425,11 @@ impl KeepRepository {
     ) -> Result<(), StorageError>;
 }
 ```
+
+`StoredKeepHead::from_successor` / `from_verified` wrap a head verified through a
+continued chain; `StoredKeepHead::new`/`from_parts` remain the baseline route.
+`KeepState` stores the validated chain and lends `VerifiedKeepHead` views so a
+non-principal tip is never rebuilt from unverified public fields.
 
 `initialize` audits the genesis records first, writes envelopes, creates
 `keepHead` and `keepIndex`, and appends both to the local checkpoints after the
