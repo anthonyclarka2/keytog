@@ -848,4 +848,246 @@ mod tests {
             .verify(&pin, &verified2)
             .expect("legitimate envelope");
     }
+
+    /// A two-device vault rotated to epoch 2, holding the recovery key and the
+    /// envelope/link records of both epochs.
+    struct Vault {
+        pin: KeepTrustPin,
+        head: KeepHead,
+        epoch2: EpochKey,
+        principal: DeviceSigningKey,
+        second: DeviceSigningKey,
+        recovery_key: XWingPrivateKey,
+        device_envelopes: Vec<Kenvelope>,
+        recovery_envelope: Kenvelope,
+        epoch_link: KeepEpochLink,
+    }
+
+    impl Vault {
+        fn verified(&self) -> VerifiedKeepHead<'_> {
+            self.head.verified(&self.pin).expect("verified head")
+        }
+    }
+
+    fn vault() -> Vault {
+        let principal = signing(3);
+        let second = signing(4);
+        let plan = KeepGenesis::generate(
+            REPOSITORY,
+            VaultId::new([0x11; 16]),
+            &principal,
+            vec![device(3, 3, 103), device(4, 4, 104)],
+        )
+        .expect("genesis");
+        let root = crate::shamir::combine(&plan.shares()[..3], plan.pin().pk_recovery())
+            .expect("recovery root");
+        let recovery_key = XWingPrivateKey::from_root_seed(&root);
+        let verified = plan.head().verified(plan.pin()).expect("verified");
+        let epoch2 = EpochKey::generate(2).expect("epoch 2");
+        let rotation = verified
+            .rotate_epoch(
+                plan.pin(),
+                &principal,
+                &plan.head().record_cid().expect("head cid"),
+                plan.epoch_key(),
+                epoch2,
+            )
+            .expect("rotation");
+        Vault {
+            pin: plan.pin().clone(),
+            head: rotation.head().clone(),
+            epoch2: EpochKey::from_bytes(
+                rotation.next_epoch_key().epoch(),
+                *rotation.next_epoch_key().expose_secret(),
+            ),
+            principal,
+            second,
+            recovery_key,
+            device_envelopes: rotation.device_envelopes().to_vec(),
+            recovery_envelope: rotation.recovery_envelope().clone(),
+            epoch_link: rotation.epoch_link().clone(),
+        }
+    }
+
+    /// Re-signs a mutated epoch link with `signer`.
+    fn resign_link(mut link: KeepEpochLink, signer: &DeviceSigningKey) -> KeepEpochLink {
+        link.signatures.clear();
+        let value = record_value(&link).expect("value");
+        link.signatures
+            .push(sign_keep_record(&value, signer, REPOSITORY).expect("sign"));
+        link
+    }
+
+    /// Flips the first byte of an encoded field in place.
+    fn flip(bytes: &mut crate::town::Bytes) {
+        let mut raw = bytes.as_slice().to_vec();
+        raw[0] ^= 0x01;
+        *bytes = crate::town::Bytes::new(raw);
+    }
+
+    #[test]
+    fn every_opener_verifies_the_signature_before_any_unwrap() {
+        let vault = vault();
+        let verified = vault.verified();
+
+        // Device envelope: corrupt the wrapped HPKE bytes but leave the
+        // signature stale. If the opener unwrapped first, the garbage
+        // ciphertext would surface as `Authentication`; `SignatureCidMismatch`
+        // proves `verify` ran first.
+        let mut broken = vault.device_envelopes[0].clone();
+        flip(&mut broken.wrapped);
+        assert!(matches!(
+            broken.open_device_verified(&vault.pin, &verified, &wrapping(103)),
+            Err(KeepError::SignatureCidMismatch)
+        ));
+        // Control: the same corruption re-signed by the authorized sender
+        // verifies, reaches the unwrap, and fails the AEAD there.
+        let re_signed = resign(broken, &vault.principal);
+        assert!(matches!(
+            re_signed.open_device_verified(&vault.pin, &verified, &wrapping(103)),
+            Err(KeepError::Authentication)
+        ));
+
+        // Recovery envelope, same ordering.
+        let mut broken = vault.recovery_envelope.clone();
+        flip(&mut broken.wrapped);
+        assert!(matches!(
+            broken.open_recovery_verified(&vault.pin, &verified, &vault.recovery_key),
+            Err(KeepError::SignatureCidMismatch)
+        ));
+        let re_signed = resign(broken, &vault.principal);
+        assert!(matches!(
+            re_signed.open_recovery_verified(&vault.pin, &verified, &vault.recovery_key),
+            Err(KeepError::Authentication)
+        ));
+
+        // Epoch link, same ordering.
+        let mut broken = vault.epoch_link.clone();
+        flip(&mut broken.wrapped_previous);
+        assert!(matches!(
+            broken.open_previous_verified(&vault.pin, &verified, &vault.epoch2),
+            Err(KeepError::SignatureCidMismatch)
+        ));
+        let re_signed = resign_link(broken, &vault.principal);
+        assert!(matches!(
+            re_signed.open_previous_verified(&vault.pin, &verified, &vault.epoch2),
+            Err(KeepError::Authentication)
+        ));
+    }
+
+    #[test]
+    fn device_opener_binds_every_aad_field_to_the_record() {
+        let vault = vault();
+        let verified = vault.verified();
+
+        // Re-signed epoch mutation: the epoch field flows into the wrap AAD,
+        // so a validly re-signed record claiming epoch 1 fails the AEAD.
+        let mut claim_epoch1 = vault.device_envelopes[0].clone();
+        claim_epoch1.epoch = 1;
+        let re_signed = resign(claim_epoch1, &vault.principal);
+        assert!(matches!(
+            re_signed.open_device_verified(&vault.pin, &verified, &wrapping(103)),
+            Err(KeepError::Authentication)
+        ));
+
+        // Re-signed senderHeadSeq mutation binds through the AAD.
+        let mut backdated = vault.device_envelopes[0].clone();
+        backdated.sender_head_seq = 1;
+        let re_signed = resign(backdated, &vault.principal);
+        assert!(matches!(
+            re_signed.open_device_verified(&vault.pin, &verified, &wrapping(103)),
+            Err(KeepError::Authentication)
+        ));
+
+        // Re-pointed recipient: opened with the new recipient's own wrap key,
+        // only the AAD recipient binding can reject it.
+        let mut redirected = vault.device_envelopes[0].clone();
+        redirected.device_id = Some(KeepId::from_bytes([4; 16]));
+        let re_signed = resign(redirected, &vault.principal);
+        assert!(matches!(
+            re_signed.open_device_verified(&vault.pin, &verified, &wrapping(104)),
+            Err(KeepError::Authentication)
+        ));
+
+        // vaultId is gated by the trust pin before any unwrap; its AAD binding
+        // is pinned at the primitive level in `aad.rs`.
+        let mut wrong_vault = vault.device_envelopes[0].clone();
+        wrong_vault.vault_id.push('x');
+        let re_signed = resign(wrong_vault, &vault.principal);
+        assert!(matches!(
+            re_signed.open_device_verified(&vault.pin, &verified, &wrapping(103)),
+            Err(KeepError::VaultMismatch)
+        ));
+    }
+
+    #[test]
+    fn recovery_opener_binds_epoch_and_sender_aad() {
+        let vault = vault();
+        let verified = vault.verified();
+
+        let mut claim_epoch1 = vault.recovery_envelope.clone();
+        claim_epoch1.epoch = 1;
+        let re_signed = resign(claim_epoch1, &vault.principal);
+        assert!(matches!(
+            re_signed.open_recovery_verified(&vault.pin, &verified, &vault.recovery_key),
+            Err(KeepError::Authentication)
+        ));
+
+        let mut backdated = vault.recovery_envelope.clone();
+        backdated.sender_head_seq = 1;
+        let re_signed = resign(backdated, &vault.principal);
+        assert!(matches!(
+            re_signed.open_recovery_verified(&vault.pin, &verified, &vault.recovery_key),
+            Err(KeepError::Authentication)
+        ));
+
+        let mut wrong_vault = vault.recovery_envelope.clone();
+        wrong_vault.vault_id.push('x');
+        let re_signed = resign(wrong_vault, &vault.principal);
+        assert!(matches!(
+            re_signed.open_recovery_verified(&vault.pin, &verified, &vault.recovery_key),
+            Err(KeepError::VaultMismatch)
+        ));
+    }
+
+    #[test]
+    fn epoch_link_opener_binds_sender_aad() {
+        let vault = vault();
+        let verified = vault.verified();
+
+        let mut backdated = vault.epoch_link.clone();
+        backdated.sender_head_seq = 1;
+        let re_signed = resign_link(backdated, &vault.principal);
+        assert!(matches!(
+            re_signed.open_previous_verified(&vault.pin, &verified, &vault.epoch2),
+            Err(KeepError::Authentication)
+        ));
+
+        // Re-pointed sender, re-signed by that sender: only the AAD binds it.
+        let mut redirected = vault.epoch_link.clone();
+        redirected.sender_device_id = KeepId::from_bytes([4; 16]);
+        let re_signed = resign_link(redirected, &vault.second);
+        assert!(matches!(
+            re_signed.open_previous_verified(&vault.pin, &verified, &vault.epoch2),
+            Err(KeepError::Authentication)
+        ));
+
+        // The from/to epoch fields are structurally gated before the unwrap;
+        // their AAD binding is pinned at the primitive level in `aad.rs`.
+        let mut gap = vault.epoch_link.clone();
+        gap.from_epoch = 2;
+        let re_signed = resign_link(gap, &vault.principal);
+        assert!(matches!(
+            re_signed.open_previous_verified(&vault.pin, &verified, &vault.epoch2),
+            Err(KeepError::EpochMismatch)
+        ));
+
+        let mut wrong_vault = vault.epoch_link.clone();
+        wrong_vault.vault_id.push('x');
+        let re_signed = resign_link(wrong_vault, &vault.principal);
+        assert!(matches!(
+            re_signed.open_previous_verified(&vault.pin, &verified, &vault.epoch2),
+            Err(KeepError::VaultMismatch)
+        ));
+    }
 }

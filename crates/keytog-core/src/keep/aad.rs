@@ -259,6 +259,34 @@ mod binding_tests {
     }
 
     #[test]
+    fn keep_dek_and_index_aad_fields_are_bound() {
+        let vault = VaultId::new([0x11; 16]);
+        let secret = [0x5Au8; 32];
+
+        let dek = keep_dek_aad(vault, 3, id(0x77));
+        let envelope = seal_secret(&key().public_key(), &secret, &dek).expect("seal");
+        for swapped in [
+            keep_dek_aad(VaultId::new([0x12; 16]), 3, id(0x77)),
+            keep_dek_aad(vault, 4, id(0x77)),
+            keep_dek_aad(vault, 3, id(0x78)),
+            keep_index_aad(vault, 3, 119),
+        ] {
+            assert!(open_secret(&key(), &envelope, &swapped).is_err());
+        }
+
+        let index = keep_index_aad(vault, 3, 12);
+        let envelope = seal_secret(&key().public_key(), &secret, &index).expect("seal");
+        for swapped in [
+            keep_index_aad(VaultId::new([0x12; 16]), 3, 12),
+            keep_index_aad(vault, 4, 12),
+            keep_index_aad(vault, 3, 13),
+            keep_dek_aad(vault, 3, id(0x0c)),
+        ] {
+            assert!(open_secret(&key(), &envelope, &swapped).is_err());
+        }
+    }
+
+    #[test]
     fn recovery_and_link_fields_are_bound() {
         let vault = VaultId::new([0x11; 16]);
         let secret = [0x5Au8; 32];

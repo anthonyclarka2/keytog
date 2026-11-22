@@ -101,16 +101,17 @@ fn three_of_five_recovers_the_latest_epoch_and_the_whole_chain() {
         rotation3.next_epoch_key().expose_secret()
     );
 
-    // No serialized record contains the root seed or an epoch key.
-    let root_hex = hex::encode(root.expose_secret());
-    let epoch_hex = hex::encode(plan.epoch_key().expose_secret());
-    for value in [
-        serde_json::to_string(plan.head()).expect("head"),
-        serde_json::to_string(plan.recovery_envelope()).expect("envelope"),
-        serde_json::to_string(&links[0]).expect("link"),
+    // No serialized record contains the root seed or an epoch key, in any
+    // wire spelling: neither as hex text nor as base64 `$bytes`.
+    let root_secret = root.expose_secret();
+    let epoch_secret = plan.epoch_key().expose_secret();
+    let secrets: [&[u8]; 2] = [root_secret, epoch_secret];
+    for record in [
+        serde_json::to_value(plan.head()).expect("head"),
+        serde_json::to_value(plan.recovery_envelope()).expect("envelope"),
+        serde_json::to_value(&links[0]).expect("link"),
     ] {
-        assert!(!value.contains(&root_hex));
-        assert!(!value.contains(&epoch_hex));
+        assert_record_hides(&record, &secrets);
     }
 }
 
@@ -315,4 +316,60 @@ fn forged_share(encoded: &[u8]) -> Share {
     let len = bytes.len();
     bytes[len - 4..].copy_from_slice(&checksum.to_be_bytes());
     Share::decode(&bytes).expect("CRC-valid forged share")
+}
+
+/// Asserts that no serialized spelling of any secret appears in `record`.
+///
+/// Secrets in the wire shape are base64 `$bytes` fields, not hex text, so this
+/// decodes every `$bytes` value and checks the raw bytes, and also keeps the
+/// hex needle check for accidental plaintext or debug output.
+fn assert_record_hides(record: &serde_json::Value, secrets: &[&[u8]]) {
+    let text = serde_json::to_string(record).expect("json");
+    for secret in secrets {
+        assert!(
+            !text.contains(&hex::encode(secret)),
+            "record leaks a {}-byte secret as hex text",
+            secret.len()
+        );
+    }
+    let mut decoded = Vec::new();
+    collect_bytes(record, &mut decoded);
+    for (index, bytes) in decoded.iter().enumerate() {
+        for secret in secrets {
+            assert!(
+                !contains(bytes, secret),
+                "$bytes field {index} contains a {}-byte secret",
+                secret.len()
+            );
+        }
+    }
+}
+
+/// Collects every decoded `$bytes` value reachable from `value`.
+fn collect_bytes(value: &serde_json::Value, out: &mut Vec<Vec<u8>>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::String(encoded)) = map.get("$bytes")
+                && let Ok(bytes) = data_encoding::BASE64.decode(encoded.as_bytes())
+            {
+                out.push(bytes);
+            }
+            for nested in map.values() {
+                collect_bytes(nested, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_bytes(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Returns whether `needle` appears as a contiguous slice of `haystack`.
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
 }

@@ -1301,6 +1301,7 @@ dependencies = [
  "async-trait",
  "atproto-dasl",
  "data-encoding",
+ "hex",
  "keytog-core",
  "libc",
  "reqwest",
