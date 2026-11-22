@@ -152,55 +152,13 @@ pub enum SpaceCompatStatus {
 pub fn space_compat_for(pds_url: &str, now_unix: i64) -> SpaceCompatStatus;
 ```
 
-Pinned in `PHASE-6.md` and checked against `now_unix`:
+Pinned in `PHASE-6.md` to the **2026-12-01 Spaces Public Beta** reference PDS release (replacing the retired `spaces-alpha.host.bsky.network` target; optionally probing `/xrpc/_health` `spacesMigration` from `atproto#5981`) and checked against `now_unix`:
 - Explicit `vault init --storage space`: requires `Supported`; fails closed with exit code `2` (`config`) on `StaleMatrix` or `UnsupportedHost`.
 - Default `vault init` (`--storage` omitted): selects `space` on `Supported` (printing `"Access control only. The Space host can still read the bytes."`); **fails closed with exit code `2` (`config`) on `StaleMatrix`**; falls back to `public` with a stderr warning on `UnsupportedHost` and records the fallback reason in `VaultConfig` for `doctor`.
 
 ### OAuth 2.1 / RFC 9449 DPoP session (`keytog-atproto::pds`, `SM-33`)
 
-Extends the `SM-6`/`SM-42` session machine with an explicit DPoP-bound OAuth 2.1 branch:
-
-```rust
-pub struct DpopKey { /* zeroizing P-256 signing key + public ES256 JWK */ }
-
-pub enum PdsAuth {
-    AppPassword {
-        identifier: String,
-        app_password: Zeroizing<String>,
-    },
-    OAuthDpop {
-        client_id: String,
-        token_endpoint: String,
-        dpop_key: DpopKey,
-        initial_access_token: Zeroizing<String>,
-        initial_refresh_token: Zeroizing<String>,
-        as_nonce: Option<String>,
-        pds_nonce: Option<String>,
-    },
-}
-
-pub enum SessionV2 {
-    ActiveBearer {
-        access_jwt: Zeroizing<String>,
-        refresh_jwt: Zeroizing<String>,
-        server_generation: u64,
-    },
-    ActiveDpop {
-        access_token: Zeroizing<String>,
-        refresh_token: Zeroizing<String>,
-        token_endpoint: String,
-        dpop_key: DpopKey,
-        as_nonce: Option<String>,
-        pds_nonce: Option<String>,
-        server_generation: u64,
-    },
-    Dead,
-}
-```
-
-- `ActiveDpop` sends `Authorization: DPoP <access_token>` and `DPoP: <proof_jwt>` (`typ: "dpop+jwt"`, `alg: "ES256"`, public `jwk` with `kty`/`crv`/`x`/`y` only, random `jti`, `htm`, normalized `htu` stripped of query/fragment, `iat`, `ath = base64url_no_pad(SHA-256(access_token))`, and cached per-origin `nonce`).
-- **`use_dpop_nonce` retry transition:** When the AS (`/oauth/token`) or PDS returns HTTP `400` or `401` with `use_dpop_nonce` and a `DPoP-Nonce` header, the client updates that origin's cached nonce (`as_nonce` or `pds_nonce`), mints a fresh DPoP proof, and retries the request **at most once** (including on POST writes and token refresh) without incrementing `server_generation` or marking `Dead`.
-- **Token refresh transition:** On a non-nonce `401` on idempotent reads, `ActiveDpop` acquires `refresh_lock`, refreshes once at `token_endpoint` (`grant_type=refresh_token`), verifies `sub == expected_did`, increments `server_generation`, and retries. A `400/401/403` refresh failure (after any `use_dpop_nonce` retry) transitions to `SessionV2::Dead` (`StorageError::Auth`); `429/5xx` leaves `ActiveDpop` retryable (`SM-42`). No automatic downgrade from `OAuthDpop` to `AppPassword`/Bearer is permitted.
+> **Moved to Phase 5 (`5.B2b`, 2026-11-22, OD-1):** Because `com.atproto.space.*` enforces `ACCESS_FULL` and rejects app passwords, `DpopKey`, `PdsAuth::OAuthDpop`, and `SessionV2` (including `space:` + standalone `blob:` scopes, `4xx` `use_dpop_nonce` retry, and mandatory `DPoP-Nonce` header validation) moved into Phase 5 (`plans/PHASE-5.md`). Phase 6 slice `6.B2` retains live Public Beta AS/PDS OAuth hardening and adversarial replay/downgrade tests.
 
 ### S3 replica (`keytog-atproto::s3`, `SM-34`)
 
@@ -293,13 +251,13 @@ Detailed per-track owns and merge order are in `plans/PHASE-6-SPLIT.md`.
 
 - **6.A1 Harness core**: `AttackerView`, `Countermeasures`, `AdversaryReport`, and `analyze_view` in `keytog-core::adversary`; `HostileMutation::CorruptBlob`, bounded `HostilePdsAdapter` logs (`SM-15`), `TestDeployment`, `simulate_deployment`, `ChaosPlan`, and `run_chaos` in `keytog-atproto`.
 - **6.A2 §17.1–17.4 test matrix**: countermeasure-ablation suite, full 8-row §17.2 truth table, §17.3 crypto negative tests, and all four §17.4 resilience drills as `cargo test` suites.
-- **6.A3 Fuzz targets & corpus replay**: `fuzz/` (`exclude = ["fuzz"]` in root `Cargo.toml`) for `verify_repo_car`, record decoders, `CKP1`/`KBP1`/`KIP1`, `LocalRecordArchiveV1`, `BackupManifest`, and Space/OAuth JSON, plus deterministic corpus-replay tests in `keytog-core` and `keytog-atproto`.
+- **6.A3 Fuzz targets & corpus replay**: `fuzz/` (`exclude = ["fuzz"]` in root `Cargo.toml`) for `verify_repo_car`, `verify_space_repo_star` / RFC 9421 headers, record decoders, `CKP1`/`KBP1`/`KIP1`, `LocalRecordArchiveV1`, `BackupManifest`, and Space/OAuth JSON, plus deterministic corpus-replay tests in `keytog-core` and `keytog-atproto`.
 - **6.A4 CI wiring**: `.github/workflows/harness.yml` runs the harness and corpus replay on every merge and runs `cargo-fuzz` smoke nightly.
 
 ### Track B — Production hardening
 
-- **6.B1 Spaces Q2 refresh + Space-preferred default (`SM-36`)**: pin branch commit/date in `SpaceCompat`, implement `space_compat_for` (`Supported`, `StaleMatrix`, `UnsupportedHost`), and wire `vault init` + `doctor`.
-- **6.B2 OAuth 2.1 / DPoP session flow (`SM-33`)**: `DpopKey`, `PdsAuth`, `SessionV2`, ES256 DPoP proof generation (`ath`, normalized `htu`, `jti`, `iat`, `nonce`), per-origin `use_dpop_nonce` single retry, mock-OAuth/PDS full Town/Castle/Keep cycle, and `PdsAuth::AppPassword` backwards compatibility.
+- **6.B1 Spaces Public Beta matrix + Space-preferred default (`SM-36`)**: pin 2026-12-01 Public Beta PDS release/commit in `SpaceCompat` (with optional `/xrpc/_health` `spacesMigration` check), implement `space_compat_for` (`Supported`, `StaleMatrix`, `UnsupportedHost`), and wire `vault init` + `doctor`.
+- **6.B2 OAuth 2.1 / DPoP live & adversarial hardening (`SM-33`)**: core `DpopKey`/`PdsAuth`/`SessionV2` landed in Phase 5 (`5.B2b`, OD-1); Phase 6 adds ignored live Public Beta OAuth/DPoP probes and adversarial replay/missing-nonce/downgrade tests.
 - **6.B3 S3 R-2 backend (`SM-34`)**: `S3ReplicaAdapter` over `reqwest` + AWS SigV4 (with official AWS SigV4 KAT vectors), conditional-PUT journal + ETag CAS, mock S3/MinIO tests, and `sync_replica` convergence (`Local` ↔ `S3` ↔ `Public`).
 - **6.B4 `pk_recovery` re-split ceremony (`SM-35`)**: `SupersededRecoveryKey`, `ResplitPlan`, `plan_resplit`, `VerifiedKeepHead::check_resplit_successor`, `KeepRepository::resplit_recovery`, and `keep resplit` CLI command with holder roster output.
 - **6.B5 Backup-keys research**: `plans/BACKUP-KEYS-RESEARCH.md` and, only if the research mandates it, a follow-up code change; otherwise documented recommendation.

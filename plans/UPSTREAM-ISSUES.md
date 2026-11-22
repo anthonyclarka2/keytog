@@ -39,10 +39,13 @@ responds or a release fixes a finding.
   it (`links_must_be_supported_cidv1` in `datamodel.rs`).
 - **Proposed fix:** reject CIDv0 `$link` in strict mode.
 - **Status:** Submitted as
-  [atproto#5833](https://github.com/bluesky-social/atproto/issues/5833). Present
-  in `@atproto/lex-json` 0.1.9 and `main`; strict mode does not forward its
-  options to `parseLexLink`, and `parseCid` accepts CIDv0. Body:
-  `plans/upstream-reports/lex-json-cidv0-strict.md`.
+  [atproto#5833](https://github.com/bluesky-social/atproto/issues/5833). Open
+  upstream fix PR
+  [atproto#5982](https://github.com/bluesky-social/atproto/pull/5982)
+  (2026-11-21) updates `parseSpecialJsonObject` so strict mode rejects CIDv0
+  `$link` values (`cid.version === 1`). Once `#5982` merges and ships in
+  `@atproto/lex-json`, regenerate `atproto_record_cids.json` to assert 13/13
+  strict-mode agreement. Body: `plans/upstream-reports/lex-json-cidv0-strict.md`.
 
 ## 3. `@atproto/lex-json` 0.1.9 parses malformed `$bytes` as a map in non-strict mode
 

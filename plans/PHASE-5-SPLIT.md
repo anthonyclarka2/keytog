@@ -8,8 +8,8 @@
 
 | Track | Branch | Worktree | Owns |
 | --- | --- | --- | --- |
-| CAR verifier, backup inventory & CLI | `phase-5-cli-backup` | `.worktrees/phase-5-cli-backup` | `keytog-core` CAR verifier (`car.rs`) + backup manifest/report types (`backup.rs`), `keytog-cli` (`clap`, `VaultConfig`, exit codes, zone CRUD), root `Cargo.toml`/`Cargo.lock` (`clap`) |
-| Locks, Space & multi-replica sync | `phase-5-space-sync` | `.worktrees/phase-5-space-sync` | `keytog-atproto` safe `FileLock` (`lock.rs`), `SpacePdsAdapter` (`space.rs`), `backup_vault`/`restore_vault` (`backup.rs`), `sync_replica` (`sync.rs`), `export_repo_verified`, restore-drill harness |
+| CAR/STAR verifiers, backup inventory & CLI | `phase-5-cli-backup` | `.worktrees/phase-5-cli-backup` | `keytog-core` CAR verifier (`car.rs`), STAR/LtHash/HPKE-MAC/RFC 9421 verifier (`star.rs`, `5.A4b`, `SM-47`), backup manifest/report types (`backup.rs`), Space Type Lexicons (`lexicons/dev/keytog/{castle_space,keep_space}.json`), `keytog-cli` (`clap`, `VaultConfig`, exit codes, zone CRUD), root `Cargo.toml`/`Cargo.lock` (`clap`, `blake3`, `hmac`) |
+| Locks, OAuth/DPoP, Space & multi-replica sync | `phase-5-space-sync` | `.worktrees/phase-5-space-sync` | `keytog-atproto` safe `FileLock` (`lock.rs`), OAuth 2.1 + RFC 9449 DPoP (`pds.rs`, `5.B2b`, `SM-33`, moved from Phase 6 per OD-1), `SpacePdsAdapter` (`space.rs`, `SM-28`, OD-2/OD-3/OD-5), `backup_vault`/`restore_vault` (`backup.rs`), `sync_replica` (`sync.rs`), `export_repo_verified` (CAR + STAR), restore-drill harness |
 
 Track A lands the `keytog-core` CAR verifier and backup manifest/report types
 plus the CLI foundation first. Track B starts the Spaces Q2 verification log,
@@ -22,15 +22,21 @@ harness before Track A wires the final CLI commands and integration tests.
 
 Owns:
 
-- `Cargo.toml` and `Cargo.lock` (add `clap 4.6.7` with `derive` and
-  `keytog-atproto` workspace dependency for `keytog-cli` only)
+- `Cargo.toml` and `Cargo.lock` (add `clap 4.6.7` with `derive` for `keytog-cli`,
+  and vetted `blake3` + `hmac` for `keytog-core::star` per OD-4)
 - `crates/keytog-core/src/car.rs` (new: `RepoVerifyingKey`, `CarLimits`,
-  `VerifiedRepoCar`, `CarError`, `verify_repo_car`)
+  `VerifiedRepoCar`, `CarError`, `verify_repo_car` with `atproto#5975` pruned-tree
+  and canonical-prefix invariants)
+- `crates/keytog-core/src/star.rs` (new, `5.A4b`, `SM-47`: `KemVerifyingKey`,
+  `StarLimits`, `VerifiedSpaceStar`, `SpaceCommitMacHeaders`, `StarError`,
+  `derive_space_mac_secret`, `verify_space_repo_star`, RFC 9421 helpers)
+- `lexicons/dev/keytog/castle_space.json`, `keep_space.json` (new Space Type Lexicons)
 - `crates/keytog-core/src/backup.rs` (new: `VAULT_COLLECTIONS`, `BackupLimits`,
   `BackupManifest`, `BackupRecordEntry`, `BackupBlobEntry`, `VerifiedSample`,
   `RestoreReport`, `SyncReport`, private sample verification helpers)
 - `crates/keytog-core/src/lib.rs` (module declarations and re-exports)
-- `crates/keytog-core/tests/repo_car.rs`, `backup_inventory.rs` (new)
+- `crates/keytog-core/tests/repo_car.rs`, `space_star.rs`, `backup_inventory.rs`,
+  `vectors/spaces_vectors.json` (new)
 - `crates/keytog-cli/Cargo.toml` (`clap`, `keytog-core`, `keytog-atproto`,
   `tokio`, `serde`, `serde_json`, `zeroize`, `thiserror`, `libc`)
 - `crates/keytog-cli/src/main.rs`, `cli.rs`, `vault.rs`, `doctor.rs`,
@@ -84,19 +90,28 @@ Owns:
 - `crates/keytog-atproto/tests/live_pds.rs` (ignored Public + Space drills)
 - `plans/PHASE-5.md` storage sections if the design changes
 
-Implements slices 5.B1–5.B6:
+Implements slices 5.B1–5.B6 (including `5.B2b` OAuth/DPoP moved from Phase 6 per OD-1):
 
-1. Spaces Q2 compatibility log and fixtures for the pinned reference build,
-   authentication, effective policy, export and blob isolation.
+1. Spaces Q2 verification log and reference fixtures (recorded in `PHASE-5.md`
+   from Proposal 0016 `b54ec685` and `permissioned-data` `9ded2074`; re-verify
+   on 2026-12-01 Public Beta).
 2. Safe interprocess locks (`FileLock` via `std::fs::File::try_lock()`) closing
    SM-7/SM-8/SM-22/SM-25 (`<root>/.keytog-lock` for `LocalReplicaAdapter`,
    `<path>.lock` for each checkpoint store) + `StorageAdapter::{repository_did, vault_id}`.
-3. `SpacePdsAdapter` lifecycle and scoped refresh on the Q2-supported profile.
+2b. OAuth 2.1 + RFC 9449 DPoP (`DpopKey`, `PdsAuth::OAuthDpop`, `SessionV2`, `SM-33`,
+   `space:` + standalone `blob:` scopes, `4xx` `use_dpop_nonce` retry, mandatory
+   `DPoP-Nonce` header check, opaque access tokens).
+3. `SpacePdsAdapter` (`SM-28`, OD-1–OD-5) over 2026-11-12 `com.atproto.space.*`
+   / `com.atproto.memberspace.*` / `com.atproto.personalspace.policy` Lexicons
+   (`connect`, `create_space`, `get_space`, `update_space`, `put_members`,
+   `list_members`, `remove_members`, `delete_space`, `authorize_space_sync` +
+   RFC 9421, non-CAS singleton lock/verify, `export_repo` STAR, `export_repo_verified`).
 4. `backup_vault`, `restore_vault` (with `RestoreVerifyContext` and Rule B1
    blob-before-record destination writes), and `sync_replica` (with CAS
    divergence detection).
-5. Verified public repo export (`export_repo_verified` → `VerifiedRepoCar`)
-   and Q2-defined Space export verification.
+5. Verified repo export (`PublicPdsAdapter::export_repo_verified` → `VerifiedRepoCar`,
+   `SpacePdsAdapter::export_repo_verified` → `VerifiedSpaceStar`, plus
+   `extract_atproto_repo_key` and `extract_atproto_kem_key`).
 6. Restore-drill harness (seed → verify durable backup → isolate original source → restore into clean Public,
    Space, and Local adapters → CID reproduction → verifier/auditor → sample
    plaintext SHA-256 match) + ignored live Public/Space drills.
@@ -112,11 +127,16 @@ The [Phase 5 plan](PHASE-5.md) owns the core and adapter interfaces. Before
 Track A commits the backup types and Track B starts transfer implementation,
 agree on the following boundaries in those interfaces.
 
-- Track A owns bounded inventory validation, repository CAR verification,
-  and the CLI contracts for protected output, private sample evidence and
-  redacted reports. Only validated input may cross into plan construction.
-- Track B owns source revision capture, typed adapter capabilities, trust
-  context construction, record authorization, destination CAS, recovery,
+- Track A owns bounded inventory validation, repository CAR verification
+  (`keytog-core::car`, `SM-29`), Space STAR/LtHash/HPKE-MAC/RFC 9421
+  verification (`keytog-core::star`, `5.A4b`, `SM-47`, OD-4), Space Type
+  Lexicons (`castle_space.json`, `keep_space.json`), and the CLI contracts for
+  protected output, private sample evidence and redacted reports. Only
+  validated input may cross into plan construction.
+- Track B owns OAuth 2.1 + RFC 9449 DPoP (`5.B2b`, `SM-33`, OD-1), source
+  revision capture, typed adapter capabilities, trust context construction,
+  record authorization, destination CAS (and Space singleton local `FileLock`
+  + pre-write `getLatestCommit` + post-write CID read-back per OD-2), recovery,
   and publication. A revision token protects a destination transition and
   supplies no rollback assurance. Use the existing optional
   `StorageAdapter::repository_did` contract and reject missing identity where
@@ -129,8 +149,10 @@ agree on the following boundaries in those interfaces.
   changes. Track A wires the explicit sharing mode and tests decryption
   with the recipient and an excluded active member.
 - Track B completes Q2 auth, export format, placement and isolation checks
-  before Space implementation. Use actual reference fixtures for the tested
-  profile. Track A only exposes capabilities supported by that profile.
+  before Space implementation (pinned to Proposal 0016 `b54ec685` /
+  `permissioned-data` `9ded2074`, re-verified on 2026-12-01 Public Beta). Use
+  actual reference fixtures for the tested profile. Track A only exposes
+  capabilities supported by that profile.
 - Track B records each adapter’s snapshot semantics, durable commit point,
   interrupted-operation recovery and supported batch limits before 5.B4.
   Merge the non-destructive drill and two-replica terminal-state tests
@@ -140,13 +162,16 @@ agree on the following boundaries in those interfaces.
 
 Both tracks may touch `plans/PHASE-5.md`. Commit narrative-only plan edits
 separately; commit a wire or interface change with its plan contract and tests.
-The only `Cargo.lock` addition is `clap 4.6.7` (`clap_derive`, `heck`) in
-`keytog-cli`; `keytog-core` and `keytog-atproto` gain no external dependency.
+The `Cargo.lock` additions are `clap 4.6.7` (`clap_derive`, `heck`) in
+`keytog-cli`, and vetted `blake3` + `hmac` in `keytog-core` (for `keytog-core::star`,
+OD-4); `keytog-atproto` gains no external dependency.
 
-1. Track A merges 5.A1–5.A4: CLI foundation, `VaultConfig` + `doctor`/`status`,
-   `keytog-core::backup` inventory types, and `keytog-core::car::verify_repo_car`.
+1. Track A merges 5.A1–5.A4b: CLI foundation, `VaultConfig` + `doctor`/`status`,
+   `keytog-core::backup` inventory types, `keytog-core::car::verify_repo_car`,
+   and `keytog-core::star` + Space Type Lexicons.
 2. Track B rebases and merges 5.B1 (Q2 verification log), 5.B2 (safe `FileLock`
-   interprocess locks + `StorageAdapter` metadata), and 5.B3 (`SpacePdsAdapter`).
+   interprocess locks + `StorageAdapter` metadata), 5.B2b (OAuth 2.1 + DPoP,
+   `SM-33`, OD-1), and 5.B3 (`SpacePdsAdapter`).
 3. Track B lands 5.B5 verified export before enabling remote source paths in
    5.B4. Land the isolated local transfer gates before remote paths, then
    5.B6 with the restore-drill harness and ignored live drills.

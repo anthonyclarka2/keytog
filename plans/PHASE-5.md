@@ -302,30 +302,130 @@ settle how a durable terminal state fences normal replication and interrupted
 shred across supported destinations. Until then the CLI must refuse the
 operation and transfer verification must reject the known post-shred shape.
 
-### `SpacePdsAdapter` (`keytog-atproto::space`)
+### OAuth 2.1 / RFC 9449 DPoP session (`keytog-atproto::pds`, `SM-33`, moved from Phase 6 per OD-1)
 
-Slice 5.B1 owns the wire contract. Record the reference build and commit,
-protocol date, exact endpoints and auth profile for policy, membership,
-records, blob staging/access and export. Verify supported issuer/audience,
-subject, proof-of-possession and Space/repo bindings. Stage encrypted blobs
-before referencing records and verify destination readback. Document the
-separation of upload and public/Space serving for that build. Implement
-versioned fixtures for the effective private policy and the signed export.
-Use a Space-specific verifier when the format differs from repository CAR.
-Keep credentials in zeroizing, redacted carriers and apply refresh rules only
-where the reference profile defines them. Scope changes involving OAuth or
-HTTP Message Signatures require a decision before enabling affected paths.
-An absent or incompatible Space endpoint must fail closed.
+Because `com.atproto.space.*` enforces `ACCESS_FULL` (`[AuthScope.Access]`) and rejects app passwords (`packages/pds/src/auth-scope.ts`), `OAuth 2.1 + DPoP` moves into Phase 5 (`5.B2b`) ahead of `SpacePdsAdapter`:
 
-The [November public-beta announcement](https://atproto.com/blog/getting-ready-for-the-spaces-public-beta)
-reports breaking alpha changes and a new archive format. It schedules the beta
-for 1 December 2026 and advises against putting production data on alpha hosts.
-Treat the endpoints above as candidates until 5.B1 has reference fixtures.
-Bind auth to the configured origin, subject, repository and Space, prevent
-credentials from crossing origins, and validate effective private policy before
-the first private write. Test wrong-scope credentials, policy drift, and public
-metadata exposure on compliant target hosts. Space access control cannot
-guarantee metadata privacy from its operator.
+```rust
+pub struct DpopKey { /* zeroizing P-256 signing key + public ES256 JWK */ }
+
+pub enum PdsAuth {
+    AppPassword {
+        identifier: String,
+        app_password: Zeroizing<String>,
+    },
+    OAuthDpop {
+        client_id: String,
+        token_endpoint: String,
+        dpop_key: DpopKey,
+        initial_access_token: Zeroizing<String>,
+        initial_refresh_token: Zeroizing<String>,
+        as_nonce: Option<String>,
+        pds_nonce: Option<String>,
+    },
+}
+
+pub enum SessionV2 {
+    ActiveBearer {
+        access_jwt: Zeroizing<String>,
+        refresh_jwt: Zeroizing<String>,
+        server_generation: u64,
+    },
+    ActiveDpop {
+        access_token: Zeroizing<String>,
+        refresh_token: Zeroizing<String>,
+        token_endpoint: String,
+        dpop_key: DpopKey,
+        as_nonce: Option<String>,
+        pds_nonce: Option<String>,
+        server_generation: u64,
+    },
+    Dead,
+}
+```
+
+- Access tokens are treated as **opaque** (never parsed as JWTs, `atproto-website#606`). Requests request `space:<spaceType>?authority=...&manage=...` plus standalone `blob:application/octet-stream` (`blob:` is disallowed inside permission sets, `5a64fdd`).
+- `ActiveDpop` sends `Authorization: DPoP <access_token>` and `DPoP: <proof_jwt>` (`typ: "dpop+jwt"`, `alg: "ES256"`, public `jwk` with `kty`/`crv`/`x`/`y` only, random `jti`, `htm`, normalized `htu` stripped of query/fragment, `iat`, `ath = base64url_no_pad(SHA-256(access_token))`, and cached per-origin `nonce`).
+- **Mandatory `DPoP-Nonce` & `use_dpop_nonce` retry (`e09d0a89`):** Reject any DPoP response missing a `DPoP-Nonce` header (case-insensitive). On any HTTP `4xx` with `use_dpop_nonce` and `DPoP-Nonce` (from either AS `/oauth/token` or PDS), update that origin's cached nonce (`as_nonce` or `pds_nonce`), mint a fresh DPoP proof, and retry **at most once** (including POST writes and token refresh) without incrementing `server_generation` or marking `Dead`.
+- **Token refresh (`SM-42`):** On a non-nonce `401` on idempotent reads, acquire `refresh_lock`, refresh once at `token_endpoint` (`grant_type=refresh_token`), verify `sub == expected_did`, increment `server_generation`, and retry. `400/401/403` refresh failure marks `Dead`; `429/5xx` stays `ActiveDpop`. No automatic downgrade from `OAuthDpop` to `AppPassword`/Bearer is permitted.
+
+### `SpacePdsAdapter` (`keytog-atproto::space`, `SM-28`, revised 2026-11-22 per OD-1–OD-5)
+
+```rust
+pub struct SpaceConfig { /* pds_url, expected_did, space_ref, auth: PdsAuth::OAuthDpop,
+                            local_lock_path: PathBuf, limits, timeouts */ }
+pub enum SpacePolicy {
+    Personal, // com.atproto.personalspace.policy (Keep, dev.keytog.keepSpace)
+    Member {
+        public_read: bool,
+        public_write: bool,
+        allowed_apps: Option<Vec<String>>,
+        publish_policy: bool,
+        publish_members: bool,
+    }, // com.atproto.memberspace.policy (Castle, dev.keytog.castleSpace; all bools default false)
+}
+pub struct SpacePdsAdapter { /* client, config, session: SessionV2, space_credential,
+                                ephemeral_cred_key, local_lock: FileLock */ }
+
+impl SpacePdsAdapter {
+    pub async fn connect(config: SpaceConfig) -> Result<Self, StorageError>;
+    pub fn repository_did(&self) -> &str;
+    pub fn space_ref(&self) -> &str;
+    pub async fn create_space(&self, space_type: &str, skey: Option<&str>, policy: &SpacePolicy) -> Result<SpaceInfo, StorageError>;
+    pub async fn get_space(&self) -> Result<SpaceInfo, StorageError>;
+    pub async fn update_space(&self, policy: &SpacePolicy) -> Result<(), StorageError>;
+    pub async fn list_members(&self) -> Result<Vec<SpaceMember>, StorageError>;
+    pub async fn put_members(&self, members: &[SpaceMember]) -> Result<(), StorageError>;
+    pub async fn remove_members(&self, member_dids: &[String]) -> Result<(), StorageError>;
+    pub async fn delete_space(&self) -> Result<(), StorageError>;
+    pub async fn authorize_space_sync(&self) -> Result<SpaceCredential, StorageError>;
+    pub async fn export_repo(&self) -> Result<(Vec<u8>, SpaceCommitMacHeaders), StorageError>;
+    pub async fn export_repo_verified<'a>(
+        &self,
+        bytes: &'a [u8],
+        mac_headers: &SpaceCommitMacHeaders,
+        author_kem_key: &KemVerifyingKey,
+        ephemeral_secret: &Zeroizing<[u8; 32]>,
+        limits: &StarLimits,
+    ) -> Result<VerifiedSpaceStar<'a>, StorageError>;
+    pub async fn export_space_meta(&self) -> Result<Vec<u8>, StorageError>;
+}
+```
+
+- **Auth & credential presentation (OD-1, OD-5):** Uses `PdsAuth::OAuthDpop` (`space:` + standalone `blob:` scopes) for owner CRUD/management, and `com.atproto.space.getDelegationToken` → `POST com.atproto.space.authorizeSpaceSync` (with a fresh ephemeral P-256 `credentialKey`, zeroized on drop/expiry) → `Authorization: Atproto-Space-Credential <jwt>` + `Atproto-Space-Audience: <did>` + RFC 9421 `ecdsa-p256-sha256` signature for credential-authenticated reads/sync. Phase 5 targets single-repo Space storage + reader-side `authorizeSpaceSync`; multi-PDS `listWriters` fan-in is deferred (OD-5).
+- **Exact 2026-11-12 Lexicons:** Stages blobs via `com.atproto.repo.uploadBlob` (verifying raw CID & MIME), reads/lists Space blobs via `com.atproto.space.{getBlob,listBlobs}`, manages records via `com.atproto.space.{createRecord,putRecord,deleteRecord,applyWrites,getRecord,listRecords,clearRecords}` (mapping `listRecords`'s `{ collection, rkey, cid, value? }` into `RecordEntry`), manages lifecycle via `com.atproto.space.{createSpace,getSpace,updateSpace,deleteSpace,listSpaces,exportSpaceMeta,importSpaceMeta,importRepo}`, and manages `memberspace` membership via `com.atproto.memberspace.{putMembers,removeMembers,listMembers}`.
+- **Zone policy mapping (OD-3):** Keep → `com.atproto.personalspace.policy` (`dev.keytog.keepSpace`, `literal:self`); Castle → `com.atproto.memberspace.policy` (`publicRead/publicWrite/publishPolicy/publishMembers = false`, `dev.keytog.castleSpace`, `any`).
+- **Spaces CAS contract (OD-2):** Because `com.atproto.space.{putRecord,deleteRecord,applyWrites}` omit `swapCommit` and `swapRecord`, per-object records rely on `createRecord` (`RecordAlreadyExists`), while Space singletons (`castleHead`, `keepHead`, `keepIndex`) enforce single-writer discipline via local `FileLock` (`SM-25`) + pre-write `getLatestCommit` check + post-write read-back CID verification (limitation documented in `SECURITY.md` and `SM-28`).
+- **Error mapping, origin binding, & caveats:** Bind auth to the configured origin, subject, repository, and Space; prevent credentials from crossing origins; validate effective private policy before the first private write; test wrong-scope credentials, policy drift, and public metadata exposure. Maps `SpaceDeleted`, `RepoTakendown`, `RepoSuspended`, `RepoDeactivated`, `InvalidSpaceMac`, `UnsupportedPolicy`, `RecordAlreadyExists`, `SpaceAlreadyExists`; an absent or incompatible Space endpoint fails closed and never falls back to the public repo; CLI prints `"Access control only. The Space host can still read the bytes."` (Space access control cannot guarantee metadata privacy from its operator).
+
+#### Spaces Q2 Verification Log (`5.B1`, Verified 2026-11-22)
+
+- **Specs & branch pinned:** Proposal `0016-permissioned-data` rev `b54ec685` (2026-11-12, `proposals#143`), `bluesky-social/atproto` `permissioned-data` rev `9ded2074` (2026-11-20, `atproto#5187`), Public Beta scheduled **2026-12-01** (`atproto-website#825`, advising against production data on alpha hosts). Full audit and confirmed decisions `OD-1`–`OD-5` (OAuth 2.1 + DPoP, RFC 9421 HTTP Message Signatures, STAR verifier) live in `plans/RESEARCH-atproto-spaces-updates.md`.
+- **Verified behaviors:** `ACCESS_FULL` rejects app passwords (`packages/pds/src/auth-scope.ts`); `com.atproto.repo.uploadBlob` stages Space blobs and `sync.getBlob`/`listBlobs` isolate `space_record_blob` (`space/getBlob.ts` vs `sync/getBlob.ts`); `memberspace` booleans default `false`; `authorizeSpaceSync` replaces `getSpaceCredential`; `getRepo` returns DASL STAR + LtHash + HPKE Secret Export + RFC 9421 Commit MAC; `space:` scope parameter remains `authority` (`proposals#145` closed unmerged). Re-verify against the 2026-12-01 Public Beta tag and versioned reference fixtures before shipping live tests.
+
+### STAR, LtHash, HPKE Secret Export & RFC 9421 verifier (`keytog-core::star`, `SM-47`, OD-4)
+
+```rust
+pub struct KemVerifyingKey(p256::PublicKey); // parsed from #atproto_kem P-256 Multikey
+pub struct StarLimits { /* max_star_bytes, max_metadata_bytes (64 KiB),
+                           max_key_bytes (4 KiB), max_value_bytes (1 MiB), max_records */ }
+pub struct VerifiedSpaceStar<'a> { /* repo, space, rev, data, records */ }
+
+pub fn derive_space_mac_secret(
+    author_kem: &KemVerifyingKey,
+) -> Result<(String /* did:key */, Zeroizing<[u8; 32]>), StarError>;
+
+pub fn verify_space_repo_star<'a>(
+    bytes: &'a [u8],
+    expected_repo: &str,
+    expected_space: &str,
+    commit_mac_headers: &SpaceCommitMacHeaders,
+    shared_secret: &Zeroizing<[u8; 32]>,
+    limits: &StarLimits,
+) -> Result<VerifiedSpaceStar<'a>, StarError>;
+```
+
+- Parses DASL STAR (`0x2A 0x6C 0x01 0x00`, unsigned varints, `0x01` K/V prefix, `0x00` EOF, size limits), validates canonical DRISL metadata (`atproto-space-repo` / `atproto-space-meta`), verifies RFC 9421 `hmac-sha256` Commit/Record MACs (using HPKE Secret Export `DHKEM(P-256, HKDF-SHA256)`, `info = "atproto-mac"`, `exporter_context = ""`, `L = 32`), signs/verifies RFC 9421 `ecdsa-p256-sha256` Space Credential signatures (accepting both low-S and high-S), streams records in strict lexicographic key order into a 2048-byte BLAKE3-XOF LtHash (`[u16; 1024]` LE wrapping add), and requires `SHA-256(state) == commit.data`. Adds vetted `blake3` and `hmac` crates to `keytog-core`.
 
 ### CAR verifier (`keytog-core::car`)
 
@@ -348,11 +448,11 @@ pub fn verify_repo_car<'a>(
 ) -> Result<VerifiedRepoCar<'a>, CarError>;
 ```
 
-1. Recomputes the permitted CID from exact block bytes for every consumed commit, MST and record block before following links. Parses the CAR v1 header and blocks within `limits` (`max_car_bytes`, `max_blocks`, `max_mst_depth`, `max_records`, `max_record_bytes`, `max_record_depth`, `max_record_nodes`), enforcing the repository CID rules and strict framing. Handle valid duplicate and extra blocks within the limits, bounding work and rejecting conflicting bytes for a CID.
-2. Decodes the single root v3 commit block as `Ipld::Map`, checks `did == repository_did`, `version == 3`, `data` (MST root CID), non-empty `rev`, optional/null `prev`, and 64-byte `sig`. Clones the map without `"sig"` (preserving whether `"prev"` was `Ipld::Null` or absent so re-encoded bytes match `@atproto/repo`), encodes with `atproto_dasl::to_vec`, and verifies the low-S ECDSA signature under `repo_signing_key`.
+1. Recomputes the permitted CID from exact block bytes for every consumed commit, MST, and record block before following links. Parses the CAR v1 header and blocks within `limits` (`max_car_bytes`, `max_blocks`, `max_mst_depth`, `max_records`, `max_record_bytes`, `max_record_depth`, `max_record_nodes`), tolerating arbitrary CAR block ordering while enforcing repository CIDv1/DRISL rules and strict framing; handles valid duplicate and extra blocks within limits while rejecting conflicting bytes for a CID.
+2. Decodes the single root v3 commit block as `Ipld::Map`, checks `did == repository_did`, `version == 3`, `data` (MST root CID), non-empty `rev`, optional/null `prev`, and 64-byte `sig`. Clones the map without `"sig"` (preserving whether `"prev"` was `Ipld::Null` or absent so re-encoded bytes match `@atproto/repo`), encodes with `atproto_dasl::to_vec`, and verifies the low-S ECDSA signature under `repo_signing_key` (`atproto.com/specs/cryptography` `b389b84e`).
 3. `RepoVerifyingKey::from_did_key` decodes multibase `base58btc` (`z`) and checks the varint multicodec: `0x1200` (`p256-pub`, 33-byte compressed SEC1) constructs `RepoVerifyingKey::P256`; `0xe7` (`secp256k1-pub`, 33-byte compressed SEC1) returns `CarError::UnsupportedRepoKeyCurve` (documented in `SECURITY.md` while `k256 0.13` is blocked by `RUSTSEC-2026-0387`).
-4. Walks the MST in-order from `commit.data` with a `visited` set (rejecting cycles/DAG diamond reuse) and depth bound `limits.max_mst_depth`, verifying `entry[0].p == 0` in every node, valid `<collection>/<rkey>` syntax, canonical prefix compression and hash-derived MST layers, and strict global ascending key order across the entire tree (`left_subtree < key_i < right_subtree < key_{i+1}`), and `datamodel::record_cid(&record_value) == entry.v` for every referenced record block.
-5. The raw bytes from `PublicPdsAdapter::export_repo` are **untrusted** until `verify_repo_car` passes. Resolve or pin the key independently of the export host and bind it to the expected DID. This certifies repository bytes for that signed commit; verify Keytog signatures and independent freshness before trusting vault state. Plain `export_repo` docs state `"unverified — do not claim a verified restore from these bytes"`.
+4. Walks the MST in-order from `commit.data` with a `visited` set (rejecting cycles/DAG diamond reuse) and depth bound `limits.max_mst_depth`, enforcing `atproto#5975` invariants: height `>= 0`, pruned tree (no empty non-root node, root may not be a lone subtree link), canonical prefix compression (`entry[0].p == 0`, maximal shared prefix with prior key), hash-derived MST layers, valid `<collection>/<rkey>` syntax, strict global ascending key order across the entire tree (`left_subtree < key_i < right_subtree < key_{i+1}`), and `datamodel::record_cid(&record_value) == entry.v` for every referenced record block.
+5. The raw bytes from `PublicPdsAdapter::export_repo` are **untrusted** until `verify_repo_car` passes; raw bytes from `SpacePdsAdapter::export_repo` are **untrusted** until `verify_space_repo_star` passes. Resolve or pin `#atproto` and `#atproto_kem` independently of the export host and bind them to the expected DID. This certifies repository bytes for that signed/MACed commit; verify Keytog signatures and independent freshness before trusting vault state. Plain `export_repo` docs state `"unverified — do not claim a verified restore from these bytes"`.
 
 ### Interprocess locks (`keytog-atproto::lock`, closing SM-7/SM-8/SM-22/SM-25)
 
@@ -422,9 +522,10 @@ Consequence copy is required on every mutating command (USER-MISTAKES §2):
 
 ## New state machines (registry additions)
 
-See [the state-machine registry](STATE-MACHINES.md) for SM-25–SM-30 and
-SM-48. The storage transitions are specified under the transfer safety
-contract. CLI verification consumes read-only storage and checkpoint views.
+See [the state-machine registry](STATE-MACHINES.md) for SM-25–SM-30, SM-33
+(moved from Phase 6 per OD-1), SM-47 (`keytog-core::star`, OD-4), and SM-48.
+The storage transitions are specified under the transfer safety contract. CLI
+verification consumes read-only storage and checkpoint views.
 
 ## Track A — CAR verifier, backup inventory & CLI (`keytog-core` + `keytog-cli`, Seam 1 + CLI seam)
 
@@ -476,7 +577,19 @@ contract. CLI verification consumes read-only storage and checkpoint views.
 
 **Implementation (Green):**
 
-- `crates/keytog-core/src/car.rs` (`RepoVerifyingKey`, `CarLimits`, `VerifiedRepoCar`, `CarError`, `verify_repo_car`).
+- `crates/keytog-core/src/car.rs` (`RepoVerifyingKey`, `CarLimits`, `VerifiedRepoCar`, `CarError`, `verify_repo_car`, including `atproto#5975` pruned-tree and canonical-prefix checks).
+
+### Slice 5.A4b — STAR, LtHash, HPKE Secret Export & RFC 9421 verifier (`keytog-core::star`, `SM-47`, OD-4) + Space Type Lexicons
+
+**Test (Red):**
+
+- `crates/keytog-core/tests/vectors/spaces_vectors.json`: RFC 9180 P-256 export-only HPKE vector, empty LtHash digest (`e5a00aa9991ac8a5ee3109844d84a55583bd20572ad3ffcd42792f3c36b183ad`) and multi-record commutativity, STAR v1 (`atproto-space-repo` & `atproto-space-meta`) fixtures, RFC 9421 `ecdsa-p256-sha256` (accepting both low-S and high-S) and `hmac-sha256` (`;sf` normalized) vectors.
+- Rejects bad STAR magic, missing `0x01`/`0x00` control bytes, out-of-order or duplicate keys, over-limit metadata/key/value sizes, mismatched Commit/Record MAC, and mismatched LtHash digest.
+- Validates unpublished Space Type Lexicons (`lexicons/dev/keytog/castle_space.json` and `keep_space.json`).
+
+**Implementation (Green):**
+
+- `crates/keytog-core/src/star.rs` (`KemVerifyingKey`, `StarLimits`, `VerifiedSpaceStar`, `SpaceCommitMacHeaders`, `StarError`, `derive_space_mac_secret`, `verify_space_repo_star`, RFC 9421 helpers; adds `blake3` and `hmac` crates) and `lexicons/dev/keytog/{castle_space,keep_space}.json`.
 
 ### Slice 5.A5 — Full zone CRUD CLI wiring
 
@@ -526,17 +639,28 @@ contract. CLI verification consumes read-only storage and checkpoint views.
 
 - `crates/keytog-atproto/src/lock.rs` (`FileLock` via safe `std::fs::File::try_lock()`), integrated into `local.rs`, `anchor_store.rs`, `castle_checkpoint.rs`, and `keep_checkpoint.rs`; `repository_did` and `vault_id` on `StorageAdapter`.
 
-### Slice 5.B3 — `SpacePdsAdapter`
+### Slice 5.B2b — OAuth 2.1 / RFC 9449 DPoP session (`SM-33`, moved from Phase 6 per OD-1)
 
 **Test (Red):**
 
-- Exercise each Q2-supported CRUD and transfer operation against offline reference-profile fixtures, including proven CAS semantics and blob CID readback. Unsupported operations fail closed.
-- Check expiry, transient and terminal refresh behavior for the supported profile. Wrong Space or repo binding fails authentication. Reject HTTP outside loopback and redirects on credential-bearing requests.
-- Full lifecycle `login` → `create` → `get_policy`/`put_policy` → `add_member`/`list_members`/`remove_member` → `delete`.
+- `PdsAuth::OAuthDpop` (`SessionV2::ActiveDpop`) completes `/oauth/par` (PKCE `S256`) + `/oauth/token` (`sub == expected_did`) + XRPC calls with `Authorization: DPoP` and ES256 `DPoP` proof (`ath`, query-stripped `htu`, `jti`, `iat`, `nonce`) against offline `wiremock` AS/PDS servers, requesting `space:` + standalone `blob:` scopes.
+- Rejects any DPoP response missing a `DPoP-Nonce` header (`e09d0a89`); retries `use_dpop_nonce` at most once on any HTTP `4xx` (reads, POST writes, and `/oauth/token` refresh) without marking `Dead`; treats access tokens as opaque; `400/401/403` refresh failure marks `Dead`, `429/5xx` stays `ActiveDpop`; never downgrades to Bearer; `PdsAuth::AppPassword` continues to pass.
 
 **Implementation (Green):**
 
-- `crates/keytog-atproto/src/space.rs` (`SpaceConfig`, `SpacePolicy`, `SpaceInfo`, `SpaceMember`, `SpacePdsAdapter`).
+- `DpopKey`, `PdsAuth`, `SessionV2` in `crates/keytog-atproto/src/pds.rs`.
+
+### Slice 5.B3 — `SpacePdsAdapter` (`SM-28`, OD-1–OD-5)
+
+**Test (Red):**
+
+- CRUD parity against offline `wiremock` servers using exact 2026-11-12 Lexicons: `com.atproto.space.{createRecord,putRecord,deleteRecord,applyWrites,getRecord,listRecords,clearRecords}` (`listRecords` `{ collection, rkey, cid, value? }` mapping), `com.atproto.repo.uploadBlob` raw-CID/MIME check, `com.atproto.space.{getBlob,listBlobs}`, and XRPC error mapping (`SpaceDeleted`, `InvalidSpaceMac`, `UnsupportedPolicy`, `RecordAlreadyExists`, `RepoTakendown`/`RepoDeactivated`) + redaction.
+- Auth & credential flow: rejects app-password auth; `getDelegationToken` → `POST authorizeSpaceSync` (fresh ephemeral P-256 `credentialKey`, zeroized on drop) → `Authorization: Atproto-Space-Credential` + `Atproto-Space-Audience` + RFC 9421 `ecdsa-p256-sha256` signature; Commit/Record MAC verification via `#atproto_kem` HPKE Secret Export with single DID-doc refresh retry on mismatch; 401 refresh follows `SM-42`; HTTPS outside loopback and no redirects enforced.
+- Full lifecycle: `connect` → `create_space` (`personalspace` for Keep, `memberspace` for Castle) → `get_space`/`update_space` → `put_members`/`list_members`/`remove_members` (`com.atproto.memberspace.*`) → `delete_space`, plus local `FileLock` + pre-write `getLatestCommit` + post-write CID read-back for Space singletons (OD-2).
+
+**Implementation (Green):**
+
+- `crates/keytog-atproto/src/space.rs` (`SpaceConfig`, `SpacePolicy`, `SpaceInfo`, `SpaceMember`, `SpaceCredential`, `SpacePdsAdapter`).
 
 ### Slice 5.B4 — Backup, restore, and multi-replica sync (`SM-26`, `SM-27`)
 
@@ -551,16 +675,17 @@ contract. CLI verification consumes read-only storage and checkpoint views.
 
 - `crates/keytog-atproto/src/backup.rs` (`backup_vault`, `restore_vault`, `RestoreVerifyContext`) and `crates/keytog-atproto/src/sync.rs` (`sync_replica`).
 
-### Slice 5.B5 — Verified repo export (`SM-29`)
+### Slice 5.B5 — Verified repo export (`SM-29`, `SM-47`)
 
 **Test (Red):**
 
-- `PublicPdsAdapter::export_repo_verified` returns `VerifiedRepoCar` for a genuine P-256-signed repository CAR. Verify `#atproto` key extraction from a DID document JSON fixture, and fail closed for every hostile mutation (flipped byte, forged commit, swapped MST root, out-of-order MST key, truncated CAR, or `UnsupportedRepoKeyCurve`).
+- `PublicPdsAdapter::export_repo_verified` returns `VerifiedRepoCar` for genuine P-256-signed CAR bytes, verifies `#atproto` key extraction from a DID document JSON fixture, and fails closed for every hostile mutation (flipped byte, forged/high-S commit, swapped MST root, non-pruned MST, non-canonical prefix, out-of-order MST key, truncated CAR, or `UnsupportedRepoKeyCurve`).
+- `SpacePdsAdapter::export_repo_verified` returns `VerifiedSpaceStar` for genuine `atproto-space-repo` STAR bytes with valid Commit MAC and LtHash digest, verifies `#atproto_kem` extraction from a DID document JSON fixture, and fails closed on bad STAR framing, MAC mismatch, out-of-order keys, or LtHash mismatch.
 - Plain `export_repo` docs state that its raw bytes are unverified.
 
 **Implementation (Green):**
 
-- `export_repo_verified` and `extract_atproto_repo_key` in `pds.rs`. Implement Space export verification only for the format and trust profile proven in 5.B1.
+- `export_repo_verified`, `extract_atproto_repo_key`, and `extract_atproto_kem_key` in `pds.rs` and `space.rs` (for the CAR and Q2-verified STAR/LtHash/HPKE-MAC profiles).
 
 ### Slice 5.B6 — Restore-drill harness + live tests
 
@@ -591,4 +716,4 @@ All of the following pass:
 - Spaces alpha churn: the Q2 branch may move during implementation; every Space wire change updates `PHASE-5.md`, the Q2 log, and the fixture in the same commit.
 - `sync.getRepo` commit keys on hosted PDS instances often use `K-256` (`secp256k1`, `0xe7`); until a compatible, policy-approved dependency is verified, `RepoVerifyingKey::from_did_key` returns `CarError::UnsupportedRepoKeyCurve` for `0xe7` keys rather than pulling vulnerable `crypto-bigint 0.5` (`RUSTSEC-2026-0387`).
 - Full zone CRUD is the largest CLI slice; every command in the table above is part of the exit criterion.
-- S3 R-2 (`S3ReplicaAdapter`), OAuth/DPoP (`SessionV2`), `pk_recovery` re-split, and the SPEC §17 adversarial harness are Phase 6 deliverables.
+- S3 R-2 (`S3ReplicaAdapter`), `SpaceCompatStatus` Public Beta matrix (`SM-36`), `pk_recovery` re-split, and the SPEC §17 adversarial harness are Phase 6 deliverables (OAuth/DPoP `SessionV2` moved to Phase 5 `5.B2b` per OD-1).
