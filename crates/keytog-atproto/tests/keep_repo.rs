@@ -17,9 +17,9 @@ use keytog_core::castle::JitterPolicy;
 use keytog_core::castle::{DeviceSigningKey, DeviceWrapKey};
 use keytog_core::container::{ObjectContext, ObjectId, VaultId, ZoneId, seal_object};
 use keytog_core::keep::{
-    KeepCheckpointStatus, KeepDevice, KeepError, KeepGenesis, KeepHead, KeepId, KeepIndex,
-    KeepIndexEntry, KeepIndexPayloadV1, KeepPayloadHeader, KeepShredPlan, KeepTrustPin, Kenvelope,
-    Kitem, VerifiedKeepHead,
+    KeepAuditError, KeepCheckpointStatus, KeepDevice, KeepError, KeepGenesis, KeepHead, KeepId,
+    KeepIndex, KeepIndexEntry, KeepIndexPayloadV1, KeepPayloadHeader, KeepShredPlan, KeepTrustPin,
+    Kenvelope, Kitem, VerifiedKeepHead,
 };
 use keytog_core::keys::{EpochKey, ObjectDek};
 use keytog_core::wire::BlobRef;
@@ -1053,7 +1053,7 @@ async fn shred_deletes_key_records_and_zeroizes_the_keyring() {
             .is_some()
     );
     let (item, _, _) = vault.make_item(0x7A, b"after shred").await;
-    assert!(
+    assert!(matches!(
         KeepRepository::append_item(
             vault.adapter(),
             &vault.pin,
@@ -1061,11 +1061,11 @@ async fn shred_deletes_key_records_and_zeroizes_the_keyring() {
             &item,
             &LiveKeepObjects::default()
         )
-        .await
-        .is_err()
-    );
+        .await,
+        Err(StorageError::NotFound)
+    ));
     // A stale state cannot claim to read current objects after deletion.
-    assert!(
+    assert!(matches!(
         KeepRepository::list_objects(
             vault.adapter(),
             &vault.pin,
@@ -1075,10 +1075,10 @@ async fn shred_deletes_key_records_and_zeroizes_the_keyring() {
             },
             &KeepLoadLimits::default(),
         )
-        .await
-        .is_err()
-    );
-    assert!(
+        .await,
+        Err(StorageError::NotFound)
+    ));
+    assert!(matches!(
         KeepRepository::load_object(
             vault.adapter(),
             &vault.pin,
@@ -1089,9 +1089,9 @@ async fn shred_deletes_key_records_and_zeroizes_the_keyring() {
             },
             &KeepLoadLimits::default(),
         )
-        .await
-        .is_err()
-    );
+        .await,
+        Err(StorageError::NotFound)
+    ));
 }
 
 #[tokio::test]
@@ -1175,7 +1175,7 @@ async fn hostile_keep_mutations_are_detected() {
         .await
     }
 
-    // Delete a device envelope.
+    // Delete a device envelope: the audit reports the missing coverage.
     let mut case = vault().await;
     case.initialize().await.expect("initialize");
     let rkey = case.envelopes[0].rkey().to_text();
@@ -1186,9 +1186,15 @@ async fn hostile_keep_mutations_are_detected() {
             rkey,
         },
     );
-    assert!(load(&hostile, &case).await.is_err());
+    assert!(matches!(
+        load(&hostile, &case).await,
+        Err(StorageError::Keep(KeepError::Audit(
+            KeepAuditError::Unclean { missing: 1, .. }
+        )))
+    ));
 
-    // Relocate an envelope record key.
+    // Relocate an envelope record key: the AT-URI rkey and the signed rkey
+    // disagree, rejected before any decryption.
     let mut case2 = vault().await;
     case2.initialize().await.expect("initialize");
     let hostile = HostilePdsAdapter::new(
@@ -1201,9 +1207,13 @@ async fn hostile_keep_mutations_are_detected() {
             to: "aaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
         },
     );
-    assert!(load(&hostile, &case2).await.is_err());
+    assert!(matches!(
+        load(&hostile, &case2).await,
+        Err(StorageError::RkeyMismatch)
+    ));
 
-    // Substitute a Castle cenvelope for a Keep envelope.
+    // Substitute a Castle cenvelope for a Keep envelope: the donor's zone is
+    // not `keep`.
     let mut case3 = vault().await;
     case3.initialize().await.expect("initialize");
     case3
@@ -1211,7 +1221,12 @@ async fn hostile_keep_mutations_are_detected() {
         .create_record(
             "dev.keytog.cenvelope",
             "donor",
-            &serde_json::json!({"$type": "dev.keytog.cenvelope", "vaultId": case3.pin.vault_id_text()}),
+            &serde_json::json!({
+                "$type": "dev.keytog.cenvelope",
+                "zone": "castle",
+                "vaultId": case3.pin.vault_id_text(),
+                "rkey": case3.envelopes[0].rkey().to_text(),
+            }),
         )
         .await
         .expect("donor");
@@ -1224,9 +1239,13 @@ async fn hostile_keep_mutations_are_detected() {
             donor_rkey: "donor".to_string(),
         },
     );
-    assert!(load(&hostile, &case3).await.is_err());
+    assert!(matches!(
+        load(&hostile, &case3).await,
+        Err(StorageError::InvalidRecord)
+    ));
 
-    // Substitute the index with a differently sequenced signed value.
+    // Substitute the index with a differently sequenced signed value: the
+    // stale signature no longer covers the record.
     let mut case4 = vault().await;
     case4.initialize().await.expect("initialize");
     let mut changed = serde_json::to_value(&case4.index).expect("json");
@@ -1235,9 +1254,13 @@ async fn hostile_keep_mutations_are_detected() {
         case4.take_adapter(),
         HostileMutation::SwapKeepIndex { value: changed },
     );
-    assert!(load(&hostile, &case4).await.is_err());
+    assert!(matches!(
+        load(&hostile, &case4).await,
+        Err(StorageError::Keep(KeepError::SignatureCidMismatch))
+    ));
 
-    // Rewrite the pinned recovery key in the head.
+    // Rewrite the pinned recovery key in the head: the mutated head has the
+    // checkpoint sequence but a different CID, an equivocation.
     let mut case5 = vault().await;
     case5.initialize().await.expect("initialize");
     let mut head_value = serde_json::to_value(&case5.head).expect("json");
@@ -1251,7 +1274,10 @@ async fn hostile_keep_mutations_are_detected() {
             value: head_value["pkRecovery"].clone(),
         },
     );
-    assert!(load(&hostile, &case5).await.is_err());
+    assert!(matches!(
+        load(&hostile, &case5).await,
+        Err(StorageError::Keep(KeepError::HeadEquivocation))
+    ));
 }
 
 #[tokio::test]
@@ -4167,4 +4193,329 @@ async fn session_size_mismatch_does_not_retry_or_write_records() {
             .cid,
         index_cid
     );
+}
+
+#[tokio::test]
+async fn relocated_kitem_and_epoch_link_fail_with_rkey_mismatch() {
+    // A relocated `kitem` is rejected by the listing path that verifies every
+    // stored item against its AT-URI.
+    let mut vault1 = vault().await;
+    vault1.initialize().await.expect("initialize");
+    let state = vault1.load_checked().await.expect("checked");
+    let checked = state.require_checked().expect("checked");
+    let (item, _, _) = vault1.make_item(0x84, b"relocated item").await;
+    KeepRepository::append_item(
+        vault1.adapter(),
+        &vault1.pin,
+        &checked,
+        &item,
+        &LiveKeepObjects::default(),
+    )
+    .await
+    .expect("append");
+    let hostile = HostilePdsAdapter::new(
+        vault1.take_adapter(),
+        HostileMutation::RelocateRkey {
+            from: RecordPath::new(keytog_core::keep::KITEM_TYPE, &item.rkey().to_text()),
+            to: "bbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+        },
+    );
+    assert!(matches!(
+        KeepRepository::live_object_ids(
+            &hostile,
+            &vault1.pin,
+            &checked,
+            &KeepLoadLimits::default()
+        )
+        .await,
+        Err(StorageError::RkeyMismatch)
+    ));
+
+    // A relocated `keepEpochLink` is rejected by `load_state`, which loads and
+    // verifies the epoch-link collection.
+    let mut vault2 = vault().await;
+    vault2.initialize().await.expect("initialize");
+    let state = vault2.load_checked().await.expect("checked");
+    let checked = state.require_checked().expect("checked");
+    let verified = checked.verified_head(&vault2.pin).expect("verified");
+    let rotation = verified
+        .rotate_epoch(
+            &vault2.pin,
+            &vault2.principal,
+            &vault2.head.record_cid().expect("cid"),
+            &vault2.epoch_key,
+            EpochKey::generate(2).expect("epoch 2"),
+        )
+        .expect("rotation");
+    let staged: Vec<Kenvelope> = rotation.envelopes().into_iter().cloned().collect();
+    KeepRepository::update_head(
+        vault2.adapter(),
+        &vault2.pin,
+        &vault2.head_store,
+        &checked,
+        KeepUpdate {
+            head: rotation.head(),
+            envelopes: &staged,
+            epoch_links: std::slice::from_ref(rotation.epoch_link()),
+        },
+    )
+    .await
+    .expect("update");
+    let link_rkey = rotation.epoch_link().rkey().to_text();
+    let hostile = HostilePdsAdapter::new(
+        vault2.take_adapter(),
+        HostileMutation::RelocateRkey {
+            from: RecordPath::new(keytog_core::keep::KEEP_EPOCH_LINK_TYPE, &link_rkey),
+            to: "cccccccccccccccccccccccccc".to_string(),
+        },
+    );
+    assert!(matches!(
+        KeepRepository::load_state(
+            &hostile,
+            &vault2.pin,
+            &vault2.head_store,
+            &vault2.index_store,
+            &KeepLoadLimits::default(),
+        )
+        .await,
+        Err(StorageError::RkeyMismatch)
+    ));
+}
+
+#[tokio::test]
+async fn signature_attacks_fail_with_typed_errors() {
+    // A stripped signature list is not silently accepted.
+    let mut vault1 = vault().await;
+    vault1.initialize().await.expect("initialize");
+    let hostile = HostilePdsAdapter::new(
+        vault1.take_adapter(),
+        HostileMutation::StripSignatures {
+            collection: keytog_core::keep::KENVELOPE_TYPE.to_string(),
+            rkey: vault1.envelopes[0].rkey().to_text(),
+        },
+    );
+    assert!(matches!(
+        KeepRepository::load_state(
+            &hostile,
+            &vault1.pin,
+            &vault1.head_store,
+            &vault1.index_store,
+            &KeepLoadLimits::default(),
+        )
+        .await,
+        Err(StorageError::Keep(KeepError::MissingSignatures))
+    ));
+
+    // Re-pointing the sender at another active device leaves the signature key
+    // unauthorized for the claimed sender.
+    let mut vault2 = vault().await;
+    vault2.initialize().await.expect("initialize");
+    let hostile = HostilePdsAdapter::new(
+        vault2.take_adapter(),
+        HostileMutation::SwapKeepField {
+            collection: keytog_core::keep::KENVELOPE_TYPE.to_string(),
+            rkey: vault2.envelopes[0].rkey().to_text(),
+            field: "senderDeviceId".to_string(),
+            value: serde_json::json!(KeepId::from_bytes([4u8; 16])),
+        },
+    );
+    assert!(matches!(
+        KeepRepository::load_state(
+            &hostile,
+            &vault2.pin,
+            &vault2.head_store,
+            &vault2.index_store,
+            &KeepLoadLimits::default(),
+        )
+        .await,
+        Err(StorageError::Keep(KeepError::UnknownSigner))
+    ));
+}
+
+#[tokio::test]
+async fn put_index_rejects_wrong_epoch() {
+    let vault = vault().await;
+    vault.initialize().await.expect("initialize");
+    let state = vault.load_checked().await.expect("checked");
+    let checked = state.require_checked().expect("checked");
+    let verified = checked.verified_head(&vault.pin).expect("verified");
+    let rotation = verified
+        .rotate_epoch(
+            &vault.pin,
+            &vault.principal,
+            &vault.head.record_cid().expect("cid"),
+            &vault.epoch_key,
+            EpochKey::generate(2).expect("epoch 2"),
+        )
+        .expect("rotation");
+    let staged: Vec<Kenvelope> = rotation.envelopes().into_iter().cloned().collect();
+    KeepRepository::update_head(
+        vault.adapter(),
+        &vault.pin,
+        &vault.head_store,
+        &checked,
+        KeepUpdate {
+            head: rotation.head(),
+            envelopes: &staged,
+            epoch_links: std::slice::from_ref(rotation.epoch_link()),
+        },
+    )
+    .await
+    .expect("update");
+    let state = vault.load_checked().await.expect("reload");
+    let checked = state.require_checked().expect("checked");
+
+    // The next sequence but sealed under the stale epoch-1 key: it verifies,
+    // sequences correctly, and must then fail the current-epoch requirement.
+    let wrong_epoch_index = vault
+        .make_index(
+            checked.index().index_seq() + 1,
+            Vec::new(),
+            &ObjectDek::from_bytes([0x82; 32]),
+        )
+        .await;
+    assert!(matches!(
+        KeepRepository::put_index(
+            vault.adapter(),
+            &vault.pin,
+            &vault.index_store,
+            &checked,
+            &wrong_epoch_index,
+        )
+        .await,
+        Err(StorageError::Keep(KeepError::EpochMismatch))
+    ));
+    // Nothing was written: the singleton index is still the committed one.
+    let stored = vault
+        .adapter()
+        .get_record(
+            keytog_core::keep::KEEP_INDEX_TYPE,
+            keytog_core::keep::SINGLETON_RKEY,
+        )
+        .await
+        .expect("index read")
+        .expect("index present");
+    assert_eq!(stored.cid, state.index_cid());
+    assert_eq!(stored.value["indexSeq"], serde_json::json!(1));
+}
+
+#[tokio::test]
+async fn index_rollback_and_equivocation_fail_with_typed_errors() {
+    // Rollback: after committing index seq 2, serving the old seq-1 value
+    // fails with `IndexRollback`.
+    let mut vault1 = vault().await;
+    vault1.initialize().await.expect("initialize");
+    let state = vault1.load_checked().await.expect("checked");
+    let checked = state.require_checked().expect("checked");
+    let verified = checked.verified_head(&vault1.pin).expect("verified");
+    let index2 = build_index(
+        vault1.adapter(),
+        &vault1.pin,
+        &verified,
+        2,
+        1,
+        &vault1.epoch_key,
+        &ObjectDek::from_bytes([0x87; 32]),
+        &vault1.principal,
+        Vec::new(),
+    )
+    .await;
+    KeepRepository::put_index(
+        vault1.adapter(),
+        &vault1.pin,
+        &vault1.index_store,
+        &checked,
+        &index2,
+    )
+    .await
+    .expect("index 2");
+    let old_value = serde_json::to_value(&vault1.index).expect("old index json");
+    let hostile = HostilePdsAdapter::new(
+        vault1.take_adapter(),
+        HostileMutation::SwapKeepIndex { value: old_value },
+    );
+    assert!(matches!(
+        KeepRepository::load_state(
+            &hostile,
+            &vault1.pin,
+            &vault1.head_store,
+            &vault1.index_store,
+            &KeepLoadLimits::default(),
+        )
+        .await,
+        Err(StorageError::Keep(KeepError::IndexRollback))
+    ));
+
+    // Equivocation: a second, validly signed index at the checkpoint sequence
+    // is rejected with `IndexEquivocation`.
+    let mut vault2 = vault().await;
+    vault2.initialize().await.expect("initialize");
+    let state = vault2.load_checked().await.expect("checked");
+    let checked = state.require_checked().expect("checked");
+    let verified = checked.verified_head(&vault2.pin).expect("verified");
+    let index2 = build_index(
+        vault2.adapter(),
+        &vault2.pin,
+        &verified,
+        2,
+        1,
+        &vault2.epoch_key,
+        &ObjectDek::from_bytes([0x88; 32]),
+        &vault2.principal,
+        Vec::new(),
+    )
+    .await;
+    KeepRepository::put_index(
+        vault2.adapter(),
+        &vault2.pin,
+        &vault2.index_store,
+        &checked,
+        &index2,
+    )
+    .await
+    .expect("index 2");
+    let fork = build_index(
+        vault2.adapter(),
+        &vault2.pin,
+        &verified,
+        2,
+        1,
+        &vault2.epoch_key,
+        &ObjectDek::from_bytes([0x89; 32]),
+        &vault2.principal,
+        Vec::new(),
+    )
+    .await;
+    let hostile = HostilePdsAdapter::new(
+        vault2.take_adapter(),
+        HostileMutation::SwapKeepIndex {
+            value: serde_json::to_value(&fork).expect("fork json"),
+        },
+    );
+    assert!(matches!(
+        KeepRepository::load_state(
+            &hostile,
+            &vault2.pin,
+            &vault2.head_store,
+            &vault2.index_store,
+            &KeepLoadLimits::default(),
+        )
+        .await,
+        Err(StorageError::Keep(KeepError::IndexEquivocation))
+    ));
+}
+
+#[tokio::test]
+async fn a_write_with_an_empty_rkey_is_rejected() {
+    let adapter = MemoryAdapter::new(REPOSITORY).expect("memory");
+    assert!(matches!(
+        adapter
+            .create_record(
+                keytog_core::keep::KITEM_TYPE,
+                "",
+                &serde_json::json!({"$type": keytog_core::keep::KITEM_TYPE}),
+            )
+            .await,
+        Err(StorageError::InvalidPath)
+    ));
 }

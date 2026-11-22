@@ -331,3 +331,182 @@ pub(crate) fn validate_blobs(blobs: &[BlobRef]) -> Result<(), KeepError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::castle::{DeviceSigningKey, DeviceWrapKey};
+    use crate::container::VaultId;
+    use crate::keep::{KeepDevice, KeepGenesis, KeepHead};
+
+    const REPOSITORY: &str = "did:plc:abcdefghijklmnopqrstuvwx";
+
+    fn signing(seed: u8) -> DeviceSigningKey {
+        DeviceSigningKey::from_seed(&[seed; 32]).expect("device signing key")
+    }
+
+    fn device(id: u8, signing_seed: u8, wrap_seed: u8) -> KeepDevice {
+        KeepDevice::new(
+            KeepId::from_bytes([id; 16]),
+            &signing(signing_seed).public_key(),
+            &DeviceWrapKey::from_seed(&[wrap_seed; 32]).public_key(),
+            1,
+        )
+    }
+
+    fn blob(byte: u8) -> BlobRef {
+        let bytes = vec![byte; 1_048_576];
+        BlobRef {
+            cid: atproto_dasl::compute_raw_cid(&bytes).to_string(),
+            mime_type: KEEP_BLOB_MIME.to_string(),
+            size: 1_048_576,
+        }
+    }
+
+    /// A one-device vault with its genesis head and a rotation to epoch 2.
+    struct Vault {
+        pin: KeepTrustPin,
+        genesis: KeepHead,
+        head: KeepHead,
+        epoch1: EpochKey,
+        epoch2: EpochKey,
+        principal: DeviceSigningKey,
+    }
+
+    fn vault() -> Vault {
+        let principal = signing(3);
+        let plan = KeepGenesis::generate(
+            REPOSITORY,
+            VaultId::new([0x11; 16]),
+            &principal,
+            vec![device(3, 3, 103)],
+        )
+        .expect("genesis");
+        let epoch1 =
+            EpochKey::from_bytes(plan.epoch_key().epoch(), *plan.epoch_key().expose_secret());
+        let verified = plan.head().verified(plan.pin()).expect("verified");
+        let epoch2 = EpochKey::generate(2).expect("epoch 2");
+        let rotation = verified
+            .rotate_epoch(
+                plan.pin(),
+                &principal,
+                &plan.head().record_cid().expect("head cid"),
+                plan.epoch_key(),
+                epoch2,
+            )
+            .expect("rotation");
+        Vault {
+            pin: plan.pin().clone(),
+            genesis: plan.head().clone(),
+            head: rotation.head().clone(),
+            epoch1,
+            epoch2: EpochKey::from_bytes(
+                rotation.next_epoch_key().epoch(),
+                *rotation.next_epoch_key().expose_secret(),
+            ),
+            principal,
+        }
+    }
+
+    fn item(
+        pin: &KeepTrustPin,
+        head: &VerifiedKeepHead<'_>,
+        signer: &DeviceSigningKey,
+        object: u8,
+        epoch_key: &EpochKey,
+    ) -> Kitem {
+        Kitem::seal(
+            pin,
+            head,
+            signer,
+            KeepId::from_bytes([object; 16]),
+            epoch_key,
+            &ObjectDek::from_bytes([0x77; 32]),
+            vec![blob(object)],
+        )
+        .expect("item")
+    }
+
+    /// Re-signs a mutated item with `signer`.
+    fn resign(mut item: Kitem, signer: &DeviceSigningKey) -> Kitem {
+        item.signatures.clear();
+        let value = record_value(&item).expect("value");
+        item.signatures
+            .push(sign_keep_record(&value, signer, REPOSITORY).expect("sign"));
+        item
+    }
+
+    /// Flips the first byte of an encoded field in place.
+    fn flip(bytes: &mut Bytes) {
+        let mut raw = bytes.as_slice().to_vec();
+        raw[0] ^= 0x01;
+        *bytes = Bytes::new(raw);
+    }
+
+    #[test]
+    fn item_opener_verifies_the_signature_before_unwrapping() {
+        let vault = vault();
+        let verified = vault.genesis.verified(&vault.pin).expect("verified");
+        let sealed = item(&vault.pin, &verified, &vault.principal, 0x77, &vault.epoch1);
+
+        // Corrupted wrappedDek with a stale signature: the signature check
+        // must win over the unwrap that would fail on the garbage bytes.
+        let mut broken = sealed;
+        flip(&mut broken.wrapped_dek);
+        assert!(matches!(
+            broken.open_verified(&vault.pin, &verified, &vault.epoch1),
+            Err(KeepError::SignatureCidMismatch)
+        ));
+        // Control: the same corruption re-signed by the authorized sender
+        // verifies, reaches the unwrap, and fails the AEAD there.
+        let re_signed = resign(broken, &vault.principal);
+        assert!(matches!(
+            re_signed.open_verified(&vault.pin, &verified, &vault.epoch1),
+            Err(KeepError::Authentication)
+        ));
+    }
+
+    #[test]
+    fn item_opener_binds_object_and_epoch_aad() {
+        let vault = vault();
+        let verified1 = vault.genesis.verified(&vault.pin).expect("verified 1");
+        let verified2 = vault.head.verified(&vault.pin).expect("verified 2");
+        let sealed = item(
+            &vault.pin,
+            &verified1,
+            &vault.principal,
+            0x77,
+            &vault.epoch1,
+        );
+
+        // Re-pointed objectId with a valid signature: only the DEK-wrap AAD
+        // binds the object identifier.
+        let mut moved = sealed.clone();
+        moved.object_id = KeepId::from_bytes([0x78; 16]);
+        let re_signed = resign(moved, &vault.principal);
+        assert!(matches!(
+            re_signed.open_verified(&vault.pin, &verified1, &vault.epoch1),
+            Err(KeepError::Authentication)
+        ));
+
+        // An epoch-1 item re-signed to claim epoch 2 fails the AEAD even with
+        // the genuine epoch-2 key, because the epoch is part of the AAD.
+        let mut claim_epoch2 = sealed.clone();
+        claim_epoch2.epoch = 2;
+        let re_signed = resign(claim_epoch2, &vault.principal);
+        assert!(matches!(
+            re_signed.open_verified(&vault.pin, &verified2, &vault.epoch2),
+            Err(KeepError::Authentication)
+        ));
+
+        // vaultId is gated by the trust pin before the unwrap; its AAD binding
+        // is pinned at the primitive level in `aad.rs`.
+        let mut wrong_vault = sealed;
+        wrong_vault.vault_id.push('x');
+        let re_signed = resign(wrong_vault, &vault.principal);
+        assert!(matches!(
+            re_signed.open_verified(&vault.pin, &verified1, &vault.epoch1),
+            Err(KeepError::VaultMismatch)
+        ));
+    }
+}
