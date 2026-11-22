@@ -52,7 +52,7 @@ pub use payload::{
 };
 pub use recovery::{recover_all_epochs, recover_latest_epoch};
 pub use rotation::{KeepDeviceAdditionPlan, KeepRotation};
-pub use shred::{KeepShredPlan, MAX_KEEP_SHRED_RECORDS};
+pub use shred::{KeepShredPlan, MAX_KEEP_SHRED_RECORDS, MAX_KEEP_SHRED_WRITES};
 
 // Re-exported shared policy so Keep callers need one import path.
 pub use crate::castle::{JitterPolicy, MAX_JITTER_MS};

@@ -9,8 +9,16 @@ use std::ops::RangeInclusive;
 
 use crate::keep::{KeepEpochLink, KeepError, KeepIndex, KeepTrustPin, Kenvelope, VerifiedKeepHead};
 
-/// Maximum key records one shred plan enumerates.
+/// Maximum key records one shred plan enumerates, per record kind.
 pub const MAX_KEEP_SHRED_RECORDS: usize = 4096;
+
+/// Maximum delete writes one shred executes.
+///
+/// The plan bounds envelopes and epoch links independently and always deletes
+/// the singleton index, so the execution bound must be derived from the same
+/// constant the plan uses. A smaller execution bound would fail closed on a
+/// legitimate terminal key-destruction inventory.
+pub const MAX_KEEP_SHRED_WRITES: usize = 2 * MAX_KEEP_SHRED_RECORDS + 1;
 
 /// A confirmed whole-Keep deletion inventory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,7 +62,10 @@ impl KeepShredPlan {
             return Err(KeepError::ShredNotConfirmed);
         }
         head.ensure_trust_pin(trust_pin)?;
-        if envelopes.len() > MAX_KEEP_SHRED_RECORDS || epoch_links.len() > MAX_KEEP_SHRED_RECORDS {
+        if envelopes.len() > MAX_KEEP_SHRED_RECORDS
+            || epoch_links.len() > MAX_KEEP_SHRED_RECORDS
+            || envelopes.len() + epoch_links.len() + 1 > MAX_KEEP_SHRED_WRITES
+        {
             return Err(KeepError::HistoryLimit);
         }
         let mut envelope_rkeys = Vec::with_capacity(envelopes.len());

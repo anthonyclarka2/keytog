@@ -25,6 +25,13 @@ pub enum KeepCheckpointStatus {
     Advanced,
     /// The record is more than one sequence newer; continuity is unproven.
     Gap,
+    /// The record is verified and continuous, but the local checkpoint log
+    /// could not accept it at its configured byte cap.
+    ///
+    /// The state stays readable; rollback checking for the un-appended
+    /// transition is not recorded, so mutations are refused until the cap is
+    /// raised or the log is compacted.
+    Capacity,
 }
 
 impl KeepCheckpointStatus {
