@@ -308,14 +308,18 @@ leak metric (`plaintext_bytes_recovered`, `exact_sizes_recovered`,
 each single-countermeasure ablation asserts that disabling the countermeasure
 raises its corresponding metric.
 
-`space_compat_for` returns `SpaceCompatStatus`. When `--storage` is omitted on
+`space_compat_for` returns `SpaceCompatStatus` pinned to the 2026-12-01 Spaces
+Public Beta PDS release (replacing the retired alpha PDS; optional
+`/xrpc/_health` `spacesMigration` probe). When `--storage` is omitted on
 `vault init`, `Supported` selects `space`, `StaleMatrix` fails closed with exit
 code `2` (`config`), and `UnsupportedHost` falls back to `public` with a warning
 recorded for `doctor`.
 
-`SessionV2` extends `SM-6`/`SM-42` with `ActiveDpop` and per-origin
-`use_dpop_nonce` single-retry transitions. No automatic downgrade from
-`OAuthDpop` to Bearer is permitted.
+`SessionV2` (`SM-33`, moved to Phase 5 `5.B2b` per OD-1) extends `SM-6`/`SM-42`
+with `ActiveDpop`, `space:` + standalone `blob:` scopes, mandatory `DPoP-Nonce`
+header validation, and per-origin `4xx` `use_dpop_nonce` single-retry
+transitions. Phase 6 `6.B2` adds live Public Beta and adversarial OAuth/DPoP
+hardening tests. No automatic downgrade from `OAuthDpop` to Bearer is permitted.
 
 `S3ReplicaAdapter` implements `StorageAdapter` over `reqwest` + AWS SigV4 using
 conditional writes (`If-None-Match: "*"` on `journal.json` and `create_record`;
