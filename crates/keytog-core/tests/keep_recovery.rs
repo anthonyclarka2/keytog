@@ -226,6 +226,32 @@ fn a_broken_or_branched_chain_blocks_full_recovery() {
         .head()
         .verified_successor(plan.pin(), &verified)
         .expect("successor");
+    let fork = verified
+        .rotate_epoch(
+            plan.pin(),
+            &ceremony.principal,
+            &plan.head().record_cid().expect("cid"),
+            plan.epoch_key(),
+            EpochKey::generate(2).expect("fork epoch 2"),
+        )
+        .expect("independent rotation");
+    assert_ne!(
+        rotation.next_epoch_key().expose_secret(),
+        fork.next_epoch_key().expose_secret()
+    );
+    assert_ne!(rotation.epoch_link().rkey(), fork.epoch_link().rkey());
+    for candidate in [&rotation, &fork] {
+        candidate
+            .epoch_link()
+            .verify(plan.pin(), &verified2)
+            .expect("valid fork link");
+        let previous = candidate
+            .epoch_link()
+            .open_previous_verified(plan.pin(), &verified2, candidate.next_epoch_key())
+            .expect("fork link opens epoch 1");
+        assert_eq!(previous.expose_secret(), plan.epoch_key().expose_secret());
+    }
+    let branched_links = [rotation.epoch_link().clone(), fork.epoch_link().clone()];
 
     assert!(matches!(
         recover_all_epochs(
@@ -242,7 +268,7 @@ fn a_broken_or_branched_chain_blocks_full_recovery() {
             &plan.shares()[..3],
             plan.pin(),
             rotation.recovery_envelope(),
-            &[rotation.epoch_link().clone(), rotation.epoch_link().clone()],
+            &branched_links,
             &verified2,
         ),
         Err(KeepError::ChainBranch)

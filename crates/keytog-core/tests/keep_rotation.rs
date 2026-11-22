@@ -2,9 +2,9 @@
 
 mod keep_support;
 
-use keep_support::{blob, genesis, genesis_two, signing};
+use keep_support::{blob, genesis, genesis_two};
 use keytog_core::container::{ObjectContext, ObjectId, ZoneId, open_object};
-use keytog_core::keep::{KeepError, KeepHistoryLimits, KeepId, Kitem, resolve_epoch};
+use keytog_core::keep::{KeepError, KeepId, Kitem, resolve_epoch};
 use keytog_core::keys::{EpochKey, ObjectDek};
 
 const SECOND: u8 = 4;
@@ -242,6 +242,23 @@ fn a_removed_device_keeps_old_access_but_cannot_open_the_future() {
         .verified_successor(&fixture.base.pin, &verified)
         .expect("successor");
 
+    // Possession of the removed device's wrap key does not open any epoch-2
+    // device envelope, and it cannot be confused for the recovery recipient.
+    for envelope in rotation.device_envelopes() {
+        assert!(matches!(
+            envelope.open_device_verified(&fixture.base.pin, &verified2, &fixture.second_wrap,),
+            Err(KeepError::Authentication)
+        ));
+    }
+    assert!(matches!(
+        rotation.recovery_envelope().open_device_verified(
+            &fixture.base.pin,
+            &verified2,
+            &fixture.second_wrap,
+        ),
+        Err(KeepError::RecipientKindMismatch)
+    ));
+
     // The removed device still holds the old epoch key and can open old data.
     let old_opened = old_item
         .open_verified(&fixture.base.pin, &verified2, &fixture.base.epoch_key)
@@ -316,39 +333,134 @@ fn a_new_device_reads_history_through_the_link() {
     let fixture = genesis();
     let verified = fixture.verified();
     let object_id = KeepId::from_bytes([0x77; 16]);
+    let dek = ObjectDek::from_bytes([7u8; 32]);
     let old_item = Kitem::seal(
         &fixture.pin,
         &verified,
         &fixture.principal,
         object_id,
         &fixture.epoch_key,
-        &ObjectDek::from_bytes([7u8; 32]),
+        &dek,
         vec![blob(1)],
     )
     .expect("old item");
 
-    let plan = verified
-        .add_device(
+    // Move to epoch 2 before enrollment, leaving the object behind at epoch 1.
+    let rotation = verified
+        .rotate_epoch(
             &fixture.pin,
             &fixture.principal,
             &fixture.head_cid(),
             &fixture.epoch_key,
-            keep_support::device(SECOND, SECOND, 104, 2),
+            EpochKey::generate(2).expect("epoch 2"),
         )
-        .expect("add device");
-    let verified2 = plan
+        .expect("rotation");
+    let verified2 = rotation
         .head()
         .verified_successor(&fixture.pin, &verified)
-        .expect("successor");
+        .expect("rotation successor");
+    let plan = verified2
+        .add_device(
+            &fixture.pin,
+            &fixture.principal,
+            &rotation.head().record_cid().expect("head CID"),
+            rotation.next_epoch_key(),
+            keep_support::device(SECOND, SECOND, 104, 3),
+        )
+        .expect("add device");
+    let verified3 = plan
+        .head()
+        .verified_successor(&fixture.pin, &verified2)
+        .expect("enrollment successor");
+
+    // The new device receives only epoch 2. It must unwrap the signed backward
+    // link to recover the epoch-1 key used by the pre-join object.
     let wrap = keep_support::wrapping(104);
-    let opened = plan
+    let current = plan
         .envelope()
-        .open_device_verified(&fixture.pin, &verified2, &wrap)
+        .open_device_verified(&fixture.pin, &verified3, &wrap)
         .expect("new device opens current epoch");
-    assert_eq!(opened.expose_secret(), fixture.epoch_key.expose_secret());
-    old_item
-        .open_verified(&fixture.pin, &verified2, &opened)
-        .expect("new device reads pre-join history");
-    let _ = signing(SECOND);
-    let _ = KeepHistoryLimits::default();
+    assert_eq!(current.epoch(), 2);
+    assert_eq!(
+        current.expose_secret(),
+        rotation.next_epoch_key().expose_secret()
+    );
+    let historical = resolve_epoch(
+        &fixture.pin,
+        &verified3,
+        std::slice::from_ref(rotation.epoch_link()),
+        &current,
+        1,
+    )
+    .expect("new device resolves epoch 1 through signed link");
+    assert_eq!(
+        historical.expose_secret(),
+        fixture.epoch_key.expose_secret()
+    );
+    let opened = old_item
+        .open_verified(&fixture.pin, &verified3, &historical)
+        .expect("new device reads pre-join history through link");
+    assert_eq!(opened.expose_secret(), dek.expose_secret());
+}
+
+#[test]
+fn resigned_successor_shape_violations_are_rejected() {
+    let fixture = genesis();
+    let verified = fixture.verified();
+    let rotation = verified
+        .rotate_epoch(
+            &fixture.pin,
+            &fixture.principal,
+            &fixture.head_cid(),
+            &fixture.epoch_key,
+            EpochKey::generate(2).expect("epoch 2"),
+        )
+        .expect("rotation");
+    rotation
+        .head()
+        .verified_successor(&fixture.pin, &verified)
+        .expect("valid successor");
+
+    let replacement = keep_support::value(rotation.head())["devices"][0]["wrapKey"].clone();
+    let changed_recovery = keep_support::mutate(rotation.head(), |value| {
+        value["pkRecovery"] = replacement;
+    });
+    let changed_recovery = keep_support::resign_head(&changed_recovery, 3);
+    assert!(matches!(
+        changed_recovery.verified_successor(&fixture.pin, &verified),
+        Err(KeepError::RecoveryKeyMismatch)
+    ));
+
+    let duplicate = keep_support::mutate(rotation.head(), |value| {
+        let device = value["devices"][0].clone();
+        value["devices"]
+            .as_array_mut()
+            .expect("device array")
+            .push(device);
+    });
+    let duplicate = keep_support::resign_head(&duplicate, 3);
+    assert!(matches!(
+        duplicate.verified_successor(&fixture.pin, &verified),
+        Err(KeepError::DuplicateDeviceId)
+    ));
+
+    let wrong_zone = keep_support::mutate(rotation.head(), |value| {
+        value["zone"] = serde_json::json!("castle");
+    });
+    let wrong_zone = keep_support::resign_head(&wrong_zone, 3);
+    assert!(matches!(
+        wrong_zone.verified_successor(&fixture.pin, &verified),
+        Err(KeepError::InvalidZone)
+    ));
+
+    let wrong_type = keep_support::mutate(rotation.head(), |value| {
+        value["$type"] = serde_json::json!("dev.keytog.other");
+    });
+    let wrong_type = keep_support::resign_head(&wrong_type, 3);
+    assert!(matches!(
+        wrong_type.verified_successor(&fixture.pin, &verified),
+        Err(KeepError::InvalidRecordType {
+            expected: keytog_core::keep::KEEP_HEAD_TYPE
+        })
+    ));
 }

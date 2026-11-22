@@ -240,8 +240,33 @@ fn epoch_links_walk_down_one_epoch_at_a_time() {
         ),
         Err(KeepError::ChainBroken)
     ));
+    let fork = verified
+        .rotate_epoch(
+            &fixture.pin,
+            &fixture.principal,
+            &fixture.head_cid(),
+            &fixture.epoch_key,
+            EpochKey::generate(2).expect("fork epoch 2"),
+        )
+        .expect("independent rotation 2");
+    assert_ne!(
+        rotation2.next_epoch_key().expose_secret(),
+        fork.next_epoch_key().expose_secret()
+    );
+    assert_ne!(rotation2.epoch_link().rkey(), fork.epoch_link().rkey());
+    for candidate in [&rotation2, &fork] {
+        candidate
+            .epoch_link()
+            .verify(&fixture.pin, &verified2)
+            .expect("valid fork link");
+        let previous = candidate
+            .epoch_link()
+            .open_previous_verified(&fixture.pin, &verified2, candidate.next_epoch_key())
+            .expect("fork link opens epoch 1");
+        assert_eq!(previous.expose_secret(), fixture.epoch_key.expose_secret());
+    }
     let mut branched = links.to_vec();
-    branched.push(rotation2.epoch_link().clone());
+    branched.push(fork.epoch_link().clone());
     assert!(matches!(
         resolve_epoch(
             &fixture.pin,
