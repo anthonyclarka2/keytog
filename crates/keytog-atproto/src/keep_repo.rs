@@ -20,7 +20,7 @@ use keytog_core::keep::{
     KENVELOPE_TYPE, KITEM_TYPE, KeepAuditReport, KeepAuditor, KeepCheckpointStatus, KeepEpochLink,
     KeepError, KeepHead, KeepHistoryLimits, KeepId, KeepIndex, KeepIndexEntry, KeepIndexPayloadV1,
     KeepPayloadHeader, KeepShredPlan, KeepTrustPin, Kenvelope, Kitem, MAX_KEEP_INDEX_ENTRIES,
-    MAX_KEEP_SHRED_RECORDS, SINGLETON_RKEY, VerifiedKeepHead, resolve_epoch,
+    MAX_KEEP_SHRED_RECORDS, MAX_KEEP_SHRED_WRITES, SINGLETON_RKEY, VerifiedKeepHead, resolve_epoch,
 };
 use keytog_core::keys::{EpochKey, ObjectDek};
 use serde::de::DeserializeOwned;
@@ -714,35 +714,47 @@ impl KeepRepository {
         )?
         .require_clean()?;
 
-        let head_status = report.head_status();
-        let index_status = report.index_status();
-        let rollback_checked = report.rollback_checked();
+        let mut head_status = report.head_status();
+        let mut index_status = report.index_status();
 
         let stored_head = StoredKeepHead::from_verified(head.clone(), head_cid.clone(), &verified)?;
         match head_status {
             KeepCheckpointStatus::NoCheckpoint | KeepCheckpointStatus::Advanced => {
-                head_store.append(&stored_head).await?;
+                match head_store.append(&stored_head).await {
+                    Ok(()) => {}
+                    // A full checkpoint must not make verified remote data
+                    // unreadable. Report the cap, keep the state usable for
+                    // reads, and let `rollback_checked` fall false so no
+                    // mutation runs without a recorded baseline.
+                    Err(StorageError::ResourceLimit) => {
+                        head_status = KeepCheckpointStatus::Capacity;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             KeepCheckpointStatus::Current | KeepCheckpointStatus::Gap => {}
             _ => {}
         }
         match index_status {
             KeepCheckpointStatus::NoCheckpoint | KeepCheckpointStatus::Advanced => {
-                index_store
-                    .append(
-                        &StoredKeepIndex::from_parts(
-                            index.clone(),
-                            index_cid.clone(),
-                            trust_pin,
-                            &verified,
-                        )?,
-                        &verified,
-                    )
-                    .await?;
+                let stored = StoredKeepIndex::from_parts(
+                    index.clone(),
+                    index_cid.clone(),
+                    trust_pin,
+                    &verified,
+                )?;
+                match index_store.append(&stored, &verified).await {
+                    Ok(()) => {}
+                    Err(StorageError::ResourceLimit) => {
+                        index_status = KeepCheckpointStatus::Capacity;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             KeepCheckpointStatus::Current | KeepCheckpointStatus::Gap => {}
             _ => {}
         }
+        let rollback_checked = head_status.is_checked() && index_status.is_checked();
 
         Ok(KeepState {
             head,
@@ -1402,10 +1414,41 @@ impl KeepRepository {
             collection: KEEP_INDEX_TYPE.to_string(),
             rkey: SINGLETON_RKEY.to_string(),
         });
-        if writes.len() > MAX_KEEP_UPDATE_RECORDS * 8 {
+        if writes.len() > MAX_KEEP_SHRED_WRITES {
             return Err(StorageError::ResourceLimit);
         }
         adapter.apply_writes_at(Some(&revision), &writes).await?;
+
+        // Every other Keep write is verified after the batch; a shred must be
+        // too. A hostile or buggy adapter that drops the deletes would
+        // otherwise leave the vault fully recoverable while the local keyring
+        // is already destroyed.
+        for envelope in &envelopes {
+            if adapter
+                .get_record(KENVELOPE_TYPE, &envelope.rkey().to_text())
+                .await?
+                .is_some()
+            {
+                return Err(KeepError::DeleteNotApplied.into());
+            }
+        }
+        for link in &epoch_links {
+            if adapter
+                .get_record(KEEP_EPOCH_LINK_TYPE, &link.rkey().to_text())
+                .await?
+                .is_some()
+            {
+                return Err(KeepError::DeleteNotApplied.into());
+            }
+        }
+        if adapter
+            .get_record(KEEP_INDEX_TYPE, SINGLETON_RKEY)
+            .await?
+            .is_some()
+        {
+            return Err(KeepError::DeleteNotApplied.into());
+        }
+
         keyring.shred();
         Ok(())
     }

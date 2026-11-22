@@ -841,6 +841,77 @@ async fn a_proven_epoch_window_is_derived_from_the_local_chain() {
 }
 
 #[tokio::test]
+async fn a_full_checkpoint_degrades_instead_of_failing_the_load() {
+    let vault = vault().await;
+    vault.initialize().await.expect("initialize");
+    let dir = TestDir::new();
+    let tiny = FileKeepHeadStore::open_with_cap(&dir.0.join("heads.jsonl"), &vault.pin, 16)
+        .await
+        .expect("store");
+    let state = KeepRepository::load_state(
+        vault.adapter(),
+        &vault.pin,
+        &tiny,
+        &vault.index_store,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("a full checkpoint must not hide verified data");
+    assert_eq!(state.head_status(), KeepCheckpointStatus::Capacity);
+    assert_eq!(state.head().head_seq(), 1);
+    assert!(!state.rollback_checked());
+    assert!(state.require_checked().is_err());
+}
+
+#[tokio::test]
+async fn shred_reports_an_ignored_deletion_and_keeps_the_keyring() {
+    let mut vault = vault().await;
+    vault.initialize().await.expect("initialize");
+    let state = vault.load_checked().await.expect("checked");
+    let checked = state.require_checked().expect("checked");
+    let verified = checked.verified_head(&vault.pin).expect("verified");
+    let plan = KeepShredPlan::build(
+        &vault.pin,
+        &verified,
+        checked.envelopes(),
+        checked.epoch_links(),
+        checked.index(),
+        true,
+    )
+    .expect("plan");
+    let mut keyring = keytog_core::keep::KeepKeyring::new();
+    keyring
+        .insert_epoch(1, &epoch_copy(&vault.epoch_key))
+        .expect("insert");
+
+    let adapter = DroppingDeletesAdapter {
+        inner: vault.take_adapter(),
+    };
+    let error = KeepRepository::shred(&adapter, &vault.pin, &checked, &plan, &mut keyring)
+        .await
+        .expect_err("ignored deletion");
+    assert!(matches!(
+        error,
+        StorageError::Keep(KeepError::DeleteNotApplied)
+    ));
+    assert_eq!(
+        keyring.len(),
+        1,
+        "the keyring must survive an unapplied shred"
+    );
+    // Nothing was deleted, so the vault still loads.
+    KeepRepository::load_state(
+        &adapter,
+        &vault.pin,
+        &vault.head_store,
+        &vault.index_store,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("vault still live");
+}
+
+#[tokio::test]
 async fn stale_checked_states_cannot_write() {
     let vault = vault().await;
     vault.initialize().await.expect("initialize");
@@ -2846,6 +2917,88 @@ impl StorageAdapter for MissingBlobAdapter {
         writes: &[RecordWrite],
     ) -> Result<(), StorageError> {
         self.inner.apply_writes_at(expected, writes).await
+    }
+}
+
+struct DroppingDeletesAdapter {
+    inner: MemoryAdapter,
+}
+
+#[async_trait]
+impl StorageAdapter for DroppingDeletesAdapter {
+    fn repository_did(&self) -> Option<&str> {
+        Some(self.inner.repository_did())
+    }
+
+    async fn get_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<Option<StoredRecord>, StorageError> {
+        self.inner.get_record(collection, rkey).await
+    }
+
+    async fn list_records(
+        &self,
+        collection: &str,
+        cursor: Option<&str>,
+        limit: u8,
+    ) -> Result<RecordPage, StorageError> {
+        self.inner.list_records(collection, cursor, limit).await
+    }
+
+    async fn create_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &serde_json::Value,
+    ) -> Result<RecordRef, StorageError> {
+        self.inner.create_record(collection, rkey, value).await
+    }
+
+    async fn put_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &serde_json::Value,
+        swap_cid: Option<&str>,
+    ) -> Result<RecordRef, StorageError> {
+        self.inner
+            .put_record(collection, rkey, value, swap_cid)
+            .await
+    }
+
+    async fn delete_record(&self, collection: &str, rkey: &str) -> Result<(), StorageError> {
+        self.inner.delete_record(collection, rkey).await
+    }
+
+    async fn upload_blob(&self, bytes: &[u8], content_type: &str) -> Result<BlobRef, StorageError> {
+        self.inner.upload_blob(bytes, content_type).await
+    }
+
+    async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError> {
+        self.inner.get_blob(cid).await
+    }
+
+    async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
+        self.inner.apply_writes(writes).await
+    }
+
+    async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
+        self.inner.repo_revision().await
+    }
+
+    async fn apply_writes_at(
+        &self,
+        expected: Option<&StoreRevision>,
+        writes: &[RecordWrite],
+    ) -> Result<(), StorageError> {
+        let kept: Vec<RecordWrite> = writes
+            .iter()
+            .filter(|write| !matches!(write, RecordWrite::Delete { .. }))
+            .cloned()
+            .collect();
+        self.inner.apply_writes_at(expected, &kept).await
     }
 }
 

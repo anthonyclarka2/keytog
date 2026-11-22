@@ -32,8 +32,57 @@ fn checkpoint_parent(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-/// Maximum bytes read from or written to a local Keep checkpoint.
+/// Default maximum bytes read from or written to a local Keep checkpoint.
+///
+/// Override with [`FileKeepHeadStore::open_with_cap`] or
+/// [`FileKeepIndexStore::open_with_cap`]. The cap bounds the local rollback
+/// window: when a verified remote head cannot be appended because the log is
+/// full, [`crate::KeepRepository::load_state`] still returns the state with
+/// [`keytog_core::keep::KeepCheckpointStatus::Capacity`] and refuses mutations
+/// instead of making verified data unreadable.
 pub const MAX_KEEP_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Syncs a checkpoint file, with a unit-test fault seam.
+async fn sync_checkpoint(file: &tokio::fs::File) -> std::io::Result<()> {
+    #[cfg(test)]
+    if SYNC_FAILURE.with(std::cell::Cell::get) {
+        return Err(std::io::Error::other("injected checkpoint sync failure"));
+    }
+    file.sync_all().await
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Forces the next checkpoint `sync_all` to fail. Unit tests only.
+    static SYNC_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Creates a checkpoint file owner-only and refuses to follow a symlink.
+async fn open_checkpoint_file(path: &Path) -> Result<(), StorageError> {
+    let parent = checkpoint_parent(path);
+    ensure_directory(parent).await?;
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(StorageError::InvalidPath);
+            }
+            set_owner_only(path).await?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            let file = options.open(path).await?;
+            file.sync_all().await?;
+            sync_directory(parent).await?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
 
 /// A verified Keep head and its ATProto record CID.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -207,43 +256,49 @@ pub struct FileKeepHeadStore {
     path: PathBuf,
     lock: Mutex<()>,
     trust_pin: KeepTrustPin,
+    max_bytes: u64,
 }
 
 impl FileKeepHeadStore {
-    /// Opens or creates a checkpoint at `path`.
+    /// Opens or creates a checkpoint at `path` with the default byte cap.
     ///
     /// # Errors
     ///
     /// Returns [`StorageError::InvalidPath`] for a symlink or non-file, and the
     /// usual I/O errors otherwise.
     pub async fn open(path: &Path, trust_pin: &KeepTrustPin) -> Result<Self, StorageError> {
-        let parent = checkpoint_parent(path);
-        ensure_directory(parent).await?;
-        match tokio::fs::symlink_metadata(path).await {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() || !metadata.is_file() {
-                    return Err(StorageError::InvalidPath);
-                }
-                set_owner_only(path).await?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let mut options = OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-                }
-                let file = options.open(path).await?;
-                file.sync_all().await?;
-                sync_directory(parent).await?;
-            }
-            Err(error) => return Err(error.into()),
-        }
+        Self::open_with_cap(path, trust_pin, MAX_KEEP_CHECKPOINT_BYTES).await
+    }
+
+    /// Opens or creates a checkpoint at `path` with an explicit byte cap.
+    ///
+    /// A verified remote head that cannot be appended because the log is full
+    /// is still returned by [`crate::KeepRepository::load_state`] with
+    /// [`keytog_core::keep::KeepCheckpointStatus::Capacity`]; the cap bounds
+    /// the local rollback window, not readability.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidPath`] for a symlink or non-file, and the
+    /// usual I/O errors otherwise.
+    pub async fn open_with_cap(
+        path: &Path,
+        trust_pin: &KeepTrustPin,
+        max_bytes: u64,
+    ) -> Result<Self, StorageError> {
+        open_checkpoint_file(path).await?;
         Ok(Self {
             path: path.to_path_buf(),
             lock: Mutex::new(()),
             trust_pin: trust_pin.clone(),
+            max_bytes,
         })
+    }
+
+    /// Returns the configured byte cap.
+    #[must_use]
+    pub const fn max_bytes(&self) -> u64 {
+        self.max_bytes
     }
 
     /// Returns every stored head in append order.
@@ -251,8 +306,8 @@ impl FileKeepHeadStore {
     /// # Errors
     ///
     /// Returns [`StorageError::MalformedArchive`] for a malformed complete line
-    /// or a broken chain, [`StorageError::ResourceLimit`] above
-    /// [`MAX_KEEP_CHECKPOINT_BYTES`], and Keep verification errors.
+    /// or a broken chain, [`StorageError::ResourceLimit`] above the store's
+    /// configured byte cap, and Keep verification errors.
     pub async fn heads(&self, vault_id: &str) -> Result<Vec<StoredKeepHead>, StorageError> {
         let _guard = self.lock.lock().await;
         self.read_heads(vault_id).await
@@ -282,10 +337,10 @@ impl FileKeepHeadStore {
         };
         let mut bytes = Vec::new();
         (&mut file)
-            .take(MAX_KEEP_CHECKPOINT_BYTES.saturating_add(1))
+            .take(self.max_bytes.saturating_add(1))
             .read_to_end(&mut bytes)
             .await?;
-        if bytes.len() as u64 > MAX_KEEP_CHECKPOINT_BYTES {
+        if bytes.len() as u64 > self.max_bytes {
             return Err(StorageError::ResourceLimit);
         }
         // Drop an incomplete trailing line as raw bytes. A torn write can split
@@ -333,10 +388,10 @@ impl FileKeepHeadStore {
         };
         let mut bytes = Vec::new();
         (&mut file)
-            .take(MAX_KEEP_CHECKPOINT_BYTES.saturating_add(1))
+            .take(self.max_bytes.saturating_add(1))
             .read_to_end(&mut bytes)
             .await?;
-        if bytes.len() as u64 > MAX_KEEP_CHECKPOINT_BYTES {
+        if bytes.len() as u64 > self.max_bytes {
             return Err(StorageError::ResourceLimit);
         }
         if bytes.is_empty() || bytes.last() == Some(&b'\n') {
@@ -429,7 +484,7 @@ impl KeepHeadStore for FileKeepHeadStore {
             .current_len()
             .await?
             .saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
-        if projected > MAX_KEEP_CHECKPOINT_BYTES {
+        if projected > self.max_bytes {
             return Err(StorageError::ResourceLimit);
         }
         let mut options = OpenOptions::new();
@@ -440,7 +495,7 @@ impl KeepHeadStore for FileKeepHeadStore {
         }
         let mut file = options.open(&self.path).await?;
         file.write_all(&line).await?;
-        file.sync_all().await?;
+        sync_checkpoint(&file).await?;
         Ok(())
     }
 
@@ -572,43 +627,57 @@ pub struct FileKeepIndexStore {
     path: PathBuf,
     lock: Mutex<()>,
     trust_pin: KeepTrustPin,
+    max_bytes: u64,
 }
 
 impl FileKeepIndexStore {
-    /// Opens or creates a checkpoint at `path`.
+    /// Opens or creates a checkpoint at `path` with the default byte cap.
     ///
     /// # Errors
     ///
     /// Returns [`StorageError::InvalidPath`] for a symlink or non-file, and the
     /// usual I/O errors otherwise.
     pub async fn open(path: &Path, trust_pin: &KeepTrustPin) -> Result<Self, StorageError> {
-        let parent = checkpoint_parent(path);
-        ensure_directory(parent).await?;
-        match tokio::fs::symlink_metadata(path).await {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() || !metadata.is_file() {
-                    return Err(StorageError::InvalidPath);
-                }
-                set_owner_only(path).await?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let mut options = OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-                }
-                let file = options.open(path).await?;
-                file.sync_all().await?;
-                sync_directory(parent).await?;
-            }
-            Err(error) => return Err(error.into()),
-        }
+        Self::open_with_cap(path, trust_pin, MAX_KEEP_CHECKPOINT_BYTES).await
+    }
+
+    /// Opens or creates a checkpoint at `path` with an explicit byte cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidPath`] for a symlink or non-file, and the
+    /// usual I/O errors otherwise.
+    pub async fn open_with_cap(
+        path: &Path,
+        trust_pin: &KeepTrustPin,
+        max_bytes: u64,
+    ) -> Result<Self, StorageError> {
+        open_checkpoint_file(path).await?;
         Ok(Self {
             path: path.to_path_buf(),
             lock: Mutex::new(()),
             trust_pin: trust_pin.clone(),
+            max_bytes,
         })
+    }
+
+    /// Returns the configured byte cap.
+    #[must_use]
+    pub const fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
+    /// Returns the current file length, failing closed on any error but
+    /// `NotFound`.
+    ///
+    /// A failed probe must never project a zero length: that would let the
+    /// append write past the cap and make every later read fail.
+    async fn current_len(&self) -> Result<u64, StorageError> {
+        match tokio::fs::metadata(&self.path).await {
+            Ok(metadata) => Ok(metadata.len()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Returns the newest stored index for `vault_id`.
@@ -643,10 +712,10 @@ impl FileKeepIndexStore {
         };
         let mut bytes = Vec::new();
         (&mut file)
-            .take(MAX_KEEP_CHECKPOINT_BYTES.saturating_add(1))
+            .take(self.max_bytes.saturating_add(1))
             .read_to_end(&mut bytes)
             .await?;
-        if bytes.len() as u64 > MAX_KEEP_CHECKPOINT_BYTES {
+        if bytes.len() as u64 > self.max_bytes {
             return Err(StorageError::ResourceLimit);
         }
         let complete_len = bytes
@@ -689,10 +758,10 @@ impl FileKeepIndexStore {
         };
         let mut bytes = Vec::new();
         (&mut file)
-            .take(MAX_KEEP_CHECKPOINT_BYTES.saturating_add(1))
+            .take(self.max_bytes.saturating_add(1))
             .read_to_end(&mut bytes)
             .await?;
-        if bytes.len() as u64 > MAX_KEEP_CHECKPOINT_BYTES {
+        if bytes.len() as u64 > self.max_bytes {
             return Err(StorageError::ResourceLimit);
         }
         if bytes.is_empty() || bytes.last() == Some(&b'\n') {
@@ -755,12 +824,11 @@ impl KeepIndexStore for FileKeepIndexStore {
         }
         let mut line = serde_json::to_vec(index)?;
         line.push(b'\n');
-        let projected = tokio::fs::metadata(&self.path)
-            .await
-            .map(|metadata| metadata.len())
-            .unwrap_or(0)
+        let projected = self
+            .current_len()
+            .await?
             .saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
-        if projected > MAX_KEEP_CHECKPOINT_BYTES {
+        if projected > self.max_bytes {
             return Err(StorageError::ResourceLimit);
         }
         let mut options = OpenOptions::new();
@@ -771,7 +839,7 @@ impl KeepIndexStore for FileKeepIndexStore {
         }
         let mut file = options.open(&self.path).await?;
         file.write_all(&line).await?;
-        file.sync_all().await?;
+        sync_checkpoint(&file).await?;
         Ok(())
     }
 
@@ -781,5 +849,246 @@ impl KeepIndexStore for FileKeepIndexStore {
         head: &VerifiedKeepHead<'_>,
     ) -> Result<Option<StoredKeepIndex>, StorageError> {
         FileKeepIndexStore::latest(self, vault_id, head).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keytog_core::castle::{DeviceSigningKey, DeviceWrapKey};
+    use keytog_core::container::VaultId;
+    use keytog_core::keep::{
+        KEEP_BLOB_LEN, KEEP_BLOB_MIME, KeepDevice, KeepGenesis, KeepHead, KeepId, KeepIndex,
+        KeepTrustPin,
+    };
+    use keytog_core::keys::{EpochKey, ObjectDek};
+    use keytog_core::wire::BlobRef;
+
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "keytog-keep-checkpoint-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).expect("test dir");
+            Self(path)
+        }
+
+        fn path(&self, name: &str) -> std::path::PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fixture() -> (KeepTrustPin, KeepHead, EpochKey, DeviceSigningKey) {
+        let principal = DeviceSigningKey::from_seed(&[3; 32]).expect("signing");
+        let device = KeepDevice::new(
+            KeepId::from_bytes([3; 16]),
+            &principal.public_key(),
+            &DeviceWrapKey::from_seed(&[103; 32]).public_key(),
+            1,
+        );
+        let plan = KeepGenesis::generate(
+            "did:plc:abcdefghijklmnopqrstuvwx",
+            VaultId::new([0x11; 16]),
+            &principal,
+            vec![device],
+        )
+        .expect("genesis");
+        let epoch_key = EpochKey::from_bytes(1, *plan.epoch_key().expose_secret());
+        (
+            plan.pin().clone(),
+            plan.head().clone(),
+            epoch_key,
+            principal,
+        )
+    }
+
+    fn stored_index(
+        pin: &KeepTrustPin,
+        head: &KeepHead,
+        epoch_key: &EpochKey,
+        principal: &DeviceSigningKey,
+        seq: u64,
+    ) -> StoredKeepIndex {
+        let verified = head.verified(pin).expect("verified");
+        let bytes = vec![1u8; usize::try_from(KEEP_BLOB_LEN).expect("len")];
+        let blob = BlobRef {
+            cid: atproto_dasl::compute_raw_cid(&bytes).to_string(),
+            mime_type: KEEP_BLOB_MIME.to_string(),
+            size: KEEP_BLOB_LEN,
+        };
+        let index = KeepIndex::seal(
+            pin,
+            &verified,
+            principal,
+            seq,
+            epoch_key,
+            &ObjectDek::from_bytes([9; 32]),
+            vec![blob],
+        )
+        .expect("index");
+        StoredKeepIndex::new(index, pin, &verified).expect("stored index")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_refuses_a_symlink() {
+        let (pin, ..) = fixture();
+        let dir = TestDir::new();
+        let real = dir.path("real.jsonl");
+        std::fs::write(&real, b"").expect("real file");
+        let link = dir.path("link.jsonl");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        assert!(matches!(
+            FileKeepHeadStore::open(&link, &pin).await,
+            Err(StorageError::InvalidPath)
+        ));
+        assert!(matches!(
+            FileKeepIndexStore::open(&link, &pin).await,
+            Err(StorageError::InvalidPath)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn created_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let (pin, ..) = fixture();
+        let dir = TestDir::new();
+        let head_path = dir.path("heads.jsonl");
+        let index_path = dir.path("index.jsonl");
+        FileKeepHeadStore::open(&head_path, &pin)
+            .await
+            .expect("head store");
+        FileKeepIndexStore::open(&index_path, &pin)
+            .await
+            .expect("index store");
+        for path in [&head_path, &index_path] {
+            let mode = std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "{path:?} must be owner-only");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_byte_cap_is_configurable_and_fails_closed() {
+        let (pin, head, ..) = fixture();
+        let dir = TestDir::new();
+        let store = FileKeepHeadStore::open_with_cap(&dir.path("heads.jsonl"), &pin, 32)
+            .await
+            .expect("store");
+        assert_eq!(store.max_bytes(), 32);
+        let stored = StoredKeepHead::new(head, &pin).expect("stored head");
+        assert!(matches!(
+            store.append(&stored).await,
+            Err(StorageError::ResourceLimit)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_torn_index_tail_is_ignored_and_repaired() {
+        let (pin, head, epoch_key, principal) = fixture();
+        let dir = TestDir::new();
+        let path = dir.path("index.jsonl");
+        let store = FileKeepIndexStore::open(&path, &pin).await.expect("store");
+        let first = stored_index(&pin, &head, &epoch_key, &principal, 1);
+        store
+            .append(&first, &head.verified(&pin).expect("head"))
+            .await
+            .expect("append");
+        // A crash can split a multi-byte code point in the trailing line.
+        let mut bytes = std::fs::read(&path).expect("read");
+        bytes.extend_from_slice(&[0xF0, 0x9F, 0x92]);
+        std::fs::write(&path, &bytes).expect("torn write");
+        let latest = store
+            .latest(pin.vault_id_text(), &head.verified(&pin).expect("head"))
+            .await
+            .expect("read")
+            .expect("index");
+        assert_eq!(latest.index().index_seq(), 1);
+        // The next append repairs the torn tail before writing.
+        let second = stored_index(&pin, &head, &epoch_key, &principal, 2);
+        store
+            .append(&second, &head.verified(&pin).expect("head"))
+            .await
+            .expect("append");
+        let text = std::fs::read_to_string(&path).expect("text");
+        assert!(text.ends_with('\n'));
+        assert_eq!(text.lines().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_mid_file_corrupt_index_line_fails_closed() {
+        let (pin, head, epoch_key, principal) = fixture();
+        let dir = TestDir::new();
+        let path = dir.path("index.jsonl");
+        let store = FileKeepIndexStore::open(&path, &pin).await.expect("store");
+        let verified = head.verified(&pin).expect("head");
+        store
+            .append(
+                &stored_index(&pin, &head, &epoch_key, &principal, 1),
+                &verified,
+            )
+            .await
+            .expect("first");
+        store
+            .append(
+                &stored_index(&pin, &head, &epoch_key, &principal, 2),
+                &verified,
+            )
+            .await
+            .expect("second");
+        let text = std::fs::read_to_string(&path).expect("text");
+        let mut lines: Vec<&str> = text.lines().collect();
+        lines[0] = "not json";
+        std::fs::write(&path, lines.join("\n") + "\n").expect("corrupt");
+        assert!(matches!(
+            store.latest(pin.vault_id_text(), &verified).await,
+            Err(StorageError::MalformedArchive)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_forged_head_is_rejected_on_append() {
+        let (pin, head, ..) = fixture();
+        let dir = TestDir::new();
+        let store = FileKeepHeadStore::open(&dir.path("heads.jsonl"), &pin)
+            .await
+            .expect("store");
+        let stored = StoredKeepHead::new(head, &pin).expect("stored head");
+        let mut value = serde_json::to_value(&stored).expect("json");
+        value["head"]["devices"][0]["deviceId"] =
+            serde_json::json!(KeepId::from_bytes([9; 16]).to_text());
+        let mut forged: StoredKeepHead = serde_json::from_value(value).expect("forged");
+        forged.cid = forged.head.record_cid().expect("cid").to_string();
+        assert!(store.append(&forged).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_sync_failure_propagates() {
+        let (pin, head, ..) = fixture();
+        let dir = TestDir::new();
+        let store = FileKeepHeadStore::open(&dir.path("heads.jsonl"), &pin)
+            .await
+            .expect("store");
+        let stored = StoredKeepHead::new(head, &pin).expect("stored head");
+        SYNC_FAILURE.with(|flag| flag.set(true));
+        let result = store.append(&stored).await;
+        SYNC_FAILURE.with(|flag| flag.set(false));
+        assert!(matches!(result, Err(StorageError::Io(_))));
     }
 }
