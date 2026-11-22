@@ -4,9 +4,9 @@ mod keep_support;
 
 use keep_support::{blob, genesis, genesis_two};
 use keytog_core::keep::{
-    JitterPolicy, KeepAuditor, KeepCheckpointStatus, KeepError, KeepHeadCheckpoint, KeepIndex,
-    KeepIndexCheckpoint, KeepKeyring, KeepShredPlan, Kenvelope, compare_head_checkpoint,
-    compare_index_checkpoint,
+    JitterPolicy, KeepAuditor, KeepCheckpointStatus, KeepError, KeepHead, KeepHeadCheckpoint,
+    KeepId, KeepIndex, KeepIndexCheckpoint, KeepKeyring, KeepShredPlan, Kenvelope,
+    compare_head_checkpoint, compare_index_checkpoint,
 };
 use keytog_core::keys::EpochKey;
 
@@ -32,6 +32,37 @@ fn make_index(
         vec![blob(1)],
     )
     .expect("index")
+}
+
+/// Re-signs a Keep record with the P-256 device key derived from `seed`,
+/// replacing the `signatures` array with the same low-S signature format the
+/// crate's signer emits. The content CID excludes `signatures`, so the
+/// signature is computed straight over the mutated record.
+fn resign<T>(record: &T, seed: u8) -> T
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    use p256::ecdsa::signature::Signer;
+
+    let signer = keep_support::signing(seed);
+    let key = signer.did_key();
+    let mut value = keep_support::value(record);
+    let metadata = serde_json::json!({
+        "$type": "dev.keytog.keepSignature",
+        "key": key,
+    });
+    let cid = keytog_core::attest::content_cid(&value, &metadata, keep_support::REPOSITORY)
+        .expect("content cid");
+    let signing_key = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).expect("signing key");
+    let signature: p256::ecdsa::Signature = signing_key.sign(cid.to_bytes().as_slice());
+    let bytes = signature.normalize_s().to_bytes();
+    value["signatures"] = serde_json::json!([{
+        "$type": "dev.keytog.keepSignature",
+        "key": key,
+        "cid": cid.to_string(),
+        "signature": {"$bytes": data_encoding::BASE64.encode(bytes.as_slice())},
+    }]);
+    serde_json::from_value(value).expect("resigned record")
 }
 
 #[test]
@@ -524,9 +555,187 @@ fn the_shred_plan_requires_confirmation_and_inventories_key_records() {
 }
 
 #[test]
-fn cadence_policy_defaults_are_reusable() {
+fn jitter_policy_bounds_are_reusable_and_reject_an_inverted_range() {
     let policy = JitterPolicy::new(0, 100).expect("jitter");
+    assert_eq!(policy.min_ms(), 0);
     assert_eq!(policy.max_ms(), 100);
+    assert!(matches!(
+        JitterPolicy::new(101, 100),
+        Err(keytog_core::castle::CastleError::InvalidCadence)
+    ));
+}
+
+#[test]
+fn a_current_epoch_envelope_for_a_removed_device_is_stale() {
+    let fixture = genesis_two();
+    let verified = fixture.base.verified();
+    let epoch2 = EpochKey::generate(2).expect("epoch");
+    let rotation = verified
+        .revoke_device(
+            &fixture.base.pin,
+            &fixture.base.principal,
+            &fixture.base.head_cid(),
+            &fixture.base.epoch_key,
+            epoch2,
+            KeepId::from_bytes([4u8; 16]),
+        )
+        .expect("revoke second");
+    let verified2 = rotation
+        .head()
+        .verified_successor(&fixture.base.pin, &verified)
+        .expect("successor");
+    let index = make_index(&fixture.base, &verified2, 2, rotation.next_epoch_key());
+
+    // A hostile store re-signs the removed device's pre-rotation envelope at
+    // the current epoch. The record is structurally valid; the auditor must
+    // still count it stale because the recipient is no longer active.
+    let stale: Kenvelope = resign(
+        &keep_support::mutate(&fixture.base.device_envelopes[1], |value| {
+            value["epoch"] = serde_json::json!(2);
+        }),
+        3,
+    );
+    stale
+        .verify(&fixture.base.pin, &verified2)
+        .expect("the re-signed record is structurally valid");
+
+    let report = KeepAuditor::audit(
+        &fixture.base.pin,
+        &verified2,
+        None,
+        None,
+        &[
+            rotation.device_envelopes()[0].clone(),
+            rotation.recovery_envelope().clone(),
+            stale,
+        ],
+        std::slice::from_ref(rotation.epoch_link()),
+        &index,
+    )
+    .expect("audit");
+    assert_eq!(report.stale(), 1);
+    assert_eq!(report.missing(), 0);
+    assert!(!report.is_clean());
+    assert!(report.require_clean().is_err());
+}
+
+#[test]
+fn duplicate_device_signing_or_wrap_keys_are_rejected() {
+    let fixture = genesis_two();
+
+    // A second device claiming the principal's signing key.
+    assert!(matches!(
+        KeepHead::genesis(
+            &fixture.base.pin,
+            &fixture.base.principal,
+            vec![
+                keep_support::device(3, 3, 103, 1),
+                keep_support::device(4, 3, 104, 1),
+            ],
+        ),
+        Err(KeepError::DuplicateDeviceKey)
+    ));
+
+    // A second device claiming the principal's wrap key.
+    assert!(matches!(
+        KeepHead::genesis(
+            &fixture.base.pin,
+            &fixture.base.principal,
+            vec![
+                keep_support::device(3, 3, 103, 1),
+                keep_support::device(4, 4, 103, 1),
+            ],
+        ),
+        Err(KeepError::DuplicateDeviceKey)
+    ));
+}
+
+#[test]
+fn a_pk_recovery_change_is_rejected_even_when_resigned() {
+    let fixture = genesis();
+    let verified = fixture.verified();
+    let plan = verified
+        .add_device(
+            &fixture.pin,
+            &fixture.principal,
+            &fixture.head_cid(),
+            &fixture.epoch_key,
+            keep_support::device(4, 4, 104, 2),
+        )
+        .expect("add device");
+
+    // Control: the re-sign helper reproduces the crate signer, so an
+    // unmutated successor still verifies.
+    let control: KeepHead = resign(plan.head(), 3);
+    control
+        .verified_successor(&fixture.pin, &verified)
+        .expect("control successor verifies");
+
+    // A successor that swaps in another recovery key is rejected on the
+    // recovery-key rule even though an authorized device signed it.
+    let forged: KeepHead = resign(
+        &keep_support::mutate(plan.head(), |value| {
+            value["pkRecovery"]["$bytes"] = serde_json::json!(
+                data_encoding::BASE64.encode(&[0xABu8; keytog_core::keys::XWING_PUBLIC_KEY_LEN])
+            );
+        }),
+        3,
+    );
+    assert!(matches!(
+        forged.verified_successor(&fixture.pin, &verified),
+        Err(KeepError::RecoveryKeyMismatch)
+    ));
+}
+
+#[test]
+fn a_newly_added_device_cannot_sign_its_own_enrollment() {
+    let fixture = genesis();
+    let verified = fixture.verified();
+    let plan = verified
+        .add_device(
+            &fixture.pin,
+            &fixture.principal,
+            &fixture.head_cid(),
+            &fixture.epoch_key,
+            keep_support::device(4, 4, 104, 2),
+        )
+        .expect("add device");
+
+    // The head that enrolls device 4 is re-signed by device 4 itself; it was
+    // not active in the predecessor, so the successor proof must refuse it.
+    let self_enrolled: KeepHead = resign(plan.head(), 4);
+    assert!(matches!(
+        self_enrolled.verified_successor(&fixture.pin, &verified),
+        Err(KeepError::UnauthorizedSender)
+    ));
+}
+
+#[test]
+fn keep_secret_types_redact_debug_output_and_zeroize_on_drop() {
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+
+    let epoch_key = EpochKey::from_bytes(7, [0xAB; 32]);
+    let secret_hex = hex::encode([0xABu8; 32]);
+    let rendered = format!("{epoch_key:?}");
+    assert_eq!(rendered, "EpochKey([REDACTED])");
+    assert!(!rendered.contains(&secret_hex));
+    assert!(!format!("{epoch_key}").contains(&secret_hex));
+    assert_zeroize_on_drop::<EpochKey>();
+
+    let mut keyring = KeepKeyring::new();
+    keyring.insert_epoch(7, &epoch_key).expect("insert");
+    let rendered = format!("{keyring:?}");
+    assert!(!rendered.contains(&secret_hex));
+    assert!(rendered.contains("epochs"));
+    assert_zeroize_on_drop::<KeepKeyring>();
+
+    let root = keytog_core::keys::RootSeed::from_bytes([0xCD; 32]);
+    let shares = keytog_core::shamir::split(&root, 3, 5).expect("shares");
+    let rendered = format!("{:?}", shares[0]);
+    assert!(!rendered.contains(&hex::encode([0xCDu8; 32])));
+    assert!(rendered.contains("threshold: 3"));
+    assert!(rendered.contains("[REDACTED]"));
+    assert_zeroize_on_drop::<keytog_core::shamir::Share>();
 }
 
 #[test]
