@@ -5,6 +5,13 @@
 **Seams under test:** Seam 1 (`keytog-core` adversarial snapshot analyzer + corpus replay), Seam 2 (`keytog-atproto` full deployment simulation, countermeasure ablations, chaos + §17.4 resilience, OAuth/DPoP, `S3ReplicaAdapter`, `KeepRepository::resplit_recovery`), and the `keytog-cli` + docs seam (usability tasks, runbooks, release gate).
 **State machines:** SM-31–SM-36 in `plans/STATE-MACHINES.md` (adversarial harness, fuzz/corpus frame, OAuth/DPoP session with `use_dpop_nonce`, S3 conditional-write journal, `pk_recovery` re-split with mandatory epoch rotation, and Space-preferred default with matrix-staleness check), incorporating the findings in `plans/REVIEW-2026-11-18-PHASE-6-PLAN.md`.
 
+Carry forward the [Phase 5 transfer safety contract](PHASE-5.md#transfer-safety-contract-5b4).
+The S3 adapter must preserve its snapshot, publication and recovery
+guarantees. Account-loss drills use synthetic isolated fixtures. Scope any
+public fallback to a newly initialized vault with no existing placement.
+Existing vaults retain their pinned disclosure scope when a Space profile
+changes or becomes unavailable.
+
 ## Goal
 
 Close SPEC §16 Phase 6 + Phase 7 plus the deferred hardening backlog in one phase:

@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-18
 **Scope:** `plans/PHASE-5.md`, `plans/PHASE-5-SPLIT.md`, `plans/STATE-MACHINES.md` (`SM-25`–`SM-30`), and cross-phase interactions with `28cc75b` (`crates/keytog-core`, `crates/keytog-atproto`, `crates/keytog-cli`, `Cargo.toml`, `deny.toml`), `plans/PHASE-4.md`, `plans/PHASE-6.md`, `plans/USER-MISTAKES.md`, and `plans/SPEC-atproto-town-castle-keep-v0.1.md`.
-**Status:** Resolved in `plans/PHASE-5.md`, `plans/PHASE-5-SPLIT.md`, `plans/STATE-MACHINES.md`, `plans/ROADMAP.md`, and `CONTEXT.md` on 2026-11-18. Implementers of Phase 5 tracks (`phase-5-cli-backup` and `phase-5-space-sync`) must enforce every resolution below in code and tests.
+**Status:** Resolved in `plans/PHASE-5.md`, `plans/PHASE-5-SPLIT.md`, `plans/STATE-MACHINES.md`, `plans/ROADMAP.md`, and `CONTEXT.md` on 2026-11-18. The [2026-11-22 integrity review](REVIEW-2026-11-22-PHASE-5-INTEGRITY.md) and current Phase 5 plan supersede the affected contracts below.
 
 ## 1. Verdict
 
