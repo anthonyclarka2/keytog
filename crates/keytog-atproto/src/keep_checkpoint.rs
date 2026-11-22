@@ -19,18 +19,10 @@ use keytog_core::keep::{
     VerifiedKeepHead,
 };
 use serde::{Deserialize, Serialize};
-use tokio::fs::OpenOptions;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
-use crate::anchor_store::{ensure_directory, set_owner_only, sync_directory};
+use crate::append_log;
 use crate::storage::StorageError;
-
-fn checkpoint_parent(path: &Path) -> &Path {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-}
 
 /// Default maximum bytes read from or written to a local Keep checkpoint.
 ///
@@ -41,48 +33,6 @@ fn checkpoint_parent(path: &Path) -> &Path {
 /// [`keytog_core::keep::KeepCheckpointStatus::Capacity`] and refuses mutations
 /// instead of making verified data unreadable.
 pub const MAX_KEEP_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Syncs a checkpoint file, with a unit-test fault seam.
-async fn sync_checkpoint(file: &tokio::fs::File) -> std::io::Result<()> {
-    #[cfg(test)]
-    if SYNC_FAILURE.with(std::cell::Cell::get) {
-        return Err(std::io::Error::other("injected checkpoint sync failure"));
-    }
-    file.sync_all().await
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Forces the next checkpoint `sync_all` to fail. Unit tests only.
-    static SYNC_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Creates a checkpoint file owner-only and refuses to follow a symlink.
-async fn open_checkpoint_file(path: &Path) -> Result<(), StorageError> {
-    let parent = checkpoint_parent(path);
-    ensure_directory(parent).await?;
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Err(StorageError::InvalidPath);
-            }
-            set_owner_only(path).await?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            }
-            let file = options.open(path).await?;
-            file.sync_all().await?;
-            sync_directory(parent).await?;
-        }
-        Err(error) => return Err(error.into()),
-    }
-    Ok(())
-}
 
 /// A verified Keep head and its ATProto record CID.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -286,7 +236,7 @@ impl FileKeepHeadStore {
         trust_pin: &KeepTrustPin,
         max_bytes: u64,
     ) -> Result<Self, StorageError> {
-        open_checkpoint_file(path).await?;
+        append_log::open_or_create(path).await?;
         Ok(Self {
             path: path.to_path_buf(),
             lock: Mutex::new(()),
@@ -324,33 +274,7 @@ impl FileKeepHeadStore {
     }
 
     async fn read_heads(&self, vault_id: &str) -> Result<Vec<StoredKeepHead>, StorageError> {
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = match options.open(&self.path).await {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
-        let mut bytes = Vec::new();
-        (&mut file)
-            .take(self.max_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .await?;
-        if bytes.len() as u64 > self.max_bytes {
-            return Err(StorageError::ResourceLimit);
-        }
-        // Drop an incomplete trailing line as raw bytes. A torn write can split
-        // a multi-byte code point, so UTF-8 must wait until after truncation.
-        let complete_len = bytes
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .map_or(0, |index| index + 1);
-        let text = std::str::from_utf8(&bytes[..complete_len])
-            .map_err(|_| StorageError::MalformedArchive)?;
+        let text = append_log::read_complete(&self.path, self.max_bytes).await?;
 
         let mut parsed = Vec::new();
         for line in text.lines() {
@@ -375,36 +299,7 @@ impl FileKeepHeadStore {
     }
 
     async fn repair_partial_line(&self) -> Result<(), StorageError> {
-        let mut options = OpenOptions::new();
-        options.read(true).write(true);
-        #[cfg(unix)]
-        {
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = match options.open(&self.path).await {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        let mut bytes = Vec::new();
-        (&mut file)
-            .take(self.max_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .await?;
-        if bytes.len() as u64 > self.max_bytes {
-            return Err(StorageError::ResourceLimit);
-        }
-        if bytes.is_empty() || bytes.last() == Some(&b'\n') {
-            return Ok(());
-        }
-        let complete_len = bytes
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .map_or(0, |index| index + 1);
-        file.set_len(complete_len as u64).await?;
-        file.sync_all().await?;
-        sync_directory(checkpoint_parent(&self.path)).await?;
-        Ok(())
+        append_log::repair_partial_line(&self.path, self.max_bytes).await
     }
 
     async fn current_len(&self) -> Result<u64, StorageError> {
@@ -487,16 +382,7 @@ impl KeepHeadStore for FileKeepHeadStore {
         if projected > self.max_bytes {
             return Err(StorageError::ResourceLimit);
         }
-        let mut options = OpenOptions::new();
-        options.append(true);
-        #[cfg(unix)]
-        {
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = options.open(&self.path).await?;
-        file.write_all(&line).await?;
-        sync_checkpoint(&file).await?;
-        Ok(())
+        append_log::append_line(&self.path, &line, self.max_bytes).await
     }
 
     async fn latest(&self, vault_id: &str) -> Result<Option<StoredKeepHead>, StorageError> {
@@ -652,7 +538,7 @@ impl FileKeepIndexStore {
         trust_pin: &KeepTrustPin,
         max_bytes: u64,
     ) -> Result<Self, StorageError> {
-        open_checkpoint_file(path).await?;
+        append_log::open_or_create(path).await?;
         Ok(Self {
             path: path.to_path_buf(),
             lock: Mutex::new(()),
@@ -665,19 +551,6 @@ impl FileKeepIndexStore {
     #[must_use]
     pub const fn max_bytes(&self) -> u64 {
         self.max_bytes
-    }
-
-    /// Returns the current file length, failing closed on any error but
-    /// `NotFound`.
-    ///
-    /// A failed probe must never project a zero length: that would let the
-    /// append write past the cap and make every later read fail.
-    async fn current_len(&self) -> Result<u64, StorageError> {
-        match tokio::fs::metadata(&self.path).await {
-            Ok(metadata) => Ok(metadata.len()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
-            Err(error) => Err(error.into()),
-        }
     }
 
     /// Returns the newest stored index for `vault_id`.
@@ -699,31 +572,7 @@ impl FileKeepIndexStore {
         vault_id: &str,
         head: &VerifiedKeepHead<'_>,
     ) -> Result<Vec<StoredKeepIndex>, StorageError> {
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = match options.open(&self.path).await {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
-        let mut bytes = Vec::new();
-        (&mut file)
-            .take(self.max_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .await?;
-        if bytes.len() as u64 > self.max_bytes {
-            return Err(StorageError::ResourceLimit);
-        }
-        let complete_len = bytes
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .map_or(0, |index| index + 1);
-        let text = std::str::from_utf8(&bytes[..complete_len])
-            .map_err(|_| StorageError::MalformedArchive)?;
+        let text = append_log::read_complete(&self.path, self.max_bytes).await?;
 
         let mut indexes: Vec<StoredKeepIndex> = Vec::new();
         for line in text.lines() {
@@ -745,36 +594,7 @@ impl FileKeepIndexStore {
     }
 
     async fn repair_partial_line(&self) -> Result<(), StorageError> {
-        let mut options = OpenOptions::new();
-        options.read(true).write(true);
-        #[cfg(unix)]
-        {
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = match options.open(&self.path).await {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        let mut bytes = Vec::new();
-        (&mut file)
-            .take(self.max_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .await?;
-        if bytes.len() as u64 > self.max_bytes {
-            return Err(StorageError::ResourceLimit);
-        }
-        if bytes.is_empty() || bytes.last() == Some(&b'\n') {
-            return Ok(());
-        }
-        let complete_len = bytes
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .map_or(0, |index| index + 1);
-        file.set_len(complete_len as u64).await?;
-        file.sync_all().await?;
-        sync_directory(checkpoint_parent(&self.path)).await?;
-        Ok(())
+        append_log::repair_partial_line(&self.path, self.max_bytes).await
     }
 }
 
@@ -824,23 +644,7 @@ impl KeepIndexStore for FileKeepIndexStore {
         }
         let mut line = serde_json::to_vec(index)?;
         line.push(b'\n');
-        let projected = self
-            .current_len()
-            .await?
-            .saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
-        if projected > self.max_bytes {
-            return Err(StorageError::ResourceLimit);
-        }
-        let mut options = OpenOptions::new();
-        options.append(true);
-        #[cfg(unix)]
-        {
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = options.open(&self.path).await?;
-        file.write_all(&line).await?;
-        sync_checkpoint(&file).await?;
-        Ok(())
+        append_log::append_line(&self.path, &line, self.max_bytes).await
     }
 
     async fn latest(
@@ -1086,9 +890,9 @@ mod tests {
             .await
             .expect("store");
         let stored = StoredKeepHead::new(head, &pin).expect("stored head");
-        SYNC_FAILURE.with(|flag| flag.set(true));
+        crate::append_log::set_sync_failure(true);
         let result = store.append(&stored).await;
-        SYNC_FAILURE.with(|flag| flag.set(false));
+        crate::append_log::set_sync_failure(false);
         assert!(matches!(result, Err(StorageError::Io(_))));
     }
 }

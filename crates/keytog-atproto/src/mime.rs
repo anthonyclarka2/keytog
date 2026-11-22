@@ -6,8 +6,11 @@
 //! only after the store reports `application/octet-stream` with the exact
 //! ciphertext size.
 
+use async_trait::async_trait;
+use keytog_core::castle::JitterPolicy;
 use serde_json::Value;
 
+use crate::castle_session::SessionDelay;
 use crate::storage::{BlobRef, RecordRef, StorageAdapter, StorageError};
 
 /// MIME type a sealed ciphertext must be stored under.
@@ -88,6 +91,49 @@ pub async fn store_blob_with_mime_gate<A: StorageAdapter>(
     Err(StorageError::MimeNotGeneric)
 }
 
+/// Paces every chunk upload inside the fixed-attempt MIME gate.
+///
+/// The session applies cadence jitter here; non-session callers use
+/// [`NoPacing`]. One gate implementation means the fixed-attempt, abort, and
+/// empty-object rules cannot drift between callers.
+#[async_trait]
+pub trait UploadPacer: Send + Sync {
+    /// Runs before one chunk upload request.
+    ///
+    /// # Errors
+    ///
+    /// Returns a pacing error, which aborts the gate.
+    async fn before_chunk(&self) -> Result<(), StorageError>;
+}
+
+/// A pacer that does nothing.
+pub struct NoPacing;
+
+#[async_trait]
+impl UploadPacer for NoPacing {
+    async fn before_chunk(&self) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
+/// Applies a Keep/Castle jitter policy through a [`SessionDelay`] seam.
+pub struct JitterPacing<'a> {
+    /// Delay seam.
+    pub delay: &'a dyn SessionDelay,
+    /// Jitter policy.
+    pub jitter: &'a JitterPolicy,
+}
+
+#[async_trait]
+impl UploadPacer for JitterPacing<'_> {
+    async fn before_chunk(&self) -> Result<(), StorageError> {
+        self.delay
+            .delay(self.jitter.sample().map_err(StorageError::Castle)?)
+            .await;
+        Ok(())
+    }
+}
+
 /// Seals one whole object, uploads every chunk on every fixed attempt, and
 /// returns the first complete all-generic attempt.
 ///
@@ -107,18 +153,44 @@ pub async fn store_blob_with_mime_gate<A: StorageAdapter>(
 /// sealer/adapter error.
 pub async fn store_object_with_fixed_mime_attempts<A, S>(
     adapter: &A,
-    mut seal: S,
+    seal: S,
     max_attempts: usize,
 ) -> Result<Vec<BlobRef>, StorageError>
 where
     A: StorageAdapter,
     S: FnMut() -> Result<Vec<Vec<u8>>, StorageError>,
 {
+    store_object_with_fixed_mime_attempts_paced(adapter, seal, max_attempts, &NoPacing)
+        .await
+        .map(|(references, _)| references)
+}
+
+/// Seals one whole object through the gate and reports the observed uploads.
+///
+/// Returns the accepted references and the exact number of `upload_blob`
+/// requests issued, so a caller can compare its accounting against the adapter.
+///
+/// # Errors
+///
+/// Returns the same errors as [`store_object_with_fixed_mime_attempts`], plus
+/// a pacer error.
+pub async fn store_object_with_fixed_mime_attempts_paced<A, S, P>(
+    adapter: &A,
+    mut seal: S,
+    max_attempts: usize,
+    pacer: &P,
+) -> Result<(Vec<BlobRef>, usize), StorageError>
+where
+    A: StorageAdapter,
+    S: FnMut() -> Result<Vec<Vec<u8>>, StorageError>,
+    P: UploadPacer + ?Sized,
+{
     if max_attempts == 0 {
         return Err(StorageError::Config("max_attempts must be positive"));
     }
 
     let mut accepted = None;
+    let mut observed = 0usize;
     for _ in 0..max_attempts {
         let chunks = seal()?;
         if chunks.is_empty() {
@@ -127,7 +199,9 @@ where
         let mut references = Vec::with_capacity(chunks.len());
         let mut all_generic = true;
         for chunk in &chunks {
+            pacer.before_chunk().await?;
             let reference = adapter.upload_blob(chunk, GENERIC_MIME).await?;
+            observed += 1;
             verify_blob_reference(&reference, chunk)?;
             if reference.mime_type != GENERIC_MIME {
                 all_generic = false;
@@ -138,7 +212,9 @@ where
             accepted = Some(references);
         }
     }
-    accepted.ok_or(StorageError::MimeNotGeneric)
+    accepted
+        .map(|references| (references, observed))
+        .ok_or(StorageError::MimeNotGeneric)
 }
 
 /// Seals an object through the fixed-attempt gate, then creates a record using
@@ -470,6 +546,40 @@ mod tests {
             attempt = attempt.wrapping_add(1);
             Ok(vec![vec![attempt; 24], vec![attempt.wrapping_add(1); 24]])
         }
+    }
+
+    struct CountingPacer(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl UploadPacer for CountingPacer {
+        async fn before_chunk(&self) -> Result<(), StorageError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn object_gate_reports_observed_uploads_and_paces_every_chunk() {
+        let adapter = FakeAdapter::new(&[GENERIC_MIME; 6]);
+        let pacer = CountingPacer(std::sync::atomic::AtomicUsize::new(0));
+        let (references, observed) =
+            store_object_with_fixed_mime_attempts_paced(&adapter, object_sealer(), 3, &pacer)
+                .await
+                .expect("gate");
+        assert_eq!(references.len(), 2);
+        assert_eq!(observed, 6);
+        assert_eq!(adapter.upload_count(), 6);
+        assert_eq!(pacer.0.load(std::sync::atomic::Ordering::SeqCst), 6);
+    }
+
+    #[tokio::test]
+    async fn object_gate_rejects_an_empty_object_before_uploading() {
+        let adapter = FakeAdapter::new(&[]);
+        assert!(matches!(
+            store_object_with_fixed_mime_attempts(&adapter, || Ok(Vec::new()), 3).await,
+            Err(StorageError::InvalidRecord)
+        ));
+        assert_eq!(adapter.upload_count(), 0);
     }
 
     #[tokio::test]

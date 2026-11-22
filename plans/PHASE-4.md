@@ -611,6 +611,10 @@ Neither is a PDS record.
     report `Capacity` (`is_checked = false`), keep the state readable, and
     refuse mutations. The cap is configurable with `open_with_cap`; it bounds
     the local rollback window, not readability.
+  - All append-only JSONL stores share `keytog_atproto::append_log`: owner-only
+    create, `O_NOFOLLOW`, capped read, raw-byte torn-tail truncation before
+    UTF-8 decoding, repair-before-append, and `fsync`. The Keep, Castle, and
+    Town-anchor stores cannot drift on those rules.
   - Lower sequence, equal-sequence CID mismatch, broken `prev`, or epoch
     regression → fail closed (`KeepError::HeadRollback`,
     `KeepError::HeadEquivocation`, `KeepError::IndexRollback`,
