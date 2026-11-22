@@ -26,7 +26,6 @@ use std::collections::BTreeSet;
 
 use crate::castle_session::SessionDelay;
 use crate::keep_repo::{CheckedKeepState, KeepKeySource, KeepRepository, LiveKeepObjects};
-use crate::mime::GENERIC_MIME;
 use crate::storage::{StorageAdapter, StorageError};
 
 /// A real object written by a session.
@@ -409,39 +408,26 @@ impl<'a> KeepSessionExecutor<'a> {
         attempts: u8,
         jitter: &JitterPolicy,
     ) -> Result<(Vec<BlobRef>, usize), StorageError> {
-        let mut accepted = None;
-        let mut observed = 0usize;
-        for _ in 0..attempts {
-            let sealed = seal_object_with_min_padding(
-                plaintext,
-                dek,
-                context,
-                u32::try_from(padded).map_err(|_| StorageError::CadenceUnsatisfiable)?,
-            )?;
-            if sealed.chunks().len() != padded {
-                return Err(StorageError::CadenceUnsatisfiable);
-            }
-            let mut references = Vec::with_capacity(padded);
-            let mut all_generic = true;
-            for chunk in sealed.chunks() {
-                self.delay
-                    .delay(jitter.sample().map_err(StorageError::Castle)?)
-                    .await;
-                let reference = adapter.upload_blob(chunk, GENERIC_MIME).await?;
-                observed += 1;
-                crate::mime::verify_blob_reference(&reference, chunk)?;
-                if reference.mime_type != GENERIC_MIME {
-                    all_generic = false;
+        // One gate implementation: the session supplies pacing, and the shared
+        // helper owns the fixed-attempt, empty-object, and size/CID rules.
+        let pacer = crate::mime::JitterPacing {
+            delay: self.delay,
+            jitter,
+        };
+        let chunks = u32::try_from(padded).map_err(|_| StorageError::CadenceUnsatisfiable)?;
+        crate::mime::store_object_with_fixed_mime_attempts_paced(
+            adapter,
+            || {
+                let sealed = seal_object_with_min_padding(plaintext, dek, context, chunks)?;
+                if sealed.chunks().len() != padded {
+                    return Err(StorageError::CadenceUnsatisfiable);
                 }
-                references.push(reference);
-            }
-            if all_generic && accepted.is_none() {
-                accepted = Some(references);
-            }
-        }
-        accepted
-            .map(|references| (references, observed))
-            .ok_or(StorageError::MimeNotGeneric)
+                Ok(sealed.into_chunks())
+            },
+            usize::from(attempts),
+            &pacer,
+        )
+        .await
     }
 }
 
