@@ -38,7 +38,7 @@ pub use keep_checkpoint::{
 };
 pub use keep_repo::{
     CheckedKeepState, DEFAULT_MAX_HEAD_CHAIN, KeepKeySource, KeepLoadLimits, KeepObject,
-    KeepRepository, KeepState, KeepUpdate, MAX_KEEP_UPDATE_RECORDS,
+    KeepRebuild, KeepRepository, KeepState, KeepUpdate, LiveKeepObjects, MAX_KEEP_UPDATE_RECORDS,
 };
 pub use keep_session::{
     KeepExistingObject, KeepRealObject, KeepSessionExecutor, KeepSessionOutcome,

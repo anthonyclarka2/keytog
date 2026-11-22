@@ -25,7 +25,7 @@ use keytog_core::wire::BlobRef;
 use std::collections::BTreeSet;
 
 use crate::castle_session::SessionDelay;
-use crate::keep_repo::{CheckedKeepState, KeepKeySource, KeepRepository};
+use crate::keep_repo::{CheckedKeepState, KeepKeySource, KeepRepository, LiveKeepObjects};
 use crate::mime::GENERIC_MIME;
 use crate::storage::{StorageAdapter, StorageError};
 
@@ -158,7 +158,25 @@ impl<'a> KeepSessionExecutor<'a> {
             &crate::keep_repo::KeepLoadLimits::default(),
         )
         .await?;
+        // The decrypted index does not name a `kitem` committed before a crashed
+        // `put_index`, so the duplicate gate also scans the live records. Two
+        // items for one object identifier would brick `rebuild_index`.
+        let mut live = LiveKeepObjects::new(
+            KeepRepository::live_object_ids(
+                adapter,
+                trust_pin,
+                state,
+                &crate::keep_repo::KeepLoadLimits::default(),
+            )
+            .await?,
+        );
+        for entry in &entries {
+            live.insert(entry.object_id());
+        }
         let mut indexed: BTreeSet<KeepId> = entries.iter().map(KeepIndexEntry::object_id).collect();
+        // Object identifiers this session plans to write. `live` stays the
+        // repository set until each write commits.
+        let mut planned: BTreeSet<KeepId> = BTreeSet::new();
         // Preflight every object's true bucket, its KBP1 framing, and the
         // projected index before any write. Placeholder record keys only size
         // the projected index; actual rkeys are minted by `Kitem::seal` and are
@@ -183,9 +201,10 @@ impl<'a> KeepSessionExecutor<'a> {
         let mut projected = entries.clone();
         let mut placeholder = 0u64;
         for object in real {
-            if !indexed.insert(object.object_id) {
-                return Err(KeepError::IndexSequence.into());
+            if live.contains(&object.object_id) || !planned.insert(object.object_id) {
+                return Err(KeepError::DuplicateObjectId.into());
             }
+            indexed.insert(object.object_id);
             let mut rkey = placeholder_rkey(placeholder);
             placeholder = placeholder.saturating_add(1);
             while !reserved.insert(rkey) {
@@ -238,7 +257,8 @@ impl<'a> KeepSessionExecutor<'a> {
             self.delay
                 .delay(jitter.sample().map_err(StorageError::Castle)?)
                 .await;
-            KeepRepository::append_item(adapter, trust_pin, state, &item).await?;
+            KeepRepository::append_item(adapter, trust_pin, state, &item, &live).await?;
+            live.insert(item.object_id());
             entries.push(KeepIndexEntry::new(item.object_id(), item.rkey()));
             items.push(item);
         }

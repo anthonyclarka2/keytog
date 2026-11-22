@@ -72,7 +72,7 @@ note below).
 | --- | --- |
 | Keep head authority | Principal devices sign `keepHead`, `kenvelope`, `keepEpochLink`, `kitem`, and `keepIndex`. No TAK. `KeepTrustPin` pins `vault_id`, `pk_recovery`, `repository_did`, and the enrolled `principal_device_did_key` (`DevicePublicKey`), from enrollment or caller configuration, never from the PDS. Genesis (`headSeq = 1`) must be signed by the pinned `principal_device_did_key`. Every successor head (`headSeq + 1`) must be signed by a device that was already active in the previous verified head at `headSeq`, so a newly added device cannot sign the head that enrolls itself and a revoked device cannot sign after removal. On an uncheckpointed load (`NoCheckpoint`) or across a sequence gap (`Gap`) at `headSeq > 1`, the head must be signed by the pinned `principal_device_did_key` (still active with `addedAtSeq == 1`) until a contiguous checkpoint chain establishes successor device authority. `pk_recovery` is immutable after genesis. |
 | Recovery | Default 3-of-5 (`DEFAULT_THRESHOLD=3`, `DEFAULT_SHARE_COUNT=5`, max 10). `combine` requires exactly `k` shares; more than `k` is `WrongShareCount`. `Share` exposes `set_id()`, `threshold()`, and `count()` getters alongside `id()` for ceremony and `doctor` inspection. Fewer-than-`k` shares alone leak 0 bits; with the public `pk_recovery`, recovery security is computational (~128-bit PQ against XWing inversion), not information-theoretic (D8). |
-| Keep index & cadence | A singleton sealed `tck-frame/v1` object (`KIP1`), encrypted under a fresh random `ObjectDek` wrapped under `K_keep_e`. Not a header scan and not HKDF-derived. Its 16-byte `ObjectContext.object_id` is `b"keepidx1" \|\| index_seq.to_be_bytes()`. Every Keep session ends with 1 trailing `keepIndex` CAS write at `indexSeq + 1` under a fresh DEK (incorporating new `kitem`s if any were written, or re-sealing the existing entry list as a no-op if not). `KeepRepository` provides `append_item`, `put_index`, and `rebuild_index` (the crash-recovery path when a write stops between `kitem` and `keepIndex`). |
+| Keep index & cadence | A singleton sealed `tck-frame/v1` object (`KIP1`), encrypted under a fresh random `ObjectDek` wrapped under `K_keep_e`. Not a header scan and not HKDF-derived. Its 16-byte `ObjectContext.object_id` is `b"keepidx1" \|\| index_seq.to_be_bytes()`. Every Keep session ends with 1 trailing `keepIndex` CAS write at `indexSeq + 1` under a fresh DEK (incorporating new `kitem`s if any were written, or re-sealing the existing entry list as a no-op if not). `KeepRepository` provides `append_item`, `delete_item`, `put_index`, `live_object_ids`, and `rebuild_index` (the crash-recovery path when a write stops between `kitem` and `keepIndex`). `MAX_KEEP_INDEX_ENTRIES` (13 443) is the exact capacity of a 1 MiB `KIP1` payload, and `KeepLoadLimits.max_objects` may not be configured below it. |
 | Crypto-shredding | Whole-Keep terminal library operation: `KeepShredPlan` (requiring `confirmed = true`) plus `KeepRepository::shred` (requiring `&CheckedKeepState<'_>` and `&mut KeepKeyring`) deletes all `kenvelope` records, all `keepEpochLink` records, and `keepIndex` for the vault under a head-pinned store-revision CAS, and zeroizes all in-memory epoch keys in `KeepKeyring`. CLI typed confirmation is Phase 5. Shredding is irreversible by design. |
 | Epoch/key custody | `K_keep_e` lives only in device memory (`EpochKey` bound to `e`, rejecting all-zero bytes) and as wrapped ciphertext. Recovered `K_root` reconstructs `sk_recovery` for unwrapping only and is zeroized immediately; recovery never exposes `K_root` to the PDS. |
 | Work split | **Two tracks**: Track A core (`keytog-core`) and Track B storage/integration (`keytog-atproto`). See `plans/PHASE-4-SPLIT.md`. |
@@ -446,13 +446,17 @@ pinned `pk_recovery` check.
    principal device.
 7. Seal the genesis `keepIndex` (`indexSeq=1`, `epoch=1`, empty entry list)
    with a fresh `ObjectDek` and upload its 1 MiB chunk through the MIME gate.
-8. Run `KeepAuditor::audit` on the genesis set before writing records. Write
-   envelopes first, then `keepHead`, then `keepIndex`, and append both
-   `StoredKeepHead` and `StoredKeepIndex` to the local checkpoints. `keepHead`
-   is the vault commit point; orphan envelopes before it are ignored. Zeroize
+8. Run `KeepAuditor::audit` on the genesis set before writing records. Reject
+   the write when `keepHead`, `keepIndex`, or any `kenvelope` already exists
+   (`AlreadyExists`), then commit envelopes → `keepHead` → `keepIndex` as one
+   `apply_writes_at` revision-CAS batch and re-read every record to verify the
+   batch took effect. Both singletons and the full envelope set are preflighted
+   because an interrupted pre-batch genesis leaves valid epoch-1 envelopes that
+   a second ceremony would duplicate with different epoch keys. Append both
+   `StoredKeepHead` and `StoredKeepIndex` to the local checkpoints. Zeroize
    `K_root` and `sk_recovery` before returning the genesis plan.
-   `KeepRepository::initialize` is not idempotent: a retry after partial
-   `create_record` staging returns `AlreadyExists`.
+   `KeepRepository::initialize` is not idempotent: a retry after any partial
+   staging returns `AlreadyExists` with no record written.
 
 The core API returns `KeepGenesis` (head, envelopes, shares, and initial
 `EpochKey`) while `K_root` and `sk_recovery` are zeroized inside `KeepGenesis::generate`.
@@ -525,7 +529,12 @@ and recovery `kenvelope`s. No Shamir ceremony.
 7. If a crash occurs after a `kitem` write and before `put_index` commits,
    `KeepRepository::rebuild_index` scans verified `kitem` records in the
    repository, reconstructs the `(objectId, rkey)` entry list, seals a new
-   `KeepIndex` at `indexSeq + 1`, and commits it with `swap_cid`.
+   `KeepIndex` at `indexSeq + 1`, and commits it with `swap_cid`. The scan
+   verifies records and signatures but downloads no blobs: the `kitem`
+   signature binds its blob references and liveness is re-checked at
+   `load_object`, so one withheld blob cannot wedge recovery. A duplicate
+   `objectId` resolves deterministically (highest `senderHeadSeq`, then record
+   CID) and the superseded rkeys are reported for `delete_item`.
 
 ### Recovery
 
@@ -888,9 +897,11 @@ and add `StorageError::Keep(#[from] KeepError)`.
 
 **Test (Red):**
 
-- `initialize` audits the genesis set, writes envelopes → head → index, then
-  appends both checkpoints; failure before head leaves no visible Keep; retry
-  after partial staging returns `AlreadyExists` (documented non-idempotent).
+- `initialize` audits the genesis set, preflights both singletons and the
+  envelope collection, writes envelopes → head → index as one revision-CAS
+  batch, verifies every write by re-reading it, then appends both checkpoints;
+  a retry against an initialized or head-less partial vault returns
+  `AlreadyExists` and stages nothing.
 - `load_state` validates AT-URIs, collections, rkeys, signatures, limits;
   loads head, current `kenvelope`s, full epoch chain, and `keepIndex`; runs
   `KeepAuditor::audit`; sets `rollback_checked = true` only when **both** head
@@ -913,15 +924,21 @@ and add `StorageError::Keep(#[from] KeepError)`.
 **Test (Red):**
 
 - `append_item` verifies all blobs exist with exact size and raw CID before
-  writing `kitem`, re-checks `keepHead` CID == `state.head_cid()`, and commits
-  with a store-revision CAS (`apply_writes_at`).
+  writing `kitem`, refuses an object identifier already named by a live
+  `kitem` (`DuplicateObjectId`, from a caller-supplied `LiveKeepObjects` set
+  built from the decrypted index plus `live_object_ids`), re-checks `keepHead`
+  CID == `state.head_cid()`, and commits with a store-revision CAS
+  (`apply_writes_at`).
 - `put_index` verifies `keepIndex` and its blobs, requires
   `indexSeq == state.index().index_seq() + 1` and `epoch == state.head().epoch()`,
   re-checks `keepHead` CID == `state.head_cid()`, CAS-updates `keepIndex` with
   `swap_cid = Some(state.index_cid())`, and appends to `KeepIndexStore`.
 - `rebuild_index` recovers from a simulated crash between `append_item` and
-  `put_index`: scans all verified `kitem`s, rebuilds the `KIP1` entry list at
-  `indexSeq + 1`, commits via `put_index`, and restores `list_objects` parity.
+  `put_index` without reading any blob: scans all verified `kitem`s, resolves
+  duplicate object identifiers deterministically, rebuilds the `KIP1` entry
+  list at `indexSeq + 1`, commits via `put_index`, restores `list_objects`
+  parity, and reports superseded rkeys. `delete_item` removes an orphan or
+  superseded `kitem` and re-reads it to prove the deletion took effect.
 - `list_objects` decrypts the singleton `keepIndex` (resolving historical epoch
   keys if the head rotated after the last index write) and returns verified
   `KeepIndexEntry` items; `load_object` verifies `kitem` CIDs/sizes/AAD/count/`objectId`

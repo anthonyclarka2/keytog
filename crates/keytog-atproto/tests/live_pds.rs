@@ -21,8 +21,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use keytog_atproto::{
     AnchorPublisher, BlobRef, CastleKeySource, CastleLoadLimits, CastleRepository, CastleUpdate,
     FileAnchorPublisher, FileCastleHeadStore, FileKeepHeadStore, FileKeepIndexStore, KeepKeySource,
-    KeepLoadLimits, KeepRepository, PdsConfig, PublicPdsAdapter, ResponseLimits, StorageAdapter,
-    StorageError, TownLoadLimits, TownRepository, store_blob_with_mime_gate,
+    KeepLoadLimits, KeepRepository, LiveKeepObjects, PdsConfig, PublicPdsAdapter, ResponseLimits,
+    StorageAdapter, StorageError, TownLoadLimits, TownRepository, store_blob_with_mime_gate,
     store_object_with_fixed_mime_attempts,
 };
 use keytog_core::castle::{
@@ -519,7 +519,8 @@ async fn keep_smoke(
     let item = Kitem::seal(
         &pin, &verified, &principal, object_id, &epoch_key, &item_dek, item_blobs,
     )?;
-    KeepRepository::append_item(adapter, &pin, &checked, &item).await?;
+    KeepRepository::append_item(adapter, &pin, &checked, &item, &LiveKeepObjects::default())
+        .await?;
 
     let next_dek = ObjectDek::generate()?;
     let entries = vec![KeepIndexEntry::new(object_id, item.rkey())];
