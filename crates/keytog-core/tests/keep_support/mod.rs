@@ -157,3 +157,26 @@ where
 pub fn value<T: serde::Serialize>(record: &T) -> Value {
     serde_json::to_value(record).expect("json")
 }
+
+/// Re-signs a mutated head with a known fixture seed and the public attestation API.
+pub fn resign_head(head: &KeepHead, signing_seed: u8) -> KeepHead {
+    use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+
+    let mut value = value(head);
+    let key = signing(signing_seed).did_key();
+    let metadata = serde_json::json!({
+        "$type": keytog_core::keep::KEEP_SIGNATURE_TYPE,
+        "key": key,
+    });
+    let cid = keytog_core::attest::content_cid(&value, &metadata, REPOSITORY)
+        .expect("mutated head content CID");
+    let signing_key = SigningKey::from_slice(&[signing_seed; 32]).expect("fixture signing key");
+    let signature: Signature = signing_key.sign(cid.to_bytes().as_slice());
+    let signature = keytog_core::keep::KeepSignature::new(
+        key,
+        cid.to_string(),
+        keytog_core::town::Bytes::new(signature.normalize_s().to_bytes().to_vec()),
+    );
+    value["signatures"] = serde_json::to_value([signature]).expect("signature JSON");
+    serde_json::from_value(value).expect("re-signed head")
+}

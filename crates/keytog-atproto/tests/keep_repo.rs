@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use keytog_atproto::{
@@ -1505,8 +1505,57 @@ async fn offline_local_replica_round_trips_keep_and_town() {
     .expect("list");
     assert!(objects.is_empty());
 
-    // Repeat the load; local replay must stay stable.
-    let again = KeepRepository::load_state(
+    // Append a real one-MiB Keep object and commit its index entirely offline.
+    let checked = state.require_checked().expect("checked");
+    let object_id = KeepId::from_bytes([0x91; 16]);
+    let dek = ObjectDek::from_bytes([0x91; 32]);
+    let content = vec![0x5A; 1_048_576];
+    let header = KeepPayloadHeader::from_unix(NOW, "file").expect("header");
+    let plaintext = header.encode_with_content(&content).expect("plaintext");
+    let context = ObjectContext {
+        vault_id: vault_id(),
+        zone_id: ZoneId::Keep,
+        epoch: 1,
+        object_id: ObjectId::new(*object_id.as_bytes()),
+    };
+    let blobs = upload_plaintext(&adapter, &plaintext, &dek, &context).await;
+    let item = Kitem::seal(
+        &pin, &verified, &principal, object_id, &epoch_key, &dek, blobs,
+    )
+    .expect("item");
+    KeepRepository::append_item(&adapter, &pin, &checked, &item, &LiveKeepObjects::default())
+        .await
+        .expect("offline append");
+    let next_index = build_index(
+        &adapter,
+        &pin,
+        &verified,
+        checked.index().index_seq() + 1,
+        1,
+        &epoch_key,
+        &ObjectDek::from_bytes([0x92; 32]),
+        &principal,
+        vec![KeepIndexEntry::new(item.object_id(), item.rkey())],
+    )
+    .await;
+    KeepRepository::put_index(&adapter, &pin, &index_store, &checked, &next_index)
+        .await
+        .expect("offline index");
+
+    // Reopen both the replica and its checkpoints before reading the object back.
+    drop(head_store);
+    drop(index_store);
+    drop(adapter);
+    let adapter = LocalReplicaAdapter::open(&dir.0, REPOSITORY, "offline-vault")
+        .await
+        .expect("reopen local replica");
+    let head_store = FileKeepHeadStore::open(&dir.0.join("heads.jsonl"), &pin)
+        .await
+        .expect("reopen head store");
+    let index_store = FileKeepIndexStore::open(&dir.0.join("index.jsonl"), &pin)
+        .await
+        .expect("reopen index store");
+    let state = KeepRepository::load_state(
         &adapter,
         &pin,
         &head_store,
@@ -1515,8 +1564,153 @@ async fn offline_local_replica_round_trips_keep_and_town() {
     )
     .await
     .expect("reload");
-    assert!(again.rollback_checked());
-    assert_eq!(again.head_cid(), state.head_cid());
+    assert!(state.rollback_checked());
+    let object = KeepRepository::load_object(
+        &adapter,
+        &pin,
+        &state,
+        &item.rkey().to_text(),
+        &KeepKeySource {
+            epoch_key: &epoch_key,
+        },
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("offline object");
+    assert_eq!(object.content().len(), content.len());
+    assert!(object.content() == content);
+
+    // A second item crashes after its kitem commit but before its index commit.
+    let checked = state.require_checked().expect("checked");
+    let orphan_id = KeepId::from_bytes([0x93; 16]);
+    let orphan_dek = ObjectDek::from_bytes([0x93; 32]);
+    let orphan_header = KeepPayloadHeader::from_unix(NOW, "file").expect("header");
+    let orphan_plaintext = orphan_header
+        .encode_with_content(b"unindexed offline object")
+        .expect("plaintext");
+    let orphan_context = ObjectContext {
+        vault_id: vault_id(),
+        zone_id: ZoneId::Keep,
+        epoch: 1,
+        object_id: ObjectId::new(*orphan_id.as_bytes()),
+    };
+    let orphan_blobs =
+        upload_plaintext(&adapter, &orphan_plaintext, &orphan_dek, &orphan_context).await;
+    let orphan = Kitem::seal(
+        &pin,
+        &verified,
+        &principal,
+        orphan_id,
+        &epoch_key,
+        &orphan_dek,
+        orphan_blobs,
+    )
+    .expect("orphan item");
+    let live = LiveKeepObjects::new([item.object_id()]);
+    KeepRepository::append_item(&adapter, &pin, &checked, &orphan, &live)
+        .await
+        .expect("offline unindexed append");
+
+    let state = KeepRepository::load_state(
+        &adapter,
+        &pin,
+        &head_store,
+        &index_store,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("crash reload");
+    let checked = state.require_checked().expect("checked");
+    KeepRepository::rebuild_index(
+        &adapter,
+        &pin,
+        &index_store,
+        &checked,
+        &principal,
+        &epoch_key,
+        &ObjectDek::from_bytes([0x94; 32]),
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("offline rebuild");
+    let state = KeepRepository::load_state(
+        &adapter,
+        &pin,
+        &head_store,
+        &index_store,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("rebuilt reload");
+    let objects = KeepRepository::list_objects(
+        &adapter,
+        &pin,
+        &state,
+        &KeepKeySource {
+            epoch_key: &epoch_key,
+        },
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("rebuilt list");
+    let actual: Vec<_> = objects.iter().map(KeepIndexEntry::object_id).collect();
+    assert_eq!(actual, vec![item.object_id(), orphan.object_id()]);
+
+    // Offline shred deletes every key record and makes subsequent loads fail.
+    let checked = state.require_checked().expect("checked");
+    let verified = checked.verified_head(&pin).expect("verified");
+    let shred = KeepShredPlan::build(
+        &pin,
+        &verified,
+        checked.envelopes(),
+        checked.epoch_links(),
+        checked.index(),
+        true,
+    )
+    .expect("shred plan");
+    let envelope_rkeys: Vec<_> = checked
+        .envelopes()
+        .iter()
+        .map(|envelope| envelope.rkey().to_text())
+        .collect();
+    let mut keyring = keytog_core::keep::KeepKeyring::new();
+    keyring
+        .insert_epoch(1, &epoch_copy(&epoch_key))
+        .expect("insert");
+    KeepRepository::shred(&adapter, &pin, &checked, &shred, &mut keyring)
+        .await
+        .expect("offline shred");
+    assert!(keyring.is_empty());
+    for rkey in envelope_rkeys {
+        assert!(
+            adapter
+                .get_record(keytog_core::keep::KENVELOPE_TYPE, &rkey)
+                .await
+                .expect("envelope")
+                .is_none()
+        );
+    }
+    assert!(
+        adapter
+            .get_record(
+                keytog_core::keep::KEEP_INDEX_TYPE,
+                keytog_core::keep::SINGLETON_RKEY,
+            )
+            .await
+            .expect("shredded index")
+            .is_none()
+    );
+    assert!(matches!(
+        KeepRepository::load_state(
+            &adapter,
+            &pin,
+            &head_store,
+            &index_store,
+            &KeepLoadLimits::default(),
+        )
+        .await,
+        Err(StorageError::NotFound)
+    ));
 }
 
 #[test]
@@ -3191,4 +3385,786 @@ async fn session_accepts_over_padded_reservations() {
     assert_eq!(outcome.uploads(), 4);
     assert_eq!(outcome.items()[0].blobs().len(), 2);
     assert_eq!(outcome.index().blobs().len(), 2);
+}
+
+#[tokio::test]
+async fn rotation_without_link_is_not_written() {
+    let vault = vault().await;
+    vault.initialize().await.expect("initialize");
+    let state = vault.load_checked().await.expect("checked");
+    let checked = state.require_checked().expect("checked");
+    let verified = checked.verified_head(&vault.pin).expect("verified");
+    let rotation = verified
+        .rotate_epoch(
+            &vault.pin,
+            &vault.principal,
+            &vault.head.record_cid().expect("head CID"),
+            &vault.epoch_key,
+            EpochKey::generate(2).expect("epoch 2"),
+        )
+        .expect("rotation");
+    let staged: Vec<Kenvelope> = rotation.envelopes().into_iter().cloned().collect();
+    let before = vault.head.record_cid().expect("head CID").to_string();
+
+    let error = KeepRepository::update_head(
+        vault.adapter(),
+        &vault.pin,
+        &vault.head_store,
+        &checked,
+        KeepUpdate {
+            head: rotation.head(),
+            envelopes: &staged,
+            epoch_links: &[],
+        },
+    )
+    .await
+    .expect_err("rotation without link must fail");
+    assert!(matches!(error, StorageError::Keep(KeepError::ChainBroken)));
+    let after = vault
+        .adapter()
+        .get_record(
+            keytog_core::keep::KEEP_HEAD_TYPE,
+            keytog_core::keep::SINGLETON_RKEY,
+        )
+        .await
+        .expect("head")
+        .expect("head present")
+        .cid;
+    assert_eq!(after, before);
+    assert_eq!(
+        vault
+            .head_store
+            .chain(vault.pin.vault_id_text())
+            .await
+            .expect("head chain")
+            .len(),
+        1
+    );
+    for envelope in &staged {
+        assert!(
+            vault
+                .adapter()
+                .get_record(
+                    keytog_core::keep::KENVELOPE_TYPE,
+                    &envelope.rkey().to_text(),
+                )
+                .await
+                .expect("envelope")
+                .is_none()
+        );
+    }
+    assert!(
+        vault
+            .adapter()
+            .get_record(
+                keytog_core::keep::KEEP_EPOCH_LINK_TYPE,
+                &rotation.epoch_link().rkey().to_text(),
+            )
+            .await
+            .expect("epoch link")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn rotation_missing_device_envelope_is_not_written() {
+    let vault = vault().await;
+    vault.initialize().await.expect("initialize");
+    let state = vault.load_checked().await.expect("checked");
+    let checked = state.require_checked().expect("checked");
+    let verified = checked.verified_head(&vault.pin).expect("verified");
+    let rotation = verified
+        .rotate_epoch(
+            &vault.pin,
+            &vault.principal,
+            &vault.head.record_cid().expect("head CID"),
+            &vault.epoch_key,
+            EpochKey::generate(2).expect("epoch 2"),
+        )
+        .expect("rotation");
+    let staged: Vec<Kenvelope> = rotation.envelopes().into_iter().cloned().collect();
+    let mut incomplete = rotation.device_envelopes()[1..].to_vec();
+    incomplete.push(rotation.recovery_envelope().clone());
+    let before = vault.head.record_cid().expect("head CID").to_string();
+
+    let error = KeepRepository::update_head(
+        vault.adapter(),
+        &vault.pin,
+        &vault.head_store,
+        &checked,
+        KeepUpdate {
+            head: rotation.head(),
+            envelopes: &incomplete,
+            epoch_links: std::slice::from_ref(rotation.epoch_link()),
+        },
+    )
+    .await
+    .expect_err("incomplete rotation must fail");
+    assert!(matches!(
+        error,
+        StorageError::Keep(KeepError::Audit(
+            keytog_core::keep::KeepAuditError::Unclean { missing: 1, .. }
+        ))
+    ));
+    let after = vault
+        .adapter()
+        .get_record(
+            keytog_core::keep::KEEP_HEAD_TYPE,
+            keytog_core::keep::SINGLETON_RKEY,
+        )
+        .await
+        .expect("head")
+        .expect("head present")
+        .cid;
+    assert_eq!(after, before);
+    for envelope in &staged {
+        assert!(
+            vault
+                .adapter()
+                .get_record(
+                    keytog_core::keep::KENVELOPE_TYPE,
+                    &envelope.rkey().to_text(),
+                )
+                .await
+                .expect("envelope")
+                .is_none()
+        );
+    }
+    assert!(
+        vault
+            .adapter()
+            .get_record(
+                keytog_core::keep::KEEP_EPOCH_LINK_TYPE,
+                &rotation.epoch_link().rkey().to_text(),
+            )
+            .await
+            .expect("epoch link")
+            .is_none()
+    );
+}
+
+async fn commit_epoch_two_rotation(vault: &Vault) -> keytog_core::keep::KeepRotation {
+    let state = vault.load_checked().await.expect("checked");
+    let checked = state.require_checked().expect("checked");
+    let verified = checked.verified_head(&vault.pin).expect("verified");
+    let rotation = verified
+        .rotate_epoch(
+            &vault.pin,
+            &vault.principal,
+            &vault.head.record_cid().expect("head CID"),
+            &vault.epoch_key,
+            EpochKey::generate(2).expect("epoch 2"),
+        )
+        .expect("rotation");
+    let mut envelopes = rotation.device_envelopes().to_vec();
+    envelopes.push(rotation.recovery_envelope().clone());
+    KeepRepository::update_head(
+        vault.adapter(),
+        &vault.pin,
+        &vault.head_store,
+        &checked,
+        KeepUpdate {
+            head: rotation.head(),
+            envelopes: &envelopes,
+            epoch_links: std::slice::from_ref(rotation.epoch_link()),
+        },
+    )
+    .await
+    .expect("commit rotation");
+    rotation
+}
+
+#[tokio::test]
+async fn multi_epoch_shred_deletes_the_epoch_link_and_names_all_epochs() {
+    let vault = vault().await;
+    vault.initialize().await.expect("initialize");
+    let rotation = commit_epoch_two_rotation(&vault).await;
+    let state = vault.load_checked().await.expect("reloaded rotation");
+    let checked = state.require_checked().expect("checked");
+    let verified = checked.verified_head(&vault.pin).expect("verified");
+    let plan = KeepShredPlan::build(
+        &vault.pin,
+        &verified,
+        checked.envelopes(),
+        checked.epoch_links(),
+        checked.index(),
+        true,
+    )
+    .expect("multi-epoch shred plan");
+    assert_eq!(plan.epoch_link_rkeys().len(), 1);
+    assert_eq!(plan.epochs_destroyed().collect::<Vec<_>>(), vec![1, 2]);
+    let link_rkey = rotation.epoch_link().rkey().to_text();
+    let mut keyring = keytog_core::keep::KeepKeyring::new();
+    keyring
+        .insert_epoch(1, &epoch_copy(&vault.epoch_key))
+        .expect("epoch 1");
+    keyring
+        .insert_epoch(2, rotation.next_epoch_key())
+        .expect("epoch 2");
+
+    KeepRepository::shred(vault.adapter(), &vault.pin, &checked, &plan, &mut keyring)
+        .await
+        .expect("multi-epoch shred");
+    assert!(keyring.is_empty());
+    assert!(
+        vault
+            .adapter()
+            .get_record(keytog_core::keep::KEEP_EPOCH_LINK_TYPE, &link_rkey)
+            .await
+            .expect("deleted link")
+            .is_none()
+    );
+    assert_eq!(
+        record_count(vault.adapter(), keytog_core::keep::KENVELOPE_TYPE).await,
+        0
+    );
+    assert!(matches!(vault.load().await, Err(StorageError::NotFound)));
+}
+
+#[tokio::test]
+async fn shred_rejects_an_omitted_epoch_link_and_keeps_the_keyring() {
+    let mut vault = vault().await;
+    vault.initialize().await.expect("initialize");
+    let rotation = commit_epoch_two_rotation(&vault).await;
+    let state = vault.load_checked().await.expect("reloaded rotation");
+    let checked = state.require_checked().expect("checked");
+    let verified = checked.verified_head(&vault.pin).expect("verified");
+    let plan = KeepShredPlan::build(
+        &vault.pin,
+        &verified,
+        checked.envelopes(),
+        checked.epoch_links(),
+        checked.index(),
+        true,
+    )
+    .expect("multi-epoch shred plan");
+    let target = rotation.epoch_link().rkey().to_text();
+    let mut keyring = keytog_core::keep::KeepKeyring::new();
+    keyring
+        .insert_epoch(1, &epoch_copy(&vault.epoch_key))
+        .expect("epoch 1");
+    keyring
+        .insert_epoch(2, rotation.next_epoch_key())
+        .expect("epoch 2");
+    let hostile = HostilePdsAdapter::new(
+        vault.take_adapter(),
+        HostileMutation::DeleteKeepRecord {
+            collection: keytog_core::keep::KEEP_EPOCH_LINK_TYPE.to_string(),
+            rkey: target.clone(),
+        },
+    );
+
+    let error = KeepRepository::shred(&hostile, &vault.pin, &checked, &plan, &mut keyring)
+        .await
+        .expect_err("omitted epoch link must stop shred");
+    assert!(matches!(
+        error,
+        StorageError::Keep(KeepError::ShredMismatch)
+    ));
+    assert_eq!(keyring.len(), 2);
+    assert!(keyring.epoch(1).is_some());
+    assert!(keyring.epoch(2).is_some());
+    assert!(
+        hostile
+            .inner()
+            .get_record(keytog_core::keep::KEEP_EPOCH_LINK_TYPE, &target)
+            .await
+            .expect("physical link")
+            .is_some()
+    );
+    assert!(
+        hostile
+            .inner()
+            .get_record(
+                keytog_core::keep::KEEP_INDEX_TYPE,
+                keytog_core::keep::SINGLETON_RKEY,
+            )
+            .await
+            .expect("index")
+            .is_some()
+    );
+}
+
+#[derive(Clone, Copy)]
+enum BlobMutation {
+    Flip,
+    Truncate,
+    Extend,
+    Missing,
+}
+
+struct InterceptAdapter<A: StorageAdapter> {
+    inner: A,
+    blob_mutation: Option<(String, BlobMutation)>,
+    wrong_upload_size: bool,
+    uploads: AtomicUsize,
+    record_writes: AtomicUsize,
+}
+
+impl<A: StorageAdapter> InterceptAdapter<A> {
+    fn new(inner: A) -> Self {
+        Self {
+            inner,
+            blob_mutation: None,
+            wrong_upload_size: false,
+            uploads: AtomicUsize::new(0),
+            record_writes: AtomicUsize::new(0),
+        }
+    }
+
+    fn with_blob_mutation(mut self, cid: String, mutation: BlobMutation) -> Self {
+        self.blob_mutation = Some((cid, mutation));
+        self
+    }
+
+    fn with_wrong_upload_size(mut self) -> Self {
+        self.wrong_upload_size = true;
+        self
+    }
+
+    fn upload_count(&self) -> usize {
+        self.uploads.load(Ordering::Relaxed)
+    }
+
+    fn record_write_count(&self) -> usize {
+        self.record_writes.load(Ordering::Relaxed)
+    }
+}
+
+#[async_trait]
+impl<A: StorageAdapter> StorageAdapter for InterceptAdapter<A> {
+    fn repository_did(&self) -> Option<&str> {
+        self.inner.repository_did()
+    }
+
+    async fn get_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<Option<StoredRecord>, StorageError> {
+        self.inner.get_record(collection, rkey).await
+    }
+
+    async fn list_records(
+        &self,
+        collection: &str,
+        cursor: Option<&str>,
+        limit: u8,
+    ) -> Result<RecordPage, StorageError> {
+        self.inner.list_records(collection, cursor, limit).await
+    }
+
+    async fn create_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &serde_json::Value,
+    ) -> Result<RecordRef, StorageError> {
+        self.record_writes.fetch_add(1, Ordering::Relaxed);
+        self.inner.create_record(collection, rkey, value).await
+    }
+
+    async fn put_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &serde_json::Value,
+        swap_cid: Option<&str>,
+    ) -> Result<RecordRef, StorageError> {
+        self.record_writes.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .put_record(collection, rkey, value, swap_cid)
+            .await
+    }
+
+    async fn delete_record(&self, collection: &str, rkey: &str) -> Result<(), StorageError> {
+        self.record_writes.fetch_add(1, Ordering::Relaxed);
+        self.inner.delete_record(collection, rkey).await
+    }
+
+    async fn upload_blob(&self, bytes: &[u8], content_type: &str) -> Result<BlobRef, StorageError> {
+        self.uploads.fetch_add(1, Ordering::Relaxed);
+        let mut reference = self.inner.upload_blob(bytes, content_type).await?;
+        if self.wrong_upload_size {
+            reference.size += 1;
+        }
+        Ok(reference)
+    }
+
+    async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError> {
+        let mut bytes = self.inner.get_blob(cid).await?;
+        let Some((target, mutation)) = &self.blob_mutation else {
+            return Ok(bytes);
+        };
+        if target != cid {
+            return Ok(bytes);
+        }
+        match mutation {
+            BlobMutation::Flip => {
+                let midpoint = bytes.len() / 2;
+                bytes[midpoint] ^= 1;
+                Ok(bytes)
+            }
+            BlobMutation::Truncate => {
+                bytes.pop();
+                Ok(bytes)
+            }
+            BlobMutation::Extend => {
+                bytes.push(0);
+                Ok(bytes)
+            }
+            BlobMutation::Missing => Err(StorageError::NotFound),
+        }
+    }
+
+    async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
+        self.record_writes.fetch_add(1, Ordering::Relaxed);
+        self.inner.apply_writes(writes).await
+    }
+
+    async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
+        self.inner.repo_revision().await
+    }
+
+    async fn apply_writes_at(
+        &self,
+        expected: Option<&StoreRevision>,
+        writes: &[RecordWrite],
+    ) -> Result<(), StorageError> {
+        self.record_writes.fetch_add(1, Ordering::Relaxed);
+        self.inner.apply_writes_at(expected, writes).await
+    }
+}
+
+async fn vault_with_two_indexed_items() -> (Vault, Kitem, Kitem) {
+    let vault = vault().await;
+    vault.initialize().await.expect("initialize");
+    let state = vault.load_checked().await.expect("checked");
+    let checked = state.require_checked().expect("checked");
+    let (target, _, _) = vault.make_item(0x61, b"target").await;
+    let (survivor, _, _) = vault.make_item(0x62, b"survivor").await;
+    KeepRepository::append_item(
+        vault.adapter(),
+        &vault.pin,
+        &checked,
+        &target,
+        &LiveKeepObjects::default(),
+    )
+    .await
+    .expect("append target");
+    KeepRepository::append_item(
+        vault.adapter(),
+        &vault.pin,
+        &checked,
+        &survivor,
+        &LiveKeepObjects::new([target.object_id()]),
+    )
+    .await
+    .expect("append survivor");
+    let index = vault
+        .make_index(
+            checked.index().index_seq() + 1,
+            vec![
+                KeepIndexEntry::new(target.object_id(), target.rkey()),
+                KeepIndexEntry::new(survivor.object_id(), survivor.rkey()),
+            ],
+            &ObjectDek::from_bytes([0x63; 32]),
+        )
+        .await;
+    KeepRepository::put_index(
+        vault.adapter(),
+        &vault.pin,
+        &vault.index_store,
+        &checked,
+        &index,
+    )
+    .await
+    .expect("index");
+    (vault, target, survivor)
+}
+
+async fn tampered_item_load_error(mutation: BlobMutation) -> (StorageError, Vec<u8>) {
+    let (mut vault, target, survivor) = vault_with_two_indexed_items().await;
+    let target_cid = target.blobs()[0].cid.clone();
+    let adapter =
+        InterceptAdapter::new(vault.take_adapter()).with_blob_mutation(target_cid, mutation);
+    let state = KeepRepository::load_state(
+        &adapter,
+        &vault.pin,
+        &vault.head_store,
+        &vault.index_store,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("load state");
+    let error = KeepRepository::load_object(
+        &adapter,
+        &vault.pin,
+        &state,
+        &target.rkey().to_text(),
+        &KeepKeySource {
+            epoch_key: &vault.epoch_key,
+        },
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect_err("tampered blob must not load");
+    let other = KeepRepository::load_object(
+        &adapter,
+        &vault.pin,
+        &state,
+        &survivor.rkey().to_text(),
+        &KeepKeySource {
+            epoch_key: &vault.epoch_key,
+        },
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("unrelated object still loads");
+    (error, other.content().to_vec())
+}
+
+#[tokio::test]
+async fn flipped_blob_fails_cid_verification_and_other_objects_still_load() {
+    let (error, other) = tampered_item_load_error(BlobMutation::Flip).await;
+    assert!(matches!(error, StorageError::CidMismatch));
+    assert_eq!(other, b"survivor");
+}
+
+#[tokio::test]
+async fn truncated_blob_fails_size_verification_and_other_objects_still_load() {
+    let (error, other) = tampered_item_load_error(BlobMutation::Truncate).await;
+    assert!(matches!(error, StorageError::SizeMismatch));
+    assert_eq!(other, b"survivor");
+}
+
+#[tokio::test]
+async fn extended_blob_fails_size_verification_and_other_objects_still_load() {
+    let (error, other) = tampered_item_load_error(BlobMutation::Extend).await;
+    assert!(matches!(error, StorageError::SizeMismatch));
+    assert_eq!(other, b"survivor");
+}
+
+#[tokio::test]
+async fn missing_blob_is_not_found_and_other_objects_still_load() {
+    let (error, other) = tampered_item_load_error(BlobMutation::Missing).await;
+    assert!(matches!(error, StorageError::NotFound));
+    assert_eq!(other, b"survivor");
+}
+
+async fn append_item_blob_error(mutation: BlobMutation) -> StorageError {
+    let mut vault = vault().await;
+    vault.initialize().await.expect("initialize");
+    let state = vault.load_checked().await.expect("checked");
+    let checked = state.require_checked().expect("checked");
+    let (item, _, _) = vault.make_item(0x64, b"uncommitted").await;
+    let index_cid = state.index_cid().to_string();
+    let adapter = InterceptAdapter::new(vault.take_adapter())
+        .with_blob_mutation(item.blobs()[0].cid.clone(), mutation);
+    let error = KeepRepository::append_item(
+        &adapter,
+        &vault.pin,
+        &checked,
+        &item,
+        &LiveKeepObjects::default(),
+    )
+    .await
+    .expect_err("bad blob must reject append");
+    assert_eq!(
+        record_count(&adapter, keytog_core::keep::KITEM_TYPE).await,
+        0
+    );
+    assert_eq!(adapter.record_write_count(), 0);
+    assert_eq!(
+        adapter
+            .get_record(
+                keytog_core::keep::KEEP_INDEX_TYPE,
+                keytog_core::keep::SINGLETON_RKEY,
+            )
+            .await
+            .expect("index")
+            .expect("index present")
+            .cid,
+        index_cid
+    );
+    error
+}
+
+#[tokio::test]
+async fn append_item_rejects_wrong_cid_blob_without_writing_a_kitem() {
+    let error = append_item_blob_error(BlobMutation::Flip).await;
+    assert!(matches!(error, StorageError::CidMismatch));
+}
+
+#[tokio::test]
+async fn append_item_rejects_wrong_size_blob_without_writing_a_kitem() {
+    let error = append_item_blob_error(BlobMutation::Truncate).await;
+    assert!(matches!(error, StorageError::SizeMismatch));
+}
+
+#[tokio::test]
+async fn session_upload_counts_are_observed_by_the_adapter() {
+    let mut vault = vault().await;
+    vault.initialize().await.expect("initialize");
+    let state = vault.load_checked().await.expect("checked");
+    let checked = state.require_checked().expect("checked");
+    let adapter = InterceptAdapter::new(vault.take_adapter());
+    let plan = keytog_core::keep::KeepCadence::new(6, 2, 3, jitter())
+        .expect("cadence")
+        .plan_session(&[1], &[], 1)
+        .expect("plan");
+    let dek = ObjectDek::from_bytes([0x81; 32]);
+    let plaintext = KeepPayloadHeader::from_unix(NOW, "file")
+        .expect("header")
+        .encode_with_content(b"counted session")
+        .expect("plaintext");
+    let delay = RecordingDelay::default();
+    let outcome = KeepSessionExecutor::new(&delay)
+        .execute(
+            &adapter,
+            &vault.pin,
+            &vault.index_store,
+            &checked,
+            &plan,
+            &jitter(),
+            &vault.epoch_key,
+            &vault.principal,
+            &[KeepRealObject {
+                object_id: KeepId::from_bytes([0x81; 16]),
+                plaintext: &plaintext,
+                dek: &dek,
+                signer: &vault.principal,
+            }],
+            &[],
+        )
+        .await
+        .expect("counted session");
+    assert_eq!(adapter.upload_count(), outcome.uploads());
+    assert_eq!(outcome.uploads(), plan.upload_count() as usize);
+    assert_eq!(adapter.upload_count(), 6);
+    assert_eq!(adapter.record_write_count(), 2);
+}
+
+#[tokio::test]
+async fn session_non_generic_mime_exhausts_attempts_without_record_writes() {
+    let mut vault = vault().await;
+    vault.initialize().await.expect("initialize");
+    let state = vault.load_checked().await.expect("checked");
+    let checked = state.require_checked().expect("checked");
+    let index_cid = state.index_cid().to_string();
+    let hostile = HostilePdsAdapter::new(
+        vault.take_adapter(),
+        HostileMutation::MimeOverride {
+            mime_type: "image/png".to_string(),
+        },
+    );
+    let adapter = InterceptAdapter::new(hostile);
+    let plan = keytog_core::keep::KeepCadence::new(6, 2, 3, jitter())
+        .expect("cadence")
+        .plan_session(&[1], &[], 1)
+        .expect("plan");
+    let dek = ObjectDek::from_bytes([0x82; 32]);
+    let plaintext = KeepPayloadHeader::from_unix(NOW, "file")
+        .expect("header")
+        .encode_with_content(b"non-generic session")
+        .expect("plaintext");
+    let delay = RecordingDelay::default();
+    let error = KeepSessionExecutor::new(&delay)
+        .execute(
+            &adapter,
+            &vault.pin,
+            &vault.index_store,
+            &checked,
+            &plan,
+            &jitter(),
+            &vault.epoch_key,
+            &vault.principal,
+            &[KeepRealObject {
+                object_id: KeepId::from_bytes([0x82; 16]),
+                plaintext: &plaintext,
+                dek: &dek,
+                signer: &vault.principal,
+            }],
+            &[],
+        )
+        .await
+        .expect_err("non-generic MIME must abort the session");
+    assert!(matches!(error, StorageError::MimeNotGeneric));
+    assert_eq!(adapter.upload_count(), 3);
+    assert_eq!(adapter.record_write_count(), 0);
+    assert_eq!(
+        record_count(&adapter, keytog_core::keep::KITEM_TYPE).await,
+        0
+    );
+    assert_eq!(
+        adapter
+            .get_record(
+                keytog_core::keep::KEEP_INDEX_TYPE,
+                keytog_core::keep::SINGLETON_RKEY,
+            )
+            .await
+            .expect("index")
+            .expect("index present")
+            .cid,
+        index_cid
+    );
+}
+
+#[tokio::test]
+async fn session_size_mismatch_does_not_retry_or_write_records() {
+    let mut vault = vault().await;
+    vault.initialize().await.expect("initialize");
+    let state = vault.load_checked().await.expect("checked");
+    let checked = state.require_checked().expect("checked");
+    let index_cid = state.index_cid().to_string();
+    let adapter = InterceptAdapter::new(vault.take_adapter()).with_wrong_upload_size();
+    let plan = keytog_core::keep::KeepCadence::new(6, 2, 3, jitter())
+        .expect("cadence")
+        .plan_session(&[1], &[], 1)
+        .expect("plan");
+    let dek = ObjectDek::from_bytes([0x83; 32]);
+    let plaintext = KeepPayloadHeader::from_unix(NOW, "file")
+        .expect("header")
+        .encode_with_content(b"size mismatch session")
+        .expect("plaintext");
+    let delay = RecordingDelay::default();
+    let error = KeepSessionExecutor::new(&delay)
+        .execute(
+            &adapter,
+            &vault.pin,
+            &vault.index_store,
+            &checked,
+            &plan,
+            &jitter(),
+            &vault.epoch_key,
+            &vault.principal,
+            &[KeepRealObject {
+                object_id: KeepId::from_bytes([0x83; 16]),
+                plaintext: &plaintext,
+                dek: &dek,
+                signer: &vault.principal,
+            }],
+            &[],
+        )
+        .await
+        .expect_err("size mismatch must abort before retries");
+    assert!(matches!(error, StorageError::SizeMismatch));
+    assert_eq!(adapter.upload_count(), 1);
+    assert_eq!(adapter.record_write_count(), 0);
+    assert_eq!(
+        record_count(&adapter, keytog_core::keep::KITEM_TYPE).await,
+        0
+    );
+    assert_eq!(
+        adapter
+            .get_record(
+                keytog_core::keep::KEEP_INDEX_TYPE,
+                keytog_core::keep::SINGLETON_RKEY,
+            )
+            .await
+            .expect("index")
+            .expect("index present")
+            .cid,
+        index_cid
+    );
 }
