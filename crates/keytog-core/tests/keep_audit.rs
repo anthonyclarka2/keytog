@@ -5,7 +5,7 @@ mod keep_support;
 use keep_support::{blob, genesis, genesis_two};
 use keytog_core::keep::{
     JitterPolicy, KeepAuditor, KeepCheckpointStatus, KeepError, KeepHeadCheckpoint, KeepIndex,
-    KeepIndexCheckpoint, KeepKeyring, KeepShredPlan, compare_head_checkpoint,
+    KeepIndexCheckpoint, KeepKeyring, KeepShredPlan, Kenvelope, compare_head_checkpoint,
     compare_index_checkpoint,
 };
 use keytog_core::keys::EpochKey;
@@ -59,6 +59,31 @@ fn a_complete_genesis_set_audits_clean() {
     assert_eq!(report.recovery_envelopes(), 1);
     assert_eq!(report.epoch_links(), 0);
     report.require_clean().expect("clean");
+}
+
+#[test]
+fn duplicate_current_epoch_envelopes_are_ambiguous() {
+    let fixture = genesis();
+    let verified = fixture.verified();
+    let index = make_index(&fixture, &verified, 1, &fixture.epoch_key);
+    let mut envelopes = all_envelopes(&fixture);
+    // A second valid current-epoch envelope for the same device leaves key
+    // selection to whoever serves the records, so the audit must fail closed.
+    envelopes.push(
+        Kenvelope::seal_device(
+            &fixture.pin,
+            &verified,
+            &fixture.principal,
+            fixture.device_envelopes[0].device_id().expect("device"),
+            &fixture.epoch_key,
+        )
+        .expect("duplicate envelope"),
+    );
+    let report = KeepAuditor::audit(&fixture.pin, &verified, None, None, &envelopes, &[], &index)
+        .expect("audit");
+    assert_eq!(report.ambiguous(), 1);
+    assert!(!report.is_clean());
+    assert!(matches!(report.require_clean(), Err(KeepError::Audit(_))));
 }
 
 #[test]

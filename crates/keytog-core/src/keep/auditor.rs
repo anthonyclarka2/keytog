@@ -233,6 +233,7 @@ pub struct KeepAuditReport {
     recovery_envelopes: usize,
     stale: usize,
     missing: usize,
+    ambiguous: usize,
 }
 
 impl KeepAuditReport {
@@ -285,10 +286,19 @@ impl KeepAuditReport {
         self.missing
     }
 
-    /// Returns whether the audit found no stale or missing records.
+    /// Returns the number of current-epoch envelopes beyond the first for one
+    /// recipient.
+    ///
+    /// A duplicate makes key selection ambiguous and is never clean.
+    #[must_use]
+    pub const fn ambiguous(&self) -> usize {
+        self.ambiguous
+    }
+
+    /// Returns whether the audit found no stale, missing, or ambiguous records.
     #[must_use]
     pub const fn is_clean(&self) -> bool {
-        self.stale == 0 && self.missing == 0
+        self.stale == 0 && self.missing == 0 && self.ambiguous == 0
     }
 
     /// Rejects an unclean report.
@@ -304,6 +314,7 @@ impl KeepAuditReport {
             Err(KeepAuditError::Unclean {
                 stale: self.stale,
                 missing: self.missing,
+                ambiguous: self.ambiguous,
             }
             .into())
         }
@@ -317,9 +328,10 @@ impl KeepAuditor {
     /// Audits a verified head and the records loaded for it.
     ///
     /// Structural errors (bad signatures, unknown senders, duplicate keys, a
-    /// broken epoch chain) return an error. Stale and missing records are
-    /// counted in the report; call [`KeepAuditReport::require_clean`] before
-    /// using the state for a mutation.
+    /// broken epoch chain) return an error. Stale, missing, and ambiguous
+    /// records are counted in the report; call
+    /// [`KeepAuditReport::require_clean`] before using the state for a
+    /// mutation.
     ///
     /// # Errors
     ///
@@ -366,6 +378,10 @@ impl KeepAuditor {
         let mut recovery_envelopes = 0usize;
         let mut stale = 0usize;
         let mut missing = 0usize;
+        // More than one usable current-epoch envelope for one recipient leaves
+        // key selection to the untrusted adapter. Fail closed instead of
+        // counting the ambiguity as coverage.
+        let mut ambiguous = 0usize;
 
         for envelope in envelopes {
             envelope.verify(trust_pin, head)?;
@@ -375,7 +391,11 @@ impl KeepAuditor {
                     let active = device.is_active_at(head.head_seq());
                     if envelope.epoch() == head.epoch() {
                         if active {
-                            *device_coverage.entry(device_id).or_default() += 1;
+                            let count = device_coverage.entry(device_id).or_default();
+                            *count += 1;
+                            if *count > 1 {
+                                ambiguous += 1;
+                            }
                         } else {
                             stale += 1;
                         }
@@ -384,6 +404,9 @@ impl KeepAuditor {
                 None => {
                     if envelope.epoch() == head.epoch() {
                         recovery_envelopes += 1;
+                        if recovery_envelopes > 1 {
+                            ambiguous += 1;
+                        }
                     }
                 }
             }
@@ -428,6 +451,7 @@ impl KeepAuditor {
             recovery_envelopes,
             stale,
             missing,
+            ambiguous,
         })
     }
 }

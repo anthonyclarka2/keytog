@@ -1025,3 +1025,11 @@ All of the following pass:
 - `pk_recovery` immutability means a lost share set is unrecoverable in Phase 4
   by design. Re-split ceremonies (`SM-35`) and `SECURITY.md` runbooks ship in
   Phase 6.
+- Current-epoch envelope authority is enforced against the verified tip and,
+  when the retained head chain reaches the transition, the head sequence that
+  introduced the epoch (`KeepError::EnvelopeAuthority`). A static or gapped
+  load cannot prove when the epoch began, so a still-active device that
+  pre-signed a future epoch is only caught once a contiguous chain exists;
+  such loads cannot mutate (`CheckedKeepState` requires both checkpoints), and
+  the scenario needs a compromised principal device — the threat revocation
+  exists for. Phase 3 documents the weaker Castle analogue.

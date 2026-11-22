@@ -149,6 +149,7 @@ pub struct KeepHead {
 pub struct VerifiedKeepHead<'a> {
     head: &'a KeepHead,
     trust_pin: &'a KeepTrustPin,
+    epoch_start: Option<u64>,
 }
 
 impl<'a> VerifiedKeepHead<'a> {
@@ -174,6 +175,28 @@ impl<'a> VerifiedKeepHead<'a> {
     #[must_use]
     pub const fn epoch(&self) -> u64 {
         self.head.epoch
+    }
+
+    /// Returns the head sequence at which the current epoch became current.
+    ///
+    /// Genesis always returns `Some(1)`. A head verified statically or across
+    /// a gap returns `None`, because the transition that introduced the epoch
+    /// is not in the retained chain. Callers enforce epoch authority only when
+    /// the window is proven.
+    #[must_use]
+    pub fn epoch_start_seq(&self) -> Option<u64> {
+        if self.head.head_seq == 1 {
+            Some(1)
+        } else {
+            self.epoch_start
+        }
+    }
+
+    /// Attaches the head sequence at which the current epoch became current.
+    #[must_use]
+    pub fn with_epoch_start(mut self, seq: u64) -> Self {
+        self.epoch_start = Some(seq);
+        self
     }
 
     /// Returns the retained device history.
@@ -253,6 +276,7 @@ impl fmt::Debug for VerifiedKeepHead<'_> {
         f.debug_struct("VerifiedKeepHead")
             .field("head_seq", &self.head.head_seq)
             .field("epoch", &self.head.epoch)
+            .field("epoch_start", &self.epoch_start_seq())
             .finish_non_exhaustive()
     }
 }
@@ -456,6 +480,7 @@ impl KeepHead {
         Ok(VerifiedKeepHead {
             head: self,
             trust_pin,
+            epoch_start: None,
         })
     }
 
@@ -474,6 +499,7 @@ impl KeepHead {
         Ok(VerifiedKeepHead {
             head: self,
             trust_pin,
+            epoch_start: None,
         })
     }
 
@@ -514,6 +540,7 @@ impl KeepHead {
         Ok(VerifiedKeepHead {
             head: self,
             trust_pin,
+            epoch_start: None,
         })
     }
 

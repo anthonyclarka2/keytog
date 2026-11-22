@@ -120,6 +120,9 @@ pub enum KeepError {
     /// A sender device is not an active device.
     #[error("sender device is not an authorized sender")]
     UnauthorizedSender,
+    /// An envelope claims the current epoch from a head before that epoch began.
+    #[error("envelope sender was not active when the claimed epoch became current")]
+    EnvelopeAuthority,
     /// A signature's `cid` does not match its record content CID.
     #[error("signature CID does not match the record content")]
     SignatureCidMismatch,
@@ -262,12 +265,16 @@ pub enum KeepAuditError {
     /// Two devices share a signing key or wrap key.
     #[error("duplicate device signing or wrap key")]
     DuplicateDeviceKey,
-    /// The audit completed but found stale or missing records.
-    #[error("Keep audit found {stale} stale and {missing} missing record(s)")]
+    /// The audit completed but found stale, missing, or ambiguous records.
+    #[error(
+        "Keep audit found {stale} stale, {missing} missing, and {ambiguous} ambiguous record(s)"
+    )]
     Unclean {
         /// Number of stale records.
         stale: usize,
         /// Number of missing current records.
         missing: usize,
+        /// Number of duplicate current-epoch envelopes beyond the first.
+        ambiguous: usize,
     },
 }

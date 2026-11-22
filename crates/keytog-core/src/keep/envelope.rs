@@ -221,12 +221,18 @@ impl Kenvelope {
 
     /// Verifies the envelope's static shape and sender signature.
     ///
-    /// This checks the signature before any HPKE opening.
+    /// This checks the signature before any HPKE opening. A current-epoch
+    /// envelope must be authored by a device that is still active at the
+    /// verified tip, and (when the verified chain proves the transition)
+    /// inside the epoch it claims: a device removed by the rotation that
+    /// introduced the epoch, or a device that pre-signed a future epoch
+    /// before it began, is rejected.
     ///
     /// # Errors
     ///
     /// Returns [`KeepError`] for a malformed record, an inactive or unknown
-    /// sender, or an invalid signature.
+    /// sender, [`KeepError::EnvelopeAuthority`] for a pre-epoch signature, or
+    /// an invalid signature.
     pub fn verify(
         &self,
         trust_pin: &KeepTrustPin,
@@ -253,6 +259,24 @@ impl Kenvelope {
             }
         }
         let sender = sender_device(head, self.sender_device_id, self.sender_head_seq)?;
+        if self.epoch == head.epoch() {
+            // A device removal always rotates the epoch, so a device that is not
+            // active at the verified tip cannot legitimately author coverage for
+            // the current epoch. This rejects an envelope pre-signed by a device
+            // that the rotation introducing this epoch removed.
+            if !sender.is_active_at(head.head_seq()) {
+                return Err(KeepError::UnauthorizedSender);
+            }
+            // When the retained chain proves when this epoch began, the
+            // signature must fall inside that epoch. A still-active device that
+            // pre-signed a future epoch claims an older `senderHeadSeq`.
+            if head
+                .epoch_start_seq()
+                .is_some_and(|start| self.sender_head_seq < start)
+            {
+                return Err(KeepError::EnvelopeAuthority);
+            }
+        }
         let verifier = crate::castle::DevicePublicKey::from_did_key(sender.signing_key())
             .map_err(|_| KeepError::InvalidDidKey)?;
         let value = record_value(self)?;
@@ -648,4 +672,180 @@ pub fn resolve_epoch(
         }
     }
     Ok(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::castle::{DeviceSigningKey, DeviceWrapKey};
+    use crate::container::VaultId;
+    use crate::keep::keys::sign_keep_record;
+    use crate::keep::{KeepDevice, KeepGenesis, KeepHead};
+
+    const REPOSITORY: &str = "did:plc:abcdefghijklmnopqrstuvwx";
+
+    fn signing(seed: u8) -> DeviceSigningKey {
+        DeviceSigningKey::from_seed(&[seed; 32]).expect("device signing key")
+    }
+
+    fn wrapping(seed: u8) -> DeviceWrapKey {
+        DeviceWrapKey::from_seed(&[seed; 32])
+    }
+
+    fn device(id: u8, signing_seed: u8, wrap_seed: u8) -> KeepDevice {
+        KeepDevice::new(
+            KeepId::from_bytes([id; 16]),
+            &signing(signing_seed).public_key(),
+            &wrapping(wrap_seed).public_key(),
+            1,
+        )
+    }
+
+    fn genesis_two() -> (
+        KeepTrustPin,
+        KeepHead,
+        EpochKey,
+        DeviceSigningKey,
+        DeviceSigningKey,
+    ) {
+        let principal = signing(3);
+        let second = signing(4);
+        let plan = KeepGenesis::generate(
+            REPOSITORY,
+            VaultId::new([0x11; 16]),
+            &principal,
+            vec![device(3, 3, 103), device(4, 4, 104)],
+        )
+        .expect("genesis");
+        let epoch_key =
+            EpochKey::from_bytes(plan.epoch_key().epoch(), *plan.epoch_key().expose_secret());
+        (
+            plan.pin().clone(),
+            plan.head().clone(),
+            epoch_key,
+            principal,
+            second,
+        )
+    }
+
+    /// Rewrites the signed fields of `envelope` and re-signs it with `signer`.
+    ///
+    /// This is what a compromised but still-authorized device can do: it holds
+    /// a valid signing key and chooses the epoch number in the record.
+    fn resign(mut envelope: Kenvelope, signer: &DeviceSigningKey) -> Kenvelope {
+        envelope.signatures.clear();
+        let value = record_value(&envelope).expect("value");
+        envelope
+            .signatures
+            .push(sign_keep_record(&value, signer, REPOSITORY).expect("sign"));
+        envelope
+    }
+
+    /// Seals a valid epoch-1 device envelope, rewrites it to claim epoch 2, and
+    /// re-signs it. Device 4 is the sender and device 3 the recipient.
+    fn poison_future_epoch_envelope(
+        pin: &KeepTrustPin,
+        verified: &VerifiedKeepHead<'_>,
+        epoch_key: &EpochKey,
+        second: &DeviceSigningKey,
+    ) -> Kenvelope {
+        let mut poison = Kenvelope::seal_device(
+            pin,
+            verified,
+            second,
+            KeepId::from_bytes([3; 16]),
+            epoch_key,
+        )
+        .expect("seal at epoch 1");
+        poison.epoch = 2;
+        resign(poison, second)
+    }
+
+    #[test]
+    fn genesis_proves_the_first_epoch_window() {
+        let (pin, head, ..) = genesis_two();
+        assert_eq!(
+            head.verified(&pin).expect("verified").epoch_start_seq(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_removed_device_cannot_author_current_epoch_coverage() {
+        let (pin, head, epoch_key, principal, second) = genesis_two();
+        let verified = head.verified(&pin).expect("verified");
+        let poison = poison_future_epoch_envelope(&pin, &verified, &epoch_key, &second);
+
+        // The revocation that introduces epoch 2 removes device 4. Its
+        // pre-signed epoch-2 envelope is now structurally invalid even though
+        // the signature verifies and it was active at the claimed head.
+        let head_cid = head.record_cid().expect("head cid");
+        let next_epoch = EpochKey::generate(2).expect("epoch");
+        let rotation = verified
+            .revoke_device(
+                &pin,
+                &principal,
+                &head_cid,
+                &epoch_key,
+                next_epoch,
+                KeepId::from_bytes([4; 16]),
+            )
+            .expect("revoke");
+        let verified2 = rotation
+            .head()
+            .verified_successor(&pin, &verified)
+            .expect("successor");
+
+        assert!(matches!(
+            poison.verify(&pin, &verified2),
+            Err(KeepError::UnauthorizedSender)
+        ));
+        assert!(matches!(
+            poison.open_device_verified(&pin, &verified2, &wrapping(103)),
+            Err(KeepError::UnauthorizedSender)
+        ));
+        // A genuine current-epoch envelope from an active sender still verifies.
+        rotation.device_envelopes()[0]
+            .verify(&pin, &verified2)
+            .expect("legitimate envelope");
+    }
+
+    #[test]
+    fn a_pre_signed_future_epoch_envelope_is_rejected_by_the_epoch_window() {
+        let (pin, head, epoch_key, principal, second) = genesis_two();
+        let verified = head.verified(&pin).expect("verified");
+        let poison = poison_future_epoch_envelope(&pin, &verified, &epoch_key, &second);
+
+        // A hygiene rotation keeps device 4 active. Only the head sequence that
+        // introduced epoch 2 distinguishes the pre-signed envelope.
+        let head_cid = head.record_cid().expect("head cid");
+        let next_epoch = EpochKey::generate(2).expect("epoch");
+        let rotation = verified
+            .rotate_epoch(&pin, &principal, &head_cid, &epoch_key, next_epoch)
+            .expect("rotate");
+        let verified2 = rotation
+            .head()
+            .verified_successor(&pin, &verified)
+            .expect("successor");
+
+        // Without a proven window a static tip cannot decide; the repository
+        // supplies the window whenever its retained chain reaches the
+        // transition.
+        poison
+            .verify(&pin, &verified2)
+            .expect("undecidable without the window");
+        let verified2 = verified2.with_epoch_start(2);
+        assert!(matches!(
+            poison.verify(&pin, &verified2),
+            Err(KeepError::EnvelopeAuthority)
+        ));
+        assert!(matches!(
+            poison.open_device_verified(&pin, &verified2, &wrapping(103)),
+            Err(KeepError::EnvelopeAuthority)
+        ));
+        // The envelopes issued by the rotation itself are inside the window.
+        rotation.device_envelopes()[0]
+            .verify(&pin, &verified2)
+            .expect("legitimate envelope");
+    }
 }
