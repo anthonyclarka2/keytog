@@ -18,9 +18,9 @@ use keytog_core::datamodel;
 use keytog_core::keep::{
     KEEP_BLOB_LEN, KEEP_EPOCH_LINK_TYPE, KEEP_HEAD_TYPE, KEEP_INDEX_TYPE, KEEP_ZONE,
     KENVELOPE_TYPE, KITEM_TYPE, KeepAuditReport, KeepAuditor, KeepCheckpointStatus, KeepEpochLink,
-    KeepError, KeepHead, KeepHistoryLimits, KeepIndex, KeepIndexEntry, KeepIndexPayloadV1,
-    KeepPayloadHeader, KeepShredPlan, KeepTrustPin, Kenvelope, Kitem, SINGLETON_RKEY,
-    VerifiedKeepHead, resolve_epoch,
+    KeepError, KeepHead, KeepHistoryLimits, KeepId, KeepIndex, KeepIndexEntry, KeepIndexPayloadV1,
+    KeepPayloadHeader, KeepShredPlan, KeepTrustPin, Kenvelope, Kitem, MAX_KEEP_INDEX_ENTRIES,
+    MAX_KEEP_SHRED_RECORDS, SINGLETON_RKEY, VerifiedKeepHead, resolve_epoch,
 };
 use keytog_core::keys::{EpochKey, ObjectDek};
 use serde::de::DeserializeOwned;
@@ -53,6 +53,10 @@ pub struct KeepLoadLimits {
     /// Maximum epoch-link records to scan.
     pub max_epoch_links: usize,
     /// Maximum `kitem` records to scan.
+    ///
+    /// Must be at least [`MAX_KEEP_INDEX_ENTRIES`] so every index this client
+    /// can decrypt is also reconstructible by
+    /// [`KeepRepository::rebuild_index`].
     pub max_objects: usize,
     /// Maximum JSON bytes in one Keep record.
     pub max_record_bytes: usize,
@@ -74,7 +78,7 @@ impl Default for KeepLoadLimits {
             max_devices: 1024,
             max_envelopes: 4096,
             max_epoch_links: 1024,
-            max_objects: 4096,
+            max_objects: MAX_KEEP_INDEX_ENTRIES,
             max_record_bytes: 4 * 1024 * 1024,
             max_object_bytes: 64 * 1024 * 1024,
             max_record_depth: 32,
@@ -104,6 +108,11 @@ impl KeepLoadLimits {
             || self.max_head_chain == 0
         {
             return Err(StorageError::Config("Keep limits must be positive"));
+        }
+        if self.max_objects < MAX_KEEP_INDEX_ENTRIES {
+            return Err(StorageError::Config(
+                "max_objects must cover the maximum KIP1 index capacity",
+            ));
         }
         Ok(())
     }
@@ -312,6 +321,86 @@ pub struct KeepKeySource<'a> {
     pub epoch_key: &'a EpochKey,
 }
 
+/// The object identifiers a caller knows to be live in one Keep.
+///
+/// Neither the head nor the encrypted index is enough on its own: the head has
+/// no object map, and a `kitem` committed before a crashed `put_index` is an
+/// orphan the index does not name. A caller that writes items must build this
+/// set from the decrypted index *and* a scan of live `kitem` records
+/// ([`KeepRepository::live_object_ids`]); [`KeepRepository::append_item`] then
+/// refuses a second item for the same object identifier.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveKeepObjects(BTreeSet<KeepId>);
+
+impl LiveKeepObjects {
+    /// Builds the set from object identifiers.
+    #[must_use]
+    pub fn new(object_ids: impl IntoIterator<Item = KeepId>) -> Self {
+        Self(object_ids.into_iter().collect())
+    }
+
+    /// Builds the set from decrypted index entries.
+    #[must_use]
+    pub fn from_entries(entries: &[KeepIndexEntry]) -> Self {
+        Self(entries.iter().map(KeepIndexEntry::object_id).collect())
+    }
+
+    /// Adds one object identifier.
+    ///
+    /// Returns `false` when the identifier was already present.
+    pub fn insert(&mut self, object_id: KeepId) -> bool {
+        self.0.insert(object_id)
+    }
+
+    /// Returns whether the set already names `object_id`.
+    #[must_use]
+    pub fn contains(&self, object_id: &KeepId) -> bool {
+        self.0.contains(object_id)
+    }
+
+    /// Returns the number of live object identifiers.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns whether the set is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// A rebuilt index plus the duplicate `kitem`s it left out.
+#[derive(Clone, Debug)]
+pub struct KeepRebuild {
+    index: KeepIndex,
+    superseded: Vec<String>,
+}
+
+impl KeepRebuild {
+    /// Returns the committed index version.
+    #[must_use]
+    pub fn index(&self) -> &KeepIndex {
+        &self.index
+    }
+
+    /// Consumes the result and returns the index.
+    #[must_use]
+    pub fn into_index(self) -> KeepIndex {
+        self.index
+    }
+
+    /// Returns the record keys of duplicate items the rebuild left out.
+    ///
+    /// Delete them with [`KeepRepository::delete_item`]; until then they stay
+    /// live records outside the index.
+    #[must_use]
+    pub fn superseded_rkeys(&self) -> &[String] {
+        &self.superseded
+    }
+}
+
 /// An opened Keep object.
 pub struct KeepObject {
     item: Kitem,
@@ -426,45 +515,89 @@ impl KeepRepository {
         KeepAuditor::audit(trust_pin, &verified, None, None, envelopes, &[], index)?
             .require_clean()?;
 
-        for envelope in envelopes {
-            let value = serde_json::to_value(envelope)?;
-            let reference = adapter
-                .create_record(KENVELOPE_TYPE, &envelope.rkey().to_text(), &value)
-                .await?;
-            verify_created_record(
-                &reference,
-                trust_pin,
-                KENVELOPE_TYPE,
-                &envelope.rkey().to_text(),
-                &value,
-            )?;
+        // Genesis is one commit point. An existing singleton, or any staged
+        // envelope without a head (an interrupted, repeated, or hostilely
+        // truncated genesis), must refuse a second set: both sets would be
+        // valid epoch-1 envelopes wrapping different epoch keys, and envelope
+        // selection would be the untrusted adapter's choice.
+        if adapter
+            .get_record(KEEP_HEAD_TYPE, SINGLETON_RKEY)
+            .await?
+            .is_some()
+            || adapter
+                .get_record(KEEP_INDEX_TYPE, SINGLETON_RKEY)
+                .await?
+                .is_some()
+        {
+            return Err(StorageError::AlreadyExists);
         }
+        if count_records(adapter, KENVELOPE_TYPE, MAX_KEEP_SHRED_RECORDS).await? > 0 {
+            return Err(StorageError::AlreadyExists);
+        }
+
         let head_value = serde_json::to_value(head)?;
-        let head_reference = adapter
-            .create_record(KEEP_HEAD_TYPE, SINGLETON_RKEY, &head_value)
-            .await?;
-        verify_created_record(
-            &head_reference,
-            trust_pin,
-            KEEP_HEAD_TYPE,
-            SINGLETON_RKEY,
-            &head_value,
-        )?;
         let index_value = serde_json::to_value(index)?;
-        let index_reference = adapter
-            .create_record(KEEP_INDEX_TYPE, SINGLETON_RKEY, &index_value)
-            .await?;
-        verify_created_record(
-            &index_reference,
+        let mut writes = Vec::with_capacity(envelopes.len() + 2);
+        for envelope in envelopes {
+            writes.push(RecordWrite::Create {
+                collection: KENVELOPE_TYPE.to_string(),
+                rkey: envelope.rkey().to_text(),
+                value: serde_json::to_value(envelope)?,
+            });
+        }
+        // Dependency order inside the batch: envelopes, head, then index. The
+        // adapter commits the whole batch or nothing.
+        writes.push(RecordWrite::Create {
+            collection: KEEP_HEAD_TYPE.to_string(),
+            rkey: SINGLETON_RKEY.to_string(),
+            value: head_value.clone(),
+        });
+        writes.push(RecordWrite::Create {
+            collection: KEEP_INDEX_TYPE.to_string(),
+            rkey: SINGLETON_RKEY.to_string(),
+            value: index_value.clone(),
+        });
+        if writes.len() > MAX_KEEP_UPDATE_RECORDS {
+            return Err(StorageError::ResourceLimit);
+        }
+        let revision = adapter.repo_revision().await?.ok_or(StorageError::Config(
+            "Keep initialization requires a revision-capable adapter",
+        ))?;
+        adapter.apply_writes_at(Some(&revision), &writes).await?;
+
+        // The batch returns no references, so verify every write by reading it
+        // back: both singletons by record CID and the envelope set by
+        // `(rkey, CID)`.
+        let head_cid = head.record_cid()?.to_string();
+        let live_head = adapter
+            .get_record(KEEP_HEAD_TYPE, SINGLETON_RKEY)
+            .await?
+            .ok_or(StorageError::NotFound)?;
+        if live_head.cid != head_cid {
+            return Err(StorageError::CidMismatch);
+        }
+        let index_cid = index.record_cid()?.to_string();
+        let live_index = adapter
+            .get_record(KEEP_INDEX_TYPE, SINGLETON_RKEY)
+            .await?
+            .ok_or(StorageError::NotFound)?;
+        if live_index.cid != index_cid {
+            return Err(StorageError::CidMismatch);
+        }
+        let stored: Vec<Kenvelope> = load_records(
+            adapter,
             trust_pin,
-            KEEP_INDEX_TYPE,
-            SINGLETON_RKEY,
-            &index_value,
-        )?;
+            &KeepLoadLimits::default(),
+            KENVELOPE_TYPE,
+            MAX_KEEP_SHRED_RECORDS,
+        )
+        .await?;
+        if typed_record_set(&stored)? != typed_record_set(envelopes)? {
+            return Err(StorageError::CidMismatch);
+        }
 
         // Both remote singletons exist before either local checkpoint, so a
         // checkpoint failure leaves a verified load able to repair the baseline.
-        let head_cid = head.record_cid()?.to_string();
         head_store
             .append(&StoredKeepHead::from_parts(
                 head.clone(),
@@ -472,7 +605,6 @@ impl KeepRepository {
                 trust_pin,
             )?)
             .await?;
-        let index_cid = index.record_cid()?.to_string();
         index_store
             .append(
                 &StoredKeepIndex::from_parts(index.clone(), index_cid, trust_pin, &verified)?,
@@ -708,21 +840,32 @@ impl KeepRepository {
     /// Verifies and creates one `kitem`, re-checking the head and index CIDs and
     /// committing with a store-revision CAS.
     ///
+    /// `live` must name every object identifier the repository already holds,
+    /// including a `kitem` outside the encrypted index (see
+    /// [`Self::live_object_ids`]). A second `kitem` for a live object identifier
+    /// would brick [`Self::rebuild_index`] and is refused with
+    /// [`KeepError::DuplicateObjectId`].
+    ///
     /// # Errors
     ///
     /// Returns [`StorageError::Config`] for a revision-less adapter,
-    /// [`StorageError::Conflict`] for a stale head or index, a Keep
-    /// verification error, or an adapter error.
+    /// [`StorageError::Conflict`] for a stale head or index,
+    /// [`KeepError::DuplicateObjectId`] for an occupied object identifier, a
+    /// Keep verification error, or an adapter error.
     pub async fn append_item<A: StorageAdapter>(
         adapter: &A,
         trust_pin: &KeepTrustPin,
         state: &CheckedKeepState<'_>,
         item: &Kitem,
+        live: &LiveKeepObjects,
     ) -> Result<RecordRef, StorageError> {
         let verified = state.verified_head(trust_pin)?;
         item.verify(trust_pin, &verified)?;
         if item.epoch() != verified.epoch() {
             return Err(KeepError::EpochMismatch.into());
+        }
+        if live.contains(&item.object_id()) {
+            return Err(KeepError::DuplicateObjectId.into());
         }
         verify_blobs(adapter, item.blobs()).await?;
         let revision = adapter.repo_revision().await?.ok_or(StorageError::Config(
@@ -747,6 +890,82 @@ impl KeepRepository {
             uri: at_uri(trust_pin, &collector, &rkey),
             cid,
         })
+    }
+
+    /// Returns every object identifier named by a live `kitem` record.
+    ///
+    /// This is the record-side half of the duplicate-object gate: it sees an
+    /// orphan committed before a crashed `put_index` that the encrypted index
+    /// does not name. Records are verified but blobs are not downloaded; blob
+    /// liveness is checked when an object is loaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::ResourceLimit`] past `limits.max_objects`, a Keep
+    /// verification error for an invalid `kitem`, or an adapter error.
+    pub async fn live_object_ids<A: StorageAdapter>(
+        adapter: &A,
+        trust_pin: &KeepTrustPin,
+        state: &CheckedKeepState<'_>,
+        limits: &KeepLoadLimits,
+    ) -> Result<BTreeSet<KeepId>, StorageError> {
+        limits.validate()?;
+        let verified = state.verified_head(trust_pin)?;
+        let items = list_verified_items(adapter, trust_pin, &verified, limits).await?;
+        Ok(items.iter().map(|stored| stored.item.object_id()).collect())
+    }
+
+    /// Deletes one `kitem` after verifying it, then confirms the deletion.
+    ///
+    /// This is the in-band remedy for an orphan `kitem` (a write committed
+    /// before a crashed `put_index`) and for a superseded duplicate. The delete
+    /// is a head-and-index-pinned CAS batch, and the record is re-read so a
+    /// reported success that changed nothing is an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::NotFound`] for a missing item,
+    /// [`StorageError::Conflict`] for a stale head, index, or expected CID,
+    /// [`KeepError::DeleteNotApplied`] when the record survives the batch, a
+    /// Keep verification error, or an adapter error.
+    pub async fn delete_item<A: StorageAdapter>(
+        adapter: &A,
+        trust_pin: &KeepTrustPin,
+        state: &CheckedKeepState<'_>,
+        item_rkey: &str,
+        expected_cid: &str,
+    ) -> Result<(), StorageError> {
+        let verified = state.verified_head(trust_pin)?;
+        let current = adapter
+            .get_record(KITEM_TYPE, item_rkey)
+            .await?
+            .ok_or(StorageError::NotFound)?;
+        if current.cid != expected_cid {
+            return Err(StorageError::Conflict);
+        }
+        let computed = datamodel::record_cid(&current.value)?.to_string();
+        if computed != current.cid {
+            return Err(StorageError::CidMismatch);
+        }
+        let item: Kitem = serde_json::from_value(current.value).map_err(StorageError::Json)?;
+        item.verify(trust_pin, &verified)?;
+        let revision = adapter.repo_revision().await?.ok_or(StorageError::Config(
+            "Keep mutations require a revision-capable adapter",
+        ))?;
+        ensure_live_records(adapter, state.head_cid(), state.index_cid()).await?;
+        adapter
+            .apply_writes_at(
+                Some(&revision),
+                &[RecordWrite::Delete {
+                    collection: KITEM_TYPE.to_string(),
+                    rkey: item_rkey.to_string(),
+                }],
+            )
+            .await?;
+        if adapter.get_record(KITEM_TYPE, item_rkey).await?.is_some() {
+            return Err(KeepError::DeleteNotApplied.into());
+        }
+        Ok(())
     }
 
     /// Verifies and replaces one existing `kitem` (the no-op rewrite path).
@@ -891,7 +1110,7 @@ impl KeepRepository {
         current_epoch_key: &EpochKey,
         index_dek: &ObjectDek,
         limits: &KeepLoadLimits,
-    ) -> Result<KeepIndex, StorageError>
+    ) -> Result<KeepRebuild, StorageError>
     where
         A: StorageAdapter,
         I: KeepIndexStore + ?Sized,
@@ -910,19 +1129,39 @@ impl KeepRepository {
         ensure_live_records(adapter, state.head_cid(), state.index_cid()).await?;
 
         let items = list_verified_items(adapter, trust_pin, &verified, limits).await?;
-        let mut entries = BTreeMap::new();
+        // The index needs the signed `(objectId, rkey)` pairs only. Each
+        // `kitem` signature already binds its blob references, and blob liveness
+        // is re-checked at load time, so a withheld or garbage-collected blob
+        // must not block crash recovery. Downloading the whole blob set here
+        // would let one withholding adapter wedge the recovery path.
+        //
+        // Duplicate object identifiers from an aborted session are resolved
+        // deterministically (highest `senderHeadSeq`, then the greater record
+        // CID) instead of aborting, and the superseded rkeys are reported so the
+        // caller can delete them with [`Self::delete_item`].
+        let mut by_object: BTreeMap<KeepId, (&StoredKitem, String)> = BTreeMap::new();
+        let mut superseded = Vec::new();
         for stored in &items {
-            verify_blobs(adapter, stored.item.blobs()).await?;
             let object_id = stored.item.object_id();
-            if let Some(existing) = entries.insert(object_id, stored.item.rkey())
-                && existing != stored.item.rkey()
-            {
-                return Err(KeepError::IndexSequence.into());
+            match by_object.get(&object_id) {
+                None => {
+                    by_object.insert(object_id, (stored, stored.cid.clone()));
+                }
+                Some((existing, existing_cid)) => {
+                    let candidate = (stored.item.sender_head_seq(), stored.cid.as_str());
+                    let incumbent = (existing.item.sender_head_seq(), existing_cid.as_str());
+                    if candidate > incumbent {
+                        superseded.push(existing.item.rkey().to_text());
+                        by_object.insert(object_id, (stored, stored.cid.clone()));
+                    } else {
+                        superseded.push(stored.item.rkey().to_text());
+                    }
+                }
             }
         }
-        let entries: Vec<KeepIndexEntry> = entries
+        let entries: Vec<KeepIndexEntry> = by_object
             .into_iter()
-            .map(|(object_id, rkey)| KeepIndexEntry::new(object_id, rkey))
+            .map(|(object_id, (stored, _))| KeepIndexEntry::new(object_id, stored.item.rkey()))
             .collect();
         let plaintext = KeepIndexPayloadV1::encode(entries)?;
         let index_seq = state
@@ -971,7 +1210,14 @@ impl KeepRepository {
                 &verified,
             )
             .await?;
-        Ok(index)
+        Ok(KeepRebuild {
+            index,
+            superseded: superseded
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+        })
     }
 
     /// Decrypts and parses the singleton index entries.
@@ -1279,23 +1525,64 @@ fn typed_record_cid<T: serde::Serialize>(record: &T) -> Result<String, StorageEr
     Ok(datamodel::record_cid(&value)?.to_string())
 }
 
-fn verify_created_record(
-    reference: &RecordRef,
-    trust_pin: &KeepTrustPin,
+/// Collects `(rkey, record CID)` pairs so two inventories compare by identity
+/// and content, not by vector order.
+fn typed_record_set<T>(records: &[T]) -> Result<BTreeSet<(String, String)>, StorageError>
+where
+    T: serde::Serialize + KeepRecordKey,
+{
+    let mut set = BTreeSet::new();
+    for record in records {
+        set.insert((record.keep_record_rkey(), typed_record_cid(record)?));
+    }
+    Ok(set)
+}
+
+/// A Keep record that carries its own record key.
+trait KeepRecordKey {
+    fn keep_record_rkey(&self) -> String;
+}
+
+impl KeepRecordKey for Kenvelope {
+    fn keep_record_rkey(&self) -> String {
+        self.rkey().to_text()
+    }
+}
+
+/// Counts records in one collection, failing closed on a cursor cycle.
+async fn count_records(
+    adapter: &impl StorageAdapter,
     collection: &str,
-    rkey: &str,
-    value: &Value,
-) -> Result<(), StorageError> {
-    let (returned_collection, returned_rkey) =
-        parse_at_uri(&reference.uri, trust_pin.repository_did())?;
-    if returned_collection != collection || returned_rkey != rkey {
-        return Err(StorageError::InvalidPath);
+    max: usize,
+) -> Result<usize, StorageError> {
+    let mut count = 0usize;
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors = BTreeSet::new();
+    loop {
+        let page = adapter
+            .list_records(collection, cursor.as_deref(), 50)
+            .await?;
+        if page.records.is_empty() {
+            if page.cursor.is_some() {
+                return Err(StorageError::MalformedArchive);
+            }
+            break;
+        }
+        count = count.saturating_add(page.records.len());
+        if count > max {
+            return Err(StorageError::ResourceLimit);
+        }
+        match page.cursor {
+            Some(next) => {
+                if !seen_cursors.insert(next.clone()) {
+                    return Err(StorageError::MalformedArchive);
+                }
+                cursor = Some(next);
+            }
+            None => break,
+        }
     }
-    let cid = datamodel::record_cid(value)?.to_string();
-    if reference.cid != cid {
-        return Err(StorageError::CidMismatch);
-    }
-    Ok(())
+    Ok(count)
 }
 
 async fn load_head_record(

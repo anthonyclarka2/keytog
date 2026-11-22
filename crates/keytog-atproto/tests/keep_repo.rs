@@ -9,9 +9,9 @@ use async_trait::async_trait;
 use keytog_atproto::{
     FileKeepHeadStore, FileKeepIndexStore, HostileMutation, HostilePdsAdapter, KeepExistingObject,
     KeepHeadStore, KeepIndexStore, KeepKeySource, KeepLoadLimits, KeepRealObject, KeepRepository,
-    KeepSessionExecutor, KeepUpdate, LocalReplicaAdapter, MemoryAdapter, RecordPage, RecordPath,
-    RecordRef, RecordWrite, SessionDelay, StorageAdapter, StorageError, StoreRevision,
-    StoredKeepHead, StoredKeepIndex, StoredRecord,
+    KeepSessionExecutor, KeepUpdate, LiveKeepObjects, LocalReplicaAdapter, MemoryAdapter,
+    RecordPage, RecordPath, RecordRef, RecordWrite, SessionDelay, StorageAdapter, StorageError,
+    StoreRevision, StoredKeepHead, StoredKeepIndex, StoredRecord,
 };
 use keytog_core::castle::JitterPolicy;
 use keytog_core::castle::{DeviceSigningKey, DeviceWrapKey};
@@ -394,9 +394,15 @@ async fn items_and_index_round_trip() {
     let state = vault.load_checked().await.expect("checked");
     let checked = state.require_checked().expect("checked");
     let (item, dek, plaintext) = vault.make_item(0x77, b"hello keep").await;
-    let item_ref = KeepRepository::append_item(vault.adapter(), &vault.pin, &checked, &item)
-        .await
-        .expect("append item");
+    let item_ref = KeepRepository::append_item(
+        vault.adapter(),
+        &vault.pin,
+        &checked,
+        &item,
+        &LiveKeepObjects::default(),
+    )
+    .await
+    .expect("append item");
     assert_eq!(item_ref.cid, item.record_cid().expect("cid").to_string());
 
     let seq = checked.index().index_seq() + 1;
@@ -481,9 +487,15 @@ async fn a_crash_before_the_index_is_repaired_by_rebuild() {
     let state = vault.load_checked().await.expect("checked");
     let checked = state.require_checked().expect("checked");
     let (item, _, _) = vault.make_item(0x78, b"orphan").await;
-    KeepRepository::append_item(vault.adapter(), &vault.pin, &checked, &item)
-        .await
-        .expect("append item");
+    KeepRepository::append_item(
+        vault.adapter(),
+        &vault.pin,
+        &checked,
+        &item,
+        &LiveKeepObjects::default(),
+    )
+    .await
+    .expect("append item");
 
     let state = vault.load_checked().await.expect("reload");
     let checked = state.require_checked().expect("checked");
@@ -501,7 +513,7 @@ async fn a_crash_before_the_index_is_repaired_by_rebuild() {
     )
     .await
     .expect("rebuild");
-    assert_eq!(rebuilt.index_seq(), old_seq + 1);
+    assert_eq!(rebuilt.index().index_seq(), old_seq + 1);
 
     let state = vault.load_checked().await.expect("reload");
     let objects = KeepRepository::list_objects(
@@ -517,6 +529,273 @@ async fn a_crash_before_the_index_is_repaired_by_rebuild() {
     .expect("list");
     assert_eq!(objects.len(), 1);
     assert_eq!(objects[0].object_id(), item.object_id());
+}
+
+#[tokio::test]
+async fn repeated_initialize_writes_no_second_genesis() {
+    let vault = vault().await;
+    vault.initialize().await.expect("initialize");
+    let before = record_count(vault.adapter(), keytog_core::keep::KENVELOPE_TYPE).await;
+    assert!(matches!(
+        vault.initialize().await,
+        Err(StorageError::AlreadyExists)
+    ));
+    assert_eq!(
+        record_count(vault.adapter(), keytog_core::keep::KENVELOPE_TYPE).await,
+        before,
+        "a refused retry must not stage another envelope set"
+    );
+}
+
+#[tokio::test]
+async fn initialize_refuses_a_headless_partial_genesis() {
+    let vault = vault().await;
+    // A pre-batch genesis could crash after staging envelopes and before the
+    // head. That repository must fail closed, not silently run a second
+    // ceremony whose envelopes wrap a different epoch key.
+    for envelope in &vault.envelopes {
+        let value = serde_json::to_value(envelope).expect("json");
+        vault
+            .adapter()
+            .create_record(
+                keytog_core::keep::KENVELOPE_TYPE,
+                &envelope.rkey().to_text(),
+                &value,
+            )
+            .await
+            .expect("stage envelope");
+    }
+    assert!(matches!(
+        vault.initialize().await,
+        Err(StorageError::AlreadyExists)
+    ));
+    assert!(
+        vault
+            .adapter()
+            .get_record(
+                keytog_core::keep::KEEP_HEAD_TYPE,
+                keytog_core::keep::SINGLETON_RKEY,
+            )
+            .await
+            .expect("get head")
+            .is_none()
+    );
+    assert_eq!(
+        record_count(vault.adapter(), keytog_core::keep::KENVELOPE_TYPE).await,
+        vault.envelopes.len(),
+        "the refused retry must leave the staged set untouched"
+    );
+}
+
+#[tokio::test]
+async fn duplicate_object_ids_are_refused_and_rebuild_picks_a_winner() {
+    let vault = vault().await;
+    vault.initialize().await.expect("initialize");
+    let state = vault.load_checked().await.expect("checked");
+    let checked = state.require_checked().expect("checked");
+    let (first, _, _) = vault.make_item(0x79, b"first").await;
+    KeepRepository::append_item(
+        vault.adapter(),
+        &vault.pin,
+        &checked,
+        &first,
+        &LiveKeepObjects::default(),
+    )
+    .await
+    .expect("append first");
+
+    // A retried session sees the orphan (absent from the index) and refuses a
+    // second item for the same object identifier.
+    let live = KeepRepository::live_object_ids(
+        vault.adapter(),
+        &vault.pin,
+        &checked,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("live objects");
+    assert!(live.contains(&first.object_id()));
+    let (second, _, _) = vault.make_item(0x79, b"second").await;
+    assert_ne!(first.rkey(), second.rkey());
+    assert!(matches!(
+        KeepRepository::append_item(
+            vault.adapter(),
+            &vault.pin,
+            &checked,
+            &second,
+            &LiveKeepObjects::new(live),
+        )
+        .await,
+        Err(StorageError::Keep(KeepError::DuplicateObjectId))
+    ));
+
+    // A poison state that already exists (created by an older build) no longer
+    // bricks recovery: the rebuild is deterministic and reports the loser.
+    let value = serde_json::to_value(&second).expect("json");
+    vault
+        .adapter()
+        .create_record(
+            keytog_core::keep::KITEM_TYPE,
+            &second.rkey().to_text(),
+            &value,
+        )
+        .await
+        .expect("poison");
+    let rebuilt = KeepRepository::rebuild_index(
+        vault.adapter(),
+        &vault.pin,
+        &vault.index_store,
+        &checked,
+        &vault.principal,
+        &vault.epoch_key,
+        &ObjectDek::from_bytes([0x46; 32]),
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("rebuild with duplicates");
+    assert_eq!(rebuilt.superseded_rkeys().len(), 1);
+    let superseded = rebuilt.superseded_rkeys()[0].clone();
+    let state = vault.load_checked().await.expect("reload after rebuild");
+    let listed = KeepRepository::list_objects(
+        vault.adapter(),
+        &vault.pin,
+        &state,
+        &KeepKeySource {
+            epoch_key: &vault.epoch_key,
+        },
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("list");
+    assert_eq!(listed.len(), 1);
+    assert_ne!(listed[0].rkey().to_text(), superseded);
+
+    // The in-band remedy removes the superseded record and re-reads it.
+    let record = vault
+        .adapter()
+        .get_record(keytog_core::keep::KITEM_TYPE, &superseded)
+        .await
+        .expect("get")
+        .expect("record");
+    let state = vault.load_checked().await.expect("reload");
+    let checked = state.require_checked().expect("checked");
+    KeepRepository::delete_item(
+        vault.adapter(),
+        &vault.pin,
+        &checked,
+        &superseded,
+        &record.cid,
+    )
+    .await
+    .expect("delete superseded");
+    assert!(
+        vault
+            .adapter()
+            .get_record(keytog_core::keep::KITEM_TYPE, &superseded)
+            .await
+            .expect("get")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn rebuild_index_ignores_a_withheld_blob() {
+    let mut vault = vault().await;
+    vault.initialize().await.expect("initialize");
+    let state = vault.load_checked().await.expect("checked");
+    let checked = state.require_checked().expect("checked");
+    let (item, _, _) = vault.make_item(0x7A, b"withheld").await;
+    KeepRepository::append_item(
+        vault.adapter(),
+        &vault.pin,
+        &checked,
+        &item,
+        &LiveKeepObjects::default(),
+    )
+    .await
+    .expect("append");
+    let seq = checked.index().index_seq() + 1;
+    let index = vault
+        .make_index(
+            seq,
+            vec![KeepIndexEntry::new(item.object_id(), item.rkey())],
+            &ObjectDek::from_bytes([0x47; 32]),
+        )
+        .await;
+    KeepRepository::put_index(
+        vault.adapter(),
+        &vault.pin,
+        &vault.index_store,
+        &checked,
+        &index,
+    )
+    .await
+    .expect("put index");
+
+    let withheld = item.blobs()[0].cid.clone();
+    let adapter = MissingBlobAdapter {
+        inner: vault.take_adapter(),
+        missing: withheld,
+    };
+    let state = KeepRepository::load_state(
+        &adapter,
+        &vault.pin,
+        &vault.head_store,
+        &vault.index_store,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("load");
+    let checked = state.require_checked().expect("checked");
+    let rebuilt = KeepRepository::rebuild_index(
+        &adapter,
+        &vault.pin,
+        &vault.index_store,
+        &checked,
+        &vault.principal,
+        &vault.epoch_key,
+        &ObjectDek::from_bytes([0x48; 32]),
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("recovery must not download blobs");
+    assert!(rebuilt.superseded_rkeys().is_empty());
+
+    // Blob liveness is still enforced at load time, where it belongs.
+    let state = KeepRepository::load_state(
+        &adapter,
+        &vault.pin,
+        &vault.head_store,
+        &vault.index_store,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("reload after rebuild");
+    assert!(matches!(
+        KeepRepository::load_object(
+            &adapter,
+            &vault.pin,
+            &state,
+            &item.rkey().to_text(),
+            &KeepKeySource {
+                epoch_key: &vault.epoch_key,
+            },
+            &KeepLoadLimits::default(),
+        )
+        .await,
+        Err(StorageError::NotFound)
+    ));
+}
+
+#[tokio::test]
+async fn keep_limits_must_cover_the_index_capacity() {
+    let mut limits = KeepLoadLimits::default();
+    assert_eq!(
+        limits.max_objects,
+        keytog_core::keep::MAX_KEEP_INDEX_ENTRIES
+    );
+    limits.max_objects = keytog_core::keep::MAX_KEEP_INDEX_ENTRIES - 1;
+    assert!(matches!(limits.validate(), Err(StorageError::Config(_))));
 }
 
 #[tokio::test]
@@ -551,7 +830,14 @@ async fn stale_checked_states_cannot_write() {
 
     let (item, _, _) = vault.make_item(0x79, b"stale").await;
     assert!(matches!(
-        KeepRepository::append_item(vault.adapter(), &vault.pin, &checked, &item).await,
+        KeepRepository::append_item(
+            vault.adapter(),
+            &vault.pin,
+            &checked,
+            &item,
+            &LiveKeepObjects::default()
+        )
+        .await,
         Err(StorageError::Conflict)
     ));
 }
@@ -655,9 +941,15 @@ async fn shred_deletes_key_records_and_zeroizes_the_keyring() {
     );
     let (item, _, _) = vault.make_item(0x7A, b"after shred").await;
     assert!(
-        KeepRepository::append_item(vault.adapter(), &vault.pin, &checked, &item)
-            .await
-            .is_err()
+        KeepRepository::append_item(
+            vault.adapter(),
+            &vault.pin,
+            &checked,
+            &item,
+            &LiveKeepObjects::default()
+        )
+        .await
+        .is_err()
     );
     // A stale state cannot claim to read current objects after deletion.
     assert!(
@@ -1297,9 +1589,15 @@ async fn historical_objects_open_after_a_head_rotation() {
     let state = vault.load_checked().await.expect("checked");
     let checked = state.require_checked().expect("checked");
     let (item, _, _) = vault.make_item(0x7B, b"historical").await;
-    KeepRepository::append_item(vault.adapter(), &vault.pin, &checked, &item)
-        .await
-        .expect("item");
+    KeepRepository::append_item(
+        vault.adapter(),
+        &vault.pin,
+        &checked,
+        &item,
+        &LiveKeepObjects::default(),
+    )
+    .await
+    .expect("item");
     let index = vault
         .make_index(
             checked.index().index_seq() + 1,
@@ -1450,9 +1748,15 @@ async fn replacement_rejects_a_different_live_identity() {
     let state = vault.load_checked().await.expect("checked");
     let checked = state.require_checked().expect("checked");
     let (item_a, _, _) = vault.make_item(0x31, b"a").await;
-    KeepRepository::append_item(vault.adapter(), &vault.pin, &checked, &item_a)
-        .await
-        .expect("append a");
+    KeepRepository::append_item(
+        vault.adapter(),
+        &vault.pin,
+        &checked,
+        &item_a,
+        &LiveKeepObjects::default(),
+    )
+    .await
+    .expect("append a");
 
     // A validly signed item with another identity is served at A's rkey.
     let (item_b, _, _) = vault.make_item(0x32, b"b").await;
@@ -1599,9 +1903,15 @@ async fn session_no_op_cid_must_match_the_authenticated_record() {
     let state = vault.load_checked().await.expect("checked");
     let checked = state.require_checked().expect("checked");
     let (item, dek, plaintext) = vault.make_item(0x51, b"noop").await;
-    KeepRepository::append_item(vault.adapter(), &vault.pin, &checked, &item)
-        .await
-        .expect("append");
+    KeepRepository::append_item(
+        vault.adapter(),
+        &vault.pin,
+        &checked,
+        &item,
+        &LiveKeepObjects::default(),
+    )
+    .await
+    .expect("append");
 
     let state = vault.load_checked().await.expect("reload");
     let checked = state.require_checked().expect("checked");
@@ -1679,9 +1989,15 @@ async fn session_placeholder_rkeys_do_not_collide_with_existing_entries() {
     let state = vault.load_checked().await.expect("checked");
     let checked = state.require_checked().expect("checked");
     let (item, _, _) = vault.make_item(0x61, b"b").await;
-    KeepRepository::append_item(vault.adapter(), &vault.pin, &checked, &item)
-        .await
-        .expect("append");
+    KeepRepository::append_item(
+        vault.adapter(),
+        &vault.pin,
+        &checked,
+        &item,
+        &LiveKeepObjects::default(),
+    )
+    .await
+    .expect("append");
     let index = vault
         .make_index(
             2,
@@ -2392,6 +2708,103 @@ async fn head_update_refuses_to_grow_the_local_chain_past_the_cap() {
             .len(),
         2
     );
+}
+
+async fn record_count(adapter: &impl StorageAdapter, collection: &str) -> usize {
+    let mut total = 0usize;
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = adapter
+            .list_records(collection, cursor.as_deref(), 50)
+            .await
+            .expect("list");
+        total += page.records.len();
+        match page.cursor {
+            Some(next) => cursor = Some(next),
+            None => return total,
+        }
+    }
+}
+
+struct MissingBlobAdapter {
+    inner: MemoryAdapter,
+    missing: String,
+}
+
+#[async_trait]
+impl StorageAdapter for MissingBlobAdapter {
+    fn repository_did(&self) -> Option<&str> {
+        Some(self.inner.repository_did())
+    }
+
+    async fn get_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<Option<StoredRecord>, StorageError> {
+        self.inner.get_record(collection, rkey).await
+    }
+
+    async fn list_records(
+        &self,
+        collection: &str,
+        cursor: Option<&str>,
+        limit: u8,
+    ) -> Result<RecordPage, StorageError> {
+        self.inner.list_records(collection, cursor, limit).await
+    }
+
+    async fn create_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &serde_json::Value,
+    ) -> Result<RecordRef, StorageError> {
+        self.inner.create_record(collection, rkey, value).await
+    }
+
+    async fn put_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &serde_json::Value,
+        swap_cid: Option<&str>,
+    ) -> Result<RecordRef, StorageError> {
+        self.inner
+            .put_record(collection, rkey, value, swap_cid)
+            .await
+    }
+
+    async fn delete_record(&self, collection: &str, rkey: &str) -> Result<(), StorageError> {
+        self.inner.delete_record(collection, rkey).await
+    }
+
+    async fn upload_blob(&self, bytes: &[u8], content_type: &str) -> Result<BlobRef, StorageError> {
+        self.inner.upload_blob(bytes, content_type).await
+    }
+
+    async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError> {
+        if cid == self.missing {
+            return Err(StorageError::NotFound);
+        }
+        self.inner.get_blob(cid).await
+    }
+
+    async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
+        self.inner.apply_writes(writes).await
+    }
+
+    async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
+        self.inner.repo_revision().await
+    }
+
+    async fn apply_writes_at(
+        &self,
+        expected: Option<&StoreRevision>,
+        writes: &[RecordWrite],
+    ) -> Result<(), StorageError> {
+        self.inner.apply_writes_at(expected, writes).await
+    }
 }
 
 struct ConflictAdapter {

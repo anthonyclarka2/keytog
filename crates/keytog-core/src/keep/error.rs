@@ -189,6 +189,12 @@ pub enum KeepError {
     /// A shred plan does not match the current repository inventory.
     #[error("Keep shred plan does not match the current inventory")]
     ShredMismatch,
+    /// A live `kitem` already names this object identifier.
+    #[error("a live Keep item already uses this object identifier")]
+    DuplicateObjectId,
+    /// A deletion reported success but the record is still live.
+    #[error("the record is still present after deletion")]
+    DeleteNotApplied,
     /// No-op material does not match the authenticated existing object.
     #[error("no-op object material does not match the authenticated object")]
     PlaintextMismatch,

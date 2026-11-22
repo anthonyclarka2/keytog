@@ -30,6 +30,16 @@ pub const KEEP_INDEX_MAGIC: [u8; 4] = *b"KIP1";
 /// Maximum encoded JSON length for one index payload.
 pub const MAX_KEEP_INDEX_JSON_LEN: usize = 1024 * 1024;
 
+/// Maximum index entries one `KIP1` payload can encode.
+///
+/// Every entry is a fixed-size JSON object (`objectId` and `rkey` are both
+/// 26-character Keep identifiers), so the capacity is exact:
+/// `{"entries":[]}` is 14 bytes, each entry is 77 bytes, and consecutive
+/// entries share one comma. The largest `n` with `13 + 78n <=`
+/// [`MAX_KEEP_INDEX_JSON_LEN`] is 13_443. A load limit below this value cannot
+/// rebuild an index it could otherwise decrypt.
+pub const MAX_KEEP_INDEX_ENTRIES: usize = 13_443;
+
 /// One Keep index entry: an object identifier and the record key that names it.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -432,5 +442,42 @@ mod tests {
             ]
         );
         assert_ne!(KeepIndex::object_id(1), KeepIndex::object_id(2));
+    }
+
+    #[test]
+    fn index_capacity_matches_the_payload_cap() {
+        // The largest legal index encodes exactly `MAX_KEEP_INDEX_ENTRIES`
+        // entries; one more entry cannot fit the 1 MiB JSON cap.
+        let at_cap = (0..MAX_KEEP_INDEX_ENTRIES)
+            .map(|index| {
+                let mut object_id = [0u8; 16];
+                let mut rkey = [0u8; 16];
+                object_id[..8].copy_from_slice(&(index as u64).to_be_bytes());
+                rkey[..8].copy_from_slice(b"capture!");
+                rkey[8..].copy_from_slice(&(index as u64).to_be_bytes());
+                KeepIndexEntry::new(KeepId::from_bytes(object_id), KeepId::from_bytes(rkey))
+            })
+            .collect();
+        let encoded = KeepIndexPayloadV1::encode(at_cap).expect("capacity fits");
+        assert!(encoded.len() - 8 <= MAX_KEEP_INDEX_JSON_LEN);
+
+        let mut over = (0..MAX_KEEP_INDEX_ENTRIES)
+            .map(|index| {
+                let mut object_id = [1u8; 16];
+                let mut rkey = [1u8; 16];
+                object_id[..8].copy_from_slice(&(index as u64).to_be_bytes());
+                rkey[..8].copy_from_slice(b"capture!");
+                rkey[8..].copy_from_slice(&(index as u64).to_be_bytes());
+                KeepIndexEntry::new(KeepId::from_bytes(object_id), KeepId::from_bytes(rkey))
+            })
+            .collect::<Vec<_>>();
+        over.push(KeepIndexEntry::new(
+            KeepId::from_bytes([2u8; 16]),
+            KeepId::from_bytes([3u8; 16]),
+        ));
+        assert!(matches!(
+            KeepIndexPayloadV1::encode(over),
+            Err(KeepError::InvalidHeader)
+        ));
     }
 }

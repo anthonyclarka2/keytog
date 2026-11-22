@@ -40,7 +40,10 @@ pub use head::{
     VerifiedKeepHead,
 };
 pub use id::{KEEP_ID_TEXT_LEN, KeepId};
-pub use index::{KEEP_INDEX_MAGIC, KeepIndex, KeepIndexEntry, KeepIndexPayloadV1};
+pub use index::{
+    KEEP_INDEX_MAGIC, KeepIndex, KeepIndexEntry, KeepIndexPayloadV1, MAX_KEEP_INDEX_ENTRIES,
+    MAX_KEEP_INDEX_JSON_LEN,
+};
 pub use item::{KEEP_BLOB_LEN, KEEP_BLOB_MIME, Kitem, MAX_KITEM_BLOBS};
 pub use keys::{KeepKeyring, KeepSignature, KeepTrustPin};
 pub use payload::{
