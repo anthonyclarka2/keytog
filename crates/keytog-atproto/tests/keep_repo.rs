@@ -799,6 +799,48 @@ async fn keep_limits_must_cover_the_index_capacity() {
 }
 
 #[tokio::test]
+async fn a_proven_epoch_window_is_derived_from_the_local_chain() {
+    let vault = vault().await;
+    vault.initialize().await.expect("initialize");
+    let state = vault.load_checked().await.expect("checked");
+    let checked = state.require_checked().expect("checked");
+    let head_cid = vault.head.record_cid().expect("head cid");
+    let next_epoch = EpochKey::generate(2).expect("epoch");
+    let rotation = checked
+        .verified_head(&vault.pin)
+        .expect("verified")
+        .rotate_epoch(
+            &vault.pin,
+            &vault.principal,
+            &head_cid,
+            &vault.epoch_key,
+            next_epoch,
+        )
+        .expect("rotate");
+    let mut envelopes = rotation.device_envelopes().to_vec();
+    envelopes.push(rotation.recovery_envelope().clone());
+    KeepRepository::update_head(
+        vault.adapter(),
+        &vault.pin,
+        &vault.head_store,
+        &checked,
+        KeepUpdate {
+            head: rotation.head(),
+            envelopes: &envelopes,
+            epoch_links: std::slice::from_ref(rotation.epoch_link()),
+        },
+    )
+    .await
+    .expect("update head");
+
+    // The retained chain reaches the transition, so the loaded state proves
+    // when epoch 2 began.
+    let state = vault.load_checked().await.expect("reload");
+    let verified = state.verified_head(&vault.pin).expect("verified");
+    assert_eq!(verified.epoch_start_seq(), Some(2));
+}
+
+#[tokio::test]
 async fn stale_checked_states_cannot_write() {
     let vault = vault().await;
     vault.initialize().await.expect("initialize");

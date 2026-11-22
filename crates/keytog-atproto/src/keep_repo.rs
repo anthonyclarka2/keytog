@@ -783,7 +783,16 @@ impl KeepRepository {
     {
         let old = old_state.state();
         let old_verified = old.verified_head(trust_pin)?;
-        let new_verified = update.head.verified_successor(trust_pin, &old_verified)?;
+        let mut new_verified = update.head.verified_successor(trust_pin, &old_verified)?;
+        // A transition that advances the epoch introduced it at its own head
+        // sequence; otherwise the window carries over from the base head.
+        if update.head.epoch() == old_verified.epoch() {
+            if let Some(start) = old_verified.epoch_start_seq() {
+                new_verified = new_verified.with_epoch_start(start);
+            }
+        } else {
+            new_verified = new_verified.with_epoch_start(update.head.head_seq());
+        }
         for envelope in update.envelopes {
             envelope.verify(trust_pin, &new_verified)?;
         }
@@ -1418,7 +1427,30 @@ fn verified_chain<'a>(
             Some(verified) => head.verified_successor_with_limits(trust_pin, verified, limits)?,
         });
     }
-    previous.ok_or(StorageError::NotFound)
+    let verified = previous.ok_or(StorageError::NotFound)?;
+    Ok(match epoch_start_seq(chain) {
+        Some(start) => verified.with_epoch_start(start),
+        None => verified,
+    })
+}
+
+/// Returns the head sequence that introduced the tip's epoch, when the retained
+/// chain contains the transition.
+///
+/// A chain that starts inside the current epoch proves nothing about when it
+/// began, so the window stays unknown rather than guessing a permissive one.
+fn epoch_start_seq(chain: &[KeepHead]) -> Option<u64> {
+    let epoch = chain.last()?.epoch();
+    let mut previous_epoch = None;
+    for head in chain {
+        if head.epoch() == epoch {
+            return previous_epoch
+                .filter(|previous| *previous < epoch)
+                .map(|_| head.head_seq());
+        }
+        previous_epoch = Some(head.epoch());
+    }
+    None
 }
 
 fn build_chain(
