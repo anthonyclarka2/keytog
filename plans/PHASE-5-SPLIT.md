@@ -1,8 +1,8 @@
 # Phase 5 Parallel Split
 
-**Status:** Planned 2026-11-09; revised 2026-11-18 after adversarial review.
+**Status:** Planned 2026-11-09; revised 2026-11-22 after the file integrity and security review.
 **Execution base:** `dev` containing this revised plan; both worktrees start there.
-**Plan:** `plans/PHASE-5.md` and `plans/REVIEW-2026-11-18-PHASE-5-PLAN.md`.
+**Plan:** `plans/PHASE-5.md` and [the integrity review](REVIEW-2026-11-22-PHASE-5-INTEGRITY.md).
 
 ## Tracks
 
@@ -13,7 +13,7 @@
 
 Track A lands the `keytog-core` CAR verifier and backup manifest/report types
 plus the CLI foundation first. Track B starts the Spaces Q2 verification log,
-safe `FileLock` interprocess locks, and `SpacePdsAdapter` in parallel, then
+safe `FileLock` interprocess locks, and validated Space capability fixtures in parallel, then
 rebases on Track A's `keytog-core::{car,backup}` types to land `backup_vault`,
 `restore_vault`, `sync_replica`, `export_repo_verified`, and the restore-drill
 harness before Track A wires the final CLI commands and integration tests.
@@ -28,7 +28,7 @@ Owns:
   `VerifiedRepoCar`, `CarError`, `verify_repo_car`)
 - `crates/keytog-core/src/backup.rs` (new: `VAULT_COLLECTIONS`, `BackupLimits`,
   `BackupManifest`, `BackupRecordEntry`, `BackupBlobEntry`, `VerifiedSample`,
-  `RestoreReport`, `SyncReport`, sample-hash helpers)
+  `RestoreReport`, `SyncReport`, private sample verification helpers)
 - `crates/keytog-core/src/lib.rs` (module declarations and re-exports)
 - `crates/keytog-core/tests/repo_car.rs`, `backup_inventory.rs` (new)
 - `crates/keytog-cli/Cargo.toml` (`clap`, `keytog-core`, `keytog-atproto`,
@@ -75,9 +75,7 @@ Owns:
   `RestoreVerifyContext`, `CastleRestoreVerify`, `KeepRestoreVerify`)
 - `crates/keytog-atproto/src/sync.rs` (new: `sync_replica`)
 - `crates/keytog-atproto/src/local.rs`, `anchor_store.rs`,
-  `castle_checkpoint.rs`, `keep_checkpoint.rs` (`FileLock` integration in
-  `open()` before `recover_journal()` / `repair_partial_line()`; no format
-  change)
+  `castle_checkpoint.rs`, `keep_checkpoint.rs` (`FileLock` integration before recovery/repair, read-only inspection, and durable local recovery)
 - `crates/keytog-atproto/src/pds.rs`, `storage.rs` (`StorageAdapter::{repository_did, vault_id}`,
   `export_repo_verified`, `extract_atproto_repo_key`, `StorageError::RollbackUnchecked`,
   `StorageError::FormatVersionMismatch`)
@@ -88,21 +86,18 @@ Owns:
 
 Implements slices 5.B1–5.B6:
 
-1. Spaces Q2 verification log (reference PDS `permissioned-data` branch,
-   methods, defaults, credential shape, `repo.uploadBlob` staging, blob
-   isolation).
+1. Spaces Q2 compatibility log and fixtures for the pinned reference build,
+   authentication, effective policy, export and blob isolation.
 2. Safe interprocess locks (`FileLock` via `std::fs::File::try_lock()`) closing
    SM-7/SM-8/SM-22/SM-25 (`<root>/.keytog-lock` for `LocalReplicaAdapter`,
    `<path>.lock` for each checkpoint store) + `StorageAdapter::{repository_did, vault_id}`.
-3. `SpacePdsAdapter` full lifecycle (`login`, `create`, `get_policy`,
-   `put_policy`, `list_members`, `add_member`, `remove_member`, `delete`,
-   `export_repo`, `export_repo_verified`, `SM-28`/`SM-42` credential refresh).
+3. `SpacePdsAdapter` lifecycle and scoped refresh on the Q2-supported profile.
 4. `backup_vault`, `restore_vault` (with `RestoreVerifyContext` and Rule B1
    blob-before-record destination writes), and `sync_replica` (with CAS
    divergence detection).
-5. Verified repo export (`export_repo_verified` → `VerifiedRepoCar` and
-   `extract_atproto_repo_key`).
-6. Restore-drill harness (seed → backup → wipe → restore into clean Public,
+5. Verified public repo export (`export_repo_verified` → `VerifiedRepoCar`)
+   and Q2-defined Space export verification.
+6. Restore-drill harness (seed → verify durable backup → isolate original source → restore into clean Public,
    Space, and Local adapters → CID reproduction → verifier/auditor → sample
    plaintext SHA-256 match) + ignored live Public/Space drills.
 
@@ -113,190 +108,33 @@ No new dependency in `keytog-atproto`.
 These are the cross-track contracts. Change a contract in the same commit as
 its implementation and tests.
 
-```rust
-// keytog-core::car
-pub enum RepoVerifyingKey {
-    P256(p256::ecdsa::VerifyingKey),
-}
+The [Phase 5 plan](PHASE-5.md) owns the core and adapter interfaces. Before
+Track A commits the backup types and Track B starts transfer implementation,
+agree on the following boundaries in those interfaces.
 
-impl RepoVerifyingKey {
-    pub fn from_did_key(did_key: &str) -> Result<Self, CarError>;
-}
-
-pub struct CarLimits {
-    pub max_car_bytes: usize,
-    pub max_blocks: usize,
-    pub max_mst_depth: usize,
-    pub max_records: usize,
-    pub max_record_bytes: usize,
-    pub max_record_depth: usize,
-    pub max_record_nodes: usize,
-}
-
-pub struct VerifiedRepoCar<'a> { /* repository_did, rev, prev, mst_root, records */ }
-
-pub fn verify_repo_car<'a>(
-    bytes: &'a [u8],
-    repository_did: &str,
-    repo_signing_key: &RepoVerifyingKey,
-    limits: &CarLimits,
-) -> Result<VerifiedRepoCar<'a>, CarError>;
-
-// keytog-core::backup
-pub const VAULT_COLLECTIONS: [&str; 15] = [ /* all 15 Town/Castle/Keep NSIDs */ ];
-
-pub struct BackupLimits { /* page_size, max_records, max_blobs, max_record_bytes,
-                             max_blob_bytes, max_record_depth, max_record_nodes */ }
-pub struct BackupRecordEntry { pub collection: String, pub rkey: String, pub record_cid: String }
-pub struct BackupBlobEntry { pub blob_cid: String, pub size: u64 }
-pub struct BackupManifest {
-    pub version: u32,
-    pub vault_id: String,
-    pub repository_did: String,
-    pub namespace: String,
-    pub records: Vec<BackupRecordEntry>,
-    pub blobs: Vec<BackupBlobEntry>,
-}
-pub struct VerifiedSample {
-    pub zone: ZoneId,
-    pub rkey: String,
-    pub object_id: String,
-    pub plaintext_sha256: [u8; 32],
-}
-pub struct RestoreReport {
-    pub records_restored: usize,
-    pub blobs_restored: usize,
-    pub town_rollback_checked: Option<bool>,
-    pub castle_rollback_checked: Option<bool>,
-    pub keep_rollback_checked: Option<bool>,
-    pub verified_samples: Vec<VerifiedSample>,
-    pub missing_blobs: Vec<String>,
-}
-pub struct SyncReport { pub records_synced: usize, pub blobs_synced: usize }
-
-// keytog-atproto::storage (extended)
-#[async_trait]
-pub trait StorageAdapter: Send + Sync {
-    fn repository_did(&self) -> &str;
-    fn vault_id(&self) -> Option<&str> { None }
-    /* existing get_record, list_records, create_record, put_record,
-       delete_record, upload_blob, get_blob, apply_writes, repo_revision,
-       apply_writes_at */
-}
-
-// keytog-atproto::backup / sync
-pub struct CastleRestoreVerify<'a> {
-    pub head_store: &'a dyn CastleHeadStore,
-    pub key_source: &'a CastleKeySource<'a>,
-    pub expected_samples: &'a [(CastleId, [u8; 32])],
-    pub load_limits: &'a CastleLoadLimits,
-}
-
-pub struct KeepRestoreVerify<'a> {
-    pub trust_pin: &'a KeepTrustPin,
-    pub head_store: &'a dyn KeepHeadStore,
-    pub index_store: &'a dyn KeepIndexStore,
-    pub key_source: &'a KeepKeySource<'a>,
-    pub expected_samples: &'a [(KeepId, [u8; 32])],
-    pub load_limits: &'a KeepLoadLimits,
-}
-
-pub struct RestoreVerifyContext<'a> {
-    pub town_pin: &'a TownTrustPin,
-    pub anchor_store: Option<&'a dyn AnchorPublisher>,
-    pub castle: Option<CastleRestoreVerify<'a>>,
-    pub keep: Option<KeepRestoreVerify<'a>>,
-}
-
-pub async fn backup_vault<A: StorageAdapter, B: StorageAdapter>(
-    source: &A,
-    dest: &B,
-    limits: &BackupLimits,
-) -> Result<BackupManifest, StorageError>;
-
-pub async fn restore_vault<A: StorageAdapter, B: StorageAdapter>(
-    source: &A,
-    dest: &B,
-    manifest: &BackupManifest,
-    verify_ctx: &RestoreVerifyContext<'_>,
-    limits: &BackupLimits,
-) -> Result<RestoreReport, StorageError>;
-
-pub async fn sync_replica<A: StorageAdapter, B: StorageAdapter>(
-    source: &A,
-    dest: &B,
-    limits: &BackupLimits,
-) -> Result<SyncReport, StorageError>;
-
-// keytog-atproto::space
-pub struct SpaceConfig { /* pds_url, expected_did, space_did, app_password,
-                            credential_path, limits, timeouts */ }
-pub struct SpacePolicy { pub public_read: bool, pub publish_members: bool }
-pub struct SpacePdsAdapter { /* private */ }
-
-impl SpacePdsAdapter {
-    pub async fn login(config: SpaceConfig) -> Result<Self, StorageError>;
-    pub fn repository_did(&self) -> &str;
-    pub fn space_did(&self) -> &str;
-    pub async fn create(&self, policy: SpacePolicy) -> Result<SpaceInfo, StorageError>;
-    pub async fn get_policy(&self) -> Result<SpacePolicy, StorageError>;
-    pub async fn put_policy(&self, policy: SpacePolicy) -> Result<(), StorageError>;
-    pub async fn list_members(&self) -> Result<Vec<SpaceMember>, StorageError>;
-    pub async fn add_member(&self, member: SpaceMember) -> Result<(), StorageError>;
-    pub async fn remove_member(&self, member_did: &str) -> Result<(), StorageError>;
-    pub async fn delete(&self) -> Result<(), StorageError>;
-    pub async fn export_repo(&self) -> Result<Vec<u8>, StorageError>;
-    pub async fn export_repo_verified<'a>(
-        &self,
-        bytes: &'a [u8],
-        repo_signing_key: &RepoVerifyingKey,
-        limits: &CarLimits,
-    ) -> Result<VerifiedRepoCar<'a>, StorageError>;
-}
-
-// keytog-cli::vault
-pub struct VaultConfig { /* version, vaultId, repositoryDid, pdsUrl, spaceDid,
-                            namespace, takDidKey, principalDeviceDidKey,
-                            pkRecovery (base64), replica/anchor/checkpoint paths,
-                            recoverySetId, recoveryThreshold, recoveryShareCount,
-                            recoveryHolders, lastRestoreDrillAt,
-                            lastBackupVerifiedAt, lastBackupManifestPath */ }
-```
-
-`VaultConfig` is owner-only JSON with `O_NOFOLLOW`. Pin values come from
-enrollment/`vault init`, never from PDS responses. Secrets are never in the
-vault file or in argv/env; they are read from a protected file path or stdin.
-
-The exit-code contract is frozen (`0`..`9` in `plans/PHASE-5.md`). `--dry-run`
-exits `0` only when the real operation would pass preflight (including
-signature/CID checks) and never writes. `--yes` skips confirmation prompts
-only. Data goes to stdout, diagnostics to stderr. No prompt when stdin is not a
-TTY.
-
-`backup_vault`, `restore_vault`, and `sync_replica` verify `repository_did` and
-`vault_id` (`G4`), enumerate and verify source records, upload and verify all
-referenced **blobs to `dest` first** (Rule B1), and write non-singleton records
-before singleton heads/manifests/indexes. A records-only backup missing a
-referenced blob fails with `StorageError::NotFound`.
-
-`restore_vault` refuses a non-empty destination (`StorageError::Conflict`),
-re-reads and verifies every record and blob CID from `dest`, runs the
-Town/Castle/Keep verifiers and auditors through `RestoreVerifyContext`, and
-decrypts a sample per populated private zone to compare plaintext SHA-256
-hashes.
-
-`SpacePdsAdapter` stages blobs via `com.atproto.repo.uploadBlob` and executes
-record CRUD, `getBlob`/`listBlobs`, and Space administration via
-`com.atproto.space.*`. The CLI prints `"Access control only. The Space host can
-still read the bytes."` at the public-vs-Space choice. Encryption happens
-before any Space upload.
-
-Per-resource lock files (`<root>/.keytog-lock` for `LocalReplicaAdapter`,
-`<path>.lock` for each checkpoint log) are acquired in `open()` via safe
-`std::fs::File::try_lock()` before `recover_journal()` or
-`repair_partial_line()`. A second holder fails with `StorageError::Conflict`
-(exit `5`). Plain `export_repo` stays low-level and documented as unverified;
-only `export_repo_verified` → `VerifiedRepoCar` supports a verified-CAR claim.
+- Track A owns bounded inventory validation, repository CAR verification,
+  and the CLI contracts for protected output, private sample evidence and
+  redacted reports. Only validated input may cross into plan construction.
+- Track B owns source revision capture, typed adapter capabilities, trust
+  context construction, record authorization, destination CAS, recovery,
+  and publication. A revision token protects a destination transition and
+  supplies no rollback assurance. Use the existing optional
+  `StorageAdapter::repository_did` contract and reject missing identity where
+  a verified transfer requires it.
+- Track A and Track B pin the interface for non-mutating checkpoint reads,
+  protected signed-history recovery evidence, and transfer results that
+  distinguish inventory verification from verified drill success. Test the
+  CLI against the same trust and failure gates exercised by Track B.
+- Track B owns the recipient-only Castle session seam if session logic
+  changes. Track A wires the explicit sharing mode and tests decryption
+  with the recipient and an excluded active member.
+- Track B completes Q2 auth, export format, placement and isolation checks
+  before Space implementation. Use actual reference fixtures for the tested
+  profile. Track A only exposes capabilities supported by that profile.
+- Track B records each adapter’s snapshot semantics, durable commit point,
+  interrupted-operation recovery and supported batch limits before 5.B4.
+  Merge the non-destructive drill and two-replica terminal-state tests
+  before wiring destructive commands.
 
 ## Shared files and merge order
 
@@ -309,8 +147,9 @@ The only `Cargo.lock` addition is `clap 4.6.7` (`clap_derive`, `heck`) in
    `keytog-core::backup` inventory types, and `keytog-core::car::verify_repo_car`.
 2. Track B rebases and merges 5.B1 (Q2 verification log), 5.B2 (safe `FileLock`
    interprocess locks + `StorageAdapter` metadata), and 5.B3 (`SpacePdsAdapter`).
-3. Track B merges 5.B4–5.B6: `backup_vault`, `restore_vault`, `sync_replica`,
-   `export_repo_verified`, restore-drill harness, and ignored live drills.
+3. Track B lands 5.B5 verified export before enabling remote source paths in
+   5.B4. Land the isolated local transfer gates before remote paths, then
+   5.B6 with the restore-drill harness and ignored live drills.
 4. Track A rebases and merges 5.A5–5.A6: full zone CRUD and backup/restore/space
    CLI wiring + CLI integration tests.
 5. Both tracks re-run the full gates on `dev` before the phase is declared
@@ -332,14 +171,14 @@ cargo +1.90.0 check --workspace --all-targets --locked
 
 - Never run two agents in one worktree.
 - Do not sync `target/`; each worktree builds locally.
-- Track B waits for 5.B1 (Q2 log) before Space XRPC implementation and for
+- Track B waits for 5.B1 (Q2 compatibility gate) before Space XRPC implementation and for
   Track A's 5.A3–5.A4 (`keytog-core::{backup,car}`) before merging 5.B4–5.B6.
   Track A waits for Track B's 5.B2–5.B5 before merging 5.A5–5.A6.
 - Live Public/Space drills are `#[ignore]`; they never run in CI and never read
-  the app password from argv, environment, or shell history. The environment
-  supplies a path to a protected password file.
+  credentials from argv, environment, or shell history. The environment
+  supplies paths to protected files for the supported profile.
 - If a Space wire method or CLI exit code changes, update `plans/PHASE-5.md`,
   this split contract, and the affected tests in the same commit.
 - Update `CONTEXT.md` and `plans/ROADMAP.md` when settled behavior changes,
-  and `plans/STATE-MACHINES.md` for SM-25–SM-30 in the same commit as the
+  and `plans/STATE-MACHINES.md` for SM-25–SM-30 and SM-48 in the same commit as the
   implementation.
