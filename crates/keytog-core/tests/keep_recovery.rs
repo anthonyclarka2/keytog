@@ -373,3 +373,121 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .windows(needle.len())
         .any(|window| window == needle)
 }
+
+#[test]
+fn share_getters_pin_the_v1_encoding_and_combine_bounds() {
+    let root = RootSeed::from_bytes([0x77; 32]);
+    let public = shamir::recovery_public_key(&root);
+    let shares = shamir::split(&root, 3, 5).expect("split");
+
+    // Getter metadata: one split shares a set ID; ids run 1..=count.
+    for (index, share) in shares.iter().enumerate() {
+        assert_eq!(share.id(), u8::try_from(index + 1).expect("share id"));
+        assert_eq!(share.threshold(), 3);
+        assert_eq!(share.count(), 5);
+        assert_eq!(share.set_id(), shares[0].set_id());
+    }
+
+    // The v1 encoding is exactly 44 bytes and round-trips.
+    let encoded = shares[0].encode();
+    assert_eq!(encoded.len(), shamir::SHARE_ENCODED_LEN);
+    assert_eq!(encoded.as_slice()[0], 1, "format version 1");
+    let decoded = Share::decode(encoded.as_slice()).expect("decode");
+    assert_eq!(decoded.id(), shares[0].id());
+    assert_eq!(decoded.set_id(), shares[0].set_id());
+    assert_eq!(decoded.threshold(), 3);
+    assert_eq!(decoded.count(), 5);
+    assert_eq!(decoded.encode().as_slice(), encoded.as_slice());
+
+    // A wrong-k share set is rejected with the recorded requirement.
+    assert!(matches!(
+        shamir::combine(&shares[..2], &public),
+        Err(shamir::ShamirError::WrongShareCount {
+            required: 3,
+            supplied: 2
+        })
+    ));
+    assert!(matches!(
+        shamir::combine(&shares[..4], &public),
+        Err(shamir::ShamirError::WrongShareCount {
+            required: 3,
+            supplied: 4
+        })
+    ));
+
+    // Shares from a split with a different threshold name that threshold.
+    let other_root = RootSeed::from_bytes([0x88; 32]);
+    let other = shamir::split(&other_root, 4, 6).expect("split");
+    assert!(matches!(
+        shamir::combine(
+            &[shares[0].clone(), shares[1].clone(), other[2].clone()],
+            &public
+        ),
+        Err(shamir::ShamirError::ShareSetMismatch)
+    ));
+}
+
+#[test]
+fn fewer_than_k_shares_are_consistent_with_every_candidate_seed() {
+    // Criterion 6 ("0 bits"): fewer than k shares leak nothing about the root
+    // seed. For every candidate first byte, some third share makes that
+    // candidate consistent with the two held shares. This ports the src-level
+    // witness in `shamir.rs` to the public API.
+    let root = RootSeed::from_bytes([0x5A; 32]);
+    let shares = shamir::split(&root, 3, 5).expect("split");
+    let first = Share::decode(shares[0].encode().as_slice()).expect("decode");
+    let second = Share::decode(shares[1].encode().as_slice()).expect("decode");
+    let first_encoded = first.encode();
+    let second_encoded = second.encode();
+    let third_id = 3u8;
+
+    for candidate_byte in 0u8..=u8::MAX {
+        let mut candidate = [0u8; 32];
+        candidate[0] = candidate_byte;
+        let third = interpolated_share(
+            first_encoded.as_slice(),
+            second_encoded.as_slice(),
+            third_id,
+            &candidate,
+        );
+        let recovered = shamir::combine(
+            &[first.clone(), second.clone(), third],
+            &shamir::recovery_public_key(&RootSeed::from_bytes(candidate)),
+        )
+        .expect("every candidate is consistent with the held shares");
+        assert_eq!(recovered.expose_secret(), &candidate);
+    }
+}
+
+/// Builds the share a `third_id` participant would hold if `candidate` were
+/// the secret, using only the public 44-byte share encoding:
+/// `version || k || n || set ID || id || value || CRC32`.
+fn interpolated_share(first: &[u8], second: &[u8], third_id: u8, candidate: &[u8; 32]) -> Share {
+    use vsss_rs::Gf256;
+
+    let first_id = first[7];
+    let second_id = second[7];
+    let mut encoded: [u8; shamir::SHARE_ENCODED_LEN] =
+        first.try_into().expect("v1 shares encode to 44 bytes");
+    assert_eq!(second.len(), shamir::SHARE_ENCODED_LEN);
+    encoded[7] = third_id;
+
+    let x0 = Gf256(0);
+    let x1 = Gf256(first_id);
+    let x2 = Gf256(second_id);
+    let x3 = Gf256(third_id);
+
+    let l0 = ((x3 - x1) * (x3 - x2)) / ((x0 - x1) * (x0 - x2));
+    let l1 = ((x3 - x0) * (x3 - x2)) / ((x1 - x0) * (x1 - x2));
+    let l2 = ((x3 - x0) * (x3 - x1)) / ((x2 - x0) * (x2 - x1));
+
+    for index in 0..32 {
+        let value = l0 * Gf256(candidate[index])
+            + l1 * Gf256(first[8 + index])
+            + l2 * Gf256(second[8 + index]);
+        encoded[8 + index] = value.0;
+    }
+    let checksum = crc32fast::hash(&encoded[..40]);
+    encoded[40..].copy_from_slice(&checksum.to_be_bytes());
+    Share::decode(&encoded).expect("interpolated share is a valid encoded share")
+}

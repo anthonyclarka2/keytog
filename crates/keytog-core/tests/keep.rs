@@ -6,10 +6,10 @@ use keep_support::{REPOSITORY, device, epoch_copy, genesis, genesis_two, mutate,
 use keytog_core::attest::AttestError;
 use keytog_core::castle::DeviceSigningKey;
 use keytog_core::keep::{
-    KeepDevice, KeepError, KeepHead, KeepHistoryLimits, KeepId, KeepKeyring, KeepTrustPin,
-    MAX_HISTORY_DEVICES,
+    KeepDevice, KeepEpochLink, KeepError, KeepHead, KeepHistoryLimits, KeepId, KeepIndex,
+    KeepKeyring, KeepSignature, KeepTrustPin, Kenvelope, Kitem, MAX_HISTORY_DEVICES,
 };
-use keytog_core::keys::EpochKey;
+use keytog_core::keys::{EpochKey, ObjectDek};
 
 #[test]
 fn genesis_is_signed_by_the_pinned_principal_and_enrolled_at_one() {
@@ -356,4 +356,108 @@ fn high_s(signature: &[u8]) -> [u8; 64] {
         }
     }
     output
+}
+
+#[test]
+fn trust_pin_bounds_pin_the_recovery_key_length_and_reject_non_p256_did_keys() {
+    let fixture = genesis();
+    assert_eq!(keytog_core::keys::XWING_PUBLIC_KEY_LEN, 1216);
+
+    // Recovery keys are typed to exactly XWING_PUBLIC_KEY_LEN bytes: the pin
+    // cannot even be built from a 1215- or 1217-byte key.
+    let short = vec![0xAAu8; 1215];
+    assert!(matches!(
+        keytog_core::keys::XWingPublicKey::try_from(short.as_slice()),
+        Err(keytog_core::keys::KeyError::InvalidPublicKey)
+    ));
+    let long = vec![0xAAu8; 1217];
+    assert!(matches!(
+        keytog_core::keys::XWingPublicKey::try_from(long.as_slice()),
+        Err(keytog_core::keys::KeyError::InvalidPublicKey)
+    ));
+    let exact = fixture.pin.pk_recovery().to_bytes();
+    keytog_core::keys::XWingPublicKey::try_from(exact.as_slice()).expect("1216-byte key");
+
+    // A well-formed Ed25519 did:key is a valid did:key but not the P-256
+    // principal-device key the pin requires.
+    let ed25519 = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+    assert!(matches!(
+        KeepTrustPin::new(REPOSITORY, vault(), fixture.pin.pk_recovery(), ed25519),
+        Err(KeepError::InvalidPublicKey)
+    ));
+}
+
+#[test]
+fn every_keep_record_type_rejects_created_at_and_issued_at_fields() {
+    let fixture = genesis();
+    let verified = fixture.verified();
+    let index = KeepIndex::seal(
+        &fixture.pin,
+        &verified,
+        &fixture.principal,
+        1,
+        &fixture.epoch_key,
+        &ObjectDek::from_bytes([9u8; 32]),
+        vec![keep_support::blob(1)],
+    )
+    .expect("index");
+    let item = Kitem::seal(
+        &fixture.pin,
+        &verified,
+        &fixture.principal,
+        KeepId::from_bytes([0x77; 16]),
+        &fixture.epoch_key,
+        &ObjectDek::from_bytes([7u8; 32]),
+        vec![keep_support::blob(1)],
+    )
+    .expect("item");
+    let epoch2 = EpochKey::generate(2).expect("epoch");
+    let rotation = verified
+        .rotate_epoch(
+            &fixture.pin,
+            &fixture.principal,
+            &fixture.head_cid(),
+            &fixture.epoch_key,
+            epoch2,
+        )
+        .expect("rotation");
+
+    let records: [(&str, serde_json::Value); 6] = [
+        ("keepHead", keep_support::value(&fixture.head)),
+        (
+            "kenvelope",
+            keep_support::value(&fixture.device_envelopes[0]),
+        ),
+        ("keepEpochLink", keep_support::value(rotation.epoch_link())),
+        ("kitem", keep_support::value(&item)),
+        ("keepIndex", keep_support::value(&index)),
+        (
+            "keepSignature",
+            keep_support::value(&fixture.head.signatures()[0]),
+        ),
+    ];
+    for (name, record) in records {
+        for field in ["createdAt", "issuedAt"] {
+            let mut value = record.clone();
+            value[field] = serde_json::json!("2026-11-19T00:00:00.000Z");
+            assert!(
+                keep_record_parse(name, &value).is_err(),
+                "{name} accepted {field}"
+            );
+        }
+    }
+}
+
+/// Parses one of the six Keep record types through its deny-unknown-fields
+/// serde path.
+fn keep_record_parse(name: &str, value: &serde_json::Value) -> Result<(), serde_json::Error> {
+    match name {
+        "keepHead" => serde_json::from_value::<KeepHead>(value.clone()).map(|_| ()),
+        "kenvelope" => serde_json::from_value::<Kenvelope>(value.clone()).map(|_| ()),
+        "keepEpochLink" => serde_json::from_value::<KeepEpochLink>(value.clone()).map(|_| ()),
+        "kitem" => serde_json::from_value::<Kitem>(value.clone()).map(|_| ()),
+        "keepIndex" => serde_json::from_value::<KeepIndex>(value.clone()).map(|_| ()),
+        "keepSignature" => serde_json::from_value::<KeepSignature>(value.clone()).map(|_| ()),
+        other => panic!("unknown record type {other}"),
+    }
 }

@@ -6,7 +6,7 @@ use keep_support::{blob, genesis, mutate, vault};
 use keytog_core::container::{ObjectContext, ObjectId, ZoneId, open_object, seal_object};
 use keytog_core::keep::{
     KEEP_BLOB_MIME, KeepError, KeepIndex, KeepIndexEntry, KeepIndexPayloadV1, KeepPayloadHeader,
-    Kitem,
+    Kitem, MAX_KEEP_HEADER_LEN,
 };
 use keytog_core::keys::{EpochKey, ObjectDek};
 use keytog_core::wire::BlobRef;
@@ -325,4 +325,123 @@ fn keep_and_castle_chunk_aads_are_separated() {
     assert!(open_object(sealed.chunks(), &dek, &keep).is_err());
     let sealed = seal_object(b"keep only", &dek, &keep).expect("seal");
     assert!(open_object(sealed.chunks(), &dek, &castle).is_err());
+}
+
+#[test]
+fn reseal_rejects_a_wrong_epoch_key() {
+    let fixture = genesis();
+    let verified = fixture.verified();
+    let item = Kitem::seal(
+        &fixture.pin,
+        &verified,
+        &fixture.principal,
+        object_id(0x77),
+        &fixture.epoch_key,
+        &ObjectDek::from_bytes([7u8; 32]),
+        vec![blob(1)],
+    )
+    .expect("seal");
+    let epoch2 = EpochKey::generate(2).expect("epoch");
+    let rotation = verified
+        .rotate_epoch(
+            &fixture.pin,
+            &fixture.principal,
+            &fixture.head_cid(),
+            &fixture.epoch_key,
+            epoch2,
+        )
+        .expect("rotation");
+    let verified2 = rotation
+        .head()
+        .verified_successor(&fixture.pin, &verified)
+        .expect("successor");
+
+    // The caller supplies the current epoch key instead of the key for the
+    // item's creation epoch.
+    assert!(matches!(
+        item.reseal(
+            &fixture.pin,
+            &verified2,
+            &fixture.principal,
+            rotation.next_epoch_key(),
+            &ObjectDek::from_bytes([7u8; 32]),
+            vec![blob(2)],
+        ),
+        Err(KeepError::EpochMismatch)
+    ));
+}
+
+#[test]
+fn kip1_rejects_duplicate_entries_and_an_out_of_range_index_seq() {
+    // Duplicate object IDs and duplicate record keys are both refused.
+    let duplicate_object = vec![
+        KeepIndexEntry::new(object_id(1), object_id(2)),
+        KeepIndexEntry::new(object_id(1), object_id(3)),
+    ];
+    assert!(matches!(
+        KeepIndexPayloadV1::encode(duplicate_object),
+        Err(KeepError::IndexSequence)
+    ));
+    let duplicate_rkey = vec![
+        KeepIndexEntry::new(object_id(1), object_id(2)),
+        KeepIndexEntry::new(object_id(3), object_id(2)),
+    ];
+    assert!(matches!(
+        KeepIndexPayloadV1::encode(duplicate_rkey),
+        Err(KeepError::IndexSequence)
+    ));
+
+    // indexSeq above the safe-integer bound is rejected at seal time.
+    const MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
+    let fixture = genesis();
+    let verified = fixture.verified();
+    assert!(matches!(
+        KeepIndex::seal(
+            &fixture.pin,
+            &verified,
+            &fixture.principal,
+            MAX_SAFE_INTEGER + 1,
+            &fixture.epoch_key,
+            &ObjectDek::from_bytes([9u8; 32]),
+            vec![blob(1)],
+        ),
+        Err(KeepError::IndexSequence)
+    ));
+}
+
+#[test]
+fn kbp1_decode_rejects_malformed_headers() {
+    let header = KeepPayloadHeader::from_unix(1_800_000_000, "file").expect("header");
+    let encoded = header.encode_with_content(b"content").expect("encode");
+
+    let mut bad_magic = encoded.clone();
+    bad_magic[0] = b'X';
+    assert!(matches!(
+        KeepPayloadHeader::decode(&bad_magic),
+        Err(KeepError::InvalidHeader)
+    ));
+    assert!(matches!(
+        KeepPayloadHeader::decode(&encoded[..7]),
+        Err(KeepError::InvalidHeader)
+    ));
+
+    // A declared header length above the cap is rejected before any buffer
+    // access.
+    let mut oversized = vec![0u8; 8];
+    oversized[..4].copy_from_slice(b"KBP1");
+    let declared = u32::try_from(MAX_KEEP_HEADER_LEN + 1).expect("u32");
+    oversized[4..8].copy_from_slice(&declared.to_be_bytes());
+    assert!(matches!(
+        KeepPayloadHeader::decode(&oversized),
+        Err(KeepError::InvalidHeader)
+    ));
+
+    // A declared length past the end of the supplied bytes is truncated input.
+    let mut truncated = vec![0u8; 8];
+    truncated[..4].copy_from_slice(b"KBP1");
+    truncated[4..8].copy_from_slice(&64u32.to_be_bytes());
+    assert!(matches!(
+        KeepPayloadHeader::decode(&truncated),
+        Err(KeepError::InvalidHeader)
+    ));
 }

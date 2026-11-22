@@ -109,16 +109,96 @@ fn verify_content(
     if !verify_signature {
         return;
     }
-    let signature = value["signatures"]
+    // Every signature whose `cid` matches the content entry must verify, not
+    // just the first one a `.find` would return.
+    let verified = verify_all_content_signatures(value, content, repository, name);
+    assert!(verified > 0, "{name}: missing signature for {key}");
+}
+
+/// Verifies every signature entry whose `cid` matches `content` and returns
+/// how many verified.
+fn verify_all_content_signatures(
+    value: &Value,
+    content: &Value,
+    repository: &str,
+    name: &str,
+) -> usize {
+    let key = content["key"].as_str().expect("key");
+    let metadata = json!({
+        "$type": "dev.keytog.keepSignature",
+        "key": key,
+    });
+    let computed = attest::content_cid(value, &metadata, repository)
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
+    let mut verified = 0usize;
+    for signature in value["signatures"].as_array().expect("signatures") {
+        if signature["cid"] != content["cid"] {
+            continue;
+        }
+        let signature: KeepSignature =
+            serde_json::from_value(signature.clone()).expect("signature shape");
+        let verifier = DevicePublicKey::from_did_key(signature.key()).expect("did:key");
+        verifier
+            .verify_low_s(computed.to_bytes().as_slice(), signature.signature_bytes())
+            .unwrap_or_else(|error| panic!("{name}: signature for {key}: {error}"));
+        verified += 1;
+    }
+    verified
+}
+
+#[test]
+fn every_matching_vector_signature_verifies_and_a_corrupt_second_one_is_rejected() {
+    let file: Value =
+        serde_json::from_str(include_str!("vectors/keep_vectors.json")).expect("vectors");
+    let repository = file["repository"].as_str().expect("repository");
+    let kitem = file["records"]
         .as_array()
-        .expect("signatures")
+        .expect("records")
         .iter()
-        .find(|signature| signature["cid"] == content["cid"])
-        .unwrap_or_else(|| panic!("{name}: missing signature for {key}"));
-    let signature: KeepSignature =
-        serde_json::from_value(signature.clone()).expect("signature shape");
-    let verifier = DevicePublicKey::from_did_key(signature.key()).expect("did:key");
-    verifier
-        .verify_low_s(computed.to_bytes().as_slice(), signature.signature_bytes())
-        .unwrap_or_else(|error| panic!("{name}: signature for {key}: {error}"));
+        .find(|record| record["name"] == "kitem")
+        .expect("kitem vector");
+
+    // The fixture's kitem carries two signature entries over the same content
+    // CID. Both must verify; the previous `.find` checked only the first.
+    let signatures = kitem["record"]["signatures"]
+        .as_array()
+        .expect("signatures");
+    assert_eq!(signatures.len(), 2);
+    let content = &kitem["contentCids"][0];
+    assert_eq!(
+        verify_all_content_signatures(&kitem["record"], content, repository, "kitem"),
+        2,
+        "every matching signature verifies"
+    );
+
+    // Corrupting only the second signature must fail verification while the
+    // first still passes.
+    let mut tampered = kitem["record"].clone();
+    let encoded = tampered["signatures"][1]["signature"]["$bytes"]
+        .as_str()
+        .expect("second signature");
+    let mut bytes = data_encoding::BASE64
+        .decode(encoded.as_bytes())
+        .expect("base64");
+    // Flip the low byte of `s`: the encoding stays valid and low-S, so the
+    // failure can only be the signature itself.
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x01;
+    tampered["signatures"][1]["signature"]["$bytes"] =
+        serde_json::json!(data_encoding::BASE64.encode(&bytes));
+    let key = content["key"].as_str().expect("key");
+    let metadata = json!({
+        "$type": "dev.keytog.keepSignature",
+        "key": key,
+    });
+    let computed = attest::content_cid(&tampered, &metadata, repository).expect("content cid");
+    let second: KeepSignature =
+        serde_json::from_value(tampered["signatures"][1].clone()).expect("signature shape");
+    let verifier = DevicePublicKey::from_did_key(second.key()).expect("did:key");
+    assert!(matches!(
+        verifier.verify_low_s(computed.to_bytes().as_slice(), second.signature_bytes()),
+        Err(keytog_core::castle::CastleError::Attest(
+            keytog_core::attest::AttestError::VerificationFailed
+        ))
+    ));
 }

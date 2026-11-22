@@ -2646,10 +2646,14 @@ async fn duplicate_head_appends_are_idempotent_and_normalized() {
 }
 
 #[tokio::test]
-async fn non_principal_checkpoint_tip_reopens() {
+async fn a_non_principal_tip_is_replayed_through_a_reopened_checkpoint() {
     let vault = vault().await;
     vault.initialize().await.expect("initialize");
-    let verified = vault.verified();
+
+    // Head 2: the pinned principal adds a device.
+    let state = vault.load_checked().await.expect("checked");
+    let checked = state.require_checked().expect("checked");
+    let verified = checked.verified_head(&vault.pin).expect("verified");
     let second = verified
         .add_device(
             &vault.pin,
@@ -2659,18 +2663,24 @@ async fn non_principal_checkpoint_tip_reopens() {
             device(5, 5, 105, 2),
         )
         .expect("add second");
-    vault
-        .head_store
-        .append(
-            &StoredKeepHead::from_successor(second.head().clone(), &vault.pin, &verified)
-                .expect("stored second"),
-        )
-        .await
-        .expect("append second");
-    let verified2 = second
-        .head()
-        .verified_successor(&vault.pin, &verified)
-        .expect("successor second");
+    KeepRepository::update_head(
+        vault.adapter(),
+        &vault.pin,
+        &vault.head_store,
+        &checked,
+        KeepUpdate {
+            head: second.head(),
+            envelopes: std::slice::from_ref(second.envelope()),
+            epoch_links: &[],
+        },
+    )
+    .await
+    .expect("head 2");
+
+    // Head 3: the device enrolled at sequence 2 signs the transition.
+    let state = vault.load_checked().await.expect("checked 2");
+    let checked = state.require_checked().expect("checked 2");
+    let verified2 = checked.verified_head(&vault.pin).expect("verified 2");
     let third = verified2
         .add_device(
             &vault.pin,
@@ -2680,26 +2690,56 @@ async fn non_principal_checkpoint_tip_reopens() {
             device(6, 6, 106, 3),
         )
         .expect("add third");
-    vault
-        .head_store
-        .append(
-            &StoredKeepHead::from_successor(third.head().clone(), &vault.pin, &verified2)
-                .expect("stored third"),
-        )
-        .await
-        .expect("append third");
+    KeepRepository::update_head(
+        vault.adapter(),
+        &vault.pin,
+        &vault.head_store,
+        &checked,
+        KeepUpdate {
+            head: third.head(),
+            envelopes: std::slice::from_ref(third.envelope()),
+            epoch_links: &[],
+        },
+    )
+    .await
+    .expect("head 3");
 
-    let chain = vault
-        .head_store
-        .chain(vault.pin.vault_id_text())
-        .await
-        .expect("chain");
-    assert_eq!(chain.len(), 3);
-    assert_eq!(chain[2].head().head_seq(), 3);
+    // The remote tip is signed by a later-added device, so static
+    // verification refuses it; only the local chain can prove continuity.
     assert!(matches!(
-        chain[2].head().verify(&vault.pin),
+        third.head().verify(&vault.pin),
         Err(KeepError::PrincipalSignerMismatch)
     ));
+
+    // A fresh process would reopen the checkpoint files; do the same with new
+    // store handles over the same paths.
+    let reopened_heads = FileKeepHeadStore::open(&vault.dir.0.join("heads.jsonl"), &vault.pin)
+        .await
+        .expect("reopen heads");
+    let reopened_index = FileKeepIndexStore::open(&vault.dir.0.join("index.jsonl"), &vault.pin)
+        .await
+        .expect("reopen index");
+    let state = KeepRepository::load_state(
+        vault.adapter(),
+        &vault.pin,
+        &reopened_heads,
+        &reopened_index,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("reload the non-principal tip");
+    assert_eq!(state.head().head_seq(), 3);
+    assert_eq!(state.head_status(), KeepCheckpointStatus::Current);
+    assert!(state.rollback_checked());
+    let checked = state.require_checked().expect("checked tip");
+    assert_eq!(checked.head().head_seq(), 3);
+    assert_eq!(
+        checked
+            .verified_head(&vault.pin)
+            .expect("verified tip")
+            .head_seq(),
+        3
+    );
 }
 
 #[tokio::test]
@@ -2775,17 +2815,17 @@ async fn head_byte_cap_is_enforced() {
 }
 
 #[tokio::test]
-async fn relative_checkpoint_paths_append() {
+async fn checkpoint_paths_scoped_to_a_temp_dir_append_and_reread() {
     let vault = vault().await;
-    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let head_name = format!("keytog-relative-heads-{counter}.jsonl");
-    let index_name = format!("keytog-relative-index-{counter}.jsonl");
-    let head_store = FileKeepHeadStore::open(std::path::Path::new(&head_name), &vault.pin)
+    let dir = TestDir::new();
+    let head_name = dir.0.join("heads.jsonl");
+    let index_name = dir.0.join("index.jsonl");
+    let head_store = FileKeepHeadStore::open(&head_name, &vault.pin)
         .await
-        .expect("relative head store");
-    let index_store = FileKeepIndexStore::open(std::path::Path::new(&index_name), &vault.pin)
+        .expect("scoped head store");
+    let index_store = FileKeepIndexStore::open(&index_name, &vault.pin)
         .await
-        .expect("relative index store");
+        .expect("scoped index store");
     let head = StoredKeepHead::from_parts(
         vault.head.clone(),
         vault.head.record_cid().expect("cid").to_string(),
@@ -2820,8 +2860,7 @@ async fn relative_checkpoint_paths_append() {
             .expect("latest")
             .is_some()
     );
-    let _ = std::fs::remove_file(&head_name);
-    let _ = std::fs::remove_file(&index_name);
+    // `dir` drops with the test and removes both files on every exit path.
 }
 
 #[tokio::test]
@@ -4518,4 +4557,234 @@ async fn a_write_with_an_empty_rkey_is_rejected() {
             .await,
         Err(StorageError::InvalidPath)
     ));
+}
+
+/// A wrapper that serves synthetic full pages for one collection. Pages either
+/// repeat one cursor value forever (a cycle) or mint a fresh cursor on every
+/// call (an endless flood).
+struct FloodAdapter {
+    inner: MemoryAdapter,
+    collection: String,
+    record: StoredRecord,
+    repeat_cursor: bool,
+    pages_served: AtomicU64,
+}
+
+impl FloodAdapter {
+    fn repeating(inner: MemoryAdapter, collection: &str, record: StoredRecord) -> Self {
+        Self {
+            inner,
+            collection: collection.to_string(),
+            record,
+            repeat_cursor: true,
+            pages_served: AtomicU64::new(0),
+        }
+    }
+
+    fn flooding(inner: MemoryAdapter, collection: &str, record: StoredRecord) -> Self {
+        Self {
+            inner,
+            collection: collection.to_string(),
+            record,
+            repeat_cursor: false,
+            pages_served: AtomicU64::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl StorageAdapter for FloodAdapter {
+    fn repository_did(&self) -> Option<&str> {
+        Some(self.inner.repository_did())
+    }
+
+    async fn get_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<Option<StoredRecord>, StorageError> {
+        self.inner.get_record(collection, rkey).await
+    }
+
+    async fn list_records(
+        &self,
+        collection: &str,
+        cursor: Option<&str>,
+        limit: u8,
+    ) -> Result<RecordPage, StorageError> {
+        if collection != self.collection {
+            return self.inner.list_records(collection, cursor, limit).await;
+        }
+        let pages = self.pages_served.fetch_add(1, Ordering::Relaxed) + 1;
+        let cursor = if self.repeat_cursor {
+            Some("flood:loop".to_string())
+        } else {
+            Some(format!("flood:{pages}"))
+        };
+        Ok(RecordPage {
+            records: vec![self.record.clone()],
+            cursor,
+        })
+    }
+
+    async fn create_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &serde_json::Value,
+    ) -> Result<RecordRef, StorageError> {
+        self.inner.create_record(collection, rkey, value).await
+    }
+
+    async fn put_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &serde_json::Value,
+        swap_cid: Option<&str>,
+    ) -> Result<RecordRef, StorageError> {
+        self.inner
+            .put_record(collection, rkey, value, swap_cid)
+            .await
+    }
+
+    async fn delete_record(&self, collection: &str, rkey: &str) -> Result<(), StorageError> {
+        self.inner.delete_record(collection, rkey).await
+    }
+
+    async fn upload_blob(&self, bytes: &[u8], content_type: &str) -> Result<BlobRef, StorageError> {
+        self.inner.upload_blob(bytes, content_type).await
+    }
+
+    async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError> {
+        self.inner.get_blob(cid).await
+    }
+
+    async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
+        self.inner.apply_writes(writes).await
+    }
+
+    async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
+        self.inner.repo_revision().await
+    }
+
+    async fn apply_writes_at(
+        &self,
+        expected: Option<&StoreRevision>,
+        writes: &[RecordWrite],
+    ) -> Result<(), StorageError> {
+        self.inner.apply_writes_at(expected, writes).await
+    }
+}
+
+async fn first_envelope_record(adapter: &MemoryAdapter) -> StoredRecord {
+    adapter
+        .list_records(keytog_core::keep::KENVELOPE_TYPE, None, 1)
+        .await
+        .expect("list")
+        .records
+        .into_iter()
+        .next()
+        .expect("envelope record")
+}
+
+#[tokio::test]
+async fn a_list_records_cursor_cycle_fails_the_load() {
+    let mut vault = vault().await;
+    vault.initialize().await.expect("initialize");
+    let record = first_envelope_record(vault.adapter()).await;
+    let inner = vault.take_adapter();
+    let flood = FloodAdapter::repeating(inner, keytog_core::keep::KENVELOPE_TYPE, record);
+    let error = KeepRepository::load_state(
+        &flood,
+        &vault.pin,
+        &vault.head_store,
+        &vault.index_store,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect_err("cycle");
+    assert!(matches!(error, StorageError::MalformedArchive));
+}
+
+#[tokio::test]
+async fn endless_envelope_pages_hit_the_scan_cap() {
+    let mut vault = vault().await;
+    vault.initialize().await.expect("initialize");
+    let record = first_envelope_record(vault.adapter()).await;
+    let inner = vault.take_adapter();
+    let flood = FloodAdapter::flooding(inner, keytog_core::keep::KENVELOPE_TYPE, record);
+    let limits = KeepLoadLimits {
+        max_envelopes: 4,
+        ..KeepLoadLimits::default()
+    };
+    let error = KeepRepository::load_state(
+        &flood,
+        &vault.pin,
+        &vault.head_store,
+        &vault.index_store,
+        &limits,
+    )
+    .await
+    .expect_err("flood");
+    assert!(matches!(error, StorageError::ResourceLimit));
+}
+
+#[tokio::test]
+async fn initialize_refuses_a_flooded_envelope_collection() {
+    let mut vault = vault().await;
+    let inner = vault.take_adapter();
+    let flood = FloodAdapter::flooding(
+        inner,
+        keytog_core::keep::KENVELOPE_TYPE,
+        StoredRecord {
+            uri: format!(
+                "at://{REPOSITORY}/{}/flooded",
+                keytog_core::keep::KENVELOPE_TYPE
+            ),
+            cid: "bafyreifake".to_string(),
+            value: serde_json::json!({}),
+        },
+    );
+    let error = KeepRepository::initialize(
+        &flood,
+        &vault.pin,
+        &vault.head_store,
+        &vault.index_store,
+        &vault.head,
+        &vault.envelopes,
+        &vault.index,
+    )
+    .await
+    .expect_err("flood");
+    assert!(matches!(error, StorageError::ResourceLimit));
+}
+
+#[tokio::test]
+async fn an_item_scan_stops_at_a_cursor_cycle() {
+    let mut vault = vault().await;
+    vault.initialize().await.expect("initialize");
+    let state = vault.load_checked().await.expect("checked");
+    let checked = state.require_checked().expect("checked");
+    let (item, _, _) = vault.make_item(0x66, b"flood item").await;
+    let value = serde_json::to_value(&item).expect("json");
+    let cid = keytog_core::datamodel::record_cid(&value)
+        .expect("cid")
+        .to_string();
+    let record = StoredRecord {
+        uri: format!(
+            "at://{REPOSITORY}/{}/{}",
+            keytog_core::keep::KITEM_TYPE,
+            item.rkey().to_text()
+        ),
+        cid,
+        value,
+    };
+    let inner = vault.take_adapter();
+    let flood = FloodAdapter::repeating(inner, keytog_core::keep::KITEM_TYPE, record);
+    let error =
+        KeepRepository::live_object_ids(&flood, &vault.pin, &checked, &KeepLoadLimits::default())
+            .await
+            .expect_err("cycle");
+    assert!(matches!(error, StorageError::MalformedArchive));
 }
