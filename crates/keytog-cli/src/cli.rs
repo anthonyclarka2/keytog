@@ -110,12 +110,18 @@ pub enum Command {
         /// Backup manifest to restore.
         #[arg(long)]
         manifest: Option<PathBuf>,
+        /// Backup replica root to read; defaults to the vault replica.
+        #[arg(long)]
+        source: Option<PathBuf>,
         /// Fresh destination replica root.
         #[arg(long)]
         dest: Option<PathBuf>,
         /// Protected directory holding independent sample evidence.
         #[arg(long)]
         evidence: Option<PathBuf>,
+        /// Operation-specific typed confirmation phrase.
+        #[arg(long)]
+        confirm: Option<String>,
     },
     /// Create or administer a Space.
     Space {
@@ -558,6 +564,9 @@ pub struct BackupCreateArgs {
     /// Protected manifest output path.
     #[arg(long)]
     pub manifest: PathBuf,
+    /// Protected sample-evidence output path.
+    #[arg(long)]
+    pub evidence: Option<PathBuf>,
 }
 
 /// Arguments for `backup verify`.
@@ -582,12 +591,18 @@ pub struct RestoreDrillArgs {
     /// Backup manifest to restore.
     #[arg(long)]
     pub manifest: PathBuf,
+    /// Backup replica root to read.
+    #[arg(long)]
+    pub source: PathBuf,
     /// Fresh destination replica root.
     #[arg(long)]
     pub dest: PathBuf,
     /// Protected directory holding independent sample evidence.
     #[arg(long)]
     pub evidence: PathBuf,
+    /// Operation-specific typed confirmation phrase.
+    #[arg(long)]
+    pub confirm: Option<String>,
 }
 
 /// Space subcommands.

@@ -154,6 +154,7 @@ core_error!(keytog_core::shamir::ShamirError);
 core_error!(keytog_core::datamodel::DataModelError);
 core_error!(keytog_core::container::ContainerError);
 core_error!(keytog_core::wire::WireError);
+core_error!(keytog_core::backup::BackupError);
 
 /// Maps a storage error to the frozen exit-code table.
 #[must_use]

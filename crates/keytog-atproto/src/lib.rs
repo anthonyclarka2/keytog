@@ -7,6 +7,7 @@
 
 pub mod anchor_store;
 mod append_log;
+pub mod backup;
 pub mod castle_checkpoint;
 pub mod castle_repo;
 pub mod castle_session;
@@ -19,9 +20,14 @@ pub mod lock;
 pub mod mime;
 pub mod pds;
 pub mod storage;
+pub mod sync;
 pub mod town_repo;
 
 pub use anchor_store::{AnchorPublisher, FileAnchorPublisher};
+pub use backup::{
+    CastleRestoreVerify, KeepRestoreVerify, RestoreVerifyContext, TransferVerifyContext,
+    backup_vault, plan_backup, restore_vault, verify_backup,
+};
 pub use castle_checkpoint::{
     CastleHeadStore, FileCastleHeadStore, MAX_CASTLE_HEAD_LOG_BYTES, StoredCastleHead,
 };
@@ -63,4 +69,5 @@ pub use storage::{
     parse_at_uri, parse_cid, parse_raw_cid, validate_collection, validate_limit,
     validate_mime_type, validate_path, validate_repository_did, validate_rkey,
 };
+pub use sync::sync_replica;
 pub use town_repo::{TownLoadLimits, TownRepository};

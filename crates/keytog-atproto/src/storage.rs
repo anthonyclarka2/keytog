@@ -107,6 +107,21 @@ pub enum StorageError {
     /// Castle container opening failed.
     #[error(transparent)]
     Container(#[from] keytog_core::container::ContainerError),
+    /// A backup inventory or transfer gate failed.
+    #[error(transparent)]
+    Backup(#[from] keytog_core::backup::BackupError),
+    /// A required freshness checkpoint is missing or a gap is unchecked.
+    #[error("rollback is not checked against a local checkpoint")]
+    RollbackUnchecked,
+    /// A stored format version is unsupported.
+    #[error("unsupported format version")]
+    FormatVersionMismatch,
+    /// A decrypted sample did not match the independently captured digest.
+    #[error("restore sample digest mismatch")]
+    SampleMismatch,
+    /// A CAR or STAR commit signature failed verification.
+    #[error("repository commit verification failed")]
+    CommitVerification,
 }
 
 /// A record returned by an adapter.

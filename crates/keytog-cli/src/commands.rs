@@ -71,12 +71,16 @@ pub async fn run(
         Command::Restore {
             action,
             manifest,
+            source,
             dest,
             evidence,
+            confirm,
         } => {
             let session = open_session(config, signer_file, &vault, production).await?;
-            crate::backup_cmd::restore(&session, action, manifest, dest, evidence, dry_run, cli.yes)
-                .await
+            crate::backup_cmd::restore(
+                &session, action, manifest, source, dest, evidence, confirm, dry_run, cli.yes,
+            )
+            .await
         }
         Command::Space { command } => {
             let session = open_session(config, signer_file, &vault, production).await?;
