@@ -908,3 +908,69 @@ async fn keep_records_use_the_keep_space_uri() {
         .expect("create");
     assert_eq!(created.uri, uri);
 }
+
+/// Live probe for a configured Spaces Public Beta test account.
+///
+/// Never runs in CI. The environment supplies protected-file paths only:
+/// `KEYTOG_TEST_SPACE_ACCESS_TOKEN_FILE`, `KEYTOG_TEST_SPACE_REFRESH_TOKEN_FILE`,
+/// `KEYTOG_TEST_SPACE_DPOP_KEY_FILE`, `KEYTOG_TEST_SPACE_TOKEN_ENDPOINT`,
+/// `KEYTOG_TEST_SPACE_CLIENT_ID`, `KEYTOG_TEST_SPACE_REF`.
+#[tokio::test]
+#[ignore = "requires a configured Spaces Public Beta test account"]
+async fn live_space_probe() {
+    let Ok(access_path) = std::env::var("KEYTOG_TEST_SPACE_ACCESS_TOKEN_FILE") else {
+        eprintln!("skipped: no Space test account configured");
+        return;
+    };
+    let Ok(refresh_path) = std::env::var("KEYTOG_TEST_SPACE_REFRESH_TOKEN_FILE") else {
+        return;
+    };
+    let Ok(dpop_path) = std::env::var("KEYTOG_TEST_SPACE_DPOP_KEY_FILE") else {
+        return;
+    };
+    let Ok(endpoint) = std::env::var("KEYTOG_TEST_SPACE_TOKEN_ENDPOINT") else {
+        return;
+    };
+    let Ok(client_id) = std::env::var("KEYTOG_TEST_SPACE_CLIENT_ID") else {
+        return;
+    };
+    let Ok(space_ref) = std::env::var("KEYTOG_TEST_SPACE_REF") else {
+        return;
+    };
+    let access = Zeroizing::new(std::fs::read_to_string(access_path).expect("access token file"));
+    let refresh =
+        Zeroizing::new(std::fs::read_to_string(refresh_path).expect("refresh token file"));
+    let seed: [u8; 32] = BASE64
+        .decode(
+            std::fs::read_to_string(dpop_path)
+                .expect("dpop file")
+                .trim()
+                .as_bytes(),
+        )
+        .expect("dpop base64")
+        .try_into()
+        .expect("dpop seed");
+    let dpop = DpopKey::from_seed(&seed).expect("dpop key");
+    let lock = std::env::temp_dir().join(format!("keytog-space-probe-{}.lock", std::process::id()));
+    let config = SpaceConfig::new(
+        "https://bsky.social",
+        DID,
+        &space_ref,
+        PdsAuth::OAuthDpop {
+            client_id,
+            token_endpoint: endpoint,
+            dpop_key: dpop,
+            initial_access_token: Zeroizing::new(access.trim().to_string()),
+            initial_refresh_token: Zeroizing::new(refresh.trim().to_string()),
+            as_nonce: None,
+            pds_nonce: None,
+        },
+        &lock,
+        limits(),
+    )
+    .expect("space config");
+    let adapter = SpacePdsAdapter::connect(config).await.expect("connect");
+    let info = adapter.get_space().await.expect("get space");
+    assert_eq!(info.space, space_ref);
+    let _ = std::fs::remove_file(&lock);
+}
