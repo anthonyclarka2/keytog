@@ -73,7 +73,16 @@ pub async fn run(
             );
             rotate(session, dry_run).await
         }
-        CastleCommand::Grant(args) => grant(session, &args.recipient, &args.rkey, dry_run).await,
+        CastleCommand::Grant(args) => {
+            grant(
+                session,
+                &args.recipient,
+                &args.rkey,
+                &args.dek_file,
+                dry_run,
+            )
+            .await
+        }
         CastleCommand::Verify(_) => verify(session).await,
         CastleCommand::List(args) => list(session, args.limit).await,
         CastleCommand::Read(args) => read(session, &args.rkey, &args.output).await,
@@ -220,6 +229,10 @@ async fn write(
             &grant,
         )
         .await?;
+        if let Some(path) = &args.dek_out {
+            let bytes = crate::vault::encode_base64(dek.expose_secret());
+            crate::vault::write_new_owner_only(path, bytes.as_bytes(), "object DEK")?;
+        }
         print_json(&WriteReport {
             object_id: object_id.to_text(),
             item_rkey: Some(item.rkey().to_text()),
@@ -520,6 +533,7 @@ async fn grant(
     session: &VaultSession,
     recipient_text: &str,
     rkey: &str,
+    dek_file: &std::path::Path,
     dry_run: bool,
 ) -> Result<(), CliError> {
     let state = session.castle_state().await?;
@@ -535,7 +549,7 @@ async fn grant(
     let object: Citem =
         serde_json::from_value(value).map_err(|_| CliError::verification("invalid citem"))?;
     object.verify(&session.town_pin, &head)?;
-    let dek = open_mousehole(&session.adapter, &session.town_pin, &state, &object).await?;
+    let dek = read_object_dek(dek_file)?;
     let recipient = CastleId::from_text(recipient_text)?;
     let grant = Grant::seal(
         &session.town_pin,
@@ -639,16 +653,9 @@ async fn read(
     }))
 }
 
-async fn open_mousehole(
-    adapter: &keytog_atproto::LocalReplicaAdapter,
-    pin: &keytog_core::town::TownTrustPin,
-    state: &keytog_atproto::CastleState,
-    item: &Citem,
-) -> Result<ObjectDek, CliError> {
-    let _ = (adapter, pin, state, item);
-    Err(CliError::config(
-        "a mousehole grant requires the sender to retain the object DEK",
-    ))
+fn read_object_dek(path: &std::path::Path) -> Result<ObjectDek, CliError> {
+    let seed = read_seed_bytes(path, "object DEK")?;
+    Ok(ObjectDek::from_bytes(seed))
 }
 
 fn jitter() -> Result<JitterPolicy, CliError> {

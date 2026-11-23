@@ -286,6 +286,9 @@ pub struct CastleWriteArgs {
     /// Select a whole-Castle write for every active member.
     #[arg(long)]
     pub whole_castle: bool,
+    /// Protected output for a recipient-only object DEK (standard base64).
+    #[arg(long)]
+    pub dek_out: Option<PathBuf>,
     /// Explicit zone selector; must be `castle`.
     #[arg(long, value_enum)]
     pub zone: Option<ZoneArg>,
@@ -368,6 +371,9 @@ pub struct CastleGrantArgs {
     /// Item record key holding the mousehole.
     #[arg(long)]
     pub rkey: String,
+    /// Protected object-DEK file saved by the recipient-only write.
+    #[arg(long)]
+    pub dek_file: PathBuf,
     /// Explicit zone selector; must be `castle`.
     #[arg(long, value_enum)]
     pub zone: Option<ZoneArg>,
