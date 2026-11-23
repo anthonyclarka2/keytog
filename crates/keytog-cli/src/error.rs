@@ -162,7 +162,9 @@ pub fn exit_code_for(error: &StorageError) -> ExitCode {
     match error {
         StorageError::NotFound => ExitCode::NotFound,
         StorageError::AlreadyExists | StorageError::Conflict => ExitCode::Conflict,
-        StorageError::InvalidPath | StorageError::Config(_) => ExitCode::Config,
+        StorageError::InvalidPath
+        | StorageError::Config(_)
+        | StorageError::FormatVersionMismatch => ExitCode::Config,
         StorageError::Auth => ExitCode::Auth,
         StorageError::ResourceLimit => ExitCode::ResourceLimit,
         StorageError::Http => ExitCode::Transport,
@@ -183,7 +185,11 @@ pub fn exit_code_for(error: &StorageError) -> ExitCode {
         | StorageError::Town(_)
         | StorageError::Castle(_)
         | StorageError::Keep(_)
-        | StorageError::Container(_) => ExitCode::Verification,
+        | StorageError::Container(_)
+        | StorageError::Backup(_)
+        | StorageError::RollbackUnchecked
+        | StorageError::SampleMismatch
+        | StorageError::CommitVerification => ExitCode::Verification,
         StorageError::Io(_) | StorageError::Json(_) => ExitCode::Internal,
         _ => ExitCode::Internal,
     }
