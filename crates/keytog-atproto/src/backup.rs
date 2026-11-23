@@ -658,13 +658,18 @@ async fn verify_town<A: StorageAdapter>(
     let Some(pin) = verify_ctx.town_pin else {
         return Ok(None);
     };
-    let summary = TownRepository::load(
+    let summary = match TownRepository::load(
         adapter,
         &NullAnchor,
         pin,
         &TownLoadLimits::new(100, 1_000_000, 256 * 1024 * 1024, 64, 200_000)?,
     )
-    .await?;
+    .await
+    {
+        Ok(summary) => summary,
+        Err(StorageError::NotFound) => return Ok(None),
+        Err(error) => return Err(error),
+    };
     Ok(Some(summary.rollback_checked))
 }
 
@@ -675,9 +680,18 @@ async fn verify_castle<A: StorageAdapter>(
     let Some(pin) = verify_ctx.castle_pin else {
         return Ok(None);
     };
-    let state =
-        CastleRepository::load_state(adapter, pin, &NullCastleHead, &CastleLoadLimits::default())
-            .await?;
+    let state = match CastleRepository::load_state(
+        adapter,
+        pin,
+        &NullCastleHead,
+        &CastleLoadLimits::default(),
+    )
+    .await
+    {
+        Ok(state) => state,
+        Err(StorageError::NotFound) => return Ok(None),
+        Err(error) => return Err(error),
+    };
     Ok(Some(state.require_checked().is_ok()))
 }
 
@@ -688,14 +702,19 @@ async fn verify_keep<A: StorageAdapter>(
     let Some(pin) = verify_ctx.keep_pin else {
         return Ok(None);
     };
-    let state = KeepRepository::load_state(
+    let state = match KeepRepository::load_state(
         adapter,
         pin,
         &NullKeepHead,
         &NullKeepIndex,
         &KeepLoadLimits::default(),
     )
-    .await?;
+    .await
+    {
+        Ok(state) => state,
+        Err(StorageError::NotFound) => return Ok(None),
+        Err(error) => return Err(error),
+    };
     Ok(Some(state.require_checked().is_ok()))
 }
 
