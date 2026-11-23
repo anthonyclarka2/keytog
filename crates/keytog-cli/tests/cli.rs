@@ -419,3 +419,80 @@ fn isolated_restore_drill_reproduces_cids_and_samples() {
     );
     assert!(!report.contains("plaintext"));
 }
+
+#[test]
+fn recipient_only_write_and_grant_round_trip() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let signer_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&signer).expect("signer")).expect("json");
+    let member = signer_json["castleMemberId"]
+        .as_str()
+        .expect("member")
+        .to_string();
+    let payload = dir.path().join("payload.json");
+    fs::write(
+        &payload,
+        br#"{"$type":"dev.keytog.note","text":"recipient"}"#,
+    )
+    .expect("payload");
+    let dek = dir.path().join("dek");
+    let write = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--recipient",
+            &member,
+            "--payload-file",
+            payload.to_str().expect("path"),
+            "--dek-out",
+            dek.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&write), 0, "{}", stderr(&write));
+    let list = run(&vault, &signer, &["castle", "list"]);
+    assert_eq!(code(&list), 0);
+    let listed: serde_json::Value = serde_json::from_str(&stdout(&list)).expect("json");
+    let rkey = listed["items"][0]["rkey"]
+        .as_str()
+        .expect("rkey")
+        .to_string();
+
+    let output = dir.path().join("out.json");
+    let read = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "read",
+            "--rkey",
+            &rkey,
+            "--output",
+            output.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&read), 0, "{}", stderr(&read));
+    assert_eq!(
+        fs::read(&output).expect("output"),
+        fs::read(&payload).expect("payload")
+    );
+
+    let grant = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "grant",
+            "--recipient",
+            &member,
+            "--rkey",
+            &rkey,
+            "--dek-file",
+            dek.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&grant), 0, "{}", stderr(&grant));
+    assert!(stdout(&grant).contains("grantRkey"));
+}

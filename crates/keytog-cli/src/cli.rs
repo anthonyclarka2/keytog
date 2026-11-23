@@ -646,6 +646,9 @@ pub enum SpaceCommand {
 /// Arguments for `space create`.
 #[derive(Debug, Args)]
 pub struct SpaceCreateArgs {
+    /// Explicit Space reference; otherwise derived from the vault.
+    #[arg(long)]
+    pub space_ref: Option<String>,
     /// Zone whose policy to use: `castle` (memberspace) or `keep` (personalspace).
     #[arg(long, value_enum)]
     pub zone: ZoneArg,
@@ -663,6 +666,9 @@ pub struct SpaceCreateArgs {
 /// Arguments for `space policy`.
 #[derive(Debug, Args)]
 pub struct SpacePolicyArgs {
+    /// Explicit Space reference; otherwise derived from the vault.
+    #[arg(long)]
+    pub space_ref: Option<String>,
     /// Zone whose policy to manage.
     #[arg(long, value_enum)]
     pub zone: ZoneArg,
@@ -677,6 +683,9 @@ pub struct SpacePolicyArgs {
 /// Arguments for `space members`.
 #[derive(Debug, Args)]
 pub struct SpaceMembersArgs {
+    /// Explicit Space reference; otherwise derived from the vault.
+    #[arg(long)]
+    pub space_ref: Option<String>,
     /// Zone whose members to manage.
     #[arg(long, value_enum)]
     pub zone: ZoneArg,
@@ -691,6 +700,9 @@ pub struct SpaceMembersArgs {
 /// Arguments for `space delete`.
 #[derive(Debug, Args)]
 pub struct SpaceDeleteArgs {
+    /// Explicit Space reference; otherwise derived from the vault.
+    #[arg(long)]
+    pub space_ref: Option<String>,
     /// Zone whose Space to delete.
     #[arg(long, value_enum)]
     pub zone: ZoneArg,
