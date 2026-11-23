@@ -57,6 +57,9 @@ pub struct Cli {
     /// Protected OAuth refresh-token file.
     #[arg(long, global = true, value_name = "PATH")]
     pub oauth_refresh_token_file: Option<PathBuf>,
+    /// Protected DPoP P-256 signing seed (standard base64, 32 bytes).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub dpop_key_file: Option<PathBuf>,
     /// OAuth token endpoint bound to the Space PDS origin.
     #[arg(long, global = true, value_name = "URL")]
     pub token_endpoint: Option<String>,
