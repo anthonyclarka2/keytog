@@ -1,6 +1,6 @@
 # Phase 5: Multi-Replica Sync, Spaces, Restore Drill, and CLI
 
-**Status:** Planned 2026-11-09; revised 2026-11-22 after the file integrity and security review. Pending execution.
+**Status:** Planned 2026-11-09; revised 2026-11-22 after the file integrity and security review. Implementation in progress 2026-11-23: 5.A1–5.A6 core/CLI slices and 5.B2/5.B4/5.B5 (CAR path)/5.B6 local drill are in `opencode-phase-5`; Spaces OAuth/DPoP (`5.B2b`) and `SpacePdsAdapter` (`5.B3`) remain under review.
 **Execution base:** `dev` containing this revised plan; both worktrees start there.
 **Seams under test:** Seam 1 (`keytog-core` CAR verifier, backup inventory, CID/hash helpers), Seam 2 (`keytog-atproto` `SpacePdsAdapter`, `backup_vault`, `restore_vault`, `sync_replica`, safe interprocess locks, restore-drill harness), and the `keytog-cli` thin adapter (command surface, exit codes, config).
 **State machines:** SM-25–SM-30 in `plans/STATE-MACHINES.md` (interprocess locks, backup, restore, Space credentials, CAR verification, and vault CLI session), plus replication publication (SM-48). See the [2026-11-22 review](REVIEW-2026-11-22-PHASE-5-INTEGRITY.md) and the [previous review](REVIEW-2026-11-18-PHASE-5-PLAN.md).

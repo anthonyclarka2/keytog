@@ -339,3 +339,83 @@ fn destructive_commands_require_the_typed_phrase_without_hanging() {
     );
     assert_eq!(code(&drill), 1, "{}", stderr(&drill));
 }
+
+#[test]
+fn isolated_restore_drill_reproduces_cids_and_samples() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let payload = dir.path().join("payload.json");
+    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"drill"}"#).expect("payload");
+    let castle = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--whole-castle",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&castle), 0, "{}", stderr(&castle));
+    let keep = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&keep), 0, "{}", stderr(&keep));
+
+    let backup = dir.path().join("backup");
+    let manifest = dir.path().join("manifest.json");
+    let evidence = dir.path().join("evidence.json");
+    let created = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "create",
+            "--dest",
+            backup.to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+            "--evidence",
+            evidence.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&created), 0, "{}", stderr(&created));
+
+    let restored = dir.path().join("restored");
+    let drill = run(
+        &vault,
+        &signer,
+        &[
+            "restore",
+            "drill",
+            "--manifest",
+            manifest.to_str().expect("path"),
+            "--source",
+            backup.to_str().expect("path"),
+            "--dest",
+            restored.to_str().expect("path"),
+            "--evidence",
+            evidence.to_str().expect("path"),
+            "--confirm",
+            &format!("drill {}", manifest.display()),
+        ],
+    );
+    assert_eq!(code(&drill), 0, "{}", stderr(&drill));
+    let report = stdout(&drill);
+    assert!(report.contains("recordsRestored"));
+    assert!(report.contains("\"zone\": \"castle\""));
+    assert!(report.contains("\"zone\": \"keep\""));
+    assert!(
+        report.contains("\"rollbackChecked\": true")
+            || report.contains("\"castleRollbackChecked\": true")
+    );
+    assert!(!report.contains("plaintext"));
+}

@@ -175,8 +175,8 @@ pub async fn verify_backup<A: StorageAdapter>(
 ///
 /// # Errors
 ///
-/// Returns [`StorageError::Conflict`] for a non-empty destination,
-/// [`StorageError::Verification`]-class errors for inventory drift, and
+/// Returns [`StorageError::Conflict`] for a non-empty destination, CID or
+/// record verification errors for inventory drift, and
 /// [`StorageError::SampleMismatch`] for a bad sample digest.
 pub async fn restore_vault<A, B>(
     source: &A,
@@ -207,9 +207,60 @@ where
         return Err(StorageError::CidMismatch);
     }
 
-    let town_rollback_checked = verify_town(dest, &verify_ctx.transfer).await?;
-    let castle_rollback_checked = verify_castle(dest, &verify_ctx.transfer).await?;
-    let keep_rollback_checked = verify_keep(dest, &verify_ctx.transfer).await?;
+    let _ = verify_town(dest, &verify_ctx.transfer).await?;
+    let _ = verify_castle(dest, &verify_ctx.transfer).await?;
+    let _ = verify_keep(dest, &verify_ctx.transfer).await?;
+    // A restored zone is checkpointed against the signed head the manifest
+    // inventoried. This proves the destination reproduces that generation; it
+    // is not an external freshness witness.
+    let town_rollback_checked =
+        if let Some(expected) = manifest_cid(manifest, "dev.keytog.townHead") {
+            let (_, head) = TownRepository::read_state(
+                dest,
+                verify_ctx.transfer.town_pin.ok_or(StorageError::Config(
+                    "Town pin is required for a Town restore",
+                ))?,
+                None,
+            )
+            .await?;
+            Some(head.record_cid()?.to_string() == expected)
+        } else {
+            None
+        };
+    let castle_rollback_checked = if let Some(expected) =
+        manifest_cid(manifest, "dev.keytog.castleHead")
+    {
+        let pin = verify_ctx.transfer.castle_pin.ok_or(StorageError::Config(
+            "Castle pin is required for a Castle restore",
+        ))?;
+        let state =
+            CastleRepository::load_state(dest, pin, &NullCastleHead, &CastleLoadLimits::default())
+                .await?;
+        Some(state.head_cid() == expected)
+    } else {
+        None
+    };
+    let keep_rollback_checked = match (
+        manifest_cid(manifest, "dev.keytog.keepHead"),
+        manifest_cid(manifest, "dev.keytog.keepIndex"),
+    ) {
+        (Some(expected_head), Some(expected_index)) => {
+            let pin = verify_ctx.transfer.keep_pin.ok_or(StorageError::Config(
+                "Keep pin is required for a Keep restore",
+            ))?;
+            let state = KeepRepository::load_state(
+                dest,
+                pin,
+                &NullKeepHead,
+                &NullKeepIndex,
+                &KeepLoadLimits::default(),
+            )
+            .await?;
+            Some(state.head_cid() == expected_head && state.index_cid() == expected_index)
+        }
+        (None, None) => None,
+        _ => Some(false),
+    };
 
     let mut verified_samples = Vec::new();
     if let Some(castle) = &verify_ctx.castle {
@@ -646,6 +697,14 @@ async fn verify_keep<A: StorageAdapter>(
     )
     .await?;
     Ok(Some(state.require_checked().is_ok()))
+}
+
+fn manifest_cid<'a>(manifest: &'a BackupManifest, collection: &str) -> Option<&'a str> {
+    manifest
+        .records
+        .iter()
+        .find(|entry| entry.collection == collection && entry.rkey == "self")
+        .map(|entry| entry.record_cid.as_str())
 }
 
 fn check_identity<A: StorageAdapter>(
