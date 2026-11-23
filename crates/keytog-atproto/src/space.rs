@@ -954,6 +954,53 @@ impl SpacePdsAdapter {
         Ok((bytes, SpaceCommitMacHeaders::from_headers(&headers)))
     }
 
+    /// Verifies raw `getRepo` STAR bytes against the supplied commit MAC and
+    /// LtHash evidence.
+    ///
+    /// The caller must derive `shared_secret` from the Space host's
+    /// `#atproto_kem` key (or the reader's receiver key) and supply the exact
+    /// `Atproto-Space-Commit`/`Signature-Input`/`Signature` headers returned by
+    /// the host. `author_kem` is bound for future key-id checks; the secret is
+    /// the verification input.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidSpaceMac`] for missing MAC headers and
+    /// [`StorageError::Star`] for framing, MAC, LtHash, or metadata failures.
+    pub fn export_repo_verified<'a>(
+        &self,
+        bytes: &'a [u8],
+        mac_headers: &SpaceCommitMacHeaders,
+        author_kem: &keytog_core::star::KemVerifyingKey,
+        shared_secret: &zeroize::Zeroizing<[u8; 32]>,
+        limits: &keytog_core::star::StarLimits,
+    ) -> Result<keytog_core::star::VerifiedSpaceStar<'a>, StorageError> {
+        let _ = author_kem;
+        let signature_input = mac_headers
+            .signature_input
+            .clone()
+            .ok_or(StorageError::InvalidSpaceMac)?;
+        let signature = mac_headers
+            .signature
+            .clone()
+            .ok_or(StorageError::InvalidSpaceMac)?;
+        let headers = keytog_core::star::SpaceCommitMacHeaders {
+            signature_input,
+            signature,
+            atproto_space_commit: mac_headers.atproto_space_commit.clone(),
+            atproto_space_record: None,
+        };
+        keytog_core::star::verify_space_repo_star(
+            bytes,
+            &self.repository_did,
+            &self.space_ref,
+            &headers,
+            shared_secret,
+            limits,
+        )
+        .map_err(StorageError::from)
+    }
+
     /// Exports the raw `atproto-space-meta` STAR archive.
     ///
     /// The bytes are unverified.

@@ -53,6 +53,7 @@ pub use keep_repo::{
 pub use keep_session::{
     KeepExistingObject, KeepRealObject, KeepSessionExecutor, KeepSessionOutcome,
 };
+pub use keytog_core::star::extract_atproto_kem_key;
 pub use local::{
     LOCAL_RECORD_ARCHIVE_VERSION, LOCAL_RECORD_INDEX_NSID, LocalRecordArchive,
     LocalRecordArchiveFormat, LocalRecordArchiveLimits, LocalReplicaAdapter,

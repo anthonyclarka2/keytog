@@ -264,15 +264,15 @@ impl fmt::Debug for PublicPdsAdapter {
 impl PublicPdsAdapter {
     /// Logs in with either configured auth variant.
     ///
-    /// [`PdsAuth::AppPassword`] uses the Phase 2 app-password session.
-    /// [`PdsAuth::OAuthDpop`] is rejected here because OAuth sessions are
+    /// [`crate::oauth::PdsAuth::AppPassword`] uses the Phase 2 app-password session.
+    /// [`crate::oauth::PdsAuth::OAuthDpop`] is rejected here because OAuth sessions are
     /// DPoP-bound and must use [`crate::oauth::DpopSession`]; this adapter never
     /// downgrades an OAuth session to a Bearer session.
     ///
     /// # Errors
     ///
     /// Returns the errors documented by [`Self::login`], and
-    /// [`StorageError::Config`] for [`PdsAuth::OAuthDpop`].
+    /// [`StorageError::Config`] for [`crate::oauth::PdsAuth::OAuthDpop`].
     pub async fn login_with_auth(
         base_url: &str,
         expected_did: &str,

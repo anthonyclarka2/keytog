@@ -133,9 +133,11 @@ bounty.
   credential when the stored one expires.
 - `SpacePdsAdapter::export_repo` returns raw `com.atproto.space.getRepo` STAR
   bytes and unverified `Atproto-Space-Commit`/`Signature-Input`/`Signature`
-  headers. The bytes are **unverified** until `keytog-core::star` checks the
-  STAR framing, HPKE Secret Export MAC, and LtHash digest. Do not claim a
-  verified restore from these bytes before that check runs.
+  headers. `export_repo_verified` feeds exactly those values to
+  `keytog-core::star` (STAR framing, DRISL metadata, HPKE Secret Export MAC, and
+  LtHash digest). Do not claim a verified restore from raw bytes before that
+  check runs; the adapter does not request `Accept-Signature` or perform a
+  DID-document refresh retry.
 - Castle sender authentication, fixed write cadence, and timing jitter landed in
   Phase 3. Keep sender authentication, fixed write cadence, and timing jitter are
   Phase 4. Town timestamps are public by design.

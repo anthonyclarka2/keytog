@@ -496,3 +496,36 @@ fn recipient_only_write_and_grant_round_trip() {
     assert_eq!(code(&grant), 0, "{}", stderr(&grant));
     assert!(stdout(&grant).contains("grantRkey"));
 }
+
+#[test]
+fn space_commands_require_protected_oauth_inputs() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let create = run(
+        &vault,
+        &signer,
+        &[
+            "space",
+            "create",
+            "--zone",
+            "keep",
+            "--space-type",
+            "dev.keytog.keepSpace",
+        ],
+    );
+    assert_eq!(code(&create), 1, "{}", stderr(&create));
+    assert!(!stderr(&create).contains("access_token"));
+    let policy = run(
+        &vault,
+        &signer,
+        &[
+            "space",
+            "policy",
+            "--zone",
+            "keep",
+            "--space-ref",
+            "at://did:plc:abcdefghijklmnopqrstuvwx/space/dev.keytog.keepSpace/self",
+        ],
+    );
+    assert_eq!(code(&policy), 2, "{}", stderr(&policy));
+}

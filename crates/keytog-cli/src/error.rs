@@ -160,12 +160,22 @@ core_error!(keytog_core::backup::BackupError);
 #[must_use]
 pub fn exit_code_for(error: &StorageError) -> ExitCode {
     match error {
-        StorageError::NotFound => ExitCode::NotFound,
-        StorageError::AlreadyExists | StorageError::Conflict => ExitCode::Conflict,
+        StorageError::NotFound | StorageError::SpaceNotFound | StorageError::BlobNotFound => {
+            ExitCode::NotFound
+        }
+        StorageError::AlreadyExists | StorageError::Conflict | StorageError::SpaceAlreadyExists => {
+            ExitCode::Conflict
+        }
         StorageError::InvalidPath
         | StorageError::Config(_)
-        | StorageError::FormatVersionMismatch => ExitCode::Config,
-        StorageError::Auth => ExitCode::Auth,
+        | StorageError::FormatVersionMismatch
+        | StorageError::UnsupportedPolicy => ExitCode::Config,
+        StorageError::Auth
+        | StorageError::RepoTakendown
+        | StorageError::RepoSuspended
+        | StorageError::RepoDeactivated
+        | StorageError::AccountNotAuthorized
+        | StorageError::NotAuthorized => ExitCode::Auth,
         StorageError::ResourceLimit => ExitCode::ResourceLimit,
         StorageError::Http => ExitCode::Transport,
         StorageError::Xrpc { status, .. } => match status {
@@ -189,7 +199,9 @@ pub fn exit_code_for(error: &StorageError) -> ExitCode {
         | StorageError::Backup(_)
         | StorageError::RollbackUnchecked
         | StorageError::SampleMismatch
-        | StorageError::CommitVerification => ExitCode::Verification,
+        | StorageError::CommitVerification
+        | StorageError::InvalidSpaceMac
+        | StorageError::Star(_) => ExitCode::Verification,
         StorageError::Io(_) | StorageError::Json(_) => ExitCode::Internal,
         _ => ExitCode::Internal,
     }

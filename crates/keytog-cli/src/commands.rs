@@ -28,6 +28,13 @@ pub async fn run(
     let production = cli.production;
     let signer_file = cli.signer_file.clone();
     let vault = vault_path.clone();
+    let oauth = crate::space_cmd::OAuthInputs {
+        access_token_file: cli.oauth_access_token_file.clone(),
+        refresh_token_file: cli.oauth_refresh_token_file.clone(),
+        dpop_key_file: cli.dpop_key_file.clone(),
+        token_endpoint: cli.token_endpoint.clone(),
+        client_id: cli.client_id.clone(),
+    };
     match cli.command {
         Command::Doctor | Command::Status => {
             let config = require_config(config)?;
@@ -84,7 +91,7 @@ pub async fn run(
         }
         Command::Space { command } => {
             let session = open_session(config, signer_file, &vault, production).await?;
-            crate::space_cmd::run(&session, command, dry_run, cli.yes).await
+            crate::space_cmd::run(&session, command, oauth, dry_run, cli.yes).await
         }
         Command::Sync(args) => {
             let session = open_session(config, signer_file, &vault, production).await?;

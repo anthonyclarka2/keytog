@@ -169,8 +169,11 @@ chunked authenticated containers).
   terminal Keep shapes. `keytog-cli` exposes the full command tree, frozen
   exit codes `0`–`9`, owner-only vault/signer/share files, `vault init`,
   checkpoints, Town/Castle/Keep CRUD (principal-device scope), backup, restore,
-  restore drill, and sync. See `plans/PHASE-5.md` for the remaining Space and
-  hardening work.
+  restore drill, and sync. OAuth 2.1 + DPoP (`SessionV2`) and
+  `SpacePdsAdapter` provide the 2026-11-12 Space lifecycle, members, record,
+  blob, credential, and raw-export surfaces; `export_repo_verified` feeds raw
+  STAR bytes and MAC headers to `keytog-core::star`. See `plans/PHASE-5.md` for
+  the remaining hardening and live-profile work.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key

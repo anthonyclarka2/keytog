@@ -3,8 +3,8 @@
 **Status:** Active. Principal decisions D1–D10 confirmed 2026-11-03.
 **Phase status:** Phases 0–4 complete; Phase 5 implementation is in progress
 (2026-11-23: CAR/STAR verifiers, backup/restore/sync, interprocess locks, and
-the CLI/restore drill have landed; Spaces OAuth/DPoP and `SpacePdsAdapter`
-remain); Phase 6 is planned. Phase 0 built the scaffold
+the CLI/restore drill and Spaces OAuth/DPoP + `SpacePdsAdapter` have landed;
+live-profile and hardening gates remain); Phase 6 is planned. Phase 0 built the scaffold
 and KAT harness; Phase 1 added
 `tck-frame/v1` and the adversary inspector; Phase 2 added the storage seam, MIME
 gate, Town gate, local anchor log, and `TownRepository`; Phase 3 completed

@@ -155,6 +155,9 @@ pub enum StorageError {
     /// A CAR or STAR commit signature failed verification.
     #[error("repository commit verification failed")]
     CommitVerification,
+    /// Space STAR, LtHash, HPKE-MAC, or RFC 9421 verification failed.
+    #[error(transparent)]
+    Star(#[from] keytog_core::star::StarError),
 }
 
 /// A record returned by an adapter.
