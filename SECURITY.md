@@ -85,8 +85,22 @@ bounty.
   trailing line. Lock identity is the inode: deleting or replacing a lock file
   while it may be held breaks mutual exclusion, and filesystems without
   reliable advisory locks are unsupported.
-- PDS repo CAR commit/MST verification is deferred to Phase 5.
-  `PublicPdsAdapter::export_repo` returns untrusted bytes.
+- `PublicPdsAdapter::export_repo` still returns untrusted bytes. Call
+  `export_repo_verified` with an independently resolved `#atproto` key to verify
+  the v3 commit signature and the strict pruned MST (`verify_repo_car`). A
+  `K-256` (`0xe7`) repository key returns `UnsupportedRepoKeyCurve` while
+  `k256 0.13` remains blocked by RUSTSEC-2026-0387; those exports stay
+  unverified.
+- Backup and restore write only to an empty destination and stage blobs before
+  records. A manifest is an inventory, not a completeness or freshness proof:
+  the caller must pin the vault, repository, namespace, trust pins, and sample
+  evidence. A fresh destination has no local checkpoint, so restore reports
+  `rollbackChecked = false` unless independent checkpoint evidence is supplied.
+- `sync_replica` copies missing paths and refuses a conflicting non-singleton
+  rewrite; it never infers deletion from absence. Same-rkey Castle/Keep item
+  rewrites are accepted only when the source zone head is newer than the
+  destination's, and a destination with a `keepHead` but no `keepIndex`
+  (post-shred shape) is refused.
 - Castle sender authentication, fixed write cadence, and timing jitter landed in
   Phase 3. Keep sender authentication, fixed write cadence, and timing jitter are
   Phase 4. Town timestamps are public by design.
