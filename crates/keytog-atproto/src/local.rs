@@ -27,6 +27,7 @@ use tokio::fs::{File, OpenOptions};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
+use crate::lock::FileLock;
 use crate::storage::{
     BlobRef, RecordPage, RecordRef, RecordWrite, StorageAdapter, StorageError, StoreRevision,
     StoredRecord, check_record_limits, parse_at_uri, parse_cid, parse_raw_cid, validate_path,
@@ -46,6 +47,7 @@ const RECORDS_DIR: &str = "records";
 const BLOBS_DIR: &str = "blobs";
 const METADATA_FILE: &str = "replica.json";
 const JOURNAL_FILE: &str = "journal.json";
+const LOCK_FILE: &str = ".keytog-lock";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -183,15 +185,20 @@ struct LocalIndexEntry {
 /// A local directory replica bound to one repository DID and vault.
 ///
 /// Reads and writes take one instance-level lock, so a reader cannot observe a
-/// half-applied batch from the same adapter. Opening the same root from two
-/// adapters or processes is not supported; use one writer per root until the
-/// cross-process lock lands.
+/// half-applied batch from the same adapter. The adapter also holds an
+/// exclusive interprocess [`FileLock`] on `<root>/.keytog-lock` for its whole
+/// lifetime, so a second `open` of the same root — from this process or another
+/// one — fails with [`StorageError::Conflict`] before metadata is read or the
+/// journal is recovered.
 #[derive(Debug)]
 pub struct LocalReplicaAdapter {
     root: PathBuf,
     repository_did: String,
     vault_id: String,
     lock: Mutex<()>,
+    // Held for the lifetime of the adapter; dropping it releases the lock.
+    #[allow(dead_code)]
+    file_lock: FileLock,
     revision: AtomicU64,
 }
 
@@ -202,8 +209,9 @@ impl LocalReplicaAdapter {
     ///
     /// Returns [`StorageError::InvalidPath`] for a malformed DID or vault ID,
     /// [`StorageError::MalformedArchive`] when the metadata or a recovery
-    /// journal is malformed, and [`StorageError::Config`] when the directory
-    /// belongs to another repository or vault.
+    /// journal is malformed, [`StorageError::Config`] when the directory
+    /// belongs to another repository or vault, and [`StorageError::Conflict`]
+    /// when another adapter holds `<root>/.keytog-lock`.
     pub async fn open(
         root: &Path,
         repository_did: &str,
@@ -224,6 +232,10 @@ impl LocalReplicaAdapter {
             }
             Err(error) => return Err(error.into()),
         }
+
+        // Hold the interprocess lock before reading metadata or recovering the
+        // journal so two writers cannot interleave on the same root.
+        let file_lock = FileLock::acquire(&root.join(LOCK_FILE))?;
 
         let metadata_path = root.join(METADATA_FILE);
         match tokio::fs::read(&metadata_path).await {
@@ -259,6 +271,7 @@ impl LocalReplicaAdapter {
             repository_did: repository_did.to_string(),
             vault_id: vault_id.to_string(),
             lock: Mutex::new(()),
+            file_lock,
             revision: AtomicU64::new(0),
         };
         adapter.recover_journal().await?;
@@ -737,6 +750,10 @@ impl LocalReplicaAdapter {
 impl StorageAdapter for LocalReplicaAdapter {
     fn repository_did(&self) -> Option<&str> {
         Some(&self.repository_did)
+    }
+
+    fn vault_id(&self) -> Option<&str> {
+        Some(&self.vault_id)
     }
 
     async fn get_record(

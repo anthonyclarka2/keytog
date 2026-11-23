@@ -466,6 +466,10 @@ impl<A: StorageAdapter> StorageAdapter for HostilePdsAdapter<A> {
         self.inner.repository_did()
     }
 
+    fn vault_id(&self) -> Option<&str> {
+        self.inner.vault_id()
+    }
+
     async fn get_record(
         &self,
         collection: &str,

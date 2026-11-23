@@ -2712,16 +2712,26 @@ async fn a_non_principal_tip_is_replayed_through_a_reopened_checkpoint() {
     ));
 
     // A fresh process would reopen the checkpoint files; do the same with new
-    // store handles over the same paths.
-    let reopened_heads = FileKeepHeadStore::open(&vault.dir.0.join("heads.jsonl"), &vault.pin)
+    // store handles over the same paths. The old handles must be dropped first
+    // because each store holds its interprocess lock for its whole lifetime.
+    let Vault {
+        adapter,
+        pin,
+        dir,
+        head_store,
+        index_store,
+        ..
+    } = vault;
+    drop((head_store, index_store));
+    let reopened_heads = FileKeepHeadStore::open(&dir.0.join("heads.jsonl"), &pin)
         .await
         .expect("reopen heads");
-    let reopened_index = FileKeepIndexStore::open(&vault.dir.0.join("index.jsonl"), &vault.pin)
+    let reopened_index = FileKeepIndexStore::open(&dir.0.join("index.jsonl"), &pin)
         .await
         .expect("reopen index");
     let state = KeepRepository::load_state(
-        vault.adapter(),
-        &vault.pin,
+        adapter.as_ref().expect("adapter present"),
+        &pin,
         &reopened_heads,
         &reopened_index,
         &KeepLoadLimits::default(),
@@ -2735,7 +2745,7 @@ async fn a_non_principal_tip_is_replayed_through_a_reopened_checkpoint() {
     assert_eq!(checked.head().head_seq(), 3);
     assert_eq!(
         checked
-            .verified_head(&vault.pin)
+            .verified_head(&pin)
             .expect("verified tip")
             .head_seq(),
         3
@@ -2745,8 +2755,10 @@ async fn a_non_principal_tip_is_replayed_through_a_reopened_checkpoint() {
 #[tokio::test]
 async fn initialize_checkpoint_failure_is_repaired_by_verified_load() {
     let vault = vault().await;
+    // A separate checkpoint path: the fixture's head store holds its
+    // interprocess lock while this injected-failure wrapper fails every append.
     let failing = FailingHeadStore {
-        inner: FileKeepHeadStore::open(&vault.dir.0.join("heads.jsonl"), &vault.pin)
+        inner: FileKeepHeadStore::open(&vault.dir.0.join("failing-heads.jsonl"), &vault.pin)
             .await
             .expect("head store"),
     };
@@ -3370,7 +3382,9 @@ async fn load_rejects_an_unverified_index_store_checkpoint() {
         serde_json::from_value(serde_json::json!({ "index": value, "cid": cid }))
             .expect("forged checkpoint");
     let store = CorruptIndexStore {
-        inner: FileKeepIndexStore::open(&vault.dir.0.join("index.jsonl"), &vault.pin)
+        // A separate path: the fixture's index store holds its interprocess
+        // lock, and this wrapper serves only the forged latest entry.
+        inner: FileKeepIndexStore::open(&vault.dir.0.join("corrupt-index.jsonl"), &vault.pin)
             .await
             .expect("index store"),
         forged,

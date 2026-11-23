@@ -15,6 +15,7 @@ pub mod keep_checkpoint;
 pub mod keep_repo;
 pub mod keep_session;
 pub mod local;
+pub mod lock;
 pub mod mime;
 pub mod pds;
 pub mod storage;
@@ -49,6 +50,7 @@ pub use local::{
     LocalRecordArchiveFormat, LocalRecordArchiveLimits, LocalReplicaAdapter,
     REPLICA_FORMAT_VERSION, RepoArchive, RepoFormat,
 };
+pub use lock::FileLock;
 pub use mime::{
     DEFAULT_MIME_ATTEMPTS, GENERIC_MIME, create_record_with_fixed_mime_attempts,
     create_record_with_sealed_blob, store_blob_with_mime_gate,

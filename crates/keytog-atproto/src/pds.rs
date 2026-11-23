@@ -668,6 +668,14 @@ impl StorageAdapter for PublicPdsAdapter {
         Some(&self.repository_did)
     }
 
+    /// `PdsConfig` carries no vault binding, so this returns `None`.
+    ///
+    /// A vault ID read from a PDS record or response is attacker-controlled
+    /// metadata, not a trusted binding; callers pin the vault separately.
+    fn vault_id(&self) -> Option<&str> {
+        None
+    }
+
     async fn get_record(
         &self,
         collection: &str,
