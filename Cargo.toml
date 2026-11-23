@@ -22,7 +22,7 @@ data-encoding = "2.11.1"
 getrandom = { version = "0.4.3", features = ["sys_rng"] }
 hex = "0.4.3"
 hmac = "0.13.0"
-hpke = "0.15.1"
+hpke = { version = "0.15.1", features = ["nistp"] }
 keytog-core = { path = "crates/keytog-core" }
 keytog-atproto = { path = "crates/keytog-atproto" }
 libc = "0.2.191"

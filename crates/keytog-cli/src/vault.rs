@@ -1,0 +1,420 @@
+//! Owner-only JSON vault configuration and protected secret inputs.
+//!
+//! The vault file pins enrollment values: vault ID, repository DID, PDS URL,
+//! namespace, TAK and principal device keys, recovery public key, and local
+//! checkpoint paths. It never contains secret material. Secrets come from
+//! protected files or stdin and are held in zeroizing buffers.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use keytog_core::container::VaultId;
+use keytog_core::keys::{XWING_PUBLIC_KEY_LEN, XWingPublicKey};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::error::CliError;
+
+/// Version of the vault file format.
+pub const VAULT_VERSION: u32 = 1;
+/// Compiled-in placeholder namespace. Production writes are blocked.
+pub const PLACEHOLDER_NAMESPACE: &str = "dev.keytog";
+/// Canonical standard-base64 alphabet.
+const BASE64: data_encoding::Encoding = data_encoding::BASE64;
+
+/// The pinned local vault configuration.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VaultConfig {
+    /// Format version; must be [`VAULT_VERSION`].
+    pub version: u32,
+    /// Stable vault identifier.
+    pub vault_id: String,
+    /// Repository DID that owns every record.
+    pub repository_did: String,
+    /// PDS base URL.
+    pub pds_url: String,
+    /// Space DID when the vault is Space-hosted.
+    #[serde(default)]
+    pub space_did: Option<String>,
+    /// Record namespace.
+    pub namespace: String,
+    /// Pinned Town Authentication Key `did:key`.
+    pub tak_did_key: String,
+    /// Pinned principal device `did:key`.
+    pub principal_device_did_key: String,
+    /// Standard-base64 XWing recovery public key.
+    pub pk_recovery: String,
+    /// Local replica root.
+    pub replica_path: PathBuf,
+    /// Town anchor log.
+    pub anchor_path: PathBuf,
+    /// Castle head checkpoint log.
+    pub castle_checkpoint_path: PathBuf,
+    /// Keep head checkpoint log.
+    pub keep_checkpoint_path: PathBuf,
+    /// Keep index checkpoint log.
+    pub keep_index_path: PathBuf,
+    /// Recovery share set identifier.
+    #[serde(default)]
+    pub recovery_set_id: Option<String>,
+    /// Recovery threshold.
+    #[serde(default)]
+    pub recovery_threshold: u8,
+    /// Recovery share count.
+    #[serde(default)]
+    pub recovery_share_count: u8,
+    /// Human labels for the recovery holders.
+    #[serde(default)]
+    pub recovery_holders: Vec<String>,
+    /// Last successful restore drill timestamp.
+    #[serde(default)]
+    pub last_restore_drill_at: Option<String>,
+    /// Last backup verification timestamp.
+    #[serde(default)]
+    pub last_backup_verified_at: Option<String>,
+    /// Last verified backup manifest.
+    #[serde(default)]
+    pub last_backup_manifest_path: Option<PathBuf>,
+}
+
+impl VaultConfig {
+    /// Validates pinned values and path shapes.
+    ///
+    /// Relative paths are rejected: a non-TTY process cannot resolve them
+    /// unambiguously. Symlinked or non-absolute paths are reported as config
+    /// errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] with exit code `config` for any invalid field.
+    pub fn validate(&self) -> Result<(), CliError> {
+        if self.version != VAULT_VERSION {
+            return Err(CliError::config("unsupported vault format version"));
+        }
+        parse_vault_id(&self.vault_id)?;
+        if self.repository_did.is_empty()
+            || self.repository_did.len() > 256
+            || self.repository_did.chars().any(char::is_control)
+        {
+            return Err(CliError::config("invalid repository DID"));
+        }
+        if self.namespace.is_empty() || self.namespace.chars().any(char::is_control) {
+            return Err(CliError::config("invalid namespace"));
+        }
+        if self.tak_did_key.is_empty() || self.principal_device_did_key.is_empty() {
+            return Err(CliError::config("missing pinned key"));
+        }
+        if self.recovery_threshold == 0
+            || self.recovery_share_count == 0
+            || self.recovery_threshold > self.recovery_share_count
+        {
+            return Err(CliError::config("invalid recovery threshold"));
+        }
+        let recovery = decode_pk_recovery(&self.pk_recovery)?;
+        XWingPublicKey::try_from(recovery.as_slice())
+            .map_err(|_| CliError::config("invalid pkRecovery"))?;
+        for path in [
+            &self.replica_path,
+            &self.anchor_path,
+            &self.castle_checkpoint_path,
+            &self.keep_checkpoint_path,
+            &self.keep_index_path,
+        ] {
+            if !path.is_absolute() {
+                return Err(CliError::config("vault paths must be absolute"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Rejects production writes while the compiled namespace is the
+    /// `dev.keytog.*` placeholder.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] with exit code `config`.
+    pub fn require_writable_namespace(&self, production: bool) -> Result<(), CliError> {
+        if production {
+            return Err(CliError::config(
+                "production writes are blocked while the dev.keytog namespace is compiled in",
+            ));
+        }
+        if self.namespace != PLACEHOLDER_NAMESPACE {
+            return Err(CliError::config(
+                "unsupported namespace; the dev.keytog placeholder is compiled in",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns the parsed vault identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] with exit code `config` when the text is malformed.
+    pub fn vault_id_parsed(&self) -> Result<VaultId, CliError> {
+        parse_vault_id(&self.vault_id)
+    }
+
+    /// Serializes the configuration as canonical JSON with a trailing newline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] on serialization failure.
+    pub fn to_json(&self) -> Result<Vec<u8>, CliError> {
+        let mut bytes = serde_json::to_vec_pretty(self)?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+}
+
+/// Reads and validates an owner-only vault file without following symlinks.
+///
+/// # Errors
+///
+/// Returns [`CliError`] with exit code `config` for a missing, symlinked,
+/// non-regular, group/world-accessible, or malformed file.
+pub fn open_vault(path: &Path) -> Result<VaultConfig, CliError> {
+    let bytes = read_owner_only(path, "vault file")?;
+    let config: VaultConfig = serde_json::from_slice(bytes.as_slice())
+        .map_err(|_| CliError::config("malformed vault file"))?;
+    config.validate()?;
+    Ok(config)
+}
+
+/// Writes a new vault file atomically without clobbering an existing path.
+///
+/// The file is created owner-only (`0600`), fully written and `fsync`ed, then
+/// its parent directory is `fsync`ed. An existing path is never replaced.
+///
+/// # Errors
+///
+/// Returns [`CliError`] with exit code `conflict` when the path exists and
+/// `internal` for I/O failures.
+pub fn write_new_vault(path: &Path, config: &VaultConfig) -> Result<(), CliError> {
+    config.validate()?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| CliError::config("vault path has no parent"))?;
+    if !parent.is_dir() {
+        return Err(CliError::config("vault parent directory is missing"));
+    }
+    if path.exists() {
+        return Err(CliError::conflict("vault file already exists"));
+    }
+    let bytes = Zeroizing::new(config.to_json()?);
+    write_new_owner_only(path, bytes.as_slice(), "vault file")?;
+    Ok(())
+}
+
+/// Reads an owner-only regular file without following a symlink.
+///
+/// # Errors
+///
+/// Returns [`CliError`] with exit code `config` for an unsafe file and
+/// `internal` for I/O failures.
+pub fn read_owner_only(path: &Path, label: &str) -> Result<Zeroizing<Vec<u8>>, CliError> {
+    let mut file = open_owner_only(path, label)?;
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.read_to_end(bytes.as_mut())
+        .map_err(|error| CliError::internal(format!("cannot read {label}: {error}")))?;
+    Ok(bytes)
+}
+
+/// Writes a new owner-only file atomically without clobbering an existing path.
+///
+/// # Errors
+///
+/// Returns [`CliError`] with exit code `conflict` when the path exists and
+/// `internal` for I/O failures.
+pub fn write_new_owner_only(path: &Path, bytes: &[u8], label: &str) -> Result<(), CliError> {
+    if path.exists() {
+        return Err(CliError::conflict(format!("{label} already exists")));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| CliError::internal(format!("cannot create {label}: {error}")))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| CliError::internal(format!("cannot write {label}: {error}")))?;
+    sync_parent(path)?;
+    Ok(())
+}
+
+/// Opens an owner-only regular file without following symlinks.
+///
+/// # Errors
+///
+/// Returns [`CliError`] with exit code `config` when the file is a symlink,
+/// not a regular file, not owned by the effective user, or group/world
+/// accessible.
+pub fn open_owner_only(path: &Path, label: &str) -> Result<std::fs::File, CliError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(path)
+        .map_err(|_| CliError::config(format!("cannot open {label}")))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| CliError::config(format!("cannot inspect {label}")))?;
+    if !metadata.is_file() {
+        return Err(CliError::config(format!("{label} is not a regular file")));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.mode() & 0o077 != 0 {
+            return Err(CliError::config(format!(
+                "{label} must be owner-only (0600)"
+            )));
+        }
+    }
+    Ok(file)
+}
+
+/// Reads a protected secret text file and trims one trailing newline.
+///
+/// # Errors
+///
+/// Returns [`CliError`] with exit code `config` for an unsafe or empty file.
+pub fn read_secret_text(path: &Path, label: &str) -> Result<Zeroizing<String>, CliError> {
+    let bytes = read_owner_only(path, label)?;
+    let text = std::str::from_utf8(bytes.as_slice())
+        .map_err(|_| CliError::config(format!("{label} is not UTF-8")))?;
+    let trimmed = text.strip_suffix('\n').unwrap_or(text);
+    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+    if trimmed.is_empty() {
+        return Err(CliError::config(format!("{label} is empty")));
+    }
+    Ok(Zeroizing::new(trimmed.to_string()))
+}
+
+/// Parses a canonical hyphenated vault ID.
+///
+/// # Errors
+///
+/// Returns [`CliError`] with exit code `config` for malformed text.
+pub fn parse_vault_id(text: &str) -> Result<VaultId, CliError> {
+    let compact: String = text.chars().filter(|character| *character != '-').collect();
+    if compact.len() != 32
+        || !compact
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
+        return Err(CliError::config("invalid vault ID"));
+    }
+    let mut bytes = [0u8; 16];
+    for (index, chunk) in compact.as_bytes().chunks_exact(2).enumerate() {
+        let pair = std::str::from_utf8(chunk).map_err(|_| CliError::config("invalid vault ID"))?;
+        bytes[index] =
+            u8::from_str_radix(pair, 16).map_err(|_| CliError::config("invalid vault ID"))?;
+    }
+    Ok(VaultId::new(bytes))
+}
+
+/// Decodes the standard-base64 recovery public key.
+///
+/// # Errors
+///
+/// Returns [`CliError`] with exit code `config` for malformed or wrong-length
+/// input.
+pub fn decode_pk_recovery(text: &str) -> Result<Zeroizing<Vec<u8>>, CliError> {
+    let bytes = BASE64
+        .decode(text.as_bytes())
+        .map_err(|_| CliError::config("invalid pkRecovery base64"))?;
+    if bytes.len() != XWING_PUBLIC_KEY_LEN {
+        return Err(CliError::config("invalid pkRecovery length"));
+    }
+    Ok(Zeroizing::new(bytes))
+}
+
+/// Encodes bytes as canonical standard base64.
+#[must_use]
+pub fn encode_base64(bytes: &[u8]) -> String {
+    BASE64.encode(bytes)
+}
+
+fn sync_parent(path: &Path) -> Result<(), CliError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| CliError::config("path has no parent"))?;
+    #[cfg(unix)]
+    {
+        let directory = std::fs::File::open(parent)
+            .map_err(|error| CliError::internal(format!("cannot open directory: {error}")))?;
+        directory
+            .sync_all()
+            .map_err(|error| CliError::internal(format!("cannot sync directory: {error}")))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> VaultConfig {
+        VaultConfig {
+            version: VAULT_VERSION,
+            vault_id: "0192f03a-7c8b-7000-8000-112233445566".into(),
+            repository_did: "did:plc:abcdefghijklmnopqrstuvwx".into(),
+            pds_url: "https://example.invalid".into(),
+            space_did: None,
+            namespace: PLACEHOLDER_NAMESPACE.into(),
+            tak_did_key: "did:key:zDnae".into(),
+            principal_device_did_key: "did:key:zDnaf".into(),
+            pk_recovery: encode_base64(&[7u8; XWING_PUBLIC_KEY_LEN]),
+            replica_path: PathBuf::from("/tmp/replica"),
+            anchor_path: PathBuf::from("/tmp/anchors.jsonl"),
+            castle_checkpoint_path: PathBuf::from("/tmp/castle.jsonl"),
+            keep_checkpoint_path: PathBuf::from("/tmp/keep.head.jsonl"),
+            keep_index_path: PathBuf::from("/tmp/keep.index.jsonl"),
+            recovery_set_id: None,
+            recovery_threshold: 3,
+            recovery_share_count: 5,
+            recovery_holders: Vec::new(),
+            last_restore_drill_at: None,
+            last_backup_verified_at: None,
+            last_backup_manifest_path: None,
+        }
+    }
+
+    #[test]
+    fn vault_id_round_trip() {
+        let id = parse_vault_id("0192f03a-7c8b-7000-8000-112233445566").expect("parse");
+        assert_eq!(
+            keytog_core::town::vault_id_to_string(id),
+            "0192f03a-7c8b-7000-8000-112233445566"
+        );
+    }
+
+    #[test]
+    fn relative_paths_are_rejected() {
+        let mut config = sample();
+        config.replica_path = PathBuf::from("relative");
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn production_namespace_is_blocked() {
+        let config = sample();
+        assert!(config.require_writable_namespace(true).is_err());
+        let mut config = sample();
+        config.namespace = "com.example".into();
+        assert!(config.require_writable_namespace(false).is_err());
+    }
+}

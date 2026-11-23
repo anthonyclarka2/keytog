@@ -1,0 +1,725 @@
+//! `clap` command surface for the frozen Phase 5 CLI contract.
+//!
+//! Every command documents its consequence and the exit-code table. Secret
+//! values are never accepted as argv: only protected file paths or stdin are.
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+pub const EXIT_HELP: &str = "\
+Exit codes:
+  0  success (operation completed and verified)
+  1  usage (bad argv, missing flag, conflicting --zone, non-TTY prompt)
+  2  config (vault, namespace, format, or identity mismatch)
+  3  auth (expected DID, token, session, or HTTP policy)
+  4  verification (signature, CID, AAD, audit, rollback, or archive)
+  5  conflict (already exists, CAS conflict, stale head, lock held)
+  6  resource limit (page, blob, count, depth, or node cap)
+  7  not found (record, blob, or backup manifest)
+  8  transport (XRPC, HTTP, or timeout)
+  9  internal (invariant, canonicalization, or unknown)";
+
+/// A zone selector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ZoneArg {
+    /// Public signed broadcast.
+    Town,
+    /// Family-shared Castle.
+    Castle,
+    /// Principal-only Keep.
+    Keep,
+}
+
+/// The `keytog` command line.
+#[derive(Debug, Parser)]
+#[command(
+    name = "keytog",
+    version,
+    about = "Cryptographic personal data management on ATProto",
+    after_help = EXIT_HELP,
+    subcommand_required = true,
+    arg_required_else_help = true
+)]
+pub struct Cli {
+    /// Owner-only JSON vault file.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub vault: Option<PathBuf>,
+    /// Protected signer-key file used by Town, Castle, and Keep operations.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub signer_file: Option<PathBuf>,
+    /// Protected app-password file used only for public PDS sessions.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub app_password_file: Option<PathBuf>,
+    /// Run every preflight check without persistent local or remote changes.
+    #[arg(long, global = true)]
+    pub dry_run: bool,
+    /// Skip ordinary confirmation prompts (verification and typed phrases stay).
+    #[arg(long, global = true)]
+    pub yes: bool,
+    /// Refuse placeholder-namespace writes; currently always refused.
+    #[arg(long, global = true)]
+    pub production: bool,
+    /// The command to run.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Top-level commands.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Create, inspect, or checkpoint the local vault.
+    Vault {
+        /// The vault operation.
+        #[command(subcommand)]
+        command: VaultCommand,
+    },
+    /// Report configuration, freshness, recovery, and backup health.
+    Doctor,
+    /// Report the same fields as `doctor` in a compact form.
+    Status,
+    /// Publish, verify, or list the public Town.
+    Town {
+        /// The Town operation.
+        #[command(subcommand)]
+        command: TownCommand,
+    },
+    /// Write, verify, read, or administer the Castle.
+    Castle {
+        /// The Castle operation.
+        #[command(subcommand)]
+        command: CastleCommand,
+    },
+    /// Write, verify, read, recover, or shred the Keep.
+    Keep {
+        /// The Keep operation.
+        #[command(subcommand)]
+        command: KeepCommand,
+    },
+    /// Create or verify a durable backup generation.
+    Backup {
+        /// The backup operation.
+        #[command(subcommand)]
+        command: BackupCommand,
+    },
+    /// Restore into a fresh destination or run an isolated drill.
+    Restore {
+        /// `drill` runs the isolated source-loss comparison.
+        #[command(subcommand)]
+        action: Option<RestoreAction>,
+        /// Backup manifest to restore.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Fresh destination replica root.
+        #[arg(long)]
+        dest: Option<PathBuf>,
+        /// Protected directory holding independent sample evidence.
+        #[arg(long)]
+        evidence: Option<PathBuf>,
+    },
+    /// Create or administer a Space.
+    Space {
+        /// The Space operation.
+        #[command(subcommand)]
+        command: SpaceCommand,
+    },
+    /// Converge two compatible replicas.
+    Sync(SyncArgs),
+}
+
+/// Vault subcommands.
+#[derive(Debug, Subcommand)]
+pub enum VaultCommand {
+    /// Create pins, key files, recovery shares, and the vault file.
+    #[command(after_help = EXIT_HELP)]
+    Init(VaultInitArgs),
+    /// Write an explicit Town anchor, Castle head, or Keep head/index checkpoint.
+    #[command(after_help = EXIT_HELP)]
+    Checkpoint(VaultCheckpointArgs),
+}
+
+/// Arguments for `vault init`.
+#[derive(Debug, Args)]
+pub struct VaultInitArgs {
+    /// Repository DID; pinned, never read from a PDS response.
+    #[arg(long)]
+    pub repository_did: String,
+    /// PDS base URL.
+    #[arg(long)]
+    pub pds_url: String,
+    /// Optional Space DID for Space-hosted Keep/Castle.
+    #[arg(long)]
+    pub space_did: Option<String>,
+    /// Record namespace.
+    #[arg(long, default_value = crate::vault::PLACEHOLDER_NAMESPACE)]
+    pub namespace: String,
+    /// Local replica root.
+    #[arg(long)]
+    pub replica_path: PathBuf,
+    /// Protected recovery-share output directory.
+    #[arg(long)]
+    pub share_dir: PathBuf,
+    /// Recovery threshold.
+    #[arg(long, default_value_t = 3)]
+    pub recovery_threshold: u8,
+    /// Recovery share count.
+    #[arg(long, default_value_t = 5)]
+    pub recovery_share_count: u8,
+    /// Recovery holder labels, one per share.
+    #[arg(long = "holder")]
+    pub holders: Vec<String>,
+}
+
+/// Arguments for `vault checkpoint`.
+#[derive(Debug, Args)]
+pub struct VaultCheckpointArgs {
+    /// Zone whose checkpoint to write.
+    #[arg(long, value_enum)]
+    pub zone: ZoneArg,
+}
+
+/// Town subcommands.
+#[derive(Debug, Subcommand)]
+pub enum TownCommand {
+    /// Publish a public payload. Readable by anyone on the network.
+    #[command(after_help = EXIT_HELP)]
+    Publish(TownPublishArgs),
+    /// Verify the manifest, head, entries, and local anchor.
+    Verify(TownZoneArgs),
+    /// List entries with a bounded cursor walk.
+    List(TownListArgs),
+}
+
+/// Arguments for `town publish`.
+#[derive(Debug, Args)]
+pub struct TownPublishArgs {
+    /// Payload file to publish.
+    #[arg(long)]
+    pub payload_file: PathBuf,
+    /// Emit machine-readable JSON on stdout.
+    #[arg(long)]
+    pub json: bool,
+    /// Explicit zone selector; must be `town`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Town verification arguments.
+#[derive(Debug, Args)]
+pub struct TownZoneArgs {
+    /// Explicit zone selector; must be `town`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Arguments for `town list`.
+#[derive(Debug, Args)]
+pub struct TownListArgs {
+    /// Maximum entries to return.
+    #[arg(long, default_value_t = 100)]
+    pub limit: usize,
+    /// Explicit zone selector; must be `town`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Castle subcommands.
+#[derive(Debug, Subcommand)]
+pub enum CastleCommand {
+    /// Write a whole-Castle item or a recipient-only mousehole item.
+    #[command(after_help = EXIT_HELP)]
+    Write(CastleWriteArgs),
+    /// Add an active member.
+    #[command(after_help = EXIT_HELP)]
+    AddMember(CastleMemberArgs),
+    /// Add a device to an active member.
+    #[command(after_help = EXIT_HELP)]
+    AddDevice(CastleDeviceArgs),
+    /// Revoke a member. Stops access to future epochs.
+    #[command(after_help = EXIT_HELP)]
+    RevokeMember(CastleRevokeArgs),
+    /// Revoke a device and rotate its member PUK and the Castle epoch.
+    #[command(after_help = EXIT_HELP)]
+    RevokeDevice(CastleRevokeArgs),
+    /// Rotate the Castle epoch. Stops access to future epochs.
+    #[command(after_help = EXIT_HELP)]
+    Rotate(CastleRotateArgs),
+    /// Publish a grant for a recipient-only item.
+    #[command(after_help = EXIT_HELP)]
+    Grant(CastleGrantArgs),
+    /// Verify the head, envelopes, epoch links, and object authorization.
+    Verify(CastleVerifyArgs),
+    /// List items with a bounded cursor walk.
+    List(CastleListArgs),
+    /// Read and decrypt an item into a protected destination.
+    Read(CastleReadArgs),
+}
+
+/// Arguments for `castle write`.
+#[derive(Debug, Args)]
+#[command(group = clap::ArgGroup::new("sharing").required(true).args(["recipient", "whole_castle"]))]
+pub struct CastleWriteArgs {
+    /// Payload file to encrypt.
+    #[arg(long)]
+    pub payload_file: PathBuf,
+    /// Select a recipient-only mousehole write.
+    #[arg(long)]
+    pub recipient: Option<String>,
+    /// Select a whole-Castle write for every active member.
+    #[arg(long)]
+    pub whole_castle: bool,
+    /// Explicit zone selector; must be `castle`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Arguments for adding a Castle member.
+#[derive(Debug, Args)]
+pub struct CastleMemberArgs {
+    /// Member identifier.
+    #[arg(long)]
+    pub member: String,
+    /// Initial device identifier for the new member.
+    #[arg(long)]
+    pub device: String,
+    /// Protected device signing seed file (standard base64, 32 bytes).
+    #[arg(long)]
+    pub device_signing_key_file: PathBuf,
+    /// Protected device XWing wrap seed file (standard base64, 32 bytes).
+    #[arg(long)]
+    pub device_wrap_key_file: PathBuf,
+    /// Explicit zone selector; must be `castle`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Arguments for adding a Castle device.
+#[derive(Debug, Args)]
+pub struct CastleDeviceArgs {
+    /// Member identifier that owns the device.
+    #[arg(long)]
+    pub member: String,
+    /// New device identifier.
+    #[arg(long)]
+    pub device: String,
+    /// Protected device signing seed file (standard base64, 32 bytes).
+    #[arg(long)]
+    pub device_signing_key_file: PathBuf,
+    /// Protected device XWing wrap seed file (standard base64, 32 bytes).
+    #[arg(long)]
+    pub device_wrap_key_file: PathBuf,
+    /// Explicit zone selector; must be `castle`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Arguments for revoking a Castle member or device.
+#[derive(Debug, Args)]
+pub struct CastleRevokeArgs {
+    /// Member identifier.
+    #[arg(long)]
+    pub member: String,
+    /// Device identifier for `revoke-device`.
+    #[arg(long)]
+    pub device: Option<String>,
+    /// Operation-specific typed confirmation phrase.
+    #[arg(long)]
+    pub confirm: Option<String>,
+    /// Explicit zone selector; must be `castle`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Arguments for Castle epoch rotation.
+#[derive(Debug, Args)]
+pub struct CastleRotateArgs {
+    /// Operation-specific typed confirmation phrase.
+    #[arg(long)]
+    pub confirm: Option<String>,
+    /// Explicit zone selector; must be `castle`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Arguments for a Castle grant.
+#[derive(Debug, Args)]
+pub struct CastleGrantArgs {
+    /// Recipient member identifier.
+    #[arg(long)]
+    pub recipient: String,
+    /// Item record key holding the mousehole.
+    #[arg(long)]
+    pub rkey: String,
+    /// Explicit zone selector; must be `castle`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Arguments for `castle verify`.
+#[derive(Debug, Args)]
+pub struct CastleVerifyArgs {
+    /// Explicit zone selector; must be `castle`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Arguments for `castle list`.
+#[derive(Debug, Args)]
+pub struct CastleListArgs {
+    /// Maximum items to return.
+    #[arg(long, default_value_t = 100)]
+    pub limit: usize,
+    /// Explicit zone selector; must be `castle`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Arguments for `castle read`.
+#[derive(Debug, Args)]
+pub struct CastleReadArgs {
+    /// Item record key.
+    #[arg(long)]
+    pub rkey: String,
+    /// Protected output file.
+    #[arg(long)]
+    pub output: PathBuf,
+    /// Explicit zone selector; must be `castle`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Keep subcommands.
+#[derive(Debug, Subcommand)]
+pub enum KeepCommand {
+    /// Write a Keep item, including the mandatory trailing index CAS.
+    #[command(after_help = EXIT_HELP)]
+    Write(KeepWriteArgs),
+    /// Add an authorized device.
+    #[command(after_help = EXIT_HELP)]
+    AddDevice(KeepDeviceArgs),
+    /// Revoke a device and rotate the Keep epoch.
+    #[command(after_help = EXIT_HELP)]
+    RevokeDevice(KeepRevokeArgs),
+    /// Rotate the Keep epoch.
+    #[command(after_help = EXIT_HELP)]
+    Rotate(KeepRotateArgs),
+    /// Verify the head, envelopes, epoch links, index, and objects.
+    Verify(KeepVerifyArgs),
+    /// List items.
+    List(KeepListArgs),
+    /// Read and decrypt an item into a protected destination.
+    Read(KeepReadArgs),
+    /// Recover Keep epochs from an exact threshold share subset.
+    Recover(KeepRecoverArgs),
+    /// Rebuild the `KIP1` index after an interrupted session.
+    #[command(after_help = EXIT_HELP)]
+    RebuildIndex(KeepZoneArgs),
+    /// Remove selected replica key records. Surviving copies may still decrypt.
+    #[command(after_help = EXIT_HELP)]
+    Shred(KeepShredArgs),
+}
+
+/// Arguments for `keep write`.
+#[derive(Debug, Args)]
+pub struct KeepWriteArgs {
+    /// Payload file to encrypt.
+    #[arg(long)]
+    pub payload_file: PathBuf,
+    /// Explicit zone selector; must be `keep`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Arguments for `keep add-device`.
+#[derive(Debug, Args)]
+pub struct KeepDeviceArgs {
+    /// Device identifier.
+    #[arg(long)]
+    pub device: String,
+    /// Protected device signing seed file (standard base64, 32 bytes).
+    #[arg(long)]
+    pub device_signing_key_file: PathBuf,
+    /// Protected device XWing wrap seed file (standard base64, 32 bytes).
+    #[arg(long)]
+    pub device_wrap_key_file: PathBuf,
+    /// Explicit zone selector; must be `keep`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Arguments for `keep revoke-device`.
+#[derive(Debug, Args)]
+pub struct KeepRevokeArgs {
+    /// Device identifier.
+    #[arg(long)]
+    pub device: String,
+    /// Operation-specific typed confirmation phrase.
+    #[arg(long)]
+    pub confirm: Option<String>,
+    /// Explicit zone selector; must be `keep`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Arguments for `keep rotate`.
+#[derive(Debug, Args)]
+pub struct KeepRotateArgs {
+    /// Operation-specific typed confirmation phrase.
+    #[arg(long)]
+    pub confirm: Option<String>,
+    /// Explicit zone selector; must be `keep`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Arguments for `keep verify`.
+#[derive(Debug, Args)]
+pub struct KeepVerifyArgs {
+    /// Explicit zone selector; must be `keep`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Arguments for `keep list`.
+#[derive(Debug, Args)]
+pub struct KeepListArgs {
+    /// Maximum items to return.
+    #[arg(long, default_value_t = 100)]
+    pub limit: usize,
+    /// Explicit zone selector; must be `keep`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Arguments for `keep read`.
+#[derive(Debug, Args)]
+pub struct KeepReadArgs {
+    /// Item record key.
+    #[arg(long)]
+    pub rkey: String,
+    /// Protected output file.
+    #[arg(long)]
+    pub output: PathBuf,
+    /// Explicit zone selector; must be `keep`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Arguments for `keep recover`.
+#[derive(Debug, Args)]
+pub struct KeepRecoverArgs {
+    /// Directory of protected share files.
+    #[arg(long)]
+    pub share_dir: PathBuf,
+    /// Source selected shares produced by a backup of the share set.
+    #[arg(long = "share-id", value_name = "ID")]
+    pub share_ids: Vec<u8>,
+    /// Explicit zone selector; must be `keep`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Arguments for `keep rebuild-index`.
+#[derive(Debug, Args)]
+pub struct KeepZoneArgs {
+    /// Explicit zone selector; must be `keep`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Arguments for `keep shred`.
+#[derive(Debug, Args)]
+pub struct KeepShredArgs {
+    /// Operation-specific typed confirmation phrase.
+    #[arg(long)]
+    pub confirm: Option<String>,
+    /// Explicit zone selector; must be `keep`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Backup subcommands.
+#[derive(Debug, Subcommand)]
+pub enum BackupCommand {
+    /// Stage and publish a durable backup generation.
+    #[command(after_help = EXIT_HELP)]
+    Create(BackupCreateArgs),
+    /// Recompute every CID and report coverage.
+    #[command(after_help = EXIT_HELP)]
+    Verify(BackupVerifyArgs),
+}
+
+/// Arguments for `backup create`.
+#[derive(Debug, Args)]
+pub struct BackupCreateArgs {
+    /// Owner-only destination directory for the generation.
+    #[arg(long)]
+    pub dest: PathBuf,
+    /// Protected manifest output path.
+    #[arg(long)]
+    pub manifest: PathBuf,
+}
+
+/// Arguments for `backup verify`.
+#[derive(Debug, Args)]
+pub struct BackupVerifyArgs {
+    /// Backup manifest to verify.
+    #[arg(long)]
+    pub manifest: PathBuf,
+}
+
+/// Restore subcommands.
+#[derive(Debug, Subcommand)]
+pub enum RestoreAction {
+    /// Restore, verify every CID, decrypt samples, and compare digests.
+    #[command(after_help = EXIT_HELP)]
+    Drill(RestoreDrillArgs),
+}
+
+/// Arguments for `restore drill`.
+#[derive(Debug, Args)]
+pub struct RestoreDrillArgs {
+    /// Backup manifest to restore.
+    #[arg(long)]
+    pub manifest: PathBuf,
+    /// Fresh destination replica root.
+    #[arg(long)]
+    pub dest: PathBuf,
+    /// Protected directory holding independent sample evidence.
+    #[arg(long)]
+    pub evidence: PathBuf,
+}
+
+/// Space subcommands.
+#[derive(Debug, Subcommand)]
+pub enum SpaceCommand {
+    /// Create a personal (Keep) or member (Castle) Space.
+    #[command(after_help = EXIT_HELP)]
+    Create(SpaceCreateArgs),
+    /// Read or replace the Space policy.
+    #[command(after_help = EXIT_HELP)]
+    Policy(SpacePolicyArgs),
+    /// List, put, or remove Space members.
+    #[command(after_help = EXIT_HELP)]
+    Members(SpaceMembersArgs),
+    /// Delete a Space. Destructive and typed-confirmed.
+    #[command(after_help = EXIT_HELP)]
+    Delete(SpaceDeleteArgs),
+}
+
+/// Arguments for `space create`.
+#[derive(Debug, Args)]
+pub struct SpaceCreateArgs {
+    /// Zone whose policy to use: `castle` (memberspace) or `keep` (personalspace).
+    #[arg(long, value_enum)]
+    pub zone: ZoneArg,
+    /// Space type NSID, e.g. `dev.keytog.keepSpace`.
+    #[arg(long)]
+    pub space_type: String,
+    /// Optional stable space key.
+    #[arg(long)]
+    pub skey: Option<String>,
+    /// Comma-separated member DIDs for a memberspace.
+    #[arg(long)]
+    pub members: Option<String>,
+}
+
+/// Arguments for `space policy`.
+#[derive(Debug, Args)]
+pub struct SpacePolicyArgs {
+    /// Zone whose policy to manage.
+    #[arg(long, value_enum)]
+    pub zone: ZoneArg,
+    /// Replace the policy with public reads.
+    #[arg(long)]
+    pub public_read: bool,
+    /// Replace the policy with public writes.
+    #[arg(long)]
+    pub public_write: bool,
+}
+
+/// Arguments for `space members`.
+#[derive(Debug, Args)]
+pub struct SpaceMembersArgs {
+    /// Zone whose members to manage.
+    #[arg(long, value_enum)]
+    pub zone: ZoneArg,
+    /// Replace the member list with these comma-separated DIDs.
+    #[arg(long)]
+    pub put: Option<String>,
+    /// Remove these comma-separated DIDs.
+    #[arg(long)]
+    pub remove: Option<String>,
+}
+
+/// Arguments for `space delete`.
+#[derive(Debug, Args)]
+pub struct SpaceDeleteArgs {
+    /// Zone whose Space to delete.
+    #[arg(long, value_enum)]
+    pub zone: ZoneArg,
+    /// Operation-specific typed confirmation phrase.
+    #[arg(long)]
+    pub confirm: Option<String>,
+}
+
+/// Arguments for `sync`.
+#[derive(Debug, Args)]
+pub struct SyncArgs {
+    /// Source replica root.
+    #[arg(long)]
+    pub source: PathBuf,
+    /// Destination replica root.
+    #[arg(long)]
+    pub dest: PathBuf,
+    /// Require the source and destination to be identical.
+    #[arg(long)]
+    pub noop: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn command_tree_builds() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn secret_argv_flags_are_rejected() {
+        for flag in ["--password", "--app-password", "--share", "--k-root"] {
+            let result = Cli::try_parse_from(["keytog", "status", flag, "secret"]);
+            assert!(result.is_err(), "{flag} must not parse");
+        }
+    }
+
+    #[test]
+    fn help_documents_exit_codes() {
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("verification"));
+        assert!(help.contains("resource limit"));
+    }
+
+    #[test]
+    fn zone_mismatch_is_a_handler_check() {
+        let cli = Cli::try_parse_from([
+            "keytog",
+            "town",
+            "publish",
+            "--payload-file",
+            "/tmp/p",
+            "--zone",
+            "keep",
+        ])
+        .expect("parse");
+        let Command::Town {
+            command: TownCommand::Publish(args),
+        } = cli.command
+        else {
+            panic!("wrong command");
+        };
+        assert_eq!(args.zone, Some(ZoneArg::Keep));
+    }
+}

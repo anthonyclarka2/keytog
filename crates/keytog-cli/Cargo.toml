@@ -16,6 +16,7 @@ path = "src/main.rs"
 atproto-dasl.workspace = true
 clap.workspace = true
 data-encoding.workspace = true
+getrandom.workspace = true
 keytog-core.workspace = true
 keytog-atproto.workspace = true
 libc.workspace = true
@@ -26,7 +27,6 @@ tokio.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-wiremock.workspace = true
 
 [lints]
 workspace = true
