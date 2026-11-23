@@ -83,10 +83,21 @@ async fn castle_is_newer<A: StorageAdapter, B: StorageAdapter>(
         return Ok(false);
     };
     let source_state =
-        CastleRepository::load_state(source, pin, &NullCastle, &CastleLoadLimits::default())
-            .await?;
+        match CastleRepository::load_state(source, pin, &NullCastle, &CastleLoadLimits::default())
+            .await
+        {
+            Ok(state) => state,
+            Err(StorageError::NotFound) => return Ok(false),
+            Err(error) => return Err(error),
+        };
     let dest_state =
-        CastleRepository::load_state(dest, pin, &NullCastle, &CastleLoadLimits::default()).await?;
+        match CastleRepository::load_state(dest, pin, &NullCastle, &CastleLoadLimits::default())
+            .await
+        {
+            Ok(state) => state,
+            Err(StorageError::NotFound) => return Ok(true),
+            Err(error) => return Err(error),
+        };
     Ok(source_state.head().head_seq() > dest_state.head().head_seq())
 }
 
@@ -98,22 +109,32 @@ async fn keep_is_newer<A: StorageAdapter, B: StorageAdapter>(
     let Some(pin) = verify_ctx.keep_pin else {
         return Ok(false);
     };
-    let source_state = KeepRepository::load_state(
+    let source_state = match KeepRepository::load_state(
         source,
         pin,
         &NullKeepHead,
         &NullKeepIndex,
         &KeepLoadLimits::default(),
     )
-    .await?;
-    let dest_state = KeepRepository::load_state(
+    .await
+    {
+        Ok(state) => state,
+        Err(StorageError::NotFound) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let dest_state = match KeepRepository::load_state(
         dest,
         pin,
         &NullKeepHead,
         &NullKeepIndex,
         &KeepLoadLimits::default(),
     )
-    .await?;
+    .await
+    {
+        Ok(state) => state,
+        Err(StorageError::NotFound) => return Ok(true),
+        Err(error) => return Err(error),
+    };
     Ok(source_state.head().head_seq() > dest_state.head().head_seq())
 }
 
