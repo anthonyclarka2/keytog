@@ -1,0 +1,341 @@
+//! Subprocess tests for the frozen CLI contract.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "keytog-cli-test-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).expect("temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn keytog() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_keytog"))
+}
+
+fn init(dir: &TestDir) -> (PathBuf, PathBuf) {
+    let vault = dir.path().join("vault.json");
+    let signer = dir.path().join("signer.json");
+    let output = keytog()
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&signer)
+        .args([
+            "vault",
+            "init",
+            "--repository-did",
+            "did:plc:abcdefghijklmnopqrstuvwx",
+            "--pds-url",
+            "https://example.invalid",
+            "--replica-path",
+        ])
+        .arg(dir.path().join("replica"))
+        .arg("--share-dir")
+        .arg(dir.path().join("shares"))
+        .arg("--holder")
+        .arg("a")
+        .arg("--holder")
+        .arg("b")
+        .arg("--holder")
+        .arg("c")
+        .arg("--holder")
+        .arg("d")
+        .arg("--holder")
+        .arg("e")
+        .output()
+        .expect("run init");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    (vault, signer)
+}
+
+fn run(vault: &Path, signer: &Path, args: &[&str]) -> Output {
+    keytog()
+        .arg("--vault")
+        .arg(vault)
+        .arg("--signer-file")
+        .arg(signer)
+        .args(args)
+        .output()
+        .expect("run keytog")
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn code(output: &Output) -> i32 {
+    output.status.code().expect("process exit code")
+}
+
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    walk(root, &mut files);
+    files
+}
+
+fn walk(root: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk(&path, files);
+        } else if path.is_file() {
+            let bytes = fs::read(&path).unwrap_or_default();
+            files.insert(path, bytes);
+        }
+    }
+}
+
+#[test]
+fn unknown_and_secret_flags_exit_usage() {
+    for flag in ["--password", "--app-password", "--share", "--k-root"] {
+        let output = keytog()
+            .args(["status", flag, "secret"])
+            .output()
+            .expect("run");
+        assert_eq!(code(&output), 1, "{flag}");
+    }
+    let output = keytog()
+        .args(["status", "--unknown-flag"])
+        .output()
+        .expect("run");
+    assert_eq!(code(&output), 1);
+}
+
+#[test]
+fn missing_vault_is_config() {
+    let dir = TestDir::new();
+    let output = keytog()
+        .args(["status", "--vault"])
+        .arg(dir.path().join("missing.json"))
+        .output()
+        .expect("run");
+    assert_eq!(code(&output), 2);
+    assert!(!stderr(&output).contains("secret"));
+}
+
+#[test]
+fn vault_init_status_and_town_round_trip() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+
+    let status = run(&vault, &signer, &["status"]);
+    assert_eq!(code(&status), 0, "{}", stderr(&status));
+    let report = stdout(&status);
+    assert!(report.contains("namespacePlaceholder"));
+    assert!(report.contains("Local checkpoint. Not an external witness."));
+    assert!(!report.contains("seed"));
+
+    let payload = dir.path().join("payload.json");
+    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"hello"}"#).expect("payload");
+    let publish = run(
+        &vault,
+        &signer,
+        &[
+            "town",
+            "publish",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&publish), 0, "{}", stderr(&publish));
+    assert!(stderr(&publish).contains("Readable by anyone on the network"));
+    assert!(stdout(&publish).contains("entrySeq"));
+
+    let verify = run(&vault, &signer, &["town", "verify"]);
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+    assert!(stdout(&verify).contains("entryCount"));
+
+    let list = run(&vault, &signer, &["town", "list"]);
+    assert_eq!(code(&list), 0, "{}", stderr(&list));
+    assert!(stdout(&list).contains("000000000001"));
+}
+
+#[test]
+fn production_placeholder_is_blocked() {
+    let dir = TestDir::new();
+    let output = keytog()
+        .arg("--production")
+        .arg("--vault")
+        .arg(dir.path().join("vault.json"))
+        .args([
+            "vault",
+            "init",
+            "--repository-did",
+            "did:plc:abcdefghijklmnopqrstuvwx",
+            "--pds-url",
+            "https://example.invalid",
+            "--replica-path",
+        ])
+        .arg(dir.path().join("replica"))
+        .arg("--signer-file")
+        .arg(dir.path().join("signer.json"))
+        .arg("--share-dir")
+        .arg(dir.path().join("shares"))
+        .output()
+        .expect("run");
+    assert_eq!(code(&output), 2);
+}
+
+#[test]
+fn group_accessible_and_symlinked_vaults_are_rejected() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    fs::set_permissions(&vault, fs::Permissions::from_mode(0o644)).expect("chmod");
+    let output = run(&vault, &signer, &["status"]);
+    assert_eq!(code(&output), 2);
+    fs::set_permissions(&vault, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let link = dir.path().join("link.json");
+    std::os::unix::fs::symlink(&vault, &link).expect("symlink");
+    let output = keytog()
+        .arg("--vault")
+        .arg(&link)
+        .arg("--signer-file")
+        .arg(&signer)
+        .args(["status"])
+        .output()
+        .expect("run");
+    assert_eq!(code(&output), 2);
+}
+
+#[test]
+fn dry_run_leaves_the_replica_byte_identical() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let payload = dir.path().join("payload.json");
+    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"one"}"#).expect("payload");
+    let before = snapshot(&dir.path().join("replica"));
+    let output = keytog()
+        .arg("--dry-run")
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&signer)
+        .args([
+            "town",
+            "publish",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ])
+        .output()
+        .expect("run");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let after = snapshot(&dir.path().join("replica"));
+    assert_eq!(before, after);
+}
+
+#[test]
+fn lock_contention_is_conflict() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let lock_path = dir.path().join("replica").join(".keytog-lock");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("lock file");
+    lock.try_lock().expect("acquire lock");
+    let output = run(&vault, &signer, &["town", "verify"]);
+    assert_eq!(code(&output), 5, "{}", stderr(&output));
+    drop(lock);
+    let output = run(&vault, &signer, &["town", "verify"]);
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+}
+
+#[test]
+fn missing_records_are_not_found_and_tampering_is_verification() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let output = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "read",
+            "--rkey",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--output",
+            dir.path().join("out").to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&output), 7, "{}", stderr(&output));
+
+    let payload = dir.path().join("payload.json");
+    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"one"}"#).expect("payload");
+    let publish = run(
+        &vault,
+        &signer,
+        &[
+            "town",
+            "publish",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&publish), 0);
+    let entry = dir
+        .path()
+        .join("replica/records/dev.keytog.entry/000000000001.json");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&entry).expect("entry")).expect("json");
+    value["value"]["payload"]["text"] = serde_json::json!("tampered");
+    fs::write(&entry, serde_json::to_vec(&value).expect("json")).expect("write");
+    let verify = run(&vault, &signer, &["town", "verify"]);
+    assert_eq!(code(&verify), 4, "{}", stderr(&verify));
+}
+
+#[test]
+fn destructive_commands_require_the_typed_phrase_without_hanging() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let shred = run(&vault, &signer, &["keep", "shred"]);
+    assert_eq!(code(&shred), 1, "{}", stderr(&shred));
+    let drill = run(
+        &vault,
+        &signer,
+        &[
+            "restore",
+            "drill",
+            "--manifest",
+            dir.path().join("manifest.json").to_str().expect("path"),
+            "--source",
+            dir.path().join("backup").to_str().expect("path"),
+            "--dest",
+            dir.path().join("restore").to_str().expect("path"),
+            "--evidence",
+            dir.path().join("evidence.json").to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&drill), 1, "{}", stderr(&drill));
+}

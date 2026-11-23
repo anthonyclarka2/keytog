@@ -93,6 +93,7 @@ async fn create(
     let limits = BackupLimits::DEFAULT;
     let manifest = plan_backup(&session.adapter, &transfer, &limits).await?;
     if dry_run {
+        ensure_empty_destination(&args.dest)?;
         return print_json(&BackupReport {
             records: manifest.records.len(),
             blobs: manifest.blobs.len(),
@@ -138,6 +139,7 @@ async fn verify(session: &VaultSession, args: &BackupVerifyArgs) -> Result<(), C
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn restore(
     session: &VaultSession,
     action: Option<RestoreAction>,
@@ -214,12 +216,6 @@ async fn run_restore<A: StorageAdapter>(
     evidence: &EvidenceFile,
     dry_run: bool,
 ) -> Result<(), CliError> {
-    let dest = LocalReplicaAdapter::open(
-        dest_path,
-        &session.config.repository_did,
-        &session.config.vault_id,
-    )
-    .await?;
     let transfer = transfer_context(session, true, true);
     if dry_run {
         let view = plan_backup(source, &transfer, &BackupLimits::DEFAULT).await?;
@@ -228,12 +224,19 @@ async fn run_restore<A: StorageAdapter>(
                 "source does not match the backup manifest",
             ));
         }
+        ensure_empty_destination(dest_path)?;
         return print_json(&serde_json::json!({
             "dryRun": true,
             "records": manifest.records.len(),
             "blobs": manifest.blobs.len(),
         }));
     }
+    let dest = LocalReplicaAdapter::open(
+        dest_path,
+        &session.config.repository_did,
+        &session.config.vault_id,
+    )
+    .await?;
 
     let castle_samples = evidence_digests(&evidence.castle)?;
     let keep_samples = evidence_digests(&evidence.keep)?;
@@ -424,8 +427,7 @@ async fn capture_evidence(session: &VaultSession, path: &Path) -> Result<(), Cli
         )
         .await
             && let Some(entry) = entries.first()
-        {
-            if let Ok(object) = KeepRepository::load_object(
+            && let Ok(object) = KeepRepository::load_object(
                 &session.adapter,
                 &session.keep_pin,
                 &state,
@@ -434,16 +436,15 @@ async fn capture_evidence(session: &VaultSession, path: &Path) -> Result<(), Cli
                 &KeepLoadLimits::default(),
             )
             .await
-            {
-                keep.push(EvidenceSample {
-                    rkey: entry.rkey().to_text(),
-                    sha256: crate::vault::encode_base64(
-                        atproto_dasl::compute_raw_cid(object.content())
-                            .hash()
-                            .digest(),
-                    ),
-                });
-            }
+        {
+            keep.push(EvidenceSample {
+                rkey: entry.rkey().to_text(),
+                sha256: crate::vault::encode_base64(
+                    atproto_dasl::compute_raw_cid(object.content())
+                        .hash()
+                        .digest(),
+                ),
+            });
         }
     }
     let evidence = EvidenceFile {
@@ -493,6 +494,21 @@ fn evidence_digests(samples: &[EvidenceSample]) -> Result<Vec<(String, [u8; 32])
         out.push((sample.rkey.clone(), digest));
     }
     Ok(out)
+}
+
+fn ensure_empty_destination(path: &Path) -> Result<(), CliError> {
+    match std::fs::read_dir(path) {
+        Ok(mut entries) => {
+            if entries.next().is_some() {
+                return Err(CliError::conflict("restore destination is not empty"));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CliError::internal(format!(
+            "cannot inspect restore destination: {error}"
+        ))),
+    }
 }
 
 struct TempPath(PathBuf);

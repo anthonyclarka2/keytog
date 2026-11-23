@@ -341,6 +341,68 @@ pub enum CarError {
 /// # Ok(())
 /// # }
 /// ```
+/// An owned repository verification result.
+///
+/// The borrowed [`VerifiedRepoCar`] ties record bytes to the CAR input. This
+/// form copies exact record bytes so an adapter can return a verification
+/// result without a self-referential lifetime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedVerifiedRepoCar {
+    /// Repository DID from the signed commit.
+    pub repository_did: String,
+    /// Commit revision string.
+    pub rev: String,
+    /// Previous commit CID text when the commit carried a link.
+    pub prev: Option<String>,
+    /// MST root CID named by the commit.
+    pub mst_root: CidCore,
+    /// Records in strict in-order MST key order.
+    pub records: Vec<OwnedVerifiedRepoRecord>,
+}
+
+/// One owned record from a verified repository CAR.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedVerifiedRepoRecord {
+    /// Collection NSID segment of the repository path.
+    pub collection: String,
+    /// Record key segment of the repository path.
+    pub rkey: String,
+    /// CID the MST entry names for this record.
+    pub cid: CidCore,
+    /// Exact record block bytes.
+    pub value: Vec<u8>,
+}
+
+impl From<VerifiedRepoCar<'_>> for OwnedVerifiedRepoCar {
+    fn from(verified: VerifiedRepoCar<'_>) -> Self {
+        Self {
+            repository_did: verified.repository_did,
+            rev: verified.rev,
+            prev: verified.prev,
+            mst_root: verified.mst_root,
+            records: verified
+                .records
+                .into_iter()
+                .map(|record| OwnedVerifiedRepoRecord {
+                    collection: record.collection,
+                    rkey: record.rkey,
+                    cid: record.cid,
+                    value: record.value.to_vec(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Verifies one repository CAR commit and its strictly ordered MST.
+///
+/// Consumes only blocks reachable from the single commit root and checks each
+/// exact block CID before following a link.
+///
+/// # Errors
+///
+/// Returns [`CarError`] for a malformed CAR, unsupported key curve, bad commit
+/// signature, non-canonical MST, missing record block, or exceeded limit.
 pub fn verify_repo_car<'a>(
     bytes: &'a [u8],
     repository_did: &str,

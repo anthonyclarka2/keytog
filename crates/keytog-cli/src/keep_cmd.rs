@@ -127,7 +127,10 @@ async fn write(
             "Keep index exceeds the CLI session budget",
         ));
     }
-    let cadence = KeepCadence::new(4 * u16::from(MIME_ATTEMPTS), 2, MIME_ATTEMPTS, jitter()?)?;
+    let budget = u16::try_from(item_padded.saturating_add(index_padded))
+        .map_err(|_| CliError::internal("Keep chunk budget"))?
+        .saturating_mul(u16::from(MIME_ATTEMPTS));
+    let cadence = KeepCadence::new(budget, 2, MIME_ATTEMPTS, jitter()?)?;
     let plan = cadence.plan_session(&[item_padded], &[], index_padded)?;
     if dry_run {
         return print_json(&WriteReport {

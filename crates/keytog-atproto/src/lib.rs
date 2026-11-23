@@ -62,7 +62,7 @@ pub use mime::{
     create_record_with_sealed_blob, store_blob_with_mime_gate,
     store_object_with_fixed_mime_attempts,
 };
-pub use pds::{PdsConfig, PdsTimeouts, PublicPdsAdapter, ResponseLimits};
+pub use pds::{PdsConfig, PdsTimeouts, PublicPdsAdapter, ResponseLimits, extract_atproto_repo_key};
 pub use storage::{
     BlobRef, MAX_PAGE_SIZE, MemoryAdapter, RecordPage, RecordRef, RecordWrite, StorageAdapter,
     StorageError, StoreRevision, StoredRecord, check_record_limits, json_depth, json_nodes,

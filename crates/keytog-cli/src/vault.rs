@@ -318,7 +318,7 @@ pub fn parse_vault_id(text: &str) -> Result<VaultId, CliError> {
         return Err(CliError::config("invalid vault ID"));
     }
     let mut bytes = [0u8; 16];
-    for (index, chunk) in compact.as_bytes().chunks_exact(2).enumerate() {
+    for (index, chunk) in compact.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let pair = std::str::from_utf8(chunk).map_err(|_| CliError::config("invalid vault ID"))?;
         bytes[index] =
             u8::from_str_radix(pair, 16).map_err(|_| CliError::config("invalid vault ID"))?;

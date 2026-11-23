@@ -79,8 +79,6 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 }
             ) {
                 None
-            } else if matches!(&cli.command, Command::Status | Command::Doctor) {
-                return Err(error);
             } else {
                 return Err(error);
             }
@@ -98,7 +96,7 @@ fn resolve_vault_path(explicit: Option<&PathBuf>) -> Result<PathBuf, CliError> {
                 "relative --vault path is ambiguous without a TTY",
             ));
         }
-        return Ok(absolute(path)?);
+        return absolute(path);
     }
     if !std::io::stdin().is_terminal() {
         return Err(CliError::usage(

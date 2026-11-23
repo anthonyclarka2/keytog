@@ -368,6 +368,34 @@ impl PublicPdsAdapter {
         })
     }
 
+    /// Fetches the repository CAR and verifies its v3 commit and strict MST.
+    ///
+    /// The `#atproto` key must come from an independently resolved DID
+    /// document, never from the export host or the CAR itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::CommitVerification`] for a commit or MST
+    /// failure, plus the usual export errors.
+    pub async fn export_repo_verified(
+        &self,
+        repo_signing_key: &keytog_core::car::RepoVerifyingKey,
+        limits: &keytog_core::car::CarLimits,
+    ) -> Result<(RepoArchive, keytog_core::car::OwnedVerifiedRepoCar), StorageError> {
+        let archive = self.export_repo().await?;
+        let owned = {
+            let verified = keytog_core::car::verify_repo_car(
+                &archive.bytes,
+                &self.repository_did,
+                repo_signing_key,
+                limits,
+            )
+            .map_err(|_| StorageError::CommitVerification)?;
+            keytog_core::car::OwnedVerifiedRepoCar::from(verified)
+        };
+        Ok((archive, owned))
+    }
+
     async fn apply_writes_with_swap(
         &self,
         swap_commit: Option<&str>,
@@ -1033,6 +1061,54 @@ fn is_loopback_host(host: &str) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     host.eq_ignore_ascii_case("localhost")
         || IpAddr::from_str(host).is_ok_and(|address| address.is_loopback())
+}
+
+/// Extracts the `#atproto` repository signing key from a DID document.
+///
+/// The document must come from independently resolved DID state. An absent,
+/// duplicated, non-`Multikey`, or unsupported-curve entry fails closed.
+///
+/// # Errors
+///
+/// Returns [`StorageError::Config`] for a missing or malformed entry and
+/// [`StorageError::CommitVerification`] for an unsupported curve.
+pub fn extract_atproto_repo_key(
+    did_document: &serde_json::Value,
+) -> Result<keytog_core::car::RepoVerifyingKey, StorageError> {
+    let methods = did_document
+        .get("verificationMethod")
+        .and_then(serde_json::Value::as_array)
+        .ok_or(StorageError::Config(
+            "DID document has no verificationMethod",
+        ))?;
+    let mut found = None;
+    for method in methods {
+        let id = method
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if !id.ends_with("#atproto") {
+            continue;
+        }
+        if found.is_some() {
+            return Err(StorageError::Config("duplicate #atproto key"));
+        }
+        if method.get("type").and_then(serde_json::Value::as_str) != Some("Multikey") {
+            return Err(StorageError::Config("#atproto key is not a Multikey"));
+        }
+        let multibase = method
+            .get("publicKeyMultibase")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(StorageError::Config(
+                "#atproto key has no publicKeyMultibase",
+            ))?;
+        let did_key = format!("did:key:{multibase}");
+        found = Some(
+            keytog_core::car::RepoVerifyingKey::from_did_key(&did_key)
+                .map_err(|_| StorageError::CommitVerification)?,
+        );
+    }
+    found.ok_or(StorageError::Config("DID document has no #atproto key"))
 }
 
 #[cfg(test)]

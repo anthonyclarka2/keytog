@@ -838,3 +838,37 @@ async fn apply_writes_at_maps_swap_failures_to_conflict() {
         .await;
     assert!(matches!(result, Err(StorageError::Conflict)));
 }
+
+#[test]
+fn extract_atproto_repo_key_accepts_p256_and_rejects_unsupported_curves() {
+    let multibase = "zDnaerDaTF5BXEavCrfRZEk316dpbLsfPDZ3WJ5hRTPFU2169";
+    let document = serde_json::json!({
+        "verificationMethod": [{
+            "id": "did:plc:abcdefghijklmnopqrstuvwx#atproto",
+            "type": "Multikey",
+            "publicKeyMultibase": multibase
+        }]
+    });
+    let key = keytog_atproto::extract_atproto_repo_key(&document).expect("key");
+    assert!(matches!(key, keytog_core::car::RepoVerifyingKey::P256(_)));
+
+    let missing = serde_json::json!({"verificationMethod": []});
+    assert!(keytog_atproto::extract_atproto_repo_key(&missing).is_err());
+
+    let duplicate = serde_json::json!({
+        "verificationMethod": [
+            {"id": "#atproto", "type": "Multikey", "publicKeyMultibase": multibase},
+            {"id": "#atproto", "type": "Multikey", "publicKeyMultibase": multibase}
+        ]
+    });
+    assert!(keytog_atproto::extract_atproto_repo_key(&duplicate).is_err());
+
+    let not_multikey = serde_json::json!({
+        "verificationMethod": [{
+            "id": "#atproto",
+            "type": "EcdsaSecp256r1VerificationKey2019",
+            "publicKeyMultibase": multibase
+        }]
+    });
+    assert!(keytog_atproto::extract_atproto_repo_key(&not_multikey).is_err());
+}

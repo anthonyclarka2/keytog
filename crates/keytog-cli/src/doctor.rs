@@ -1,15 +1,24 @@
 //! `doctor` and `status` report renderers.
 //!
-//! Reports use pinned vault fields only; nothing is derived from a PDS
-//! response. Freshness is reported as `rollback_checked` and every report that
-//! mentions it also prints the local-only warning.
+//! Reports use pinned vault fields and local verification only. Nothing is
+//! derived from a PDS response, and every report that mentions freshness also
+//! prints the local-only warning.
 
 use std::path::Path;
 
+use keytog_atproto::{
+    CastleLoadLimits, CastleRepository, FileAnchorPublisher, FileCastleHeadStore,
+    FileKeepHeadStore, FileKeepIndexStore, KeepLoadLimits, KeepRepository, LocalReplicaAdapter,
+    StorageAdapter, TownLoadLimits, TownRepository,
+};
+use keytog_core::backup::BackupManifest;
+use keytog_core::keep::KeepTrustPin;
+use keytog_core::keys::XWingPublicKey;
+use keytog_core::town::TownTrustPin;
 use serde::Serialize;
 
 use crate::error::CliError;
-use crate::vault::VaultConfig;
+use crate::vault::{VaultConfig, decode_pk_recovery};
 
 /// Local checkpoint freshness for one zone.
 #[derive(Debug, Serialize)]
@@ -52,8 +61,81 @@ struct Report<'a> {
 }
 
 /// Renders `doctor`/`status` JSON on stdout.
-pub fn render(config: &VaultConfig, _vault: &Path, _dry_run: bool) -> Result<(), CliError> {
+pub async fn render(config: &VaultConfig, _vault: &Path, _dry_run: bool) -> Result<(), CliError> {
     config.require_writable_namespace(false)?;
+    let vault_id = config.vault_id_parsed()?;
+    let town_pin = TownTrustPin::new(&config.repository_did, vault_id, &config.tak_did_key)
+        .map_err(|error| CliError::config(error.to_string()))?;
+    let recovery = decode_pk_recovery(&config.pk_recovery)?;
+    let recovery = XWingPublicKey::try_from(recovery.as_slice())
+        .map_err(|_| CliError::config("invalid pkRecovery"))?;
+    let keep_pin = KeepTrustPin::new(
+        &config.repository_did,
+        vault_id,
+        &recovery,
+        &config.principal_device_did_key,
+    )
+    .map_err(|error| CliError::config(error.to_string()))?;
+
+    let mut anchor = checkpoint(&config.anchor_path);
+    let mut castle_head = checkpoint(&config.castle_checkpoint_path);
+    let mut keep_head = checkpoint(&config.keep_checkpoint_path);
+    let mut keep_index = checkpoint(&config.keep_index_path);
+    let mut missing_blobs = Vec::new();
+
+    if config.replica_path.is_dir() {
+        let adapter = LocalReplicaAdapter::open(
+            &config.replica_path,
+            &config.repository_did,
+            &config.vault_id,
+        )
+        .await?;
+        let anchors = FileAnchorPublisher::open(&config.anchor_path).await?;
+        let castle_store =
+            FileCastleHeadStore::open(&config.castle_checkpoint_path, &town_pin).await?;
+        let keep_head_store =
+            FileKeepHeadStore::open(&config.keep_checkpoint_path, &keep_pin).await?;
+        let keep_index_store = FileKeepIndexStore::open(&config.keep_index_path, &keep_pin).await?;
+
+        let limits = TownLoadLimits::new(100, 1_000_000, 256 * 1024 * 1024, 64, 200_000)?;
+        if let Ok(summary) = TownRepository::load(&adapter, &anchors, &town_pin, &limits).await {
+            anchor.rollback_checked = Some(summary.rollback_checked);
+        }
+        if let Ok(state) = CastleRepository::load_state(
+            &adapter,
+            &town_pin,
+            &castle_store,
+            &CastleLoadLimits::default(),
+        )
+        .await
+        {
+            castle_head.rollback_checked = Some(state.require_checked().is_ok());
+        }
+        if let Ok(state) = KeepRepository::load_state(
+            &adapter,
+            &keep_pin,
+            &keep_head_store,
+            &keep_index_store,
+            &KeepLoadLimits::default(),
+        )
+        .await
+        {
+            let checked = state.require_checked().is_ok();
+            keep_head.rollback_checked = Some(checked);
+            keep_index.rollback_checked = Some(checked);
+        }
+        if let Some(path) = &config.last_backup_manifest_path
+            && let Ok(bytes) = crate::vault::read_owner_only(path, "backup manifest")
+            && let Ok(manifest) = serde_json::from_slice::<BackupManifest>(bytes.as_slice())
+        {
+            for blob in &manifest.blobs {
+                if adapter.get_blob(&blob.blob_cid).await.is_err() {
+                    missing_blobs.push(blob.blob_cid.clone());
+                }
+            }
+        }
+    }
+
     let report = Report {
         version: config.version,
         binary_version: env!("CARGO_PKG_VERSION"),
@@ -66,10 +148,10 @@ pub fn render(config: &VaultConfig, _vault: &Path, _dry_run: bool) -> Result<(),
         namespace_placeholder: config.namespace == crate::vault::PLACEHOLDER_NAMESPACE,
         tak_did_key: &config.tak_did_key,
         principal_device_did_key: &config.principal_device_did_key,
-        anchor: checkpoint(&config.anchor_path),
-        castle_head: checkpoint(&config.castle_checkpoint_path),
-        keep_head: checkpoint(&config.keep_checkpoint_path),
-        keep_index: checkpoint(&config.keep_index_path),
+        anchor,
+        castle_head,
+        keep_head,
+        keep_index,
         recovery_set_id: config.recovery_set_id.as_deref(),
         recovery_threshold: config.recovery_threshold,
         recovery_share_count: config.recovery_share_count,
@@ -80,7 +162,7 @@ pub fn render(config: &VaultConfig, _vault: &Path, _dry_run: bool) -> Result<(),
             .last_backup_manifest_path
             .as_ref()
             .map(|path| path.display().to_string()),
-        missing_blobs: Vec::new(),
+        missing_blobs,
         local_checkpoint_warning: "Local checkpoint. Not an external witness.",
     };
     println!("{}", serde_json::to_string_pretty(&report)?);

@@ -110,12 +110,11 @@ async fn write(
                 "Castle payload exceeds the CLI session budget",
             ));
         }
-        let cadence = CastleCadence::new(
-            2 * u16::from(u8::try_from(MIME_ATTEMPTS).unwrap_or(2)),
-            1,
-            u8::try_from(MIME_ATTEMPTS).unwrap_or(2),
-            jitter()?,
-        )?;
+        let attempts = u8::try_from(MIME_ATTEMPTS).unwrap_or(2);
+        let budget = u16::try_from(padded)
+            .map_err(|_| CliError::internal("Castle chunk budget"))?
+            .saturating_mul(u16::from(attempts));
+        let cadence = CastleCadence::new(budget, 1, attempts, jitter()?)?;
         let plan = cadence.plan_session(&[padded], &[])?;
         let real = [CastleRealObject {
             object_id,
@@ -245,14 +244,25 @@ async fn add_member(
     let device_id = CastleId::from_text(&args.device)?;
     let new_signer = read_seed_key(&args.device_signing_key_file)?;
     let new_wrap = read_seed_wrap_key(&args.device_wrap_key_file)?;
+    let next_seq = state
+        .head()
+        .head_seq()
+        .checked_add(1)
+        .ok_or_else(|| CliError::verification("Castle sequence overflow"))?;
     let puk = keytog_core::castle::Puk::generate()?;
-    let member = CastleMember::new(member_id, CastleId::generate()?, &puk.public_key(), 1, 1);
+    let member = CastleMember::new(
+        member_id,
+        CastleId::generate()?,
+        &puk.public_key(),
+        1,
+        next_seq,
+    );
     let device = CastleDevice::new(
         device_id,
         member_id,
         &new_signer.public_key(),
         &new_wrap.public_key(),
-        1,
+        next_seq,
     );
     let successor =
         state
