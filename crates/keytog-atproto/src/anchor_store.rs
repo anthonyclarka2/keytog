@@ -12,6 +12,7 @@ use tokio::fs::OpenOptions;
 use tokio::sync::Mutex;
 
 use crate::append_log;
+use crate::lock::{FileLock, lock_path_for};
 use crate::storage::StorageError;
 
 /// Maximum bytes read from the local anchor log.
@@ -32,20 +33,32 @@ pub trait AnchorPublisher: Send + Sync {
 pub struct FileAnchorPublisher {
     path: PathBuf,
     lock: Mutex<()>,
+    // Held for the lifetime of the publisher; dropping it releases the lock.
+    #[allow(dead_code)]
+    file_lock: FileLock,
 }
 
 impl FileAnchorPublisher {
     /// Opens or creates an anchor log at `path`.
     ///
+    /// The publisher holds an exclusive interprocess [`FileLock`] on
+    /// `<path>.lock` for its whole lifetime, so a second open of the same log
+    /// fails with [`StorageError::Conflict`] before the log is repaired or
+    /// appended.
+    ///
     /// # Errors
     ///
     /// Returns [`StorageError::InvalidPath`] when the immediate parent or file
-    /// is a symlink, and the usual I/O errors otherwise.
+    /// is a symlink, [`StorageError::Conflict`] when another publisher holds the
+    /// lock, and the usual I/O errors otherwise.
     pub async fn open(path: &Path) -> Result<Self, StorageError> {
+        append_log::ensure_parent(path).await?;
+        let file_lock = FileLock::acquire(&lock_path_for(path))?;
         append_log::open_or_create(path).await?;
         Ok(Self {
             path: path.to_path_buf(),
             lock: Mutex::new(()),
+            file_lock,
         })
     }
 

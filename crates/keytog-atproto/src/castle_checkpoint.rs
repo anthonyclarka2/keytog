@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::append_log;
+use crate::lock::{FileLock, lock_path_for};
 use crate::storage::StorageError;
 
 /// Maximum bytes read from the local Castle checkpoint.
@@ -96,6 +97,9 @@ pub trait CastleHeadStore: Send + Sync {
 pub struct FileCastleHeadStore {
     path: PathBuf,
     lock: Mutex<()>,
+    // Held for the lifetime of the store; dropping it releases the lock.
+    #[allow(dead_code)]
+    file_lock: FileLock,
     trust_pin: TownTrustPin,
 }
 
@@ -105,17 +109,23 @@ impl FileCastleHeadStore {
     /// The file is created owner-only on Unix, opened with `O_NOFOLLOW`, and
     /// fsynced on append. Every stored head is verified against `trust_pin`
     /// before use. A malformed line fails closed; a torn final line is ignored
-    /// on read and repaired before the next append.
+    /// on read and repaired before the next append. The store holds an
+    /// exclusive interprocess [`FileLock`] on `<path>.lock` for its whole
+    /// lifetime.
     ///
     /// # Errors
     ///
     /// Returns [`StorageError::InvalidPath`] when the parent or file is a
-    /// symlink, and the usual I/O errors otherwise.
+    /// symlink, [`StorageError::Conflict`] when another store holds the lock,
+    /// and the usual I/O errors otherwise.
     pub async fn open(path: &Path, trust_pin: &TownTrustPin) -> Result<Self, StorageError> {
+        append_log::ensure_parent(path).await?;
+        let file_lock = FileLock::acquire(&lock_path_for(path))?;
         append_log::open_or_create(path).await?;
         Ok(Self {
             path: path.to_path_buf(),
             lock: Mutex::new(()),
+            file_lock,
             trust_pin: trust_pin.clone(),
         })
     }

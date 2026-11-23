@@ -1382,6 +1382,7 @@ dependencies = [
  "keytog-core",
  "libc",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror",

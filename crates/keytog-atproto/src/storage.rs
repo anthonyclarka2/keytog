@@ -224,6 +224,15 @@ pub trait StorageAdapter: Send + Sync {
         None
     }
 
+    /// Returns the vault ID this adapter is bound to, when it knows one.
+    ///
+    /// Backup, restore, and sync must compare this against the pinned vault ID
+    /// before any write. A value reported by a remote store is not trusted as
+    /// a binding; adapters that only know the repository leave this as `None`.
+    fn vault_id(&self) -> Option<&str> {
+        None
+    }
+
     /// Reads one record. Missing records return `Ok(None)`.
     async fn get_record(
         &self,
@@ -336,6 +345,11 @@ impl MemoryAdapter {
 impl StorageAdapter for MemoryAdapter {
     fn repository_did(&self) -> Option<&str> {
         Some(&self.repository_did)
+    }
+
+    // MemoryAdapter has no vault binding; callers pin the vault separately.
+    fn vault_id(&self) -> Option<&str> {
+        None
     }
 
     async fn get_record(

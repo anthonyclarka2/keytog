@@ -77,10 +77,14 @@ bounty.
   sender. Readers must display the author, claimed sequence, and current
   membership; preventing old-key writes needs re-encryption or a trusted
   append-only log.
-- The local replica and anchor log are single-process. Same-instance readers and
-  writers share a lock, but a second adapter or process opening the same root is
-  unsupported. The anchor log repairs a crash-partial trailing line; it does not
-  yet take an interprocess lock.
+- The local replica and the anchor/Castle/Keep checkpoint files take an
+  exclusive advisory interprocess lock for the lifetime of the open adapter or
+  store (`<root>/.keytog-lock` and `<path>.lock`, owner-only, `O_NOFOLLOW`). A
+  second open in the same process or another process fails with a conflict
+  instead of interleaving writes. The anchor log also repairs a crash-partial
+  trailing line. Lock identity is the inode: deleting or replacing a lock file
+  while it may be held breaks mutual exclusion, and filesystems without
+  reliable advisory locks are unsupported.
 - PDS repo CAR commit/MST verification is deferred to Phase 5.
   `PublicPdsAdapter::export_repo` returns untrusted bytes.
 - Castle sender authentication, fixed write cadence, and timing jitter landed in

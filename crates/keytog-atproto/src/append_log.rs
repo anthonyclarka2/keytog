@@ -22,6 +22,11 @@ pub(crate) fn parent(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+/// Creates the directory that owns `path` before a sibling lock is acquired.
+pub(crate) async fn ensure_parent(path: &Path) -> Result<(), StorageError> {
+    crate::anchor_store::ensure_directory(parent(path)).await
+}
+
 /// Creates or validates an owner-only log file, refusing a symlink.
 pub(crate) async fn open_or_create(path: &Path) -> Result<(), StorageError> {
     let parent = parent(path);
