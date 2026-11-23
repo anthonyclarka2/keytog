@@ -14,6 +14,7 @@ pub mod keys;
 mod nonce;
 mod p256;
 pub mod shamir;
+pub mod star;
 pub mod town;
 pub mod wire;
 pub mod wrap;

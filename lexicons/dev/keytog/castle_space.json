@@ -1,0 +1,21 @@
+{
+  "lexicon": 1,
+  "id": "dev.keytog.castleSpace",
+  "defs": {
+    "main": {
+      "type": "space",
+      "key": "any",
+      "title": "Keytog Castle",
+      "description": "Encrypted Castle storage for active members. Access control only; the Space host can still read the bytes.",
+      "collections": [
+        "dev.keytog.castleHead",
+        "dev.keytog.cenvelope",
+        "dev.keytog.deviceEnvelope",
+        "dev.keytog.pukRotation",
+        "dev.keytog.castleEpochLink",
+        "dev.keytog.citem",
+        "dev.keytog.grant"
+      ]
+    }
+  }
+}
