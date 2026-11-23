@@ -262,6 +262,45 @@ impl fmt::Debug for PublicPdsAdapter {
 }
 
 impl PublicPdsAdapter {
+    /// Logs in with either configured auth variant.
+    ///
+    /// [`PdsAuth::AppPassword`] uses the Phase 2 app-password session.
+    /// [`PdsAuth::OAuthDpop`] is rejected here because OAuth sessions are
+    /// DPoP-bound and must use [`crate::oauth::DpopSession`]; this adapter never
+    /// downgrades an OAuth session to a Bearer session.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors documented by [`Self::login`], and
+    /// [`StorageError::Config`] for [`PdsAuth::OAuthDpop`].
+    pub async fn login_with_auth(
+        base_url: &str,
+        expected_did: &str,
+        auth: crate::oauth::PdsAuth,
+        response_limits: ResponseLimits,
+        validate_writes: bool,
+    ) -> Result<Self, StorageError> {
+        match auth {
+            crate::oauth::PdsAuth::AppPassword {
+                identifier,
+                app_password,
+            } => {
+                Self::login(PdsConfig::new(
+                    base_url,
+                    &identifier,
+                    app_password.as_str(),
+                    expected_did,
+                    response_limits,
+                    validate_writes,
+                )?)
+                .await
+            }
+            crate::oauth::PdsAuth::OAuthDpop { .. } => Err(StorageError::Config(
+                "OAuth DPoP sessions must use DpopSession",
+            )),
+        }
+    }
+
     /// Logs in with an app password and binds the session to the expected DID.
     ///
     /// # Errors
@@ -946,7 +985,10 @@ struct LatestCommitResponse {
     cid: String,
 }
 
-async fn read_bounded(mut response: Response, max_bytes: usize) -> Result<Vec<u8>, StorageError> {
+pub(crate) async fn read_bounded(
+    mut response: Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, StorageError> {
     if response
         .content_length()
         .is_some_and(|length| length > max_bytes as u64)
@@ -963,7 +1005,7 @@ async fn read_bounded(mut response: Response, max_bytes: usize) -> Result<Vec<u8
     Ok(bytes)
 }
 
-fn parse_xrpc_error(bytes: &[u8]) -> (String, String) {
+pub(crate) fn parse_xrpc_error(bytes: &[u8]) -> (String, String) {
     #[derive(Deserialize)]
     struct ErrorBody {
         error: String,
@@ -978,7 +1020,7 @@ fn parse_xrpc_error(bytes: &[u8]) -> (String, String) {
 
 /// Redacts known secrets, strips terminal control characters, and bounds the
 /// length of a server-supplied error message.
-fn redact(message: &str, secrets: &[&str]) -> String {
+pub(crate) fn redact(message: &str, secrets: &[&str]) -> String {
     let mut message = message.to_string();
     for secret in secrets {
         if !secret.is_empty() {
@@ -1007,17 +1049,23 @@ fn redact_error(error: StorageError, secrets: &[&str]) -> StorageError {
     }
 }
 
-fn validate_base_url(base_url: &str) -> Result<(), StorageError> {
+pub(crate) fn validate_base_url(base_url: &str) -> Result<(), StorageError> {
     let url = Url::parse(base_url).map_err(|_| StorageError::Config("invalid base URL"))?;
+    validate_endpoint(&url, false)
+}
+
+/// Validates an absolute endpoint URL.
+///
+/// HTTPS is required outside loopback. A base URL additionally rejects
+/// credentials, a query, a fragment, and a non-root path.
+pub(crate) fn validate_endpoint(url: &Url, allow_path: bool) -> Result<(), StorageError> {
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(StorageError::Config(
-            "base URL must not contain credentials",
-        ));
+        return Err(StorageError::Config("URL must not contain credentials"));
     }
     if url.query().is_some() || url.fragment().is_some() {
-        return Err(StorageError::Config("base URL must not contain a query"));
+        return Err(StorageError::Config("URL must not contain a query"));
     }
-    if url.path() != "/" && !url.path().is_empty() {
+    if !allow_path && url.path() != "/" && !url.path().is_empty() {
         return Err(StorageError::Config("base URL must not contain a path"));
     }
     match url.scheme() {
@@ -1029,7 +1077,7 @@ fn validate_base_url(base_url: &str) -> Result<(), StorageError> {
     }
 }
 
-fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     host.eq_ignore_ascii_case("localhost")
         || IpAddr::from_str(host).is_ok_and(|address| address.is_loopback())

@@ -18,7 +18,9 @@ pub mod keep_session;
 pub mod local;
 pub mod lock;
 pub mod mime;
+pub mod oauth;
 pub mod pds;
+pub mod space;
 pub mod storage;
 pub mod sync;
 pub mod town_repo;
@@ -62,7 +64,15 @@ pub use mime::{
     create_record_with_sealed_blob, store_blob_with_mime_gate,
     store_object_with_fixed_mime_attempts,
 };
+pub use oauth::{
+    DpopKey, DpopSession, OAuthLoginConfig, PdsAuth, SessionStatus, SessionV2, oauth_login,
+    space_scope,
+};
 pub use pds::{PdsConfig, PdsTimeouts, PublicPdsAdapter, ResponseLimits};
+pub use space::{
+    CASTLE_SPACE_TYPE, KEEP_SPACE_TYPE, SpaceCommitMacHeaders, SpaceConfig, SpaceCredential,
+    SpaceInfo, SpaceMember, SpacePdsAdapter, SpacePolicy,
+};
 pub use storage::{
     BlobRef, MAX_PAGE_SIZE, MemoryAdapter, RecordPage, RecordRef, RecordWrite, StorageAdapter,
     StorageError, StoreRevision, StoredRecord, check_record_limits, json_depth, json_nodes,
