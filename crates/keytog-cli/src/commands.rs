@@ -31,7 +31,7 @@ pub async fn run(
     match cli.command {
         Command::Doctor | Command::Status => {
             let config = require_config(config)?;
-            crate::doctor::render(&config, &vault_path, dry_run).await
+            crate::doctor::render(&config, &vault_path, production, dry_run).await
         }
         Command::Vault { command } => match command {
             crate::cli::VaultCommand::Init(args) => {

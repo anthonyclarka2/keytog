@@ -51,6 +51,18 @@ pub struct Cli {
     /// Protected app-password file used only for public PDS sessions.
     #[arg(long, global = true, value_name = "PATH")]
     pub app_password_file: Option<PathBuf>,
+    /// Protected OAuth access-token file (opaque token, never argv).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub oauth_access_token_file: Option<PathBuf>,
+    /// Protected OAuth refresh-token file.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub oauth_refresh_token_file: Option<PathBuf>,
+    /// OAuth token endpoint bound to the Space PDS origin.
+    #[arg(long, global = true, value_name = "URL")]
+    pub token_endpoint: Option<String>,
+    /// OAuth client identifier bound to the Space PDS origin.
+    #[arg(long, global = true, value_name = "ID")]
+    pub client_id: Option<String>,
     /// Run every preflight check without persistent local or remote changes.
     #[arg(long, global = true)]
     pub dry_run: bool,

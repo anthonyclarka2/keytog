@@ -95,7 +95,9 @@ bounty.
   records. A manifest is an inventory, not a completeness or freshness proof:
   the caller must pin the vault, repository, namespace, trust pins, and sample
   evidence. A fresh destination has no local checkpoint, so restore reports
-  `rollbackChecked = false` unless independent checkpoint evidence is supplied.
+  `rollbackChecked` only when the restored signed heads and index CID equal the
+  CIDs pinned by the backup manifest. That is generation equivalence, not an
+  external freshness witness.
 - `sync_replica` copies missing paths and refuses a conflicting non-singleton
   rewrite; it never infers deletion from absence. Same-rkey Castle/Keep item
   rewrites are accepted only when the source zone head is newer than the

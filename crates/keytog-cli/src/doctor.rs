@@ -61,8 +61,13 @@ struct Report<'a> {
 }
 
 /// Renders `doctor`/`status` JSON on stdout.
-pub async fn render(config: &VaultConfig, _vault: &Path, _dry_run: bool) -> Result<(), CliError> {
-    config.require_writable_namespace(false)?;
+pub async fn render(
+    config: &VaultConfig,
+    _vault: &Path,
+    production: bool,
+    _dry_run: bool,
+) -> Result<(), CliError> {
+    config.require_writable_namespace(production)?;
     let vault_id = config.vault_id_parsed()?;
     let town_pin = TownTrustPin::new(&config.repository_did, vault_id, &config.tak_did_key)
         .map_err(|error| CliError::config(error.to_string()))?;
