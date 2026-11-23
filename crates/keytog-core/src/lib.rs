@@ -5,6 +5,7 @@
 
 pub mod adversary;
 pub mod attest;
+pub mod backup;
 pub mod castle;
 pub mod container;
 pub mod datamodel;
