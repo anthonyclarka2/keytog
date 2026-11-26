@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# shellcheck source=scripts/lab/cli-fixture.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/cli-fixture.sh"
+
+case "${1:-}" in
+    '')
+        [[ $# == 0 ]] || fail 'Usage: test-spaces [--live]'
+        new_vault did:plc:abcdefghijklmnopqrstuvwx https://example.invalid
+        expect_exit 1 space create --zone town --space-type dev.keytog.keepSpace
+        expect_exit 2 space create --zone keep --space-type dev.keytog.castleSpace
+        expect_exit 1 space create --zone keep --space-type dev.keytog.keepSpace --skey self
+        grep -Fq 'protected OAuth access token file' "$fixture/stderr"
+        expect_exit 2 space members --zone keep
+        expect_exit 1 space delete --zone castle \
+            --space-ref 'at://did:plc:abcdefghijklmnopqrstuvwx/space/dev.keytog.castleSpace/lab'
+        printf 'Space CLI zone, credential-file and deletion guards passed.\n'
+        exit 0
+        ;;
+    --live) [[ $# == 1 ]] || fail 'Usage: test-spaces [--live]' ;;
+    *) fail 'Usage: test-spaces [--live]' ;;
+esac
+
+# Run inside the lab network with its public CA available to keytog.
+# Use a disposable owner whose Keep Space does not already exist.
+for var in PDS_URL OWNER_DID MEMBER_DID TOKEN_ENDPOINT CLIENT_ID ACCESS_FILE REFRESH_FILE DPOP_FILE; do
+    name=KEYTOG_SPACE_$var
+    [[ -n ${!name:-} ]] || fail "Live Space fixture requires $name."
+done
+origin='https://[a-z0-9-]+\.atmosbox\.test'
+[[ $KEYTOG_SPACE_PDS_URL =~ ^$origin$ &&
+   $KEYTOG_SPACE_TOKEN_ENDPOINT == "$KEYTOG_SPACE_PDS_URL/oauth/token" &&
+   $KEYTOG_SPACE_CLIENT_ID =~ ^$origin/[a-zA-Z0-9_./-]+$ ]] ||
+    fail 'Live Space URLs must be on the private lab domain.'
+did='^did:plc:[a-z2-7]{24}$'
+[[ $KEYTOG_SPACE_OWNER_DID =~ $did && $KEYTOG_SPACE_MEMBER_DID =~ $did &&
+   $KEYTOG_SPACE_OWNER_DID != "$KEYTOG_SPACE_MEMBER_DID" ]] ||
+    fail 'Supply two distinct private PLC identities.'
+for path in "$KEYTOG_SPACE_ACCESS_FILE" "$KEYTOG_SPACE_REFRESH_FILE" "$KEYTOG_SPACE_DPOP_FILE"; do
+    [[ -f $path && ! -L $path && -s $path ]] || fail 'Missing protected credential file.'
+done
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+
+new_vault "$KEYTOG_SPACE_OWNER_DID" "$KEYTOG_SPACE_PDS_URL"
+space() {
+    cli --oauth-access-token-file "$KEYTOG_SPACE_ACCESS_FILE" \
+        --oauth-refresh-token-file "$KEYTOG_SPACE_REFRESH_FILE" \
+        --dpop-key-file "$KEYTOG_SPACE_DPOP_FILE" --token-endpoint "$KEYTOG_SPACE_TOKEN_ENDPOINT" \
+        --client-id "$KEYTOG_SPACE_CLIENT_ID" space "$@"
+}
+
+key="lab-$(basename "$fixture" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')"
+castle="at://$KEYTOG_SPACE_OWNER_DID/space/dev.keytog.castleSpace/$key"
+keep="at://$KEYTOG_SPACE_OWNER_DID/space/dev.keytog.keepSpace/self"
+for zone in castle keep; do
+    case "$zone" in
+        castle) ref=$castle; kind=dev.keytog.castleSpace; skey=$key ;;
+        keep) ref=$keep; kind=dev.keytog.keepSpace; skey=self ;;
+    esac
+    space create --zone "$zone" --space-type "$kind" --skey "$skey" |
+        jq -e --arg ref "$ref" '.space == $ref' >/dev/null
+done
+space policy --zone castle --space-ref "$castle" --dry-run |
+    jq -e --arg ref "$castle" '.space == $ref
+        and .policy["$type"] == "com.atproto.memberspace.policy"
+        and .policy.publicRead == false and .policy.publicWrite == false
+        and .policy.publishPolicy == false and .policy.publishMembers == false' >/dev/null
+space members --zone castle --space-ref "$castle" --put "$KEYTOG_SPACE_MEMBER_DID" >/dev/null
+space members --zone castle --space-ref "$castle" |
+    jq -e --arg did "$KEYTOG_SPACE_MEMBER_DID" 'any(.members[]; .did == $did and .read and .write)' >/dev/null
+space members --zone castle --space-ref "$castle" --remove "$KEYTOG_SPACE_MEMBER_DID" >/dev/null
+space members --zone castle --space-ref "$castle" |
+    jq -e --arg did "$KEYTOG_SPACE_MEMBER_DID" 'all(.members[]; .did != $did)' >/dev/null
+for zone in castle keep; do
+    ref=$castle
+    [[ $zone == castle ]] || ref=$keep
+    space delete --zone "$zone" --space-ref "$ref" --confirm "delete space $ref" |
+        jq -e --arg ref "$ref" '.deleted == $ref' >/dev/null
+done
+printf 'Live Space create, private policy, membership and deletion checks passed.\n'
