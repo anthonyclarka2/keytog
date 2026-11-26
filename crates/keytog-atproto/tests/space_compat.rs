@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use keytog_atproto::space::{
     SPACE_MATRIX_BRANCH_COMMIT, SPACE_MATRIX_CHECKED_DATE, SPACE_MATRIX_CHECKED_UNIX,
-    SPACE_MATRIX_MAX_AGE_SECONDS, SpaceCompatStatus, probe_space_health, space_compat,
-    space_compat_for, space_host_supported, space_unsupported_reason,
+    SPACE_MATRIX_MAX_AGE_SECONDS, SPACE_MATRIX_TARGET_RELEASE_DATE, SpaceCompatStatus,
+    probe_space_health, space_compat, space_compat_for, space_host_supported,
+    space_unsupported_reason,
 };
 use keytog_atproto::{PdsTimeouts, StorageError};
 use wiremock::matchers::{method, path};
@@ -16,14 +17,15 @@ fn timeouts() -> PdsTimeouts {
 }
 
 #[test]
-fn the_matrix_is_pinned_to_the_public_beta_release() {
+fn the_matrix_is_pinned_to_the_verification_instant() {
     let compat = space_compat();
     assert_eq!(compat.branch_commit, SPACE_MATRIX_BRANCH_COMMIT);
     assert_eq!(compat.branch_commit, "9ded2074");
+    assert_eq!(SPACE_MATRIX_TARGET_RELEASE_DATE, "2026-12-01");
     assert_eq!(compat.checked_date, SPACE_MATRIX_CHECKED_DATE);
-    assert_eq!(compat.checked_date, "2026-12-01");
+    assert_eq!(compat.checked_date, "2026-11-26");
     assert_eq!(compat.checked_unix, SPACE_MATRIX_CHECKED_UNIX);
-    assert_eq!(compat.checked_unix, 1_796_083_200);
+    assert_eq!(compat.checked_unix, 1_795_651_200);
     assert_eq!(compat.max_age_seconds, SPACE_MATRIX_MAX_AGE_SECONDS);
     assert_eq!(compat.max_age_seconds, 30 * 24 * 60 * 60);
     assert!(!compat.public_read_default);
@@ -73,6 +75,27 @@ fn the_supported_host_set_is_explicit_and_documented() {
     assert!(space_host_supported("https://BSKY.SOCIAL"));
     assert!(space_host_supported("https://bsky.social."));
     assert_eq!(space_unsupported_reason("https://bsky.social"), None);
+    assert!(
+        !space_host_supported("https://bsky.social:8443"),
+        "an unverified non-default origin must not be Supported"
+    );
+    assert!(
+        space_unsupported_reason("https://bsky.social:8443")
+            .is_some_and(|reason| reason.contains("default HTTPS port"))
+    );
+    assert!(
+        space_host_supported("https://bsky.social:443"),
+        "the default port normalizes away"
+    );
+    assert_eq!(space_unsupported_reason("https://bsky.social:443"), None);
+    assert!(matches!(
+        space_compat_for("https://bsky.social:443", SPACE_MATRIX_CHECKED_UNIX),
+        SpaceCompatStatus::Supported(_)
+    ));
+    assert!(matches!(
+        space_compat_for("https://bsky.social:8443", SPACE_MATRIX_CHECKED_UNIX),
+        SpaceCompatStatus::UnsupportedHost
+    ));
 }
 
 #[test]
@@ -98,7 +121,7 @@ fn an_aged_out_matrix_is_stale() {
         panic!("expected StaleMatrix, got {status:?}");
     };
     assert_eq!(compat.branch_commit, "9ded2074");
-    assert_eq!(compat.checked_date, "2026-12-01");
+    assert_eq!(compat.checked_date, "2026-11-26");
 }
 
 #[test]

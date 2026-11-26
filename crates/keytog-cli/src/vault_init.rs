@@ -360,7 +360,8 @@ fn require_space_did(space_did: Option<&str>) -> Result<(), CliError> {
     if space_did.is_some() {
         Ok(())
     } else {
-        Err(CliError::config(
+        // A missing required flag is `usage` (exit 1) in the frozen table.
+        Err(CliError::usage(
             "Space storage requires a usable --space-did; refusing to claim Space placement",
         ))
     }
@@ -493,9 +494,9 @@ mod tests {
     }
 
     #[test]
-    fn default_supported_host_without_a_space_did_fails_closed() {
+    fn default_supported_host_without_a_space_did_is_usage() {
         let error = select_storage(None, None, SUPPORTED, supported()).expect_err("no DID");
-        assert_eq!(error.code(), crate::error::ExitCode::Config);
+        assert_eq!(error.code(), crate::error::ExitCode::Usage);
         assert!(error.message().contains("--space-did"));
     }
 
@@ -563,10 +564,10 @@ mod tests {
     }
 
     #[test]
-    fn stale_error_names_the_pinned_release() {
+    fn stale_error_names_the_verification_date() {
         let error = select_storage(None, Some(DID), SUPPORTED, stale()).expect_err("stale");
         assert!(error.message().contains("9ded2074"));
-        assert!(error.message().contains("2026-12-01"));
+        assert!(error.message().contains("2026-11-26"));
         assert!(error.message().contains("30 days"));
     }
 }

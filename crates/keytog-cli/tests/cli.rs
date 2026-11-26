@@ -272,7 +272,7 @@ fn vault_init_defaults_to_public_with_a_recorded_fallback() {
     assert_eq!(code(&doctor), 0, "{}", stderr(&doctor));
     let report = stdout(&doctor);
     assert!(report.contains("\"branchCommit\": \"9ded2074\""));
-    assert!(report.contains("\"checkedDate\": \"2026-12-01\""));
+    assert!(report.contains("\"checkedDate\": \"2026-11-26\""));
     assert!(report.contains("\"storage\": \"public\""));
     assert!(report.contains("storageFallbackReason"));
     assert!(report.contains("unsupportedReason"));
@@ -325,7 +325,7 @@ fn vault_init_space_selection_requires_a_space_did() {
         .arg("--allow-placeholder-namespace")
         .output()
         .expect("run init");
-    assert_eq!(code(&output), 2, "{}", stderr(&output));
+    assert_eq!(code(&output), 1, "{}", stderr(&output));
     assert!(stderr(&output).contains("--space-did"));
 }
 

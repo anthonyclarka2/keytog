@@ -1578,21 +1578,28 @@ fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Branch commit of the reference PDS Spaces implementation pinned by the
-/// 2026-12-01 Public Beta matrix (`atproto#5187`, synced 2026-11-20).
+/// Branch commit of the reference PDS Spaces implementation verified by the
+/// matrix (`atproto#5187`, synced 2026-11-20). The matrix targets the
+/// 2026-12-01 Public Beta release but ages from its verification instant.
 pub const SPACE_MATRIX_BRANCH_COMMIT: &str = "9ded2074";
 
-/// Date of the pinned Public Beta matrix.
-pub const SPACE_MATRIX_CHECKED_DATE: &str = "2026-12-01";
+/// The Public Beta release date the matrix targets. Informational only: it is
+/// deliberately not the staleness clock, because the facts were verified
+/// earlier and must age from verification.
+pub const SPACE_MATRIX_TARGET_RELEASE_DATE: &str = "2026-12-01";
 
-/// `2026-12-01T00:00:00Z` as Unix seconds.
-pub const SPACE_MATRIX_CHECKED_UNIX: i64 = 1_796_083_200;
+/// Date the matrix facts were actually verified.
+pub const SPACE_MATRIX_CHECKED_DATE: &str = "2026-11-26";
 
-/// A pinned matrix ages out after 30 days. The Public Beta surface changed
-/// repeatedly during 2026; re-verify before trusting an older matrix.
+/// `2026-11-26T00:00:00Z` as Unix seconds: the real verification instant.
+pub const SPACE_MATRIX_CHECKED_UNIX: i64 = 1_795_651_200;
+
+/// A pinned matrix ages out 30 days after verification. The Public Beta
+/// surface changed repeatedly during 2026; re-verify before trusting an older
+/// matrix.
 pub const SPACE_MATRIX_MAX_AGE_SECONDS: i64 = 30 * 24 * 60 * 60;
 
-/// PDS hosts that the 2026-12-01 matrix can treat as Public Beta Spaces hosts.
+/// PDS hosts that the matrix can treat as Public Beta Spaces hosts.
 ///
 /// The research (`plans/RESEARCH-atproto-spaces-updates.md` §1.1) names the
 /// Public Beta launch cohorts — the reference PDS, the Bluesky fleet,
@@ -1612,7 +1619,8 @@ pub const SPACE_RETIRED_ALPHA_HOSTS: &[&str] = &["spaces-alpha.host.bsky.network
 /// (default 10 minutes, maximum 60 minutes). Delegation tokens are 60 seconds.
 pub const SPACE_TOKEN_LIFETIME_SECONDS: u64 = 3_600;
 
-/// XRPC methods verified against the 2026-12-01 Public Beta Lexicons.
+/// XRPC methods verified on 2026-11-26 against the 2026-12-01 Public Beta
+/// target Lexicons.
 pub static SPACE_MATRIX_METHODS: &[&str] = &[
     "com.atproto.space.createSpace",
     "com.atproto.space.getSpace",
@@ -1647,7 +1655,9 @@ pub static SPACE_MATRIX_METHODS: &[&str] = &[
 /// Pinned Spaces Public Beta compatibility facts (SM-36).
 ///
 /// The fields are deliberately static: they describe what this build checked,
-/// not what a live PDS advertises. Age the matrix out with
+/// not what a live PDS advertises. The matrix targets the 2026-12-01 Public
+/// Beta release but ages from [`SPACE_MATRIX_CHECKED_UNIX`] (2026-11-26), the
+/// instant the facts were verified. Age the matrix out with
 /// [`SpaceCompatStatus::StaleMatrix`] instead of claiming live compatibility.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpaceCompat {
@@ -1755,11 +1765,12 @@ pub fn space_host_supported(pds_url: &str) -> bool {
 
 /// Returns the reason `pds_url` is outside the supported Public Beta set.
 ///
-/// Supported-host policy: an absolute `https` origin with no credentials,
-/// query, fragment, or path; a non-loopback host; not a retired alpha host; and
-/// an exact (case-insensitive, trailing-dot-insensitive) member of
-/// [`SPACE_PUBLIC_BETA_HOSTS`]. The policy is intentionally an allow-list so an
-/// unknown PDS fails closed instead of inheriting alpha-era assumptions.
+/// Supported-host policy: an absolute `https` origin on the default HTTPS port
+/// with no credentials, query, fragment, or path; a non-loopback host; not a
+/// retired alpha host; and an exact (case-insensitive,
+/// trailing-dot-insensitive) member of [`SPACE_PUBLIC_BETA_HOSTS`]. The policy
+/// is intentionally an allow-list so an unknown PDS or unverified non-default
+/// origin fails closed instead of inheriting alpha-era assumptions.
 #[must_use]
 pub fn space_unsupported_reason(pds_url: &str) -> Option<&'static str> {
     let Ok(url) = Url::parse(pds_url) else {
@@ -1773,6 +1784,11 @@ pub fn space_unsupported_reason(pds_url: &str) -> Option<&'static str> {
     }
     if url.query().is_some() || url.fragment().is_some() || !matches!(url.path(), "" | "/") {
         return Some("PDS URL must be a base origin");
+    }
+    // `Url::parse` removes the scheme's default port, so an explicit `:443`
+    // normalizes to `None` and only unverified non-default ports survive.
+    if url.port().is_some() {
+        return Some("PDS URL must use the default HTTPS port");
     }
     let Some(host) = url.host_str() else {
         return Some("PDS URL has no host");
