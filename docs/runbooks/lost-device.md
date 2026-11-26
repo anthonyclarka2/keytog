@@ -110,8 +110,25 @@ keytog --vault "$VAULT" --signer-file "$SIGNER" \
 ```
 
 If the lost device was the last active Keep device, `keep revoke-device`
-refuses to remove it. Use the recovery runbook and a protected copy of the
-principal signer; the current CLI has no clean-device enrollment command.
+refuses to remove it. If a protected backup of the current signer exists, add a
+replacement device first, then revoke the lost device.
+
+```sh
+# Generate the replacement seed files outside the CLI and keep them protected.
+keytog --vault "$VAULT" --signer-file "$SIGNER" \
+  keep add-device --device "$NEW_KEEP_DEVICE_ID" \
+  --device-signing-key-file "$NEW_DEVICE_SIGNING_SEED" \
+  --device-wrap-key-file "$NEW_DEVICE_WRAP_SEED" --zone keep
+
+keytog --vault "$VAULT" --signer-file "$SIGNER" \
+  keep revoke-device --device "$KEEP_DEVICE_ID" --zone keep \
+  --confirm "revoke keep device $KEEP_DEVICE_ID"
+```
+
+If no protected copy of the signer exists, the current CLI has no clean-device
+enrollment command. Use the recovery quorum and a reviewed library ceremony;
+see [`lost-recovery-share.md`](lost-recovery-share.md) and the recovery gap in
+`docs/reference/keep.md`.
 
 After containment, take a fresh backup and checkpoint before any further
 changes.
