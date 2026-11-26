@@ -529,3 +529,197 @@ fn space_commands_require_protected_oauth_inputs() {
     );
     assert_eq!(code(&policy), 2, "{}", stderr(&policy));
 }
+
+#[test]
+fn keep_resplit_rotates_recovery_and_writes_a_new_generation() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let shares = dir.path().join("shares");
+    let vault_before: serde_json::Value =
+        serde_json::from_slice(&fs::read(&vault).expect("vault")).expect("json");
+    let old_pk = vault_before["pkRecovery"]
+        .as_str()
+        .expect("old pk")
+        .to_string();
+
+    // A lost-share re-split needs only a threshold subset of the old set.
+    for id in [4, 5] {
+        fs::remove_file(shares.join(format!("share-{id}.json"))).expect("remove share");
+    }
+
+    let resplit = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "resplit",
+            "--share-dir",
+            shares.to_str().expect("path"),
+            "--holder",
+            "alice",
+            "--holder",
+            "bob",
+            "--holder",
+            "carol",
+            "--holder",
+            "dave",
+            "--holder",
+            "erin",
+        ],
+    );
+    assert_eq!(code(&resplit), 0, "{}", stderr(&resplit));
+    assert!(!stdout(&resplit).contains("\"share\":"));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&resplit)).expect("report json");
+    assert_eq!(report["epoch"], 2);
+    assert_eq!(report["headSeq"], 2);
+    assert_eq!(report["threshold"], 3);
+    assert_eq!(report["count"], 5);
+    assert_eq!(report["holders"][0]["holder"], "alice");
+    assert_eq!(report["holders"][4]["holder"], "erin");
+    let new_pk = report["pkRecoveryCid"]
+        .as_str()
+        .expect("fingerprint")
+        .to_string();
+    assert!(report.get("pkRecovery").is_none());
+    assert!(
+        report["pkRecoveryCid"]
+            .as_str()
+            .is_some_and(|cid| !cid.is_empty())
+    );
+    let generation = PathBuf::from(report["shareDirectory"].as_str().expect("share generation"));
+    assert!(generation.is_dir());
+    for id in 1..=5 {
+        assert!(
+            generation.join(format!("share-{id}.json")).is_file(),
+            "share {id}"
+        );
+    }
+    for id in 1..=3 {
+        // The original generation is never overwritten.
+        assert!(shares.join(format!("share-{id}.json")).is_file());
+    }
+
+    let vault_after: serde_json::Value =
+        serde_json::from_slice(&fs::read(&vault).expect("vault")).expect("json");
+    assert_ne!(vault_after["pkRecovery"], old_pk);
+    let stored_pk = vault_after["pkRecovery"].as_str().expect("stored pk");
+    let stored_bytes = data_encoding::BASE64
+        .decode(stored_pk.as_bytes())
+        .expect("pk base64");
+    assert_eq!(
+        atproto_dasl::compute_raw_cid(&stored_bytes).to_string(),
+        new_pk
+    );
+    assert_eq!(vault_after["recoveryThreshold"], 3);
+    assert_eq!(vault_after["recoveryShareCount"], 5);
+    assert_eq!(vault_after["recoveryHolders"][0], "alice");
+
+    let verify = run(&vault, &signer, &["keep", "verify"]);
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+    let verify_report: serde_json::Value =
+        serde_json::from_str(&stdout(&verify)).expect("verify json");
+    assert_eq!(verify_report["epoch"], 2);
+    assert_eq!(verify_report["rollbackChecked"], true);
+
+    let recover = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "recover",
+            "--share-dir",
+            generation.to_str().expect("path"),
+            "--share-id",
+            "1",
+            "--share-id",
+            "2",
+            "--share-id",
+            "3",
+        ],
+    );
+    assert_eq!(code(&recover), 0, "{}", stderr(&recover));
+    assert!(stdout(&recover).contains("\"epochsRecovered\": 2"));
+
+    // The superseded share set no longer opens the current epoch.
+    let old_recover = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "recover",
+            "--share-dir",
+            shares.to_str().expect("path"),
+            "--share-id",
+            "1",
+            "--share-id",
+            "2",
+            "--share-id",
+            "3",
+        ],
+    );
+    assert_eq!(code(&old_recover), 4, "{}", stderr(&old_recover));
+}
+
+#[test]
+fn keep_resplit_refuses_missing_shares_and_unchecked_state() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let shares = dir.path().join("shares");
+    for id in [3, 4, 5] {
+        fs::remove_file(shares.join(format!("share-{id}.json"))).expect("remove share");
+    }
+    let resplit = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "resplit",
+            "--share-dir",
+            shares.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&resplit), 4, "{}", stderr(&resplit));
+    let verify = run(&vault, &signer, &["keep", "verify"]);
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+    assert!(stdout(&verify).contains("\"epoch\": 1"));
+
+    // An unchecked head cannot be re-split.
+    fs::remove_file(dir.path().join("replica/keep.head.jsonl")).expect("remove head log");
+    let resplit = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "resplit",
+            "--share-dir",
+            shares.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&resplit), 2, "{}", stderr(&resplit));
+    let verify = run(&vault, &signer, &["keep", "verify"]);
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+    assert!(stdout(&verify).contains("\"epoch\": 1"));
+}
+
+#[test]
+fn keep_resplit_dry_run_writes_nothing() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let shares = dir.path().join("shares");
+    let before = snapshot(dir.path());
+    let output = keytog()
+        .arg("--dry-run")
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&signer)
+        .args(["keep", "resplit", "--share-dir"])
+        .arg(&shares)
+        .output()
+        .expect("run");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    assert!(stdout(&output).contains("\"dryRun\": true"));
+    assert!(stdout(&output).contains("\"shareDirectory\": null"));
+    let after = snapshot(dir.path());
+    assert_eq!(before, after);
+}

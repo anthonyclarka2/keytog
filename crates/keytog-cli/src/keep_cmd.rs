@@ -8,15 +8,16 @@ use keytog_core::castle::{DeviceSigningKey, DeviceWrapKey, JitterPolicy};
 use keytog_core::container::{chunk_count_for_len, padded_chunk_count};
 use keytog_core::keep::{
     KeepCadence, KeepDevice, KeepId, KeepIndexEntry, KeepIndexPayloadV1, KeepPayloadHeader,
-    recover_all_epochs,
+    plan_resplit, recover_all_epochs, recover_latest_epoch,
 };
-use keytog_core::keys::{EpochKey, ObjectDek};
+use keytog_core::keys::{EpochKey, ObjectDek, RootSeed};
 use keytog_core::shamir::Share;
 use serde::Serialize;
+use zeroize::Zeroize;
 
 use crate::cli::{
-    KeepCommand, KeepDeviceArgs, KeepRecoverArgs, KeepRevokeArgs, KeepRotateArgs, KeepShredArgs,
-    KeepWriteArgs,
+    KeepCommand, KeepDeviceArgs, KeepRecoverArgs, KeepResplitArgs, KeepRevokeArgs, KeepRotateArgs,
+    KeepShredArgs, KeepWriteArgs,
 };
 use crate::commands::{
     bounded_payload, consequence, print_json, read_payload_bytes, require_list_limit,
@@ -24,6 +25,7 @@ use crate::commands::{
 };
 use crate::error::CliError;
 use crate::session::VaultSession;
+use crate::vault::encode_base64;
 
 const MIME_ATTEMPTS: u8 = 2;
 
@@ -43,6 +45,7 @@ pub async fn run(
     session: &VaultSession,
     command: KeepCommand,
     dry_run: bool,
+    vault_path: &std::path::Path,
 ) -> Result<(), CliError> {
     match command {
         KeepCommand::Write(args) => write(session, &args, dry_run).await,
@@ -68,6 +71,7 @@ pub async fn run(
         KeepCommand::List(args) => list(session, args.limit).await,
         KeepCommand::Read(args) => read(session, &args.rkey, &args.output).await,
         KeepCommand::Recover(args) => recover(session, &args).await,
+        KeepCommand::Resplit(args) => resplit(session, &args, dry_run, vault_path).await,
         KeepCommand::RebuildIndex(_) => rebuild_index(session, dry_run).await,
         KeepCommand::Shred(args) => shred(session, &args).await,
     }
@@ -433,6 +437,225 @@ async fn recover(session: &VaultSession, args: &KeepRecoverArgs) -> Result<(), C
         "headCid": verified.record_cid()?.to_string(),
         "rollbackChecked": state.require_checked().is_ok(),
     }))
+}
+
+async fn resplit(
+    session: &VaultSession,
+    args: &KeepResplitArgs,
+    dry_run: bool,
+    vault_path: &std::path::Path,
+) -> Result<(), CliError> {
+    consequence(
+        "Replaces the recovery key and rotates the Keep epoch. Old shares stop opening future epochs; retain them until the new set is verified.",
+    );
+    validate_resplit_args(args)?;
+    let state = session.keep_state().await?;
+    let checked = state.require_checked()?;
+    let verified = state.verified_head(&session.keep_pin)?;
+    if session.device.did_key() != session.keep_pin.principal_device_did_key() {
+        return Err(CliError::config(
+            "keep resplit requires the principal device signer",
+        ));
+    }
+    let current_epoch_key = session.keep_epoch_key(&state)?;
+    let old_shares = select_share_set(&args.share_dir)?;
+    let recovery_envelope = state
+        .envelopes()
+        .iter()
+        .find(|envelope| envelope.is_recovery() && envelope.epoch() == verified.epoch())
+        .ok_or_else(|| CliError::verification("no recovery envelope for the current epoch"))?;
+    let recovered =
+        recover_latest_epoch(&old_shares, &session.keep_pin, recovery_envelope, &verified)?;
+    if recovered.expose_secret() != current_epoch_key.expose_secret() {
+        return Err(CliError::verification(
+            "the old share set does not recover the current epoch key",
+        ));
+    }
+
+    let next_epoch = verified
+        .epoch()
+        .checked_add(1)
+        .ok_or_else(|| CliError::verification("Keep epoch overflow"))?;
+    let next_epoch_key = EpochKey::generate(next_epoch)?;
+    if next_epoch_key.is_zero() {
+        return Err(CliError::internal("generated epoch key is all zero"));
+    }
+    let mut new_root = RootSeed::generate()?;
+    if new_root.is_zero() {
+        return Err(CliError::internal("generated root seed is all zero"));
+    }
+    let previous_cid = state.head().record_cid()?;
+    let plan = plan_resplit(
+        &verified,
+        &session.keep_pin,
+        &session.device,
+        &previous_cid,
+        &current_epoch_key,
+        next_epoch_key,
+        &new_root,
+        state.envelopes(),
+        args.threshold,
+        args.count,
+    )?;
+    new_root.zeroize();
+
+    let holders = normalize_holders(&args.holders, args.count)?;
+    let pk_recovery = plan.new_trust_pin.pk_recovery().to_bytes();
+    let mut report = ResplitReport {
+        head_seq: plan.updated_head.head_seq(),
+        epoch: plan.updated_head.epoch(),
+        pk_recovery_text: encode_base64(&pk_recovery),
+        pk_recovery_cid: atproto_dasl::compute_raw_cid(&pk_recovery).to_string(),
+        threshold: args.threshold,
+        count: args.count,
+        holders: holder_reports(&holders),
+        superseded_keys: plan.updated_head.superseded_pk_recovery().len(),
+        share_directory: None,
+        dry_run,
+    };
+    if dry_run {
+        return print_json(&report);
+    }
+
+    // Write the new secret shares before the head commit. A crash after this
+    // point leaves an orphan generation, never a committed recovery key whose
+    // shares were never written.
+    let generation =
+        crate::vault_init::write_resplit_generation(&args.share_dir, &plan.new_shares, &holders)?;
+    let mut config = session.config.clone();
+    config.pk_recovery = report.pk_recovery_text.clone();
+    config.recovery_set_id = plan
+        .new_shares
+        .first()
+        .map(|share| encode_base64(&share.set_id()));
+    config.recovery_threshold = args.threshold;
+    config.recovery_share_count = args.count;
+    config.recovery_holders = holders;
+    let staged = crate::vault::stage_vault_replace(vault_path, &config)?;
+    KeepRepository::resplit_recovery(
+        &session.adapter,
+        &session.keep_pin,
+        &session.keep_head_store,
+        &checked,
+        &plan,
+    )
+    .await?;
+    if let Err(error) = staged.publish() {
+        return Err(CliError::new(
+            error.code(),
+            format!(
+                "{} (new pkRecovery: {})",
+                error.message(),
+                report.pk_recovery_text
+            ),
+        ));
+    }
+    report.share_directory = Some(generation.display().to_string());
+    print_json(&report)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResplitReport {
+    head_seq: u64,
+    epoch: u64,
+    #[serde(skip)]
+    pk_recovery_text: String,
+    pk_recovery_cid: String,
+    threshold: u8,
+    count: u8,
+    holders: Vec<HolderReport>,
+    superseded_keys: usize,
+    share_directory: Option<String>,
+    dry_run: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HolderReport {
+    id: u8,
+    holder: String,
+}
+
+fn validate_resplit_args(args: &KeepResplitArgs) -> Result<(), CliError> {
+    if args.threshold < 2
+        || args.threshold > args.count
+        || args.count > keytog_core::shamir::MAX_SHARE_COUNT
+    {
+        return Err(CliError::config(
+            "invalid recovery threshold or share count",
+        ));
+    }
+    if !args.holders.is_empty() && args.holders.len() != usize::from(args.count) {
+        return Err(CliError::config(
+            "holder label count must equal the share count",
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_holders(holders: &[String], count: u8) -> Result<Vec<String>, CliError> {
+    if !holders.is_empty() && holders.len() != usize::from(count) {
+        return Err(CliError::config(
+            "holder label count must equal the share count",
+        ));
+    }
+    Ok((1..=count)
+        .map(|id| {
+            holders
+                .get(usize::from(id) - 1)
+                .cloned()
+                .unwrap_or_else(|| format!("share-{id}"))
+        })
+        .collect())
+}
+
+fn holder_reports(holders: &[String]) -> Vec<HolderReport> {
+    holders
+        .iter()
+        .enumerate()
+        .map(|(index, holder)| HolderReport {
+            id: u8::try_from(index + 1).unwrap_or(u8::MAX),
+            holder: holder.clone(),
+        })
+        .collect()
+}
+
+/// Reads the on-disk share directory and selects one complete set.
+///
+/// Exactly one set must be present. Shares for the set's own threshold are
+/// returned in participant order.
+fn select_share_set(directory: &std::path::Path) -> Result<Vec<Share>, CliError> {
+    let available = read_share_files(directory)?;
+    if available.is_empty() {
+        return Err(CliError::verification("no recovery shares found"));
+    }
+    let mut groups: std::collections::BTreeMap<(u8, u8, [u8; 4]), Vec<Share>> =
+        std::collections::BTreeMap::new();
+    for share in available.into_values() {
+        groups
+            .entry((share.threshold(), share.count(), share.set_id()))
+            .or_default()
+            .push(share);
+    }
+    if groups.len() != 1 {
+        return Err(CliError::config(
+            "multiple recovery share sets in the directory",
+        ));
+    }
+    let (_, mut shares) = groups
+        .into_iter()
+        .next()
+        .ok_or_else(|| CliError::verification("no recovery shares found"))?;
+    shares.sort_by_key(Share::id);
+    let threshold = shares.first().map(Share::threshold).unwrap_or_default();
+    if shares.len() < usize::from(threshold) {
+        return Err(CliError::verification(
+            "not enough shares to recover the current epoch key",
+        ));
+    }
+    shares.truncate(usize::from(threshold));
+    Ok(shares)
 }
 
 async fn rebuild_index(session: &VaultSession, dry_run: bool) -> Result<(), CliError> {

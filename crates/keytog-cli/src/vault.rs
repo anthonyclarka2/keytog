@@ -208,6 +208,93 @@ pub fn write_new_vault(path: &Path, config: &VaultConfig) -> Result<(), CliError
     Ok(())
 }
 
+/// A vault replacement staged in the target directory and published by an
+/// atomic rename.
+///
+/// Dropping an unpublished value removes the temporary file. The target must be
+/// a regular file (or absent); symlinks are refused.
+pub struct StagedVault {
+    temp: PathBuf,
+    target: PathBuf,
+    published: bool,
+}
+
+impl StagedVault {
+    /// Atomically replaces the target with the staged file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] with exit code `config` for an unsafe target or
+    /// `internal` for an I/O failure. The temporary file is removed on failure.
+    pub fn publish(mut self) -> Result<(), CliError> {
+        if let Ok(metadata) = std::fs::symlink_metadata(&self.target)
+            && !metadata.file_type().is_file()
+        {
+            return Err(CliError::config("vault path is not a regular file"));
+        }
+        std::fs::rename(&self.temp, &self.target)
+            .map_err(|error| CliError::internal(format!("cannot publish vault file: {error}")))?;
+        sync_parent(&self.target)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedVault {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = std::fs::remove_file(&self.temp);
+        }
+    }
+}
+
+/// Stages a new vault file beside `path` for an atomic replacement.
+///
+/// The staged file is owner-only and is never published by this function; call
+/// [`StagedVault::publish`] after the operation that must commit first.
+///
+/// # Errors
+///
+/// Returns [`CliError`] with exit code `config` for an invalid configuration or
+/// unsafe target and `internal` for an I/O failure.
+pub fn stage_vault_replace(path: &Path, config: &VaultConfig) -> Result<StagedVault, CliError> {
+    config.validate()?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| CliError::config("vault path has no parent"))?;
+    if !parent.is_dir() {
+        return Err(CliError::config("vault parent directory is missing"));
+    }
+    if let Ok(metadata) = std::fs::symlink_metadata(path)
+        && !metadata.file_type().is_file()
+    {
+        return Err(CliError::config("vault path is not a regular file"));
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| CliError::config("vault path has no file name"))?;
+    let bytes = Zeroizing::new(config.to_json()?);
+    for attempt in 0..16u32 {
+        let temp = parent.join(format!(".{name}.staged-{}-{attempt}", std::process::id()));
+        if temp.exists() {
+            continue;
+        }
+        match write_new_owner_only(&temp, bytes.as_slice(), "vault file") {
+            Ok(()) => {
+                return Ok(StagedVault {
+                    temp,
+                    target: path.to_path_buf(),
+                    published: false,
+                });
+            }
+            Err(error) if error.code() == crate::error::ExitCode::Conflict => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(CliError::internal("cannot stage the vault file"))
+}
+
 /// Reads an owner-only regular file without following a symlink.
 ///
 /// # Errors

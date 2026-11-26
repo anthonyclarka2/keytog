@@ -105,7 +105,7 @@ pub enum Command {
         #[command(subcommand)]
         command: CastleCommand,
     },
-    /// Write, verify, read, recover, or shred the Keep.
+    /// Write, verify, read, recover, re-split, or shred the Keep.
     Keep {
         /// The Keep operation.
         #[command(subcommand)]
@@ -438,6 +438,9 @@ pub enum KeepCommand {
     Read(KeepReadArgs),
     /// Recover Keep epochs from an exact threshold share subset.
     Recover(KeepRecoverArgs),
+    /// Re-split the recovery key and rotate the Keep epoch.
+    #[command(after_help = EXIT_HELP)]
+    Resplit(KeepResplitArgs),
     /// Rebuild the `KIP1` index after an interrupted session.
     #[command(after_help = EXIT_HELP)]
     RebuildIndex(KeepZoneArgs),
@@ -549,6 +552,26 @@ pub struct KeepRecoverArgs {
 /// Arguments for `keep rebuild-index`.
 #[derive(Debug, Args)]
 pub struct KeepZoneArgs {
+    /// Explicit zone selector; must be `keep`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Arguments for `keep resplit`.
+#[derive(Debug, Args)]
+pub struct KeepResplitArgs {
+    /// Directory holding the current share set; receives a new generation.
+    #[arg(long)]
+    pub share_dir: PathBuf,
+    /// New recovery threshold.
+    #[arg(long, default_value_t = 3)]
+    pub threshold: u8,
+    /// New recovery share count.
+    #[arg(long, default_value_t = 5)]
+    pub count: u8,
+    /// Holder labels, one per new share.
+    #[arg(long = "holder")]
+    pub holders: Vec<String>,
     /// Explicit zone selector; must be `keep`.
     #[arg(long, value_enum)]
     pub zone: Option<ZoneArg>,
