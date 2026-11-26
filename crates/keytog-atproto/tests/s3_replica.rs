@@ -93,6 +93,7 @@ struct MockState {
     log: Vec<LogEntry>,
     record_put_count: usize,
     fail_record_put_at: Option<usize>,
+    race_record_put_at: Option<usize>,
     race_next_record_put: bool,
     race_next_replica_put: bool,
 }
@@ -162,6 +163,11 @@ impl MockS3 {
         state.fail_record_put_at = Some(state.record_put_count + index);
     }
 
+    fn race_record_put_at(&self, index: usize) {
+        let mut state = self.lock();
+        state.race_record_put_at = Some(state.record_put_count + index);
+    }
+
     fn race_next_record_put(&self) {
         self.lock().race_next_record_put = true;
     }
@@ -193,6 +199,12 @@ impl Respond for MockS3 {
             return list_page(&state, request, key);
         }
         match request.method.as_str() {
+            "HEAD" => match state.objects.get(key) {
+                Some(object) => {
+                    ResponseTemplate::new(200).insert_header("ETag", object.etag.as_str())
+                }
+                None => ResponseTemplate::new(404),
+            },
             "GET" => match state.objects.get(key) {
                 Some(object) => ResponseTemplate::new(200)
                     .insert_header("ETag", object.etag.as_str())
@@ -213,10 +225,6 @@ impl Respond for MockS3 {
                 }
                 if key.contains("/records/") && state.race_next_record_put {
                     state.race_next_record_put = false;
-                    state.put(
-                        key.to_string(),
-                        record_body(&json!({"$type": COLLECTION, "race": true})),
-                    );
                     return s3_error(412, "PreconditionFailed");
                 }
                 if key.ends_with("/replica.json") && state.race_next_replica_put {
@@ -226,6 +234,16 @@ impl Respond for MockS3 {
                 }
                 if key.contains("/records/") {
                     state.record_put_count += 1;
+                    if state.race_record_put_at == Some(state.record_put_count) {
+                        state.race_record_put_at = None;
+                        state.put(
+                            key.to_string(),
+                            record_body(
+                                &json!({"$type": COLLECTION, "value": "committed-by-other"}),
+                            ),
+                        );
+                        return s3_error(500, "InternalError");
+                    }
                     if state.fail_record_put_at == Some(state.record_put_count) {
                         return s3_error(500, "InternalError");
                     }
@@ -420,11 +438,21 @@ fn journal_body(base_revision: u64, operations: &[Value]) -> Vec<u8> {
     .expect("journal json")
 }
 
-fn journal_operation(collection: &str, rkey: &str, old: Option<&Value>) -> Value {
+fn journal_operation(
+    collection: &str,
+    rkey: &str,
+    old: Option<&Value>,
+    new: Option<&Value>,
+) -> Value {
     json!({
         "collection": collection,
         "rkey": rkey,
         "old": old.map(record_object),
+        "newCid": new.map(|value| {
+            keytog_core::datamodel::record_cid(value)
+                .expect("new record cid")
+                .to_string()
+        }),
     })
 }
 
@@ -650,23 +678,27 @@ async fn adapter_debug_redacts_credentials() {
 }
 
 #[tokio::test]
-async fn open_rolls_back_a_crash_journal_in_reverse_order() {
+async fn open_rolls_back_batch_record_writes_before_the_replica_commit() {
     let (server, mock, dir) = setup().await;
     let first_old = json!({"$type": COLLECTION, "value": "first-old"});
+    let first_new = json!({"$type": COLLECTION, "value": "first-new"});
     let second_old = json!({"$type": COLLECTION, "value": "second-old"});
+    let third_created = json!({"$type": COLLECTION, "value": "third-created"});
     mock.seed(&replica_key(), replica_body(3));
-    mock.seed(
-        &record_key(COLLECTION, "first"),
-        record_body(&json!({"$type": COLLECTION, "value": "first-new"})),
-    );
+    mock.seed(&record_key(COLLECTION, "first"), record_body(&first_new));
     mock.remove(&record_key(COLLECTION, "second"));
+    mock.seed(
+        &record_key(COLLECTION, "third"),
+        record_body(&third_created),
+    );
     mock.seed(
         &journal_key(),
         journal_body(
             3,
             &[
-                journal_operation(COLLECTION, "first", Some(&first_old)),
-                journal_operation(COLLECTION, "second", Some(&second_old)),
+                journal_operation(COLLECTION, "first", Some(&first_old), Some(&first_new)),
+                journal_operation(COLLECTION, "second", Some(&second_old), None),
+                journal_operation(COLLECTION, "third", None, Some(&third_created)),
             ],
         ),
     );
@@ -691,6 +723,13 @@ async fn open_rolls_back_a_crash_journal_in_reverse_order() {
             .value,
         second_old
     );
+    assert!(
+        adapter
+            .get_record(COLLECTION, "third")
+            .await
+            .expect("third")
+            .is_none()
+    );
     assert!(!mock.exists(&journal_key()));
     let record_writes: Vec<String> = mock
         .log()
@@ -712,7 +751,15 @@ async fn open_keeps_a_committed_batch_with_a_surviving_journal() {
     mock.seed(&record_key(COLLECTION, "item"), record_body(&new));
     mock.seed(
         &journal_key(),
-        journal_body(5, &[journal_operation(COLLECTION, "item", Some(&old))]),
+        journal_body(
+            5,
+            &[journal_operation(
+                COLLECTION,
+                "item",
+                Some(&old),
+                Some(&new),
+            )],
+        ),
     );
 
     let adapter = open(&server, &dir).await;
@@ -726,6 +773,188 @@ async fn open_keeps_a_committed_batch_with_a_surviving_journal() {
         new
     );
     assert!(!mock.exists(&journal_key()));
+}
+
+#[tokio::test]
+async fn surviving_journal_blocks_single_writes_until_open_recovers() {
+    let (server, mock, dir) = setup().await;
+    let adapter = open(&server, &dir).await;
+    let old = json!({"$type": COLLECTION, "value": "old"});
+    let new = json!({"$type": COLLECTION, "value": "new"});
+    adapter
+        .create_record(COLLECTION, "item", &old)
+        .await
+        .expect("seed");
+    mock.seed(
+        &journal_key(),
+        journal_body(
+            1,
+            &[journal_operation(
+                COLLECTION,
+                "item",
+                Some(&old),
+                Some(&new),
+            )],
+        ),
+    );
+    mock.seed(&record_key(COLLECTION, "item"), record_body(&new));
+
+    let error = adapter
+        .put_record(
+            COLLECTION,
+            "item",
+            &json!({"$type": COLLECTION, "value": "attempted"}),
+            None,
+        )
+        .await
+        .expect_err("journal blocks the write");
+    assert!(matches!(error, StorageError::Conflict));
+    let metadata: Value =
+        serde_json::from_slice(&mock.body(&replica_key()).expect("metadata")).expect("json");
+    assert_eq!(metadata["revision"], 1);
+    assert!(matches!(
+        adapter.get_record(COLLECTION, "item").await,
+        Err(StorageError::Conflict)
+    ));
+    assert!(matches!(
+        adapter.list_records(COLLECTION, None, 10).await,
+        Err(StorageError::Conflict)
+    ));
+    assert!(matches!(
+        adapter.repo_revision().await,
+        Err(StorageError::Conflict)
+    ));
+
+    let recovered = open(&server, &dir).await;
+    assert_eq!(
+        recovered
+            .get_record(COLLECTION, "item")
+            .await
+            .expect("get")
+            .expect("restored")
+            .value,
+        old
+    );
+    assert!(!mock.exists(&journal_key()));
+}
+
+/// A writer that loses the journal claim gets `Conflict`; a create attempted
+/// after the winner commits and releases the journal gets `AlreadyExists`.
+#[tokio::test]
+async fn concurrent_single_record_creates_have_one_winner() {
+    let (server, mock, dir) = setup().await;
+    let first = open(&server, &dir).await;
+    let second = open(&server, &dir).await;
+    let value = json!({"$type": COLLECTION, "value": "race"});
+    let (left, right) = tokio::join!(
+        first.create_record(COLLECTION, "race", &value),
+        second.create_record(COLLECTION, "race", &value),
+    );
+    let successes = usize::from(left.is_ok()) + usize::from(right.is_ok());
+    assert_eq!(successes, 1, "left={left:?} right={right:?}");
+    let loser = if left.is_err() { &left } else { &right };
+    assert!(
+        matches!(
+            loser,
+            Err(StorageError::Conflict) | Err(StorageError::AlreadyExists)
+        ),
+        "unexpected loser result: {loser:?}"
+    );
+    let page = first
+        .list_records(COLLECTION, None, 10)
+        .await
+        .expect("list");
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].value, value);
+    assert!(!mock.exists(&journal_key()));
+    let metadata: Value =
+        serde_json::from_slice(&mock.body(&replica_key()).expect("metadata")).expect("json");
+    assert_eq!(metadata["revision"], 1);
+}
+
+#[tokio::test]
+async fn rollback_stops_when_another_writer_commits_the_record() {
+    let (server, mock, dir) = setup().await;
+    let adapter = open(&server, &dir).await;
+    let keep_old = json!({"$type": COLLECTION, "value": "keep-old"});
+    adapter
+        .create_record(COLLECTION, "keep", &keep_old)
+        .await
+        .expect("seed keep");
+    // The second record PUT in the batch is replaced by another writer's
+    // committed value and fails.
+    mock.race_record_put_at(2);
+    let error = adapter
+        .apply_writes(&[
+            keytog_atproto::RecordWrite::Create {
+                collection: COLLECTION.to_string(),
+                rkey: "created".to_string(),
+                value: json!({"$type": COLLECTION, "value": "created"}),
+            },
+            keytog_atproto::RecordWrite::Put {
+                collection: COLLECTION.to_string(),
+                rkey: "keep".to_string(),
+                value: json!({"$type": COLLECTION, "value": "keep-new"}),
+            },
+        ])
+        .await
+        .expect_err("rollback conflicts");
+    assert!(matches!(error, StorageError::Conflict));
+    let committed = json!({"$type": COLLECTION, "value": "committed-by-other"});
+    let stored: Value = serde_json::from_slice(
+        &mock
+            .body(&record_key(COLLECTION, "keep"))
+            .expect("keep record"),
+    )
+    .expect("json");
+    assert_eq!(stored["value"], committed);
+    assert!(mock.exists(&journal_key()));
+    assert!(matches!(
+        adapter.get_record(COLLECTION, "keep").await,
+        Err(StorageError::Conflict)
+    ));
+    assert!(matches!(
+        S3ReplicaAdapter::open(config(&server, &dir)).await,
+        Err(StorageError::Conflict)
+    ));
+    let still_committed: Value = serde_json::from_slice(
+        &mock
+            .body(&record_key(COLLECTION, "keep"))
+            .expect("keep record"),
+    )
+    .expect("json");
+    assert_eq!(still_committed["value"], committed);
+    assert!(mock.exists(&journal_key()));
+}
+
+#[tokio::test]
+async fn batch_above_cap_fails_before_any_mutation() {
+    let (server, mock, dir) = setup().await;
+    let limits = S3Limits::new(1024 * 1024, 1024 * 1024, 1024 * 1024, 1).expect("limits");
+    let adapter = S3ReplicaAdapter::open(config(&server, &dir).with_limits(limits))
+        .await
+        .expect("open");
+    mock.clear_log();
+    let error = adapter
+        .apply_writes(&[
+            keytog_atproto::RecordWrite::Create {
+                collection: COLLECTION.to_string(),
+                rkey: "one".to_string(),
+                value: json!({"$type": COLLECTION}),
+            },
+            keytog_atproto::RecordWrite::Create {
+                collection: COLLECTION.to_string(),
+                rkey: "two".to_string(),
+                value: json!({"$type": COLLECTION}),
+            },
+        ])
+        .await
+        .expect_err("cap");
+    assert!(matches!(error, StorageError::ResourceLimit));
+    assert!(mock.log().is_empty(), "preflight must not touch S3");
+    let metadata: Value =
+        serde_json::from_slice(&mock.body(&replica_key()).expect("metadata")).expect("json");
+    assert_eq!(metadata["revision"], 0);
 }
 
 #[tokio::test]
@@ -999,6 +1228,11 @@ async fn apply_writes_at_rejects_a_stale_revision_and_an_existing_journal() {
         .await
         .expect_err("journal exists");
     assert!(matches!(error, StorageError::Conflict));
+    assert!(matches!(
+        adapter.get_record(COLLECTION, "blocked").await,
+        Err(StorageError::Conflict)
+    ));
+    mock.remove(&journal_key());
     assert!(
         adapter
             .get_record(COLLECTION, "blocked")

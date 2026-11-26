@@ -12,9 +12,19 @@
 //!
 //! All requests use AWS Signature Version 4 over `reqwest`; no AWS SDK is
 //! required. Conditional writes match [`LocalReplicaAdapter`]'s journaled CAS
-//! semantics: `If-None-Match: "*"` on `replica.json` creation, `journal.json`,
-//! and record creates; `If-Match: "<etag>"` on record updates/deletes and
-//! `replica.json` commits.
+//! semantics: `If-None-Match: "*"` on `replica.json` creation, the initial
+//! `journal.json` claim, and record creates; `If-Match: "<etag>"` on the
+//! journal's operation publish, record updates/deletes, and `replica.json`
+//! commits.
+//!
+//! A mutation claims an empty journal, re-reads `replica.json` to reject a
+//! stale base, publishes its operations with `If-Match`, applies conditional
+//! record writes, commits `replica.json`, and deletes the journal. The journal
+//! records each operation's pre-image (`old` plus `oldEtag`) and the CID it
+//! wrote (`newCid`), so rollback and open recovery only restore or delete an
+//! object that is still the version the operation produced; anything else
+//! belongs to another writer and fails with [`StorageError::Conflict`] while
+//! leaving the journal in place.
 //!
 //! # Pagination contract
 //!
@@ -29,11 +39,25 @@
 //!
 //! # Concurrency
 //!
-//! One adapter instance serializes its own operations. S3 conditional writes
-//! protect each object and the revision commit across processes, but the
-//! recovery journal is a single fixed object: callers must not run two batch
-//! writers against the same prefix at the same time. A surviving journal is
-//! reconciled at [`S3ReplicaAdapter::open`] before reads or writes begin.
+//! Every mutation — single-record create/put/delete and multi-record batches —
+//! first claims `journal.json` with `If-None-Match: "*"`, then writes its
+//! operations with `If-Match` before touching any record. A concurrent writer
+//! loses the claim and receives [`StorageError::Conflict`] before mutating
+//! anything. `replica.json` advances only as the commit step of the claimed
+//! journal, so `revision == baseRevision + 1` on recovery means that journal
+//! committed; any other surviving journal is rolled back.
+//!
+//! Reads (`get_record`, `list_records`, `repo_revision`) fail with
+//! [`StorageError::Conflict`] while a journal exists, checked before and after
+//! the data read, so a partially applied batch is never served as committed
+//! state. A surviving journal is reconciled at [`S3ReplicaAdapter::open`]
+//! before that instance serves reads or writes.
+//!
+//! Opening a replica while another process is actively mid-mutation is outside
+//! the single-writer contract: recovery cannot distinguish a live claim from a
+//! crashed one. Run recovery only when no other writer is active. The
+//! conditional journal closes writer-versus-writer races, not
+//! recovery-versus-active-writer races.
 //!
 //! [`LocalReplicaAdapter`]: crate::local::LocalReplicaAdapter
 
@@ -68,8 +92,13 @@ pub const S3_REPLICA_FORMAT_VERSION: u64 = 1;
 /// Current S3 journal format version.
 pub const S3_JOURNAL_VERSION: u64 = 1;
 
-/// Largest batch accepted by [`S3Limits`]. This covers the largest existing
-/// batch producer, terminal Keep shred (`MAX_KEEP_SHRED_WRITES = 8193`).
+/// Largest batch accepted by [`S3Limits`].
+///
+/// This is a preflight bound, not a guarantee that every producer stays below
+/// it. Terminal Keep shred fits (8,193 writes), but a full-vault sync can
+/// request more writes; such a batch fails with [`StorageError::ResourceLimit`]
+/// before the journal is claimed or any record is mutated. Chunking full-vault
+/// sync is tracked separately as issue #104.
 const MAX_BATCH_WRITES: usize = 16_384;
 
 /// Bound applied when reading a non-success response body for diagnostics.
@@ -102,7 +131,8 @@ pub struct S3Limits {
     pub max_list_bytes: usize,
     /// Maximum blob body accepted or uploaded.
     pub max_blob_bytes: usize,
-    /// Maximum record operations accepted in one batch.
+    /// Maximum record operations accepted in one batch. A batch above this
+    /// bound fails during preflight, before the journal claim or any mutation.
     pub max_batch_writes: usize,
 }
 
@@ -580,6 +610,13 @@ struct JournalOperation {
     collection: String,
     rkey: String,
     old: Option<RecordFile>,
+    /// ETag of `old` before this operation mutated the record.
+    #[serde(rename = "oldEtag", default, skip_serializing_if = "Option::is_none")]
+    old_etag: Option<String>,
+    /// CID this operation wrote (`null` for a delete). Required in the wire
+    /// format so recovery can distinguish an old journal from a delete.
+    #[serde(rename = "newCid", deserialize_with = "deserialize_required_option")]
+    new_cid: Option<String>,
 }
 
 /// One record as currently stored, with its S3 ETag.
@@ -594,7 +631,14 @@ struct PreparedWrite {
     rkey: String,
     old: Option<RecordFile>,
     old_etag: Option<String>,
+    new_cid: Option<String>,
     new: Option<Vec<u8>>,
+}
+
+/// One claimed journal and the replica state observed under the claim.
+struct JournalSession {
+    replica: ReplicaState,
+    etag: String,
 }
 
 /// One parsed ListObjectsV2 page.
@@ -877,6 +921,12 @@ impl S3ReplicaAdapter {
             if let Some(old) = &operation.old {
                 verify_record_file(old)?;
             }
+            if let Some(old_etag) = &operation.old_etag {
+                validate_etag_value(old_etag)?;
+            }
+            if let Some(new_cid) = &operation.new_cid {
+                crate::storage::parse_cid(new_cid).map_err(|_| StorageError::MalformedArchive)?;
+            }
         }
         let Some(state) = self.read_replica_checked().await? else {
             return Err(StorageError::MalformedArchive);
@@ -887,10 +937,14 @@ impl S3ReplicaAdapter {
             .ok_or(StorageError::MalformedArchive)?;
         if state.metadata.revision == journal.base_revision {
             for operation in journal.operations.iter().rev() {
-                match &operation.old {
-                    Some(old) => self.restore_record(operation, old).await?,
-                    None => self.remove_record_unconditional(operation).await?,
-                }
+                self.restore_record_state(
+                    &operation.collection,
+                    &operation.rkey,
+                    operation.old.as_ref(),
+                    operation.old_etag.as_deref(),
+                    operation.new_cid.as_deref(),
+                )
+                .await?;
             }
             self.delete_journal().await?;
         } else if state.metadata.revision == committed {
@@ -902,43 +956,98 @@ impl S3ReplicaAdapter {
         Ok(())
     }
 
-    async fn restore_record(
+    /// Conditionally restores one journalled operation.
+    ///
+    /// The current object must still be the version this operation wrote (its
+    /// CID matches `new_cid`) or, when the mutation did not land, the
+    /// pre-image (`old` plus `old_etag`). Anything else belongs to another
+    /// writer: fail with [`StorageError::Conflict`] and leave the journal in
+    /// place instead of clobbering it.
+    async fn restore_record_state(
         &self,
-        operation: &JournalOperation,
-        record: &RecordFile,
+        collection: &str,
+        rkey: &str,
+        old: Option<&RecordFile>,
+        old_etag: Option<&str>,
+        new_cid: Option<&str>,
     ) -> Result<(), StorageError> {
-        let body = serde_json::to_vec(record)?;
-        let response = self
-            .object_response(
-                Method::PUT,
-                &self.record_key(&operation.collection, &operation.rkey),
-                Some(&body),
-                None,
-                Some(JSON_CONTENT_TYPE),
-            )
-            .await?;
-        match response.status {
-            200..=299 => Ok(()),
-            status => Err(status_error(status)),
-        }
-    }
-
-    async fn remove_record_unconditional(
-        &self,
-        operation: &JournalOperation,
-    ) -> Result<(), StorageError> {
-        let response = self
-            .object_response(
-                Method::DELETE,
-                &self.record_key(&operation.collection, &operation.rkey),
-                None,
-                None,
-                None,
-            )
-            .await?;
-        match response.status {
-            200..=299 | 404 => Ok(()),
-            status => Err(status_error(status)),
+        let current = self.get_record_inner(collection, rkey).await?;
+        match (old, new_cid) {
+            (Some(old), Some(new_cid)) => match current {
+                Some(state) if state.record.cid == new_cid => {
+                    let body = serde_json::to_vec(old)?;
+                    let response = self
+                        .object_response(
+                            Method::PUT,
+                            &self.record_key(collection, rkey),
+                            Some(&body),
+                            Some(Condition::IfMatch(&state.etag)),
+                            Some(JSON_CONTENT_TYPE),
+                        )
+                        .await?;
+                    match response.status {
+                        200..=299 => Ok(()),
+                        412 => Err(StorageError::Conflict),
+                        status => Err(status_error(status)),
+                    }
+                }
+                Some(state)
+                    if state.record.cid == old.cid
+                        && old_etag.is_none_or(|etag| etag == state.etag) =>
+                {
+                    // The mutation did not land; the pre-image is still there.
+                    Ok(())
+                }
+                Some(_) | None => Err(StorageError::Conflict),
+            },
+            (None, Some(new_cid)) => match current {
+                Some(state) if state.record.cid == new_cid => {
+                    let response = self
+                        .object_response(
+                            Method::DELETE,
+                            &self.record_key(collection, rkey),
+                            None,
+                            Some(Condition::IfMatch(&state.etag)),
+                            None,
+                        )
+                        .await?;
+                    match response.status {
+                        200..=299 | 404 => Ok(()),
+                        412 => Err(StorageError::Conflict),
+                        status => Err(status_error(status)),
+                    }
+                }
+                Some(_) => Err(StorageError::Conflict),
+                None => Ok(()),
+            },
+            (Some(old), None) => match current {
+                None => {
+                    let body = serde_json::to_vec(old)?;
+                    let response = self
+                        .object_response(
+                            Method::PUT,
+                            &self.record_key(collection, rkey),
+                            Some(&body),
+                            Some(Condition::IfNoneMatchStar),
+                            Some(JSON_CONTENT_TYPE),
+                        )
+                        .await?;
+                    match response.status {
+                        200..=299 => Ok(()),
+                        412 => Err(StorageError::Conflict),
+                        status => Err(status_error(status)),
+                    }
+                }
+                Some(state)
+                    if state.record.cid == old.cid
+                        && old_etag.is_none_or(|etag| etag == state.etag) =>
+                {
+                    // The delete did not land; the pre-image is still there.
+                    Ok(())
+                }
+                Some(_) => Err(StorageError::Conflict),
+            },
+            (None, None) => Err(StorageError::InvalidRecord),
         }
     }
 
@@ -1020,88 +1129,45 @@ impl S3ReplicaAdapter {
         })
     }
 
-    async fn apply_writes_at_locked(
-        &self,
-        expected: Option<&StoreRevision>,
-        writes: &[RecordWrite],
-    ) -> Result<(), StorageError> {
-        if writes.len() > self.config.limits.max_batch_writes {
-            return Err(StorageError::ResourceLimit);
+    /// Fails with [`StorageError::Conflict`] while a journal is present, so a
+    /// partially applied batch is never served as committed state.
+    async fn ensure_no_journal(&self) -> Result<(), StorageError> {
+        let response = self
+            .send(
+                Method::HEAD,
+                &self.key_path(&self.storage_key("journal.json")),
+                &[],
+                None,
+                &[],
+                0,
+            )
+            .await?;
+        match response.status {
+            200..=299 => Err(StorageError::Conflict),
+            404 => Ok(()),
+            status => Err(status_error(status)),
         }
-        for write in writes {
-            validate_path(write.collection(), write.rkey())?;
-        }
-        let mut seen = BTreeSet::new();
-        for write in writes {
-            if !seen.insert((write.collection().to_string(), write.rkey().to_string())) {
-                return Err(StorageError::InvalidRecord);
-            }
-        }
-        let expected = expected.map(parse_store_revision).transpose()?;
-        let Some(replica) = self.read_replica_checked().await? else {
-            return Err(StorageError::MalformedArchive);
-        };
-        if let Some((revision, etag)) = &expected
-            && (*revision != replica.metadata.revision || *etag != replica.etag)
-        {
-            return Err(StorageError::Conflict);
-        }
+    }
 
-        let mut prepared = Vec::with_capacity(writes.len());
-        for write in writes {
-            let current = self
-                .get_record_inner(write.collection(), write.rkey())
-                .await?;
-            let new = match write {
-                RecordWrite::Create { value, .. } => {
-                    if current.is_some() {
-                        return Err(StorageError::AlreadyExists);
-                    }
-                    Some(record_bytes(value, self.config.limits.max_json_bytes)?)
-                }
-                RecordWrite::Put { value, .. } => {
-                    if current.is_none() {
-                        return Err(StorageError::NotFound);
-                    }
-                    Some(record_bytes(value, self.config.limits.max_json_bytes)?)
-                }
-                RecordWrite::Delete { .. } => {
-                    if current.is_none() {
-                        return Err(StorageError::NotFound);
-                    }
-                    None
-                }
-            };
-            prepared.push(PreparedWrite {
-                collection: write.collection().to_string(),
-                rkey: write.rkey().to_string(),
-                old: current.as_ref().map(|state| state.record.clone()),
-                old_etag: current.as_ref().map(|state| state.etag.clone()),
-                new,
-            });
-        }
-
-        let journal = Journal {
+    /// Claims `journal.json` exclusively and returns the replica state read
+    /// under that claim. The empty journal is a lock: the caller must publish
+    /// operations before mutating any record, or release the claim.
+    async fn begin_journal(&self) -> Result<JournalSession, StorageError> {
+        let replica = self
+            .read_replica_checked()
+            .await?
+            .ok_or(StorageError::MalformedArchive)?;
+        let claim = Journal {
             version: S3_JOURNAL_VERSION,
             base_revision: replica.metadata.revision,
-            operations: prepared
-                .iter()
-                .map(|item| JournalOperation {
-                    collection: item.collection.clone(),
-                    rkey: item.rkey.clone(),
-                    old: item.old.clone(),
-                })
-                .collect(),
+            operations: Vec::new(),
         };
-        let journal_bytes = serde_json::to_vec(&journal)?;
-        if journal_bytes.len() > self.config.limits.max_json_bytes {
-            return Err(StorageError::ResourceLimit);
-        }
+        let body = serde_json::to_vec(&claim)?;
         let response = self
             .object_response(
                 Method::PUT,
                 &self.storage_key("journal.json"),
-                Some(&journal_bytes),
+                Some(&body),
                 Some(Condition::IfNoneMatchStar),
                 Some(JSON_CONTENT_TYPE),
             )
@@ -1111,8 +1177,151 @@ impl S3ReplicaAdapter {
             412 => return Err(StorageError::Conflict),
             status => return Err(status_error(status)),
         }
+        let etag = require_etag(&response)?;
+        let current = match self.read_replica_checked().await {
+            Ok(Some(state)) => state,
+            Ok(None) => {
+                let _ = self.release_journal(&etag).await;
+                return Err(StorageError::MalformedArchive);
+            }
+            Err(error) => {
+                let _ = self.release_journal(&etag).await;
+                return Err(error);
+            }
+        };
+        if current.metadata.revision != replica.metadata.revision || current.etag != replica.etag {
+            let _ = self.release_journal(&etag).await;
+            return Err(StorageError::Conflict);
+        }
+        Ok(JournalSession {
+            replica: current,
+            etag,
+        })
+    }
 
-        for item in &prepared {
+    /// Replaces the empty claim with the operations this session will apply.
+    async fn publish_journal(
+        &self,
+        session: &mut JournalSession,
+        operations: Vec<JournalOperation>,
+    ) -> Result<(), StorageError> {
+        let journal = Journal {
+            version: S3_JOURNAL_VERSION,
+            base_revision: session.replica.metadata.revision,
+            operations,
+        };
+        let body = serde_json::to_vec(&journal)?;
+        if body.len() > self.config.limits.max_json_bytes {
+            return Err(StorageError::ResourceLimit);
+        }
+        let response = self
+            .object_response(
+                Method::PUT,
+                &self.storage_key("journal.json"),
+                Some(&body),
+                Some(Condition::IfMatch(&session.etag)),
+                Some(JSON_CONTENT_TYPE),
+            )
+            .await?;
+        match response.status {
+            200..=299 => {
+                session.etag = require_etag(&response)?;
+                Ok(())
+            }
+            404 | 412 => Err(StorageError::Conflict),
+            status => Err(status_error(status)),
+        }
+    }
+
+    /// Releases a claim without touching records. A missing or replaced
+    /// journal is left alone; it no longer belongs to this session.
+    async fn release_journal(&self, etag: &str) -> Result<(), StorageError> {
+        let response = self
+            .object_response(
+                Method::DELETE,
+                &self.storage_key("journal.json"),
+                None,
+                Some(Condition::IfMatch(etag)),
+                None,
+            )
+            .await?;
+        match response.status {
+            200..=299 | 404 | 412 => Ok(()),
+            status => Err(status_error(status)),
+        }
+    }
+
+    async fn abort_claim(
+        &self,
+        session: &JournalSession,
+        error: StorageError,
+    ) -> Result<(), StorageError> {
+        let _ = self.release_journal(&session.etag).await;
+        Err(error)
+    }
+
+    async fn prepare_writes(
+        &self,
+        writes: &[RecordWrite],
+    ) -> Result<Vec<PreparedWrite>, StorageError> {
+        let mut prepared = Vec::with_capacity(writes.len());
+        for write in writes {
+            let current = self
+                .get_record_inner(write.collection(), write.rkey())
+                .await?;
+            let (new, new_cid) = match write {
+                RecordWrite::Create { value, .. } => {
+                    if current.is_some() {
+                        return Err(StorageError::AlreadyExists);
+                    }
+                    let (body, cid) = record_bytes(value, self.config.limits.max_json_bytes)?;
+                    (Some(body), Some(cid))
+                }
+                RecordWrite::Put { value, .. } => {
+                    if current.is_none() {
+                        return Err(StorageError::NotFound);
+                    }
+                    let (body, cid) = record_bytes(value, self.config.limits.max_json_bytes)?;
+                    (Some(body), Some(cid))
+                }
+                RecordWrite::Delete { .. } => {
+                    if current.is_none() {
+                        return Err(StorageError::NotFound);
+                    }
+                    (None, None)
+                }
+            };
+            prepared.push(PreparedWrite {
+                collection: write.collection().to_string(),
+                rkey: write.rkey().to_string(),
+                old: current.as_ref().map(|state| state.record.clone()),
+                old_etag: current.as_ref().map(|state| state.etag.clone()),
+                new_cid,
+                new,
+            });
+        }
+        Ok(prepared)
+    }
+
+    fn journal_operations(prepared: &[PreparedWrite]) -> Vec<JournalOperation> {
+        prepared
+            .iter()
+            .map(|item| JournalOperation {
+                collection: item.collection.clone(),
+                rkey: item.rkey.clone(),
+                old: item.old.clone(),
+                old_etag: item.old_etag.clone(),
+                new_cid: item.new_cid.clone(),
+            })
+            .collect()
+    }
+
+    async fn apply_prepared_and_commit(
+        &self,
+        session: &JournalSession,
+        prepared: &[PreparedWrite],
+    ) -> Result<(), StorageError> {
+        for item in prepared {
             let result = match &item.new {
                 Some(body) => {
                     let condition = match item.old_etag.as_deref() {
@@ -1149,15 +1358,126 @@ impl S3ReplicaAdapter {
                     }),
             };
             if let Err(error) = result {
-                return self.rollback_batch(&prepared, error).await;
+                return self.rollback_batch(prepared, error).await;
             }
         }
 
-        let commit = Self::bumped(&replica.metadata)?;
-        if let Err(error) = self.write_replica(&commit, &replica.etag).await {
-            return self.rollback_batch(&prepared, error).await;
+        let commit = Self::bumped(&session.replica.metadata)?;
+        if let Err(error) = self.write_replica(&commit, &session.replica.etag).await {
+            return self.rollback_batch(prepared, error).await;
         }
         self.delete_journal().await
+    }
+
+    /// Journalled single-record mutation. Preconditions are evaluated under the
+    /// journal claim, so no other writer can change the record between the
+    /// check and the conditional write.
+    async fn apply_single(
+        &self,
+        write: RecordWrite,
+        swap_cid: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let mut session = self.begin_journal().await?;
+        let current = match self
+            .get_record_inner(write.collection(), write.rkey())
+            .await
+        {
+            Ok(current) => current,
+            Err(error) => return self.abort_claim(&session, error).await,
+        };
+        let (old, old_etag, new_cid, new) = match &write {
+            RecordWrite::Create { value, .. } => {
+                if current.is_some() {
+                    return self
+                        .abort_claim(&session, StorageError::AlreadyExists)
+                        .await;
+                }
+                let (body, cid) = match record_bytes(value, self.config.limits.max_json_bytes) {
+                    Ok(record) => record,
+                    Err(error) => return self.abort_claim(&session, error).await,
+                };
+                (None, None, Some(cid), Some(body))
+            }
+            RecordWrite::Put { value, .. } => {
+                let Some(current) = &current else {
+                    return self.abort_claim(&session, StorageError::NotFound).await;
+                };
+                if swap_cid.is_some_and(|expected| expected != current.record.cid) {
+                    return self.abort_claim(&session, StorageError::Conflict).await;
+                }
+                let (body, cid) = match record_bytes(value, self.config.limits.max_json_bytes) {
+                    Ok(record) => record,
+                    Err(error) => return self.abort_claim(&session, error).await,
+                };
+                (
+                    Some(current.record.clone()),
+                    Some(current.etag.clone()),
+                    Some(cid),
+                    Some(body),
+                )
+            }
+            RecordWrite::Delete { .. } => {
+                let Some(current) = &current else {
+                    return self.abort_claim(&session, StorageError::NotFound).await;
+                };
+                (
+                    Some(current.record.clone()),
+                    Some(current.etag.clone()),
+                    None,
+                    None,
+                )
+            }
+        };
+        let prepared = [PreparedWrite {
+            collection: write.collection().to_string(),
+            rkey: write.rkey().to_string(),
+            old,
+            old_etag,
+            new_cid,
+            new,
+        }];
+        let operations = Self::journal_operations(&prepared);
+        if let Err(error) = self.publish_journal(&mut session, operations).await {
+            let _ = self.release_journal(&session.etag).await;
+            return Err(error);
+        }
+        self.apply_prepared_and_commit(&session, &prepared).await
+    }
+
+    async fn apply_writes_at_locked(
+        &self,
+        expected: Option<&StoreRevision>,
+        writes: &[RecordWrite],
+    ) -> Result<(), StorageError> {
+        if writes.len() > self.config.limits.max_batch_writes {
+            return Err(StorageError::ResourceLimit);
+        }
+        for write in writes {
+            validate_path(write.collection(), write.rkey())?;
+        }
+        let mut seen = BTreeSet::new();
+        for write in writes {
+            if !seen.insert((write.collection().to_string(), write.rkey().to_string())) {
+                return Err(StorageError::InvalidRecord);
+            }
+        }
+        let expected = expected.map(parse_store_revision).transpose()?;
+        let mut session = self.begin_journal().await?;
+        if let Some((revision, etag)) = &expected
+            && (*revision != session.replica.metadata.revision || *etag != session.replica.etag)
+        {
+            return self.abort_claim(&session, StorageError::Conflict).await;
+        }
+        let prepared = match self.prepare_writes(writes).await {
+            Ok(prepared) => prepared,
+            Err(error) => return self.abort_claim(&session, error).await,
+        };
+        let operations = Self::journal_operations(&prepared);
+        if let Err(error) = self.publish_journal(&mut session, operations).await {
+            let _ = self.release_journal(&session.etag).await;
+            return Err(error);
+        }
+        self.apply_prepared_and_commit(&session, &prepared).await
     }
 
     async fn rollback_batch(
@@ -1166,37 +1486,16 @@ impl S3ReplicaAdapter {
         original: StorageError,
     ) -> Result<(), StorageError> {
         for item in prepared.iter().rev() {
-            match &item.old {
-                Some(old) => {
-                    let body = serde_json::to_vec(old)?;
-                    let response = self
-                        .object_response(
-                            Method::PUT,
-                            &self.record_key(&item.collection, &item.rkey),
-                            Some(&body),
-                            None,
-                            Some(JSON_CONTENT_TYPE),
-                        )
-                        .await?;
-                    if !(200..=299).contains(&response.status) {
-                        return Err(status_error(response.status));
-                    }
-                }
-                None => {
-                    let response = self
-                        .object_response(
-                            Method::DELETE,
-                            &self.record_key(&item.collection, &item.rkey),
-                            None,
-                            None,
-                            None,
-                        )
-                        .await?;
-                    if !(200..=299).contains(&response.status) && response.status != 404 {
-                        return Err(status_error(response.status));
-                    }
-                }
-            }
+            // On a conditional rollback failure the journal is left in place;
+            // a later recovery retries instead of clobbering another writer.
+            self.restore_record_state(
+                &item.collection,
+                &item.rkey,
+                item.old.as_ref(),
+                item.old_etag.as_deref(),
+                item.new_cid.as_deref(),
+            )
+            .await?;
         }
         self.delete_journal().await?;
         Err(original)
@@ -1220,14 +1519,14 @@ impl StorageAdapter for S3ReplicaAdapter {
     ) -> Result<Option<StoredRecord>, StorageError> {
         validate_path(collection, rkey)?;
         let _guard = self.lock.lock().await;
-        Ok(self
-            .get_record_inner(collection, rkey)
-            .await?
-            .map(|state| StoredRecord {
-                uri: self.uri(collection, rkey),
-                cid: state.record.cid,
-                value: state.record.value,
-            }))
+        self.ensure_no_journal().await?;
+        let record = self.get_record_inner(collection, rkey).await?;
+        self.ensure_no_journal().await?;
+        Ok(record.map(|state| StoredRecord {
+            uri: self.uri(collection, rkey),
+            cid: state.record.cid,
+            value: state.record.value,
+        }))
     }
 
     async fn list_records(
@@ -1242,6 +1541,7 @@ impl StorageAdapter for S3ReplicaAdapter {
             validate_cursor(cursor)?;
         }
         let _guard = self.lock.lock().await;
+        self.ensure_no_journal().await?;
         let prefix = format!("{}/records/{collection}/", self.config.prefix);
         let max_keys = limit.to_string();
         let mut query: Vec<(&str, &str)> = vec![
@@ -1288,6 +1588,7 @@ impl StorageAdapter for S3ReplicaAdapter {
                 value: state.record.value,
             });
         }
+        self.ensure_no_journal().await?;
         Ok(RecordPage {
             records,
             cursor: page.next_token,
@@ -1302,53 +1603,16 @@ impl StorageAdapter for S3ReplicaAdapter {
     ) -> Result<RecordRef, StorageError> {
         validate_path(collection, rkey)?;
         let cid = datamodel::record_cid(value)?.to_string();
-        let record = RecordFile {
-            cid: cid.clone(),
-            value: value.clone(),
-        };
-        let body = serde_json::to_vec(&record)?;
-        if body.len() > self.config.limits.max_json_bytes {
-            return Err(StorageError::ResourceLimit);
-        }
         let _guard = self.lock.lock().await;
-        let Some(replica) = self.read_replica_checked().await? else {
-            return Err(StorageError::MalformedArchive);
-        };
-        let key = self.record_key(collection, rkey);
-        let response = self
-            .object_response(
-                Method::PUT,
-                &key,
-                Some(&body),
-                Some(Condition::IfNoneMatchStar),
-                Some(JSON_CONTENT_TYPE),
-            )
-            .await?;
-        match response.status {
-            200..=299 => {}
-            412 => return Err(StorageError::AlreadyExists),
-            status => return Err(status_error(status)),
-        }
-        let new_etag = require_etag(&response)?;
-        let commit = Self::bumped(&replica.metadata)?;
-        if let Err(error) = self.write_replica(&commit, &replica.etag).await {
-            let rollback = self
-                .object_response(
-                    Method::DELETE,
-                    &key,
-                    None,
-                    Some(Condition::IfMatch(&new_etag)),
-                    None,
-                )
-                .await;
-            match rollback {
-                Ok(response)
-                    if (200..=299).contains(&response.status) || response.status == 404 => {}
-                Ok(response) => return Err(status_error(response.status)),
-                Err(rollback_error) => return Err(rollback_error),
-            }
-            return Err(error);
-        }
+        self.apply_single(
+            RecordWrite::Create {
+                collection: collection.to_string(),
+                rkey: rkey.to_string(),
+                value: value.clone(),
+            },
+            None,
+        )
+        .await?;
         Ok(RecordRef {
             uri: self.uri(collection, rkey),
             cid,
@@ -1364,60 +1628,16 @@ impl StorageAdapter for S3ReplicaAdapter {
     ) -> Result<RecordRef, StorageError> {
         validate_path(collection, rkey)?;
         let cid = datamodel::record_cid(value)?.to_string();
-        let record = RecordFile {
-            cid: cid.clone(),
-            value: value.clone(),
-        };
-        let body = serde_json::to_vec(&record)?;
-        if body.len() > self.config.limits.max_json_bytes {
-            return Err(StorageError::ResourceLimit);
-        }
         let _guard = self.lock.lock().await;
-        let Some(replica) = self.read_replica_checked().await? else {
-            return Err(StorageError::MalformedArchive);
-        };
-        let key = self.record_key(collection, rkey);
-        let Some(current) = self.get_record_inner(collection, rkey).await? else {
-            return Err(StorageError::NotFound);
-        };
-        if swap_cid.is_some_and(|expected| expected != current.record.cid) {
-            return Err(StorageError::Conflict);
-        }
-        let old_body = serde_json::to_vec(&current.record)?;
-        let response = self
-            .object_response(
-                Method::PUT,
-                &key,
-                Some(&body),
-                Some(Condition::IfMatch(&current.etag)),
-                Some(JSON_CONTENT_TYPE),
-            )
-            .await?;
-        match response.status {
-            200..=299 => {}
-            412 => return Err(StorageError::Conflict),
-            status => return Err(status_error(status)),
-        }
-        let new_etag = require_etag(&response)?;
-        let commit = Self::bumped(&replica.metadata)?;
-        if let Err(error) = self.write_replica(&commit, &replica.etag).await {
-            let restore = self
-                .object_response(
-                    Method::PUT,
-                    &key,
-                    Some(&old_body),
-                    Some(Condition::IfMatch(&new_etag)),
-                    Some(JSON_CONTENT_TYPE),
-                )
-                .await;
-            match restore {
-                Ok(response) if (200..=299).contains(&response.status) => {}
-                Ok(response) if response.status == 412 => return Err(StorageError::Conflict),
-                Ok(response) => return Err(status_error(response.status)),
-                Err(restore_error) => return Err(restore_error),
-            }
-            return Err(error);
-        }
+        self.apply_single(
+            RecordWrite::Put {
+                collection: collection.to_string(),
+                rkey: rkey.to_string(),
+                value: value.clone(),
+            },
+            swap_cid,
+        )
+        .await?;
         Ok(RecordRef {
             uri: self.uri(collection, rkey),
             cid,
@@ -1427,49 +1647,14 @@ impl StorageAdapter for S3ReplicaAdapter {
     async fn delete_record(&self, collection: &str, rkey: &str) -> Result<(), StorageError> {
         validate_path(collection, rkey)?;
         let _guard = self.lock.lock().await;
-        let Some(replica) = self.read_replica_checked().await? else {
-            return Err(StorageError::MalformedArchive);
-        };
-        let key = self.record_key(collection, rkey);
-        let Some(current) = self.get_record_inner(collection, rkey).await? else {
-            return Err(StorageError::NotFound);
-        };
-        let old_body = serde_json::to_vec(&current.record)?;
-        let response = self
-            .object_response(
-                Method::DELETE,
-                &key,
-                None,
-                Some(Condition::IfMatch(&current.etag)),
-                None,
-            )
-            .await?;
-        match response.status {
-            200..=299 => {}
-            404 => return Err(StorageError::NotFound),
-            412 => return Err(StorageError::Conflict),
-            status => return Err(status_error(status)),
-        }
-        let commit = Self::bumped(&replica.metadata)?;
-        if let Err(error) = self.write_replica(&commit, &replica.etag).await {
-            let restore = self
-                .object_response(
-                    Method::PUT,
-                    &key,
-                    Some(&old_body),
-                    Some(Condition::IfNoneMatchStar),
-                    Some(JSON_CONTENT_TYPE),
-                )
-                .await;
-            match restore {
-                Ok(response) if (200..=299).contains(&response.status) => {}
-                Ok(response) if response.status == 412 => return Err(StorageError::Conflict),
-                Ok(response) => return Err(status_error(response.status)),
-                Err(restore_error) => return Err(restore_error),
-            }
-            return Err(error);
-        }
-        Ok(())
+        self.apply_single(
+            RecordWrite::Delete {
+                collection: collection.to_string(),
+                rkey: rkey.to_string(),
+            },
+            None,
+        )
+        .await
     }
 
     async fn upload_blob(&self, bytes: &[u8], content_type: &str) -> Result<BlobRef, StorageError> {
@@ -1555,9 +1740,11 @@ impl StorageAdapter for S3ReplicaAdapter {
 
     async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
         let _guard = self.lock.lock().await;
+        self.ensure_no_journal().await?;
         let Some(replica) = self.read_replica_checked().await? else {
             return Err(StorageError::NotFound);
         };
+        self.ensure_no_journal().await?;
         Ok(Some(StoreRevision::new(format!(
             "{}:{}",
             replica.metadata.revision, replica.etag
@@ -1695,17 +1882,22 @@ fn validate_cursor(cursor: &str) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn require_etag(response: &S3Response) -> Result<String, StorageError> {
-    let etag = response
-        .etag
-        .clone()
-        .ok_or(StorageError::MalformedArchive)?;
+fn validate_etag_value(etag: &str) -> Result<(), StorageError> {
     if etag.is_empty()
         || etag.len() > MAX_ETAG_CHARS
         || etag.bytes().any(|byte| byte.is_ascii_control())
     {
         return Err(StorageError::MalformedArchive);
     }
+    Ok(())
+}
+
+fn require_etag(response: &S3Response) -> Result<String, StorageError> {
+    let etag = response
+        .etag
+        .clone()
+        .ok_or(StorageError::MalformedArchive)?;
+    validate_etag_value(&etag)?;
     Ok(etag)
 }
 
@@ -1717,16 +1909,24 @@ fn verify_record_file(record: &RecordFile) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn record_bytes(value: &Value, max_bytes: usize) -> Result<Vec<u8>, StorageError> {
+fn record_bytes(value: &Value, max_bytes: usize) -> Result<(Vec<u8>, String), StorageError> {
+    let cid = datamodel::record_cid(value)?.to_string();
     let record = RecordFile {
-        cid: datamodel::record_cid(value)?.to_string(),
+        cid: cid.clone(),
         value: value.clone(),
     };
     let bytes = serde_json::to_vec(&record)?;
     if bytes.len() > max_bytes {
         return Err(StorageError::ResourceLimit);
     }
-    Ok(bytes)
+    Ok((bytes, cid))
+}
+
+fn deserialize_required_option<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)
 }
 
 fn status_error(status: u16) -> StorageError {
@@ -1998,6 +2198,10 @@ fn parse_list_page(
     if keys.len() > limit {
         return Err(StorageError::MalformedArchive);
     }
+    let mut unique = BTreeSet::new();
+    if keys.iter().any(|key| !unique.insert(key.as_str())) {
+        return Err(StorageError::MalformedArchive);
+    }
     if keys.iter().any(|key| !key.starts_with(prefix)) {
         return Err(StorageError::InvalidPath);
     }
@@ -2228,6 +2432,23 @@ mod tests {
             parse_list_page(b"<ListBucketResult></ListBucketResult>", "p/", 2, 4096),
             Err(StorageError::MalformedArchive)
         ));
+        assert!(matches!(
+            parse_list_page(
+                b"<ListBucketResult><Contents><Key>p/a</Key></Contents><Contents><Key>p/a</Key></Contents><IsTruncated>false</IsTruncated></ListBucketResult>",
+                "p/",
+                2,
+                4096
+            ),
+            Err(StorageError::MalformedArchive)
+        ));
+    }
+
+    #[test]
+    fn journal_requires_new_cid() {
+        let legacy = br#"{"version":1,"baseRevision":0,"operations":[{"collection":"dev.keytog.entry","rkey":"a","old":null}]}"#;
+        assert!(serde_json::from_slice::<Journal>(legacy).is_err());
+        let current = br#"{"version":1,"baseRevision":0,"operations":[{"collection":"dev.keytog.entry","rkey":"a","old":null,"oldEtag":null,"newCid":null}]}"#;
+        assert!(serde_json::from_slice::<Journal>(current).is_ok());
     }
 
     #[test]
