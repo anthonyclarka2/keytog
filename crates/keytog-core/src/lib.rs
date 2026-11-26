@@ -5,6 +5,8 @@
 
 pub mod adversary;
 pub mod attest;
+pub mod backup;
+pub mod car;
 pub mod castle;
 pub mod container;
 pub mod datamodel;
@@ -14,6 +16,7 @@ pub mod keys;
 mod nonce;
 mod p256;
 pub mod shamir;
+pub mod star;
 pub mod town;
 pub mod wire;
 pub mod wrap;

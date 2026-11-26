@@ -1,0 +1,531 @@
+//! Backup and restore command handlers.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use keytog_atproto::{
+    CastleLoadLimits, CastleRepository, CastleRestoreVerify, FileCastleHeadStore,
+    FileKeepHeadStore, FileKeepIndexStore, KeepLoadLimits, KeepRepository, KeepRestoreVerify,
+    LocalReplicaAdapter, RestoreVerifyContext, StorageAdapter, TransferVerifyContext, backup_vault,
+    plan_backup, restore_vault, verify_backup,
+};
+use keytog_core::backup::{BackupLimits, BackupManifest};
+use keytog_core::container::ZoneId;
+use serde::{Deserialize, Serialize};
+
+use crate::cli::{
+    BackupCommand, BackupCreateArgs, BackupVerifyArgs, RestoreAction, RestoreDrillArgs,
+};
+use crate::commands::{
+    consequence, print_json, require_typed_confirmation, write_protected_output,
+};
+use crate::error::CliError;
+use crate::session::VaultSession;
+
+const EVIDENCE_LIMIT: usize = 1024 * 1024;
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupReport {
+    records: usize,
+    blobs: usize,
+    manifest_path: String,
+    dry_run: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RestoreReportView {
+    records_restored: usize,
+    blobs_restored: usize,
+    town_rollback_checked: Option<bool>,
+    castle_rollback_checked: Option<bool>,
+    keep_rollback_checked: Option<bool>,
+    verified_samples: Vec<SampleView>,
+    missing_blobs: Vec<String>,
+    local_checkpoint_warning: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SampleView {
+    zone: &'static str,
+    rkey: String,
+    object_id: String,
+}
+
+/// Evidence document written by `backup create` and read by `restore`.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EvidenceFile {
+    version: u32,
+    castle: Vec<EvidenceSample>,
+    keep: Vec<EvidenceSample>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EvidenceSample {
+    rkey: String,
+    sha256: String,
+}
+
+pub async fn backup(
+    session: &VaultSession,
+    command: BackupCommand,
+    dry_run: bool,
+    _yes: bool,
+) -> Result<(), CliError> {
+    match command {
+        BackupCommand::Create(args) => create(session, &args, dry_run).await,
+        BackupCommand::Verify(args) => verify(session, &args).await,
+    }
+}
+
+async fn create(
+    session: &VaultSession,
+    args: &BackupCreateArgs,
+    dry_run: bool,
+) -> Result<(), CliError> {
+    consequence("Records only. Blobs need a separate backup pass.");
+    let transfer = transfer_context(session, true, true);
+    let limits = BackupLimits::DEFAULT;
+    let manifest = plan_backup(&session.adapter, &transfer, &limits).await?;
+    if dry_run {
+        ensure_empty_destination(&args.dest)?;
+        return print_json(&BackupReport {
+            records: manifest.records.len(),
+            blobs: manifest.blobs.len(),
+            manifest_path: args.manifest.display().to_string(),
+            dry_run,
+        });
+    }
+    let dest = LocalReplicaAdapter::open(
+        &args.dest,
+        &session.config.repository_did,
+        &session.config.vault_id,
+    )
+    .await?;
+    let published = backup_vault(&session.adapter, &dest, &transfer, &limits).await?;
+    let mut bytes = published.to_json_bytes()?;
+    bytes.push(b'\n');
+    crate::vault::write_new_owner_only(&args.manifest, &bytes, "backup manifest")?;
+    if let Some(evidence) = &args.evidence {
+        capture_evidence(session, evidence).await?;
+    }
+    print_json(&BackupReport {
+        records: published.records.len(),
+        blobs: published.blobs.len(),
+        manifest_path: args.manifest.display().to_string(),
+        dry_run,
+    })
+}
+
+async fn verify(session: &VaultSession, args: &BackupVerifyArgs) -> Result<(), CliError> {
+    let manifest = read_manifest(&args.manifest)?;
+    let transfer = transfer_context(session, true, true);
+    verify_backup(
+        &session.adapter,
+        &manifest,
+        &transfer,
+        &BackupLimits::DEFAULT,
+    )
+    .await?;
+    print_json(&serde_json::json!({
+        "verified": true,
+        "records": manifest.records.len(),
+        "blobs": manifest.blobs.len(),
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn restore(
+    session: &VaultSession,
+    action: Option<RestoreAction>,
+    manifest: Option<PathBuf>,
+    source: Option<PathBuf>,
+    dest: Option<PathBuf>,
+    evidence: Option<PathBuf>,
+    confirm: Option<String>,
+    dry_run: bool,
+    _yes: bool,
+) -> Result<(), CliError> {
+    match action {
+        Some(RestoreAction::Drill(args)) => drill(session, &args, dry_run).await,
+        None => {
+            let manifest = manifest.ok_or_else(|| CliError::usage("--manifest is required"))?;
+            let dest = dest.ok_or_else(|| CliError::usage("--dest is required"))?;
+            let evidence = evidence.ok_or_else(|| CliError::usage("--evidence is required"))?;
+            let parsed = read_manifest(&manifest)?;
+            let evidence = read_evidence(&evidence)?;
+            require_typed_confirmation(
+                confirm.as_deref(),
+                &format!("restore {}", manifest.display()),
+            )?;
+            consequence("Restore writes only to a fresh destination and never alters the source.");
+            if let Some(source) = source {
+                let source = LocalReplicaAdapter::open(
+                    &source,
+                    &session.config.repository_did,
+                    &session.config.vault_id,
+                )
+                .await?;
+                run_restore(session, &source, &dest, &parsed, &evidence, dry_run).await
+            } else {
+                run_restore(
+                    session,
+                    &session.adapter,
+                    &dest,
+                    &parsed,
+                    &evidence,
+                    dry_run,
+                )
+                .await
+            }
+        }
+    }
+}
+
+async fn drill(
+    session: &VaultSession,
+    args: &RestoreDrillArgs,
+    dry_run: bool,
+) -> Result<(), CliError> {
+    consequence("The drill leaves the source intact and restores into a fresh destination.");
+    require_typed_confirmation(
+        args.confirm.as_deref(),
+        &format!("drill {}", args.manifest.display()),
+    )?;
+    let manifest = read_manifest(&args.manifest)?;
+    let evidence = read_evidence(&args.evidence)?;
+    let source = LocalReplicaAdapter::open(
+        &args.source,
+        &session.config.repository_did,
+        &session.config.vault_id,
+    )
+    .await?;
+    run_restore(session, &source, &args.dest, &manifest, &evidence, dry_run).await
+}
+
+async fn run_restore<A: StorageAdapter>(
+    session: &VaultSession,
+    source: &A,
+    dest_path: &Path,
+    manifest: &BackupManifest,
+    evidence: &EvidenceFile,
+    dry_run: bool,
+) -> Result<(), CliError> {
+    let transfer = transfer_context(session, true, true);
+    if dry_run {
+        let view = plan_backup(source, &transfer, &BackupLimits::DEFAULT).await?;
+        if view.records != manifest.records || view.blobs != manifest.blobs {
+            return Err(CliError::verification(
+                "source does not match the backup manifest",
+            ));
+        }
+        ensure_empty_destination(dest_path)?;
+        return print_json(&serde_json::json!({
+            "dryRun": true,
+            "records": manifest.records.len(),
+            "blobs": manifest.blobs.len(),
+        }));
+    }
+    let dest = LocalReplicaAdapter::open(
+        dest_path,
+        &session.config.repository_did,
+        &session.config.vault_id,
+    )
+    .await?;
+
+    let castle_samples = evidence_digests(&evidence.castle)?;
+    let keep_samples = evidence_digests(&evidence.keep)?;
+    let castle_state = if castle_samples.is_empty() {
+        None
+    } else {
+        Some(load_castle_state(source, &session.town_pin).await?)
+    };
+    let keep_state = if keep_samples.is_empty() {
+        None
+    } else {
+        Some(load_keep_state(source, &session.keep_pin).await?)
+    };
+    let castle_keys = match &castle_state {
+        Some(state) => Some(session.castle_keys(state)?),
+        None => None,
+    };
+    let keep_key = match &keep_state {
+        Some(state) => Some(session.keep_epoch_key(state)?),
+        None => None,
+    };
+    let castle_context = match (&castle_keys, &castle_state) {
+        (Some((puk, epoch_key)), Some(_)) => Some(CastleRestoreVerify {
+            trust_pin: &session.town_pin,
+            epoch_key,
+            member_id: session.castle_member_id()?,
+            puk,
+            samples: &castle_samples,
+        }),
+        _ => None,
+    };
+    let keep_context = match (&keep_key, &keep_state) {
+        (Some(epoch_key), Some(_)) => Some(KeepRestoreVerify {
+            trust_pin: &session.keep_pin,
+            epoch_key,
+            samples: &keep_samples,
+        }),
+        _ => None,
+    };
+    let context = RestoreVerifyContext {
+        transfer,
+        castle: castle_context,
+        keep: keep_context,
+    };
+    let report = restore_vault(source, &dest, manifest, &context, &BackupLimits::DEFAULT).await?;
+    print_json(&RestoreReportView {
+        records_restored: report.records_restored,
+        blobs_restored: report.blobs_restored,
+        town_rollback_checked: report.town_rollback_checked,
+        castle_rollback_checked: report.castle_rollback_checked,
+        keep_rollback_checked: report.keep_rollback_checked,
+        verified_samples: report
+            .verified_samples
+            .into_iter()
+            .map(|sample| SampleView {
+                zone: match sample.zone {
+                    ZoneId::Castle => "castle",
+                    ZoneId::Keep => "keep",
+                    ZoneId::Guild => "guild",
+                },
+                rkey: sample.rkey,
+                object_id: sample.object_id,
+            })
+            .collect(),
+        missing_blobs: report.missing_blobs,
+        local_checkpoint_warning: "Local checkpoint. Not an external witness.",
+    })
+}
+
+async fn load_castle_state<A: StorageAdapter>(
+    adapter: &A,
+    pin: &keytog_core::town::TownTrustPin,
+) -> Result<keytog_atproto::CastleState, CliError> {
+    let temp = TempPath::new("castle");
+    let store = FileCastleHeadStore::open(&temp.0, pin).await?;
+    let state =
+        CastleRepository::load_state(adapter, pin, &store, &CastleLoadLimits::default()).await?;
+    Ok(state)
+}
+
+async fn load_keep_state<A: StorageAdapter>(
+    adapter: &A,
+    pin: &keytog_core::keep::KeepTrustPin,
+) -> Result<keytog_atproto::KeepState, CliError> {
+    let head_temp = TempPath::new("keep-head");
+    let index_temp = TempPath::new("keep-index");
+    let head_store = FileKeepHeadStore::open(&head_temp.0, pin).await?;
+    let index_store = FileKeepIndexStore::open(&index_temp.0, pin).await?;
+    let state = KeepRepository::load_state(
+        adapter,
+        pin,
+        &head_store,
+        &index_store,
+        &KeepLoadLimits::default(),
+    )
+    .await?;
+    Ok(state)
+}
+
+fn transfer_context(
+    session: &VaultSession,
+    with_castle: bool,
+    with_keep: bool,
+) -> TransferVerifyContext<'_> {
+    TransferVerifyContext {
+        vault_id: &session.config.vault_id,
+        repository_did: &session.config.repository_did,
+        namespace: &session.config.namespace,
+        town_pin: Some(&session.town_pin),
+        castle_pin: with_castle.then_some(&session.town_pin),
+        keep_pin: with_keep.then_some(&session.keep_pin),
+    }
+}
+
+fn read_manifest(path: &Path) -> Result<BackupManifest, CliError> {
+    let bytes = crate::vault::read_owner_only(path, "backup manifest")?;
+    let manifest: BackupManifest = serde_json::from_slice(bytes.as_slice())
+        .map_err(|_| CliError::config("malformed backup manifest"))?;
+    manifest
+        .validate()
+        .map_err(|error| CliError::verification(error.to_string()))?;
+    Ok(manifest)
+}
+
+fn read_evidence(path: &Path) -> Result<EvidenceFile, CliError> {
+    let bytes = crate::vault::read_owner_only(path, "sample evidence")?;
+    if bytes.len() > EVIDENCE_LIMIT {
+        return Err(CliError::new(
+            crate::error::ExitCode::ResourceLimit,
+            "sample evidence exceeds the limit",
+        ));
+    }
+    let evidence: EvidenceFile = serde_json::from_slice(bytes.as_slice())
+        .map_err(|_| CliError::config("malformed sample evidence"))?;
+    if evidence.version != 1 {
+        return Err(CliError::config("unsupported sample evidence version"));
+    }
+    Ok(evidence)
+}
+
+async fn capture_evidence(session: &VaultSession, path: &Path) -> Result<(), CliError> {
+    let mut castle = Vec::new();
+    let mut keep = Vec::new();
+    if let Ok(state) = session.castle_state().await
+        && let Ok((puk, epoch_key)) = session.castle_keys(&state)
+    {
+        let key_source = keytog_atproto::CastleKeySource {
+            epoch_key: &epoch_key,
+            member_id: session.castle_member_id()?,
+            puk: &puk,
+        };
+        for rkey in castle_rkeys(&session.adapter).await? {
+            if let Ok(object) = CastleRepository::load_object(
+                &session.adapter,
+                &session.town_pin,
+                &state,
+                &rkey,
+                &key_source,
+                &CastleLoadLimits::default(),
+            )
+            .await
+            {
+                castle.push(EvidenceSample {
+                    rkey,
+                    sha256: crate::vault::encode_base64(
+                        atproto_dasl::compute_raw_cid(object.content())
+                            .hash()
+                            .digest(),
+                    ),
+                });
+                break;
+            }
+        }
+    }
+    if let Ok(state) = session.keep_state().await
+        && state.require_checked().is_ok()
+        && let Ok(epoch_key) = session.keep_epoch_key(&state)
+    {
+        let key_source = keytog_atproto::KeepKeySource {
+            epoch_key: &epoch_key,
+        };
+        if let Ok(entries) = KeepRepository::list_objects(
+            &session.adapter,
+            &session.keep_pin,
+            &state,
+            &key_source,
+            &KeepLoadLimits::default(),
+        )
+        .await
+            && let Some(entry) = entries.first()
+            && let Ok(object) = KeepRepository::load_object(
+                &session.adapter,
+                &session.keep_pin,
+                &state,
+                &entry.rkey().to_text(),
+                &key_source,
+                &KeepLoadLimits::default(),
+            )
+            .await
+        {
+            keep.push(EvidenceSample {
+                rkey: entry.rkey().to_text(),
+                sha256: crate::vault::encode_base64(
+                    atproto_dasl::compute_raw_cid(object.content())
+                        .hash()
+                        .digest(),
+                ),
+            });
+        }
+    }
+    let evidence = EvidenceFile {
+        version: 1,
+        castle,
+        keep,
+    };
+    let mut bytes = serde_json::to_vec_pretty(&evidence)?;
+    bytes.push(b'\n');
+    write_protected_output(path, &bytes)
+}
+
+async fn castle_rkeys(adapter: &LocalReplicaAdapter) -> Result<Vec<String>, CliError> {
+    let mut rkeys = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = adapter
+            .list_records(keytog_core::castle::CITEM_TYPE, cursor.as_deref(), 100)
+            .await?;
+        for record in page.records {
+            rkeys.push(
+                record
+                    .uri
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+        }
+        match page.cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    Ok(rkeys)
+}
+
+fn evidence_digests(samples: &[EvidenceSample]) -> Result<Vec<(String, [u8; 32])>, CliError> {
+    let mut out = Vec::with_capacity(samples.len());
+    for sample in samples {
+        let bytes = data_encoding::BASE64
+            .decode(sample.sha256.as_bytes())
+            .map_err(|_| CliError::config("sample digest is not base64"))?;
+        let digest: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| CliError::config("sample digest must be 32 bytes"))?;
+        out.push((sample.rkey.clone(), digest));
+    }
+    Ok(out)
+}
+
+fn ensure_empty_destination(path: &Path) -> Result<(), CliError> {
+    match std::fs::read_dir(path) {
+        Ok(mut entries) => {
+            if entries.next().is_some() {
+                return Err(CliError::conflict("restore destination is not empty"));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CliError::internal(format!(
+            "cannot inspect restore destination: {error}"
+        ))),
+    }
+}
+
+struct TempPath(PathBuf);
+
+impl TempPath {
+    fn new(label: &str) -> Self {
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        Self(std::env::temp_dir().join(format!(
+            "keytog-{label}-{}-{counter}.jsonl",
+            std::process::id()
+        )))
+    }
+}
+
+impl Drop for TempPath {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(format!("{}.lock", self.0.display()));
+    }
+}

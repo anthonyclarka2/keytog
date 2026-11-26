@@ -1,0 +1,685 @@
+//! Castle command handlers.
+
+use keytog_atproto::{
+    CastleExistingObject, CastleKeySource, CastleRealObject, CastleRepository,
+    CastleSessionExecutor, CastleUpdate, SessionDelay, StorageAdapter, TokioSessionDelay,
+};
+use keytog_core::castle::{
+    CastleCadence, CastleDevice, CastleId, CastleMember, CastlePayloadHeader, CastleRotationParams,
+    Citem, DeviceRevocationParams, DeviceSigningKey, DeviceWrapKey, Grant, JitterPolicy,
+};
+use keytog_core::container::{
+    ObjectContext, ObjectId, ZoneId, chunk_count_for_len, padded_chunk_count, seal_object,
+};
+use keytog_core::keys::{EpochKey, ObjectDek};
+use serde::Serialize;
+
+use crate::cli::{CastleCommand, CastleWriteArgs};
+use crate::commands::{
+    bounded_payload, consequence, print_json, read_payload_bytes, require_list_limit,
+    require_typed_confirmation, unix_now, write_protected_output,
+};
+use crate::error::CliError;
+use crate::session::VaultSession;
+
+const MIME_ATTEMPTS: usize = 2;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WriteReport {
+    object_id: String,
+    item_rkey: Option<String>,
+    grant_rkey: Option<String>,
+    uploads: usize,
+    records: usize,
+    sharing: &'static str,
+    dry_run: bool,
+}
+
+/// Dispatches one Castle command.
+pub async fn run(
+    session: &VaultSession,
+    command: CastleCommand,
+    dry_run: bool,
+) -> Result<(), CliError> {
+    match command {
+        CastleCommand::Write(args) => write(session, &args, dry_run).await,
+        CastleCommand::AddMember(args) => add_member(session, &args, dry_run).await,
+        CastleCommand::AddDevice(args) => add_device(session, &args, dry_run).await,
+        CastleCommand::RevokeMember(args) => {
+            let expected = format!("revoke castle member {}", args.member);
+            require_typed_confirmation(args.confirm.as_deref(), &expected)?;
+            consequence(
+                "Stops access to future epochs. Earlier content may remain readable with retained keys or copies.",
+            );
+            revoke_member(session, &args.member, dry_run).await
+        }
+        CastleCommand::RevokeDevice(args) => {
+            let device = args
+                .device
+                .as_deref()
+                .ok_or_else(|| CliError::usage("revoke-device requires --device"))?;
+            let expected = format!("revoke castle device {device}");
+            require_typed_confirmation(args.confirm.as_deref(), &expected)?;
+            consequence(
+                "Stops access to future epochs. Earlier content may remain readable with retained keys or copies.",
+            );
+            revoke_device(session, &args.member, device, dry_run).await
+        }
+        CastleCommand::Rotate(args) => {
+            require_typed_confirmation(args.confirm.as_deref(), "rotate castle epoch")?;
+            consequence(
+                "Stops access to future epochs. Earlier content may remain readable with retained keys or copies.",
+            );
+            rotate(session, dry_run).await
+        }
+        CastleCommand::Grant(args) => {
+            grant(
+                session,
+                &args.recipient,
+                &args.rkey,
+                &args.dek_file,
+                dry_run,
+            )
+            .await
+        }
+        CastleCommand::Verify(_) => verify(session).await,
+        CastleCommand::List(args) => list(session, args.limit).await,
+        CastleCommand::Read(args) => read(session, &args.rkey, &args.output).await,
+    }
+}
+
+async fn write(
+    session: &VaultSession,
+    args: &CastleWriteArgs,
+    dry_run: bool,
+) -> Result<(), CliError> {
+    let state = session.castle_state().await?;
+    let checked = state.require_checked()?;
+    let (_, epoch_key) = session.castle_keys(&state)?;
+    let payload = read_payload_bytes(&args.payload_file, bounded_payload(true))?;
+    let mut header = CastlePayloadHeader::from_unix(unix_now(), "file")?;
+    header.name = args
+        .payload_file
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(ToString::to_string);
+    let plaintext = header.encode_with_content(&payload)?;
+    let object_id = CastleId::generate()?;
+    let dek = ObjectDek::generate()?;
+
+    if args.whole_castle {
+        consequence("Encrypted for active Castle members");
+        let padded = padded_chunk_count(chunk_count_for_len(
+            u64::try_from(plaintext.len()).map_err(|_| CliError::internal("payload too large"))?,
+        )?)?;
+        if padded > 2 {
+            return Err(CliError::new(
+                crate::error::ExitCode::ResourceLimit,
+                "Castle payload exceeds the CLI session budget",
+            ));
+        }
+        let attempts = u8::try_from(MIME_ATTEMPTS).unwrap_or(2);
+        let budget = u16::try_from(padded)
+            .map_err(|_| CliError::internal("Castle chunk budget"))?
+            .saturating_mul(u16::from(attempts));
+        let cadence = CastleCadence::new(budget, 1, attempts, jitter()?)?;
+        let plan = cadence.plan_session(&[padded], &[])?;
+        let real = [CastleRealObject {
+            object_id,
+            plaintext: &plaintext,
+            dek: &dek,
+            signer: &session.device,
+        }];
+        let delay = TokioSessionDelay;
+        let executor = CastleSessionExecutor::new(&delay);
+        if dry_run {
+            return print_json(&WriteReport {
+                object_id: object_id.to_text(),
+                item_rkey: None,
+                grant_rkey: None,
+                uploads: 0,
+                records: 0,
+                sharing: "whole-castle",
+                dry_run,
+            });
+        }
+        let outcome = executor
+            .execute(
+                &session.adapter,
+                &session.town_pin,
+                &checked,
+                &plan,
+                &jitter()?,
+                &epoch_key,
+                &real,
+                &[] as &[CastleExistingObject<'_>],
+            )
+            .await?;
+        print_json(&WriteReport {
+            object_id: object_id.to_text(),
+            item_rkey: outcome.items().first().map(|item| item.rkey().to_text()),
+            grant_rkey: None,
+            uploads: outcome.uploads(),
+            records: outcome.records(),
+            sharing: "whole-castle",
+            dry_run,
+        })
+    } else {
+        consequence("Encrypted for the selected Castle recipient only");
+        let recipient = args
+            .recipient
+            .as_deref()
+            .ok_or_else(|| CliError::usage("--recipient is required"))?;
+        let recipient = CastleId::from_text(recipient)?;
+        let head = state.head().verified(&session.town_pin)?;
+        let context = ObjectContext {
+            vault_id: session.town_pin.vault_id(),
+            zone_id: ZoneId::Castle,
+            epoch: state.head().epoch(),
+            object_id: ObjectId::new(*object_id.as_bytes()),
+        };
+        let sealing_plaintext = plaintext.clone();
+        let sealing_dek = ObjectDek::from_bytes(*dek.expose_secret());
+        let sealing_context = context;
+        let blobs = keytog_atproto::store_object_with_fixed_mime_attempts(
+            &session.adapter,
+            move || {
+                let sealed = seal_object(&sealing_plaintext, &sealing_dek, &sealing_context)?;
+                Ok(sealed.chunks().to_vec())
+            },
+            MIME_ATTEMPTS,
+        )
+        .await?;
+        if dry_run {
+            return print_json(&WriteReport {
+                object_id: object_id.to_text(),
+                item_rkey: None,
+                grant_rkey: None,
+                uploads: 0,
+                records: 0,
+                sharing: "recipient-only",
+                dry_run,
+            });
+        }
+        let delay = TokioSessionDelay;
+        delay
+            .delay(
+                jitter()?
+                    .sample()
+                    .map_err(|_| CliError::internal("jitter"))?,
+            )
+            .await;
+        let item =
+            Citem::seal_mousehole(&session.town_pin, &head, &session.device, object_id, blobs)?;
+        CastleRepository::append_item(&session.adapter, &session.town_pin, &checked, &item).await?;
+        let grant = Grant::seal(
+            &session.town_pin,
+            &head,
+            &session.device,
+            &item,
+            recipient,
+            &dek,
+        )?;
+        CastleRepository::append_grant(
+            &session.adapter,
+            &session.town_pin,
+            &checked,
+            &item,
+            &grant,
+        )
+        .await?;
+        if let Some(path) = &args.dek_out {
+            let bytes = crate::vault::encode_base64(dek.expose_secret());
+            crate::vault::write_new_owner_only(path, bytes.as_bytes(), "object DEK")?;
+        }
+        print_json(&WriteReport {
+            object_id: object_id.to_text(),
+            item_rkey: Some(item.rkey().to_text()),
+            grant_rkey: Some(grant.rkey().to_text()),
+            uploads: MIME_ATTEMPTS,
+            records: 2,
+            sharing: "recipient-only",
+            dry_run,
+        })
+    }
+}
+
+async fn add_member(
+    session: &VaultSession,
+    args: &crate::cli::CastleMemberArgs,
+    dry_run: bool,
+) -> Result<(), CliError> {
+    let state = session.castle_state().await?;
+    let checked = state.require_checked()?;
+    let (_, epoch_key) = session.castle_keys(&state)?;
+    let member_id = CastleId::from_text(&args.member)?;
+    let device_id = CastleId::from_text(&args.device)?;
+    let new_signer = read_seed_key(&args.device_signing_key_file)?;
+    let new_wrap = read_seed_wrap_key(&args.device_wrap_key_file)?;
+    let next_seq = state
+        .head()
+        .head_seq()
+        .checked_add(1)
+        .ok_or_else(|| CliError::verification("Castle sequence overflow"))?;
+    let puk = keytog_core::castle::Puk::generate()?;
+    let member = CastleMember::new(
+        member_id,
+        CastleId::generate()?,
+        &puk.public_key(),
+        1,
+        next_seq,
+    );
+    let device = CastleDevice::new(
+        device_id,
+        member_id,
+        &new_signer.public_key(),
+        &new_wrap.public_key(),
+        next_seq,
+    );
+    let successor =
+        state
+            .head()
+            .add_member(&session.town_pin, &session.tak, member, vec![device])?;
+    let verified = successor.verified(&session.town_pin)?;
+    let cenvelope = keytog_core::castle::Cenvelope::seal(
+        &session.town_pin,
+        &verified,
+        &session.device,
+        member_id,
+        &epoch_key,
+    )?;
+    let device_envelope = keytog_core::castle::DeviceEnvelope::seal(
+        &session.town_pin,
+        &verified,
+        &new_signer,
+        device_id,
+        &puk,
+    )?;
+    if !dry_run {
+        CastleRepository::update_head(
+            &session.adapter,
+            &session.town_pin,
+            &session.castle_store,
+            &checked,
+            CastleUpdate {
+                head: &successor,
+                cenvelopes: std::slice::from_ref(&cenvelope),
+                device_envelopes: std::slice::from_ref(&device_envelope),
+                rotations: &[],
+                epoch_links: &[],
+            },
+        )
+        .await?;
+    }
+    print_json(&serde_json::json!({
+        "memberId": member_id.to_text(),
+        "deviceId": device_id.to_text(),
+        "headSeq": successor.head_seq(),
+        "dryRun": dry_run,
+    }))
+}
+
+async fn add_device(
+    session: &VaultSession,
+    args: &crate::cli::CastleDeviceArgs,
+    dry_run: bool,
+) -> Result<(), CliError> {
+    let state = session.castle_state().await?;
+    let checked = state.require_checked()?;
+    let (puk, _) = session.castle_keys(&state)?;
+    let member_id = CastleId::from_text(&args.member)?;
+    if member_id != session.castle_member_id()? {
+        return Err(CliError::config(
+            "adding a device to another member requires that member's current PUK",
+        ));
+    }
+    let next_seq = state
+        .head()
+        .head_seq()
+        .checked_add(1)
+        .ok_or_else(|| CliError::verification("Castle sequence overflow"))?;
+    let device_id = CastleId::from_text(&args.device)?;
+    let new_signer = read_seed_key(&args.device_signing_key_file)?;
+    let new_wrap = read_seed_wrap_key(&args.device_wrap_key_file)?;
+    let device = CastleDevice::new(
+        device_id,
+        member_id,
+        &new_signer.public_key(),
+        &new_wrap.public_key(),
+        next_seq,
+    );
+    let successor = state
+        .head()
+        .add_device(&session.town_pin, &session.tak, device)?;
+    let verified = successor.verified(&session.town_pin)?;
+    let envelope = keytog_core::castle::DeviceEnvelope::seal(
+        &session.town_pin,
+        &verified,
+        &session.device,
+        device_id,
+        &puk,
+    )?;
+    if !dry_run {
+        CastleRepository::update_head(
+            &session.adapter,
+            &session.town_pin,
+            &session.castle_store,
+            &checked,
+            CastleUpdate {
+                head: &successor,
+                cenvelopes: &[],
+                device_envelopes: std::slice::from_ref(&envelope),
+                rotations: &[],
+                epoch_links: &[],
+            },
+        )
+        .await?;
+    }
+    print_json(&serde_json::json!({
+        "memberId": member_id.to_text(),
+        "deviceId": device_id.to_text(),
+        "headSeq": successor.head_seq(),
+        "dryRun": dry_run,
+    }))
+}
+
+async fn revoke_member(
+    session: &VaultSession,
+    member_text: &str,
+    dry_run: bool,
+) -> Result<(), CliError> {
+    let state = session.castle_state().await?;
+    let checked = state.require_checked()?;
+    let (_, epoch_key) = session.castle_keys(&state)?;
+    let member_id = CastleId::from_text(member_text)?;
+    let next_epoch = EpochKey::generate(state.head().epoch() + 1)?;
+    let plan = state.head().verified(&session.town_pin)?.revoke_member(
+        CastleRotationParams {
+            trust_pin: &session.town_pin,
+            tak: &session.tak,
+            principal_signer: &session.device,
+            current_epoch_key: &epoch_key,
+            next_epoch_key: &next_epoch,
+        },
+        member_id,
+    )?;
+    if !dry_run {
+        CastleRepository::update_head(
+            &session.adapter,
+            &session.town_pin,
+            &session.castle_store,
+            &checked,
+            CastleUpdate {
+                head: plan.head(),
+                cenvelopes: plan.cenvelopes(),
+                device_envelopes: &[],
+                rotations: &[],
+                epoch_links: std::slice::from_ref(plan.epoch_link()),
+            },
+        )
+        .await?;
+    }
+    print_json(&serde_json::json!({
+        "memberId": member_id.to_text(),
+        "epoch": plan.head().epoch(),
+        "headSeq": plan.head().head_seq(),
+        "dryRun": dry_run,
+    }))
+}
+
+async fn revoke_device(
+    session: &VaultSession,
+    member_text: &str,
+    device_text: &str,
+    dry_run: bool,
+) -> Result<(), CliError> {
+    let state = session.castle_state().await?;
+    let checked = state.require_checked()?;
+    let (puk, epoch_key) = session.castle_keys(&state)?;
+    let member_id = CastleId::from_text(member_text)?;
+    if member_id != session.castle_member_id()? {
+        return Err(CliError::config(
+            "revoking another member's device requires that member's current PUK",
+        ));
+    }
+    let device_id = CastleId::from_text(device_text)?;
+    let next_epoch = EpochKey::generate(state.head().epoch() + 1)?;
+    let next_puk = keytog_core::castle::Puk::generate()?;
+    let previous = state.head().verified(&session.town_pin)?;
+    let current_member = previous
+        .member(member_id)
+        .ok_or_else(|| CliError::verification("unknown Castle member"))?;
+    let plan = previous.revoke_device(
+        DeviceRevocationParams {
+            epoch: CastleRotationParams {
+                trust_pin: &session.town_pin,
+                tak: &session.tak,
+                principal_signer: &session.device,
+                current_epoch_key: &epoch_key,
+                next_epoch_key: &next_epoch,
+            },
+            member_signer: &session.device,
+            from_puk_id: current_member.puk_id(),
+            current_puk: &puk,
+            next_puk: &next_puk,
+        },
+        device_id,
+    )?;
+    if !dry_run {
+        CastleRepository::update_head(
+            &session.adapter,
+            &session.town_pin,
+            &session.castle_store,
+            &checked,
+            CastleUpdate {
+                head: plan.head(),
+                cenvelopes: plan.rotation().cenvelopes(),
+                device_envelopes: plan.device_envelopes(),
+                rotations: std::slice::from_ref(plan.puk_rotation()),
+                epoch_links: std::slice::from_ref(plan.rotation().epoch_link()),
+            },
+        )
+        .await?;
+    }
+    print_json(&serde_json::json!({
+        "memberId": member_id.to_text(),
+        "deviceId": device_id.to_text(),
+        "epoch": plan.head().epoch(),
+        "headSeq": plan.head().head_seq(),
+        "dryRun": dry_run,
+    }))
+}
+
+async fn rotate(session: &VaultSession, dry_run: bool) -> Result<(), CliError> {
+    let state = session.castle_state().await?;
+    let checked = state.require_checked()?;
+    let (_, epoch_key) = session.castle_keys(&state)?;
+    let next_epoch = EpochKey::generate(state.head().epoch() + 1)?;
+    let plan = state
+        .head()
+        .verified(&session.town_pin)?
+        .rotate_epoch(CastleRotationParams {
+            trust_pin: &session.town_pin,
+            tak: &session.tak,
+            principal_signer: &session.device,
+            current_epoch_key: &epoch_key,
+            next_epoch_key: &next_epoch,
+        })?;
+    if !dry_run {
+        CastleRepository::update_head(
+            &session.adapter,
+            &session.town_pin,
+            &session.castle_store,
+            &checked,
+            CastleUpdate {
+                head: plan.head(),
+                cenvelopes: plan.cenvelopes(),
+                device_envelopes: &[],
+                rotations: &[],
+                epoch_links: std::slice::from_ref(plan.epoch_link()),
+            },
+        )
+        .await?;
+    }
+    print_json(&serde_json::json!({
+        "epoch": plan.head().epoch(),
+        "headSeq": plan.head().head_seq(),
+        "dryRun": dry_run,
+    }))
+}
+
+async fn grant(
+    session: &VaultSession,
+    recipient_text: &str,
+    rkey: &str,
+    dek_file: &std::path::Path,
+    dry_run: bool,
+) -> Result<(), CliError> {
+    let state = session.castle_state().await?;
+    let checked = state.require_checked()?;
+    let (_, _) = session.castle_keys(&state)?;
+    let head = state.head().verified(&session.town_pin)?;
+    let record = session
+        .adapter
+        .get_record(keytog_core::castle::CITEM_TYPE, rkey)
+        .await?
+        .ok_or(CliError::from(keytog_atproto::StorageError::NotFound))?;
+    let value: serde_json::Value = record.value;
+    let object: Citem =
+        serde_json::from_value(value).map_err(|_| CliError::verification("invalid citem"))?;
+    object.verify(&session.town_pin, &head)?;
+    let dek = read_object_dek(dek_file)?;
+    let recipient = CastleId::from_text(recipient_text)?;
+    let grant = Grant::seal(
+        &session.town_pin,
+        &head,
+        &session.device,
+        &object,
+        recipient,
+        &dek,
+    )?;
+    if !dry_run {
+        CastleRepository::append_grant(
+            &session.adapter,
+            &session.town_pin,
+            &checked,
+            &object,
+            &grant,
+        )
+        .await?;
+    }
+    print_json(&serde_json::json!({
+        "grantRkey": grant.rkey().to_text(),
+        "dryRun": dry_run,
+    }))
+}
+
+async fn verify(session: &VaultSession) -> Result<(), CliError> {
+    let state = session.castle_state().await?;
+    print_json(&serde_json::json!({
+        "headSeq": state.head().head_seq(),
+        "headCid": state.head_cid(),
+        "epoch": state.head().epoch(),
+        "rollbackChecked": state.require_checked().is_ok(),
+        "cenvelopes": state.cenvelopes().len(),
+        "deviceEnvelopes": state.device_envelopes().len(),
+        "epochLinks": state.epoch_links().len(),
+        "items": state.grants().len().saturating_add(0),
+        "localCheckpointWarning": "Local checkpoint. Not an external witness.",
+    }))
+}
+
+async fn list(session: &VaultSession, limit: usize) -> Result<(), CliError> {
+    require_list_limit(limit)?;
+    let state = session.castle_state().await?;
+    let _checked = state.require_checked()?;
+    let mut items = Vec::new();
+    let mut cursor: Option<String> = None;
+    while items.len() < limit {
+        let page = session
+            .adapter
+            .list_records(keytog_core::castle::CITEM_TYPE, cursor.as_deref(), 100)
+            .await?;
+        if page.records.is_empty() {
+            break;
+        }
+        for record in page.records {
+            if items.len() >= limit {
+                break;
+            }
+            items.push(serde_json::json!({
+                "rkey": record.uri.rsplit('/').next().unwrap_or_default(),
+                "cid": record.cid,
+            }));
+        }
+        match page.cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    print_json(&serde_json::json!({ "items": items }))
+}
+
+async fn read(
+    session: &VaultSession,
+    rkey: &str,
+    output: &std::path::Path,
+) -> Result<(), CliError> {
+    let state = session.castle_state().await?;
+    let (puk, epoch_key) = session.castle_keys(&state)?;
+    let key_source = CastleKeySource {
+        epoch_key: &epoch_key,
+        member_id: session.castle_member_id()?,
+        puk: &puk,
+    };
+    let object = CastleRepository::load_object(
+        &session.adapter,
+        &session.town_pin,
+        &state,
+        rkey,
+        &key_source,
+        &keytog_atproto::CastleLoadLimits::default(),
+    )
+    .await?;
+    write_protected_output(output, object.content())?;
+    print_json(&serde_json::json!({
+        "rkey": rkey,
+        "objectId": object.item().object_id().to_text(),
+        "kind": object.header().kind,
+        "name": object.header().name,
+        "mediaType": object.header().media_type,
+        "bytes": object.content().len(),
+    }))
+}
+
+fn read_object_dek(path: &std::path::Path) -> Result<ObjectDek, CliError> {
+    let seed = read_seed_bytes(path, "object DEK")?;
+    Ok(ObjectDek::from_bytes(seed))
+}
+
+fn jitter() -> Result<JitterPolicy, CliError> {
+    Ok(JitterPolicy::new(1, 5)?)
+}
+
+fn read_seed_bytes(path: &std::path::Path, label: &str) -> Result<[u8; 32], CliError> {
+    let text = crate::vault::read_secret_text(path, label)?;
+    let decoded = data_encoding::BASE64
+        .decode(text.as_bytes())
+        .map_err(|_| CliError::config(format!("{label} is not base64")))?;
+    decoded
+        .try_into()
+        .map_err(|_| CliError::config(format!("{label} must be 32 bytes")))
+}
+
+fn read_seed_key(path: &std::path::Path) -> Result<DeviceSigningKey, CliError> {
+    DeviceSigningKey::from_seed(&read_seed_bytes(path, "device signing key")?)
+        .map_err(|_| CliError::config("invalid device signing key"))
+}
+
+fn read_seed_wrap_key(path: &std::path::Path) -> Result<DeviceWrapKey, CliError> {
+    Ok(DeviceWrapKey::from_seed(&read_seed_bytes(
+        path,
+        "device wrap key",
+    )?))
+}

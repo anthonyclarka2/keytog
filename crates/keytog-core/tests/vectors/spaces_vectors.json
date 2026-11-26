@@ -1,0 +1,56 @@
+{
+  "note": "Space verification vectors. HPKE is RFC 9180 P-256 export-only case 76 from the CFRG test-vector set; atproto_mac_export_pin is an independently computed HPKE export for info=atproto-mac over the same fixed keys. RFC 9421 vectors are Appendix B.2.4/B.2.5; hmac_sha256_sf is an independently computed Space MAC profile vector.",
+  "hpke": {
+    "rfc9180_p256_export_only": {
+      "mode": 0,
+      "kem_id": 16,
+      "kdf_id": 1,
+      "aead_id": 65535,
+      "info": "4f6465206f6e2061204772656369616e2055726e",
+      "ikmR": "c6638d8079a235ea4054885355a7caefee67151c6ff2a04f4ba26d099c3a8b02",
+      "skRm": "62c3868357a464f8461d03aa0182c7cebcde841036aea7230ddc7339f1088346",
+      "pkRm": "046c6bb9e1976402c692fef72552f4aaeedd83a5e5079de3d7ae732da0f397b15921fb9c52c9866affc8e29c0271a35937023a9245982ec18bab1eb157cf16fc33",
+      "ikmE": "3800bb050bb4882791fc6b2361d7adc2543e4e0abbac367cf00a0c4251844350",
+      "skEm": "2f18b059576a0ec5a17121c0fe7ec8f00ea86f7b046fa3889ac8f21f89dbd484",
+      "enc": "04d804370b7e24b94749eb1dc8df6d4d4a5d75f9effad01739ebcad5c54a40d57aaa8b4190fc124dbde2e4f1e1d1b012a3bc4038157dc29b55533a932306d8d38d",
+      "shared_secret": "7e5b6dd51bca56d4f30c95ff658af26c08eb0c073aa7180686cc4dbeabcb34f1",
+      "exporter_secret": "7c0347d69a219f33301056411e78672ae2d78698d10ee067f883ba266ef586a1",
+      "exports": [
+        {
+          "exporter_context": "",
+          "L": 32,
+          "exported_value": "8cf837d5bf1994f0fac3ee1faa671d07e9a38b7f6153bdbb8a66b90159ef7d13"
+        }
+      ]
+    },
+    "atproto_mac_export_pin": {
+      "private_key": "62c3868357a464f8461d03aa0182c7cebcde841036aea7230ddc7339f1088346",
+      "ephemeral_compressed": "03d804370b7e24b94749eb1dc8df6d4d4a5d75f9effad01739ebcad5c54a40d57a",
+      "info": "atproto-mac",
+      "exported": "2060e0558d1b34c10086bc137f849bb79ba59fcdc30544418e35c9cd301f0d0d"
+    }
+  },
+  "lt_hash": {
+    "empty_state_digest": "e5a00aa9991ac8a5ee3109844d84a55583bd20572ad3ffcd42792f3c36b183ad"
+  },
+  "rfc9421": {
+    "hmac_sha256": {
+      "secret_base64": "uzvJfB4u3N0Jy4T7NZ75MDVcr8zSTInedJtkgcu46YW4XByzNJjxBdtjUkdJPBtbmHhIDi6pcl8jsasjlTMtDQ==",
+      "signature_base": "\"date\": Tue, 20 Apr 2021 02:07:55 GMT\n\"@authority\": example.com\n\"content-type\": application/json\n\"@signature-params\": (\"date\" \"@authority\" \"content-type\");created=1618884473;keyid=\"test-shared-secret\"",
+      "signature": "pxcQw6G3AjtMBQjwo8XzkZf/bws5LelbaMk5rGIGtE8="
+    },
+    "hmac_sha256_sf": {
+      "secret_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "header_value": "ver=1, repo=\"did:example:alice\", space=\"at://did:example:forum/space/com.atmoboards.forum/general\", rev=\"3mwcj3b6uak2f\", data=:jPg31b8ZlPD6w+4fqmcdB+mji39hU727ima5AVnvfRM=:",
+      "dirty_header_value": "  ver=1,   repo=\"did:example:alice\",space=\"at://did:example:forum/space/com.atmoboards.forum/general\",  rev=\"3mwcj3b6uak2f\" , data=:jPg31b8ZlPD6w+4fqmcdB+mji39hU727ima5AVnvfRM=:  ",
+      "signature_input": "mac=(\"atproto-space-commit\";sf);keyid=\"did:key:zDnaerDaTF5BXEavCrfRZEk316dpbLsfPDZ3WJ5hRTPFU2169\";tag=\"atproto-space-commit\"",
+      "signature": "mac=:3F4FgQceVyO2xBjc1I1zT3cEZC1T5drYIIMwFoc2NLk=:"
+    },
+    "ecdsa_p256_sha256": {
+      "public_key_sec1": "04a885586552c2acf6471878cfd7b0935b4ffe0fd2dfc341248ea17bc41e058af031ce2737d2d30ce0617e851e83c61ef5679d151867657649035d90a74cd9e85d",
+      "signature_base": "\"@status\": 200\n\"content-type\": application/json\n\"content-digest\": sha-512=:mEWXIS7MaLRuGgxOBdODa3xqM1XdEvxoYhvlCFJ41QJgJc4GTsPp29l5oGX69wWdXymyU0rjJuahq4l5aGgfLQ==:\n\"content-length\": 23\n\"@signature-params\": (\"@status\" \"content-type\" \"content-digest\" \"content-length\");created=1618884473;keyid=\"test-key-ecc-p256\"",
+      "signature_high_s": "c0d9925008706f92f1b4eb4ea4d6ba5b9c63d3aee6e6116b8f45d0e1fbe96822f1d0d2a87203eab8b8326a19f30e70c0532e5e09d95850490b223fb7da889ab3",
+      "signature_low_s": "c0d9925008706f92f1b4eb4ea4d6ba5b9c63d3aee6e6116b8f45d0e1fbe968220e2f2d568dfc154847cd95e60cf18f3f69b89ca3cdbf4e3be8978b0b21da8a9e"
+    }
+  }
+}

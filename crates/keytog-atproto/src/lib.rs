@@ -7,6 +7,7 @@
 
 pub mod anchor_store;
 mod append_log;
+pub mod backup;
 pub mod castle_checkpoint;
 pub mod castle_repo;
 pub mod castle_session;
@@ -15,12 +16,20 @@ pub mod keep_checkpoint;
 pub mod keep_repo;
 pub mod keep_session;
 pub mod local;
+pub mod lock;
 pub mod mime;
+pub mod oauth;
 pub mod pds;
+pub mod space;
 pub mod storage;
+pub mod sync;
 pub mod town_repo;
 
 pub use anchor_store::{AnchorPublisher, FileAnchorPublisher};
+pub use backup::{
+    CastleRestoreVerify, KeepRestoreVerify, RestoreVerifyContext, TransferVerifyContext,
+    backup_vault, plan_backup, restore_vault, verify_backup,
+};
 pub use castle_checkpoint::{
     CastleHeadStore, FileCastleHeadStore, MAX_CASTLE_HEAD_LOG_BYTES, StoredCastleHead,
 };
@@ -44,21 +53,32 @@ pub use keep_repo::{
 pub use keep_session::{
     KeepExistingObject, KeepRealObject, KeepSessionExecutor, KeepSessionOutcome,
 };
+pub use keytog_core::star::extract_atproto_kem_key;
 pub use local::{
     LOCAL_RECORD_ARCHIVE_VERSION, LOCAL_RECORD_INDEX_NSID, LocalRecordArchive,
     LocalRecordArchiveFormat, LocalRecordArchiveLimits, LocalReplicaAdapter,
     REPLICA_FORMAT_VERSION, RepoArchive, RepoFormat,
 };
+pub use lock::FileLock;
 pub use mime::{
     DEFAULT_MIME_ATTEMPTS, GENERIC_MIME, create_record_with_fixed_mime_attempts,
     create_record_with_sealed_blob, store_blob_with_mime_gate,
     store_object_with_fixed_mime_attempts,
 };
-pub use pds::{PdsConfig, PdsTimeouts, PublicPdsAdapter, ResponseLimits};
+pub use oauth::{
+    DpopKey, DpopSession, OAuthLoginConfig, PdsAuth, SessionStatus, SessionV2, oauth_login,
+    space_scope,
+};
+pub use pds::{PdsConfig, PdsTimeouts, PublicPdsAdapter, ResponseLimits, extract_atproto_repo_key};
+pub use space::{
+    CASTLE_SPACE_TYPE, KEEP_SPACE_TYPE, SpaceCommitMacHeaders, SpaceConfig, SpaceCredential,
+    SpaceInfo, SpaceMember, SpacePdsAdapter, SpacePolicy,
+};
 pub use storage::{
     BlobRef, MAX_PAGE_SIZE, MemoryAdapter, RecordPage, RecordRef, RecordWrite, StorageAdapter,
     StorageError, StoreRevision, StoredRecord, check_record_limits, json_depth, json_nodes,
     parse_at_uri, parse_cid, parse_raw_cid, validate_collection, validate_limit,
     validate_mime_type, validate_path, validate_repository_did, validate_rkey,
 };
+pub use sync::sync_replica;
 pub use town_repo::{TownLoadLimits, TownRepository};

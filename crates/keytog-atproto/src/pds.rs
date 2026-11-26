@@ -262,6 +262,45 @@ impl fmt::Debug for PublicPdsAdapter {
 }
 
 impl PublicPdsAdapter {
+    /// Logs in with either configured auth variant.
+    ///
+    /// [`crate::oauth::PdsAuth::AppPassword`] uses the Phase 2 app-password session.
+    /// [`crate::oauth::PdsAuth::OAuthDpop`] is rejected here because OAuth sessions are
+    /// DPoP-bound and must use [`crate::oauth::DpopSession`]; this adapter never
+    /// downgrades an OAuth session to a Bearer session.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors documented by [`Self::login`], and
+    /// [`StorageError::Config`] for [`crate::oauth::PdsAuth::OAuthDpop`].
+    pub async fn login_with_auth(
+        base_url: &str,
+        expected_did: &str,
+        auth: crate::oauth::PdsAuth,
+        response_limits: ResponseLimits,
+        validate_writes: bool,
+    ) -> Result<Self, StorageError> {
+        match auth {
+            crate::oauth::PdsAuth::AppPassword {
+                identifier,
+                app_password,
+            } => {
+                Self::login(PdsConfig::new(
+                    base_url,
+                    &identifier,
+                    app_password.as_str(),
+                    expected_did,
+                    response_limits,
+                    validate_writes,
+                )?)
+                .await
+            }
+            crate::oauth::PdsAuth::OAuthDpop { .. } => Err(StorageError::Config(
+                "OAuth DPoP sessions must use DpopSession",
+            )),
+        }
+    }
+
     /// Logs in with an app password and binds the session to the expected DID.
     ///
     /// # Errors
@@ -366,6 +405,34 @@ impl PublicPdsAdapter {
             format: crate::local::RepoFormat::AtprotoRepoCarV1,
             bytes,
         })
+    }
+
+    /// Fetches the repository CAR and verifies its v3 commit and strict MST.
+    ///
+    /// The `#atproto` key must come from an independently resolved DID
+    /// document, never from the export host or the CAR itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::CommitVerification`] for a commit or MST
+    /// failure, plus the usual export errors.
+    pub async fn export_repo_verified(
+        &self,
+        repo_signing_key: &keytog_core::car::RepoVerifyingKey,
+        limits: &keytog_core::car::CarLimits,
+    ) -> Result<(RepoArchive, keytog_core::car::OwnedVerifiedRepoCar), StorageError> {
+        let archive = self.export_repo().await?;
+        let owned = {
+            let verified = keytog_core::car::verify_repo_car(
+                &archive.bytes,
+                &self.repository_did,
+                repo_signing_key,
+                limits,
+            )
+            .map_err(|_| StorageError::CommitVerification)?;
+            keytog_core::car::OwnedVerifiedRepoCar::from(verified)
+        };
+        Ok((archive, owned))
     }
 
     async fn apply_writes_with_swap(
@@ -668,6 +735,14 @@ impl StorageAdapter for PublicPdsAdapter {
         Some(&self.repository_did)
     }
 
+    /// `PdsConfig` carries no vault binding, so this returns `None`.
+    ///
+    /// A vault ID read from a PDS record or response is attacker-controlled
+    /// metadata, not a trusted binding; callers pin the vault separately.
+    fn vault_id(&self) -> Option<&str> {
+        None
+    }
+
     async fn get_record(
         &self,
         collection: &str,
@@ -938,7 +1013,10 @@ struct LatestCommitResponse {
     cid: String,
 }
 
-async fn read_bounded(mut response: Response, max_bytes: usize) -> Result<Vec<u8>, StorageError> {
+pub(crate) async fn read_bounded(
+    mut response: Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, StorageError> {
     if response
         .content_length()
         .is_some_and(|length| length > max_bytes as u64)
@@ -955,7 +1033,7 @@ async fn read_bounded(mut response: Response, max_bytes: usize) -> Result<Vec<u8
     Ok(bytes)
 }
 
-fn parse_xrpc_error(bytes: &[u8]) -> (String, String) {
+pub(crate) fn parse_xrpc_error(bytes: &[u8]) -> (String, String) {
     #[derive(Deserialize)]
     struct ErrorBody {
         error: String,
@@ -970,7 +1048,7 @@ fn parse_xrpc_error(bytes: &[u8]) -> (String, String) {
 
 /// Redacts known secrets, strips terminal control characters, and bounds the
 /// length of a server-supplied error message.
-fn redact(message: &str, secrets: &[&str]) -> String {
+pub(crate) fn redact(message: &str, secrets: &[&str]) -> String {
     let mut message = message.to_string();
     for secret in secrets {
         if !secret.is_empty() {
@@ -999,17 +1077,23 @@ fn redact_error(error: StorageError, secrets: &[&str]) -> StorageError {
     }
 }
 
-fn validate_base_url(base_url: &str) -> Result<(), StorageError> {
+pub(crate) fn validate_base_url(base_url: &str) -> Result<(), StorageError> {
     let url = Url::parse(base_url).map_err(|_| StorageError::Config("invalid base URL"))?;
+    validate_endpoint(&url, false)
+}
+
+/// Validates an absolute endpoint URL.
+///
+/// HTTPS is required outside loopback. A base URL additionally rejects
+/// credentials, a query, a fragment, and a non-root path.
+pub(crate) fn validate_endpoint(url: &Url, allow_path: bool) -> Result<(), StorageError> {
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(StorageError::Config(
-            "base URL must not contain credentials",
-        ));
+        return Err(StorageError::Config("URL must not contain credentials"));
     }
     if url.query().is_some() || url.fragment().is_some() {
-        return Err(StorageError::Config("base URL must not contain a query"));
+        return Err(StorageError::Config("URL must not contain a query"));
     }
-    if url.path() != "/" && !url.path().is_empty() {
+    if !allow_path && url.path() != "/" && !url.path().is_empty() {
         return Err(StorageError::Config("base URL must not contain a path"));
     }
     match url.scheme() {
@@ -1021,10 +1105,58 @@ fn validate_base_url(base_url: &str) -> Result<(), StorageError> {
     }
 }
 
-fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     host.eq_ignore_ascii_case("localhost")
         || IpAddr::from_str(host).is_ok_and(|address| address.is_loopback())
+}
+
+/// Extracts the `#atproto` repository signing key from a DID document.
+///
+/// The document must come from independently resolved DID state. An absent,
+/// duplicated, non-`Multikey`, or unsupported-curve entry fails closed.
+///
+/// # Errors
+///
+/// Returns [`StorageError::Config`] for a missing or malformed entry and
+/// [`StorageError::CommitVerification`] for an unsupported curve.
+pub fn extract_atproto_repo_key(
+    did_document: &serde_json::Value,
+) -> Result<keytog_core::car::RepoVerifyingKey, StorageError> {
+    let methods = did_document
+        .get("verificationMethod")
+        .and_then(serde_json::Value::as_array)
+        .ok_or(StorageError::Config(
+            "DID document has no verificationMethod",
+        ))?;
+    let mut found = None;
+    for method in methods {
+        let id = method
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if !id.ends_with("#atproto") {
+            continue;
+        }
+        if found.is_some() {
+            return Err(StorageError::Config("duplicate #atproto key"));
+        }
+        if method.get("type").and_then(serde_json::Value::as_str) != Some("Multikey") {
+            return Err(StorageError::Config("#atproto key is not a Multikey"));
+        }
+        let multibase = method
+            .get("publicKeyMultibase")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(StorageError::Config(
+                "#atproto key has no publicKeyMultibase",
+            ))?;
+        let did_key = format!("did:key:{multibase}");
+        found = Some(
+            keytog_core::car::RepoVerifyingKey::from_did_key(&did_key)
+                .map_err(|_| StorageError::CommitVerification)?,
+        );
+    }
+    found.ok_or(StorageError::Config("DID document has no #atproto key"))
 }
 
 #[cfg(test)]

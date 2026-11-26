@@ -1,6 +1,6 @@
 # Phase 5 Parallel Split
 
-**Status:** Planned 2026-11-09; revised 2026-11-22 after the file integrity and security review.
+**Status:** Planned 2026-11-09; revised 2026-11-22 after the file integrity and security review. Track A 5.A1–5.A6 and Track B 5.B2/5.B4/5.B5 (CAR path)/5.B6 (local drill) are in `opencode-phase-5` as of 2026-11-23; 5.B2b/5.B3 are under review.
 **Execution base:** `dev` containing this revised plan; both worktrees start there.
 **Plan:** `plans/PHASE-5.md` and [the integrity review](REVIEW-2026-11-22-PHASE-5-INTEGRITY.md).
 

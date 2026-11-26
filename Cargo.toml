@@ -14,19 +14,26 @@ publish = false
 [workspace.dependencies]
 async-trait = "0.1.92"
 atproto-dasl = { version = "0.14.5", default-features = false }
+blake3 = "1.8.7"
 chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+clap = { version = "4.6.7", features = ["derive"] }
 crc32fast = "1.4.2"
 data-encoding = "2.11.1"
 getrandom = { version = "0.4.3", features = ["sys_rng"] }
 hex = "0.4.3"
-hpke = "0.15.1"
+hmac = "0.13.0"
+# nistp enables DHKEM(P-256, HKDF-SHA256) for Space MAC secret export.
+hpke = { version = "0.15.1", features = ["nistp"] }
 keytog-core = { path = "crates/keytog-core" }
+keytog-atproto = { path = "crates/keytog-atproto" }
 libc = "0.2.191"
 multibase = "0.9.3"
 # >= 0.14.0 for RUSTSEC-2026-0387: p256 0.13 pulled crypto-bigint 0.5.
 p256 = { version = "0.14.0", features = ["ecdsa"] }
 rand_chacha = "0.10.0"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "json", "http2", "charset", "stream", "system-proxy"] }
+# Safe geteuid() for lock-file ownership checks under `unsafe_code = "forbid"`.
+rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"
 sha2 = "0.11.1"

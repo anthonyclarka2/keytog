@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::append_log;
+use crate::lock::{FileLock, lock_path_for};
 use crate::storage::StorageError;
 
 /// Default maximum bytes read from or written to a local Keep checkpoint.
@@ -205,6 +206,9 @@ pub trait KeepHeadStore: Send + Sync {
 pub struct FileKeepHeadStore {
     path: PathBuf,
     lock: Mutex<()>,
+    // Held for the lifetime of the store; dropping it releases the lock.
+    #[allow(dead_code)]
+    file_lock: FileLock,
     trust_pin: KeepTrustPin,
     max_bytes: u64,
 }
@@ -214,8 +218,9 @@ impl FileKeepHeadStore {
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::InvalidPath`] for a symlink or non-file, and the
-    /// usual I/O errors otherwise.
+    /// Returns [`StorageError::InvalidPath`] for a symlink or non-file,
+    /// [`StorageError::Conflict`] when another head store holds
+    /// `<path>.lock`, and the usual I/O errors otherwise.
     pub async fn open(path: &Path, trust_pin: &KeepTrustPin) -> Result<Self, StorageError> {
         Self::open_with_cap(path, trust_pin, MAX_KEEP_CHECKPOINT_BYTES).await
     }
@@ -225,21 +230,26 @@ impl FileKeepHeadStore {
     /// A verified remote head that cannot be appended because the log is full
     /// is still returned by [`crate::KeepRepository::load_state`] with
     /// [`keytog_core::keep::KeepCheckpointStatus::Capacity`]; the cap bounds
-    /// the local rollback window, not readability.
+    /// the local rollback window, not readability. The store holds an exclusive
+    /// interprocess [`FileLock`] on `<path>.lock` for its whole lifetime.
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::InvalidPath`] for a symlink or non-file, and the
-    /// usual I/O errors otherwise.
+    /// Returns [`StorageError::InvalidPath`] for a symlink or non-file,
+    /// [`StorageError::Conflict`] when another head store holds the lock, and
+    /// the usual I/O errors otherwise.
     pub async fn open_with_cap(
         path: &Path,
         trust_pin: &KeepTrustPin,
         max_bytes: u64,
     ) -> Result<Self, StorageError> {
+        append_log::ensure_parent(path).await?;
+        let file_lock = FileLock::acquire(&lock_path_for(path))?;
         append_log::open_or_create(path).await?;
         Ok(Self {
             path: path.to_path_buf(),
             lock: Mutex::new(()),
+            file_lock,
             trust_pin: trust_pin.clone(),
             max_bytes,
         })
@@ -512,6 +522,9 @@ pub trait KeepIndexStore: Send + Sync {
 pub struct FileKeepIndexStore {
     path: PathBuf,
     lock: Mutex<()>,
+    // Held for the lifetime of the store; dropping it releases the lock.
+    #[allow(dead_code)]
+    file_lock: FileLock,
     trust_pin: KeepTrustPin,
     max_bytes: u64,
 }
@@ -521,27 +534,35 @@ impl FileKeepIndexStore {
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::InvalidPath`] for a symlink or non-file, and the
-    /// usual I/O errors otherwise.
+    /// Returns [`StorageError::InvalidPath`] for a symlink or non-file,
+    /// [`StorageError::Conflict`] when another index store holds
+    /// `<path>.lock`, and the usual I/O errors otherwise.
     pub async fn open(path: &Path, trust_pin: &KeepTrustPin) -> Result<Self, StorageError> {
         Self::open_with_cap(path, trust_pin, MAX_KEEP_CHECKPOINT_BYTES).await
     }
 
     /// Opens or creates a checkpoint at `path` with an explicit byte cap.
     ///
+    /// The store holds an exclusive interprocess [`FileLock`] on `<path>.lock`
+    /// for its whole lifetime.
+    ///
     /// # Errors
     ///
-    /// Returns [`StorageError::InvalidPath`] for a symlink or non-file, and the
-    /// usual I/O errors otherwise.
+    /// Returns [`StorageError::InvalidPath`] for a symlink or non-file,
+    /// [`StorageError::Conflict`] when another index store holds the lock, and
+    /// the usual I/O errors otherwise.
     pub async fn open_with_cap(
         path: &Path,
         trust_pin: &KeepTrustPin,
         max_bytes: u64,
     ) -> Result<Self, StorageError> {
+        append_log::ensure_parent(path).await?;
+        let file_lock = FileLock::acquire(&lock_path_for(path))?;
         append_log::open_or_create(path).await?;
         Ok(Self {
             path: path.to_path_buf(),
             lock: Mutex::new(()),
+            file_lock,
             trust_pin: trust_pin.clone(),
             max_bytes,
         })

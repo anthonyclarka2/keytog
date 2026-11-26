@@ -1,0 +1,866 @@
+//! Verified backup and restore across storage adapters.
+//!
+//! A manifest is an inventory, not a trust root. `backup_vault` captures one
+//! source view, validates every record and blob, stages blobs before records on
+//! the destination (Rule B1), and edits only an empty destination. `restore_vault`
+//! re-validates the source against the manifest, refuses a non-empty target,
+//! verifies every destination CID, runs the zone verifiers with disposable
+//! checkpoint state, and compares independently supplied sample digests.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use async_trait::async_trait;
+use keytog_core::backup::{
+    BackupBlobEntry, BackupLimits, BackupManifest, BackupRecordEntry, RestoreReport,
+    SampleEvidence, referenced_blob_refs, require_blob_inventory, verify_record_entry_with,
+};
+use keytog_core::castle::{CastleId, Puk};
+use keytog_core::container::ZoneId;
+use keytog_core::datamodel;
+use keytog_core::keep::KeepTrustPin;
+use keytog_core::keys::EpochKey;
+use keytog_core::town::{TownAnchor, TownTrustPin};
+use serde_json::Value;
+
+use crate::anchor_store::AnchorPublisher;
+use crate::castle_checkpoint::{CastleHeadStore, StoredCastleHead};
+use crate::castle_repo::{CastleKeySource, CastleLoadLimits, CastleRepository};
+use crate::keep_checkpoint::{KeepHeadStore, KeepIndexStore, StoredKeepHead, StoredKeepIndex};
+use crate::keep_repo::{KeepKeySource, KeepLoadLimits, KeepRepository};
+use crate::storage::{RecordWrite, StorageAdapter, StorageError, parse_at_uri};
+use crate::town_repo::{TownLoadLimits, TownRepository};
+
+/// Trusted identity and pins for a transfer.
+pub struct TransferVerifyContext<'a> {
+    /// Expected vault identifier.
+    pub vault_id: &'a str,
+    /// Expected repository DID.
+    pub repository_did: &'a str,
+    /// Expected record namespace.
+    pub namespace: &'a str,
+    /// Town trust pin, when the source carries a Town.
+    pub town_pin: Option<&'a TownTrustPin>,
+    /// Castle trust pin, when the source carries a Castle.
+    pub castle_pin: Option<&'a TownTrustPin>,
+    /// Keep trust pin, when the source carries a Keep.
+    pub keep_pin: Option<&'a KeepTrustPin>,
+}
+
+/// Protected keys and independent sample evidence for a Castle restore.
+pub struct CastleRestoreVerify<'a> {
+    /// Castle trust pin.
+    pub trust_pin: &'a TownTrustPin,
+    /// Caller's current epoch key.
+    pub epoch_key: &'a EpochKey,
+    /// Caller's member identifier.
+    pub member_id: CastleId,
+    /// Caller's member PUK.
+    pub puk: &'a Puk,
+    /// Independently captured `(rkey, SHA-256(content))` samples.
+    pub samples: &'a [(String, [u8; 32])],
+}
+
+/// Protected keys and independent sample evidence for a Keep restore.
+pub struct KeepRestoreVerify<'a> {
+    /// Keep trust pin.
+    pub trust_pin: &'a KeepTrustPin,
+    /// Caller's current Keep epoch key.
+    pub epoch_key: &'a EpochKey,
+    /// Independently captured `(rkey, SHA-256(content))` samples.
+    pub samples: &'a [(String, [u8; 32])],
+}
+
+/// Restore verification inputs.
+pub struct RestoreVerifyContext<'a> {
+    /// Identity and pins.
+    pub transfer: TransferVerifyContext<'a>,
+    /// Castle keys and sample evidence.
+    pub castle: Option<CastleRestoreVerify<'a>>,
+    /// Keep keys and sample evidence.
+    pub keep: Option<KeepRestoreVerify<'a>>,
+}
+
+/// A captured source view with exact record bytes and blob sizes.
+pub(crate) struct SourceView {
+    pub(crate) records: Vec<(String, String, Value)>,
+    pub(crate) blobs: BTreeMap<String, u64>,
+    pub(crate) manifest: BackupManifest,
+}
+
+/// Copies one verified source view into an empty destination.
+///
+/// # Errors
+///
+/// Returns [`StorageError::Conflict`] for a non-empty destination or aliased
+/// identity, [`StorageError::Config`] for a pin mismatch,
+/// [`StorageError::NotFound`] for a missing blob or record, and verification or
+/// adapter errors.
+pub async fn backup_vault<A, B>(
+    source: &A,
+    dest: &B,
+    verify_ctx: &TransferVerifyContext<'_>,
+    limits: &BackupLimits,
+) -> Result<BackupManifest, StorageError>
+where
+    A: StorageAdapter,
+    B: StorageAdapter,
+{
+    limits.validate()?;
+    check_identity(source, verify_ctx)?;
+    check_identity(dest, verify_ctx)?;
+    ensure_empty(dest).await?;
+    let view = capture_view(source, verify_ctx, limits).await?;
+    import_view(source, dest, &view, limits).await?;
+    verify_destination(dest, &view.manifest, verify_ctx, limits).await?;
+    Ok(view.manifest)
+}
+
+/// Plans a backup: validates the source view and returns its manifest without
+/// writing to any destination.
+///
+/// # Errors
+///
+/// Returns identity, inventory, missing-blob, or verification errors.
+pub async fn plan_backup<A: StorageAdapter>(
+    source: &A,
+    verify_ctx: &TransferVerifyContext<'_>,
+    limits: &BackupLimits,
+) -> Result<BackupManifest, StorageError> {
+    limits.validate()?;
+    check_identity(source, verify_ctx)?;
+    let view = capture_view(source, verify_ctx, limits).await?;
+    verify_town(source, verify_ctx).await?;
+    verify_castle(source, verify_ctx).await?;
+    verify_keep(source, verify_ctx).await?;
+    Ok(view.manifest)
+}
+
+/// Verifies one existing replica against a manifest without writing anything.
+///
+/// # Errors
+///
+/// Returns [`StorageError::CidMismatch`] for inventory drift, identity config
+/// errors, or a missing blob.
+pub async fn verify_backup<A: StorageAdapter>(
+    adapter: &A,
+    manifest: &BackupManifest,
+    verify_ctx: &TransferVerifyContext<'_>,
+    limits: &BackupLimits,
+) -> Result<(), StorageError> {
+    limits.validate()?;
+    manifest.validate_with(limits)?;
+    check_manifest_identity(manifest, verify_ctx)?;
+    check_identity(adapter, verify_ctx)?;
+    let view = capture_view(adapter, verify_ctx, limits).await?;
+    if view.manifest.records != manifest.records || view.manifest.blobs != manifest.blobs {
+        return Err(StorageError::CidMismatch);
+    }
+    for (collection, _rkey, value) in &view.records {
+        let references = referenced_blob_refs(collection, value)?;
+        require_blob_inventory(&references, &manifest.blobs)?;
+        for reference in references {
+            let bytes = adapter.get_blob(&reference.blob_cid).await?;
+            if atproto_dasl::compute_raw_cid(&bytes).to_string() != reference.blob_cid {
+                return Err(StorageError::CidMismatch);
+            }
+        }
+    }
+    let _ = verify_town(adapter, verify_ctx).await?;
+    let _ = verify_castle(adapter, verify_ctx).await?;
+    let _ = verify_keep(adapter, verify_ctx).await?;
+    Ok(())
+}
+
+/// Restores one manifest into an empty destination and verifies the result.
+///
+/// # Errors
+///
+/// Returns [`StorageError::Conflict`] for a non-empty destination, CID or
+/// record verification errors for inventory drift, and
+/// [`StorageError::SampleMismatch`] for a bad sample digest.
+pub async fn restore_vault<A, B>(
+    source: &A,
+    dest: &B,
+    manifest: &BackupManifest,
+    verify_ctx: &RestoreVerifyContext<'_>,
+    limits: &BackupLimits,
+) -> Result<RestoreReport, StorageError>
+where
+    A: StorageAdapter,
+    B: StorageAdapter,
+{
+    limits.validate()?;
+    manifest.validate_with(limits)?;
+    check_manifest_identity(manifest, &verify_ctx.transfer)?;
+    check_identity(source, &verify_ctx.transfer)?;
+    check_identity(dest, &verify_ctx.transfer)?;
+    ensure_empty(dest).await?;
+    let view = capture_view(source, &verify_ctx.transfer, limits).await?;
+    if view.manifest.records != manifest.records || view.manifest.blobs != manifest.blobs {
+        return Err(StorageError::CidMismatch);
+    }
+    import_view(source, dest, &view, limits).await?;
+    let destination = capture_view(dest, &verify_ctx.transfer, limits).await?;
+    if destination.manifest.records != manifest.records
+        || destination.manifest.blobs != manifest.blobs
+    {
+        return Err(StorageError::CidMismatch);
+    }
+
+    let _ = verify_town(dest, &verify_ctx.transfer).await?;
+    let _ = verify_castle(dest, &verify_ctx.transfer).await?;
+    let _ = verify_keep(dest, &verify_ctx.transfer).await?;
+    // A restored zone is checkpointed against the signed head the manifest
+    // inventoried. This proves the destination reproduces that generation; it
+    // is not an external freshness witness.
+    let town_rollback_checked =
+        if let Some(expected) = manifest_cid(manifest, "dev.keytog.townHead") {
+            let (_, head) = TownRepository::read_state(
+                dest,
+                verify_ctx.transfer.town_pin.ok_or(StorageError::Config(
+                    "Town pin is required for a Town restore",
+                ))?,
+                None,
+            )
+            .await?;
+            Some(head.record_cid()?.to_string() == expected)
+        } else {
+            None
+        };
+    let castle_rollback_checked = if let Some(expected) =
+        manifest_cid(manifest, "dev.keytog.castleHead")
+    {
+        let pin = verify_ctx.transfer.castle_pin.ok_or(StorageError::Config(
+            "Castle pin is required for a Castle restore",
+        ))?;
+        let state =
+            CastleRepository::load_state(dest, pin, &NullCastleHead, &CastleLoadLimits::default())
+                .await?;
+        Some(state.head_cid() == expected)
+    } else {
+        None
+    };
+    let keep_rollback_checked = match (
+        manifest_cid(manifest, "dev.keytog.keepHead"),
+        manifest_cid(manifest, "dev.keytog.keepIndex"),
+    ) {
+        (Some(expected_head), Some(expected_index)) => {
+            let pin = verify_ctx.transfer.keep_pin.ok_or(StorageError::Config(
+                "Keep pin is required for a Keep restore",
+            ))?;
+            let state = KeepRepository::load_state(
+                dest,
+                pin,
+                &NullKeepHead,
+                &NullKeepIndex,
+                &KeepLoadLimits::default(),
+            )
+            .await?;
+            Some(state.head_cid() == expected_head && state.index_cid() == expected_index)
+        }
+        (None, None) => None,
+        _ => Some(false),
+    };
+
+    let mut verified_samples = Vec::new();
+    if let Some(castle) = &verify_ctx.castle {
+        let state = CastleRepository::load_state(
+            dest,
+            castle.trust_pin,
+            &NullCastleHead,
+            &CastleLoadLimits::default(),
+        )
+        .await?;
+        let key_source = CastleKeySource {
+            epoch_key: castle.epoch_key,
+            member_id: castle.member_id,
+            puk: castle.puk,
+        };
+        for (rkey, expected) in castle.samples {
+            let object = CastleRepository::load_object(
+                dest,
+                castle.trust_pin,
+                &state,
+                rkey,
+                &key_source,
+                &CastleLoadLimits::default(),
+            )
+            .await?;
+            let evidence = SampleEvidence::verify(
+                ZoneId::Castle,
+                rkey.clone(),
+                object.item().object_id().to_text(),
+                object.content(),
+                expected,
+            )?;
+            let sample = evidence
+                .into_verified_sample()
+                .ok_or(StorageError::SampleMismatch)?;
+            verified_samples.push(sample);
+        }
+    }
+    if let Some(keep) = &verify_ctx.keep {
+        let state = KeepRepository::load_state(
+            dest,
+            keep.trust_pin,
+            &NullKeepHead,
+            &NullKeepIndex,
+            &KeepLoadLimits::default(),
+        )
+        .await?;
+        let key_source = KeepKeySource {
+            epoch_key: keep.epoch_key,
+        };
+        for (rkey, expected) in keep.samples {
+            let object = KeepRepository::load_object(
+                dest,
+                keep.trust_pin,
+                &state,
+                rkey,
+                &key_source,
+                &KeepLoadLimits::default(),
+            )
+            .await?;
+            let evidence = SampleEvidence::verify(
+                ZoneId::Keep,
+                rkey.clone(),
+                object.item().object_id().to_text(),
+                object.content(),
+                expected,
+            )?;
+            let sample = evidence
+                .into_verified_sample()
+                .ok_or(StorageError::SampleMismatch)?;
+            verified_samples.push(sample);
+        }
+    }
+
+    Ok(RestoreReport {
+        records_restored: manifest.records.len(),
+        blobs_restored: manifest.blobs.len(),
+        town_rollback_checked,
+        castle_rollback_checked,
+        keep_rollback_checked,
+        verified_samples,
+        missing_blobs: Vec::new(),
+    })
+}
+
+/// Captures one bounded source view and returns its manifest.
+pub(crate) async fn capture_view<A: StorageAdapter>(
+    adapter: &A,
+    verify_ctx: &TransferVerifyContext<'_>,
+    limits: &BackupLimits,
+) -> Result<SourceView, StorageError> {
+    let mut records = Vec::new();
+    let mut entries = Vec::new();
+    let mut blobs: BTreeMap<String, u64> = BTreeMap::new();
+    let mut pages = 0usize;
+
+    for collection in keytog_core::backup::VAULT_COLLECTIONS {
+        let mut cursor: Option<String> = None;
+        let mut seen = BTreeSet::new();
+        loop {
+            pages = pages.saturating_add(1);
+            limits.check_pages(pages)?;
+            let page = adapter
+                .list_records(collection, cursor.as_deref(), 100)
+                .await?;
+            if page.records.is_empty() {
+                if page.cursor.is_some() {
+                    return Err(StorageError::MalformedArchive);
+                }
+                break;
+            }
+            for record in page.records {
+                let (parsed_collection, rkey) =
+                    parse_at_uri(&record.uri, verify_ctx.repository_did)?;
+                if parsed_collection != collection {
+                    return Err(StorageError::InvalidPath);
+                }
+                let size = u64::try_from(datamodel::drisl_bytes(&record.value)?.len())
+                    .map_err(|_| StorageError::ResourceLimit)?;
+                limits.check_record_size(collection, &rkey, size)?;
+                let cid = datamodel::record_cid(&record.value)?.to_string();
+                if cid != record.cid {
+                    return Err(StorageError::CidMismatch);
+                }
+                let entry = BackupRecordEntry::new(collection, rkey.clone(), cid)?;
+                verify_record_entry_with(&entry, &record.value, limits)?;
+                for reference in referenced_blob_refs(collection, &record.value)? {
+                    match blobs.insert(reference.blob_cid.clone(), reference.size) {
+                        Some(previous) if previous != reference.size => {
+                            return Err(StorageError::CidMismatch);
+                        }
+                        _ => {}
+                    }
+                }
+                entries.push(entry);
+                if entries.len() > limits.max_records {
+                    return Err(StorageError::ResourceLimit);
+                }
+                records.push((collection.to_string(), rkey, record.value));
+            }
+            match page.cursor {
+                Some(next) => {
+                    if !seen.insert(next.clone()) {
+                        return Err(StorageError::MalformedArchive);
+                    }
+                    cursor = Some(next);
+                }
+                None => break,
+            }
+        }
+    }
+
+    let blob_entries: Vec<BackupBlobEntry> = blobs
+        .iter()
+        .map(|(cid, size)| BackupBlobEntry::new(cid.clone(), *size))
+        .collect::<Result<_, _>>()?;
+    let manifest = BackupManifest::new_with_limits(
+        verify_ctx.vault_id,
+        verify_ctx.repository_did,
+        verify_ctx.namespace,
+        entries,
+        blob_entries,
+        limits,
+    )?;
+    Ok(SourceView {
+        records,
+        blobs,
+        manifest,
+    })
+}
+
+async fn import_view<A: StorageAdapter, B: StorageAdapter>(
+    source: &A,
+    dest: &B,
+    view: &SourceView,
+    limits: &BackupLimits,
+) -> Result<(), StorageError> {
+    // Rule B1: every blob is copied and verified before any record names it.
+    for (cid, size) in &view.blobs {
+        let bytes = match source.get_blob(cid).await {
+            Ok(bytes) => bytes,
+            Err(StorageError::NotFound) => {
+                return Err(StorageError::NotFound);
+            }
+            Err(error) => return Err(error),
+        };
+        if u64::try_from(bytes.len()).ok() != Some(*size)
+            || atproto_dasl::compute_raw_cid(&bytes).to_string() != *cid
+        {
+            return Err(StorageError::CidMismatch);
+        }
+        match dest.get_blob(cid).await {
+            Ok(existing) => {
+                if existing != bytes {
+                    return Err(StorageError::CidMismatch);
+                }
+                continue;
+            }
+            Err(StorageError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        let reference = dest.upload_blob(&bytes, crate::mime::GENERIC_MIME).await?;
+        if reference.cid != *cid || reference.size != *size {
+            return Err(StorageError::CidMismatch);
+        }
+        let readback = dest.get_blob(cid).await?;
+        if readback != bytes {
+            return Err(StorageError::CidMismatch);
+        }
+    }
+
+    let mut writes = Vec::with_capacity(view.records.len());
+    let mut ordered: Vec<&(String, String, Value)> = view.records.iter().collect();
+    ordered.sort_by_key(|(collection, rkey, _)| {
+        (is_singleton(collection), collection.clone(), rkey.clone())
+    });
+    for (collection, rkey, value) in ordered {
+        writes.push(RecordWrite::Create {
+            collection: collection.clone(),
+            rkey: rkey.clone(),
+            value: value.clone(),
+        });
+    }
+    if writes.len() > limits.max_records {
+        return Err(StorageError::ResourceLimit);
+    }
+    let revision = dest.repo_revision().await?.ok_or(StorageError::Config(
+        "destination does not support a guarded batch",
+    ))?;
+    dest.apply_writes_at(Some(&revision), &writes).await
+}
+
+/// Copies missing blobs and records from `source` into `dest` without
+/// overwriting a conflicting path.
+pub(crate) struct ReplacePolicy {
+    pub castle_newer: bool,
+    pub keep_newer: bool,
+}
+
+pub(crate) async fn transfer_missing<A: StorageAdapter, B: StorageAdapter>(
+    source: &A,
+    dest: &B,
+    view: &SourceView,
+    limits: &BackupLimits,
+    policy: &ReplacePolicy,
+) -> Result<(usize, usize), StorageError> {
+    let mut blobs_synced = 0usize;
+    for (cid, size) in &view.blobs {
+        match dest.get_blob(cid).await {
+            Ok(bytes) => {
+                if u64::try_from(bytes.len()).ok() != Some(*size)
+                    || atproto_dasl::compute_raw_cid(&bytes).to_string() != *cid
+                {
+                    return Err(StorageError::CidMismatch);
+                }
+            }
+            Err(StorageError::NotFound) => {
+                let bytes = source.get_blob(cid).await?;
+                if atproto_dasl::compute_raw_cid(&bytes).to_string() != *cid {
+                    return Err(StorageError::CidMismatch);
+                }
+                let reference = dest.upload_blob(&bytes, crate::mime::GENERIC_MIME).await?;
+                if reference.cid != *cid || reference.size != *size {
+                    return Err(StorageError::CidMismatch);
+                }
+                let readback = dest.get_blob(cid).await?;
+                if readback != bytes {
+                    return Err(StorageError::CidMismatch);
+                }
+                blobs_synced += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    let existing = capture_manifest_only(dest, view, limits).await?;
+    let existing: BTreeMap<(&str, &str), &str> = existing
+        .records
+        .iter()
+        .map(|entry| {
+            (
+                (entry.collection.as_str(), entry.rkey.as_str()),
+                entry.record_cid.as_str(),
+            )
+        })
+        .collect();
+    let mut writes = Vec::new();
+    let mut records_synced = 0usize;
+    for (collection, rkey, value) in &view.records {
+        let cid = datamodel::record_cid(value)?.to_string();
+        match existing.get(&(collection.as_str(), rkey.as_str())) {
+            Some(current) if *current == cid => continue,
+            Some(_) if is_mutable_singleton(collection) => {
+                let Some(dest_record) = dest.get_record(collection, rkey).await? else {
+                    return Err(StorageError::Conflict);
+                };
+                let source_seq = singleton_sequence(collection, value)?;
+                let dest_seq = singleton_sequence(collection, &dest_record.value)?;
+                if source_seq <= dest_seq {
+                    return Err(StorageError::Conflict);
+                }
+                writes.push(RecordWrite::Put {
+                    collection: collection.clone(),
+                    rkey: rkey.clone(),
+                    value: value.clone(),
+                });
+                records_synced += 1;
+            }
+            Some(_) if is_zone_item(collection, policy) => {
+                writes.push(RecordWrite::Put {
+                    collection: collection.clone(),
+                    rkey: rkey.clone(),
+                    value: value.clone(),
+                });
+                records_synced += 1;
+            }
+            Some(_) => {
+                return Err(StorageError::Conflict);
+            }
+            None => {
+                writes.push(RecordWrite::Create {
+                    collection: collection.clone(),
+                    rkey: rkey.clone(),
+                    value: value.clone(),
+                });
+                records_synced += 1;
+            }
+        }
+    }
+    if !writes.is_empty() {
+        let revision = dest.repo_revision().await?.ok_or(StorageError::Config(
+            "destination does not support a guarded batch",
+        ))?;
+        dest.apply_writes_at(Some(&revision), &writes).await?;
+    }
+    Ok((records_synced, blobs_synced))
+}
+
+async fn capture_manifest_only<A: StorageAdapter>(
+    adapter: &A,
+    view: &SourceView,
+    limits: &BackupLimits,
+) -> Result<BackupManifest, StorageError> {
+    let mut entries = Vec::new();
+    let mut blobs = Vec::new();
+    for (collection, rkey, _) in &view.records {
+        if let Some(record) = adapter.get_record(collection, rkey).await? {
+            let cid = datamodel::record_cid(&record.value)?.to_string();
+            entries.push(BackupRecordEntry::new(collection, rkey.clone(), cid)?);
+        }
+    }
+    for (cid, size) in &view.blobs {
+        blobs.push(BackupBlobEntry::new(cid.clone(), *size)?);
+    }
+    Ok(BackupManifest::new_with_limits(
+        view.manifest.vault_id.clone(),
+        view.manifest.repository_did.clone(),
+        view.manifest.namespace.clone(),
+        entries,
+        blobs,
+        limits,
+    )?)
+}
+
+async fn verify_destination<B: StorageAdapter>(
+    dest: &B,
+    manifest: &BackupManifest,
+    verify_ctx: &TransferVerifyContext<'_>,
+    limits: &BackupLimits,
+) -> Result<(), StorageError> {
+    let view = capture_view(dest, verify_ctx, limits).await?;
+    if view.manifest.records != manifest.records || view.manifest.blobs != manifest.blobs {
+        return Err(StorageError::CidMismatch);
+    }
+    for (collection, _rkey, value) in &view.records {
+        let reference = referenced_blob_refs(collection, value)?;
+        require_blob_inventory(&reference, &manifest.blobs)?;
+        for blob in reference {
+            let bytes = dest.get_blob(&blob.blob_cid).await?;
+            if atproto_dasl::compute_raw_cid(&bytes).to_string() != blob.blob_cid {
+                return Err(StorageError::CidMismatch);
+            }
+        }
+    }
+    let _ = verify_town(dest, verify_ctx).await?;
+    let _ = verify_castle(dest, verify_ctx).await?;
+    let _ = verify_keep(dest, verify_ctx).await?;
+    Ok(())
+}
+
+async fn verify_town<A: StorageAdapter>(
+    adapter: &A,
+    verify_ctx: &TransferVerifyContext<'_>,
+) -> Result<Option<bool>, StorageError> {
+    let Some(pin) = verify_ctx.town_pin else {
+        return Ok(None);
+    };
+    let summary = match TownRepository::load(
+        adapter,
+        &NullAnchor,
+        pin,
+        &TownLoadLimits::new(100, 1_000_000, 256 * 1024 * 1024, 64, 200_000)?,
+    )
+    .await
+    {
+        Ok(summary) => summary,
+        Err(StorageError::NotFound) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(Some(summary.rollback_checked))
+}
+
+async fn verify_castle<A: StorageAdapter>(
+    adapter: &A,
+    verify_ctx: &TransferVerifyContext<'_>,
+) -> Result<Option<bool>, StorageError> {
+    let Some(pin) = verify_ctx.castle_pin else {
+        return Ok(None);
+    };
+    let state = match CastleRepository::load_state(
+        adapter,
+        pin,
+        &NullCastleHead,
+        &CastleLoadLimits::default(),
+    )
+    .await
+    {
+        Ok(state) => state,
+        Err(StorageError::NotFound) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(Some(state.require_checked().is_ok()))
+}
+
+async fn verify_keep<A: StorageAdapter>(
+    adapter: &A,
+    verify_ctx: &TransferVerifyContext<'_>,
+) -> Result<Option<bool>, StorageError> {
+    let Some(pin) = verify_ctx.keep_pin else {
+        return Ok(None);
+    };
+    let state = match KeepRepository::load_state(
+        adapter,
+        pin,
+        &NullKeepHead,
+        &NullKeepIndex,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    {
+        Ok(state) => state,
+        Err(StorageError::NotFound) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(Some(state.require_checked().is_ok()))
+}
+
+fn manifest_cid<'a>(manifest: &'a BackupManifest, collection: &str) -> Option<&'a str> {
+    manifest
+        .records
+        .iter()
+        .find(|entry| entry.collection == collection && entry.rkey == "self")
+        .map(|entry| entry.record_cid.as_str())
+}
+
+fn check_identity<A: StorageAdapter>(
+    adapter: &A,
+    verify_ctx: &TransferVerifyContext<'_>,
+) -> Result<(), StorageError> {
+    if let Some(did) = adapter.repository_did()
+        && did != verify_ctx.repository_did
+    {
+        return Err(StorageError::Config("adapter repository does not match"));
+    }
+    if let Some(vault) = adapter.vault_id()
+        && vault != verify_ctx.vault_id
+    {
+        return Err(StorageError::Config("adapter vault does not match"));
+    }
+    Ok(())
+}
+
+fn check_manifest_identity(
+    manifest: &BackupManifest,
+    verify_ctx: &TransferVerifyContext<'_>,
+) -> Result<(), StorageError> {
+    if manifest.vault_id != verify_ctx.vault_id
+        || manifest.repository_did != verify_ctx.repository_did
+        || manifest.namespace != verify_ctx.namespace
+    {
+        return Err(StorageError::Config("backup manifest identity mismatch"));
+    }
+    Ok(())
+}
+
+async fn ensure_empty<A: StorageAdapter>(adapter: &A) -> Result<(), StorageError> {
+    for collection in keytog_core::backup::VAULT_COLLECTIONS {
+        let page = adapter.list_records(collection, None, 1).await?;
+        if !page.records.is_empty() {
+            return Err(StorageError::Conflict);
+        }
+    }
+    Ok(())
+}
+
+fn is_singleton(collection: &str) -> bool {
+    matches!(
+        collection,
+        "dev.keytog.manifest"
+            | "dev.keytog.townHead"
+            | "dev.keytog.castleHead"
+            | "dev.keytog.keepHead"
+            | "dev.keytog.keepIndex"
+    )
+}
+
+fn is_mutable_singleton(collection: &str) -> bool {
+    is_singleton(collection)
+}
+
+fn is_zone_item(collection: &str, policy: &ReplacePolicy) -> bool {
+    (collection == "dev.keytog.citem" && policy.castle_newer)
+        || (collection == "dev.keytog.kitem" && policy.keep_newer)
+}
+
+fn singleton_sequence(collection: &str, value: &Value) -> Result<u64, StorageError> {
+    let field = match collection {
+        "dev.keytog.manifest" => "manifestSeq",
+        "dev.keytog.townHead" => "entrySeq",
+        "dev.keytog.castleHead" | "dev.keytog.keepHead" => "headSeq",
+        "dev.keytog.keepIndex" => "indexSeq",
+        _ => return Err(StorageError::Conflict),
+    };
+    value
+        .get(field)
+        .and_then(Value::as_u64)
+        .ok_or(StorageError::InvalidRecord)
+}
+
+/// Disposable checkpoint stores used for read-only verification.
+struct NullAnchor;
+
+#[async_trait]
+impl AnchorPublisher for NullAnchor {
+    async fn append(&self, _anchor: &TownAnchor) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    async fn latest(&self, _vault_id: &str) -> Result<Option<TownAnchor>, StorageError> {
+        Ok(None)
+    }
+}
+
+struct NullCastleHead;
+
+#[async_trait]
+impl CastleHeadStore for NullCastleHead {
+    async fn append(&self, _head: &StoredCastleHead) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    async fn latest(&self, _vault_id: &str) -> Result<Option<StoredCastleHead>, StorageError> {
+        Ok(None)
+    }
+}
+
+struct NullKeepHead;
+
+#[async_trait]
+impl KeepHeadStore for NullKeepHead {
+    async fn append(&self, _head: &StoredKeepHead) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    async fn latest(&self, _vault_id: &str) -> Result<Option<StoredKeepHead>, StorageError> {
+        Ok(None)
+    }
+
+    async fn chain(&self, _vault_id: &str) -> Result<Vec<StoredKeepHead>, StorageError> {
+        Ok(Vec::new())
+    }
+}
+
+struct NullKeepIndex;
+
+#[async_trait]
+impl KeepIndexStore for NullKeepIndex {
+    async fn append(
+        &self,
+        _index: &StoredKeepIndex,
+        _head: &keytog_core::keep::VerifiedKeepHead<'_>,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    async fn latest(
+        &self,
+        _vault_id: &str,
+        _head: &keytog_core::keep::VerifiedKeepHead<'_>,
+    ) -> Result<Option<StoredKeepIndex>, StorageError> {
+        Ok(None)
+    }
+}
