@@ -74,6 +74,44 @@ fn text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).unwrap_or_default()
 }
 
+/// Splits one corpus input into archive bytes and RFC 9421 header values.
+///
+/// Layout: a big-endian `u32` archive length, the archive bytes, then
+/// NUL-separated `Signature-Input`, `Signature`, and `Atproto-Space-Commit`
+/// values. A declared length past the input clamps to the remaining bytes.
+/// Mirrors `fuzz/fuzz_targets/star_headers.rs`.
+fn split_star_input(data: &[u8]) -> (&[u8], SpaceCommitMacHeaders) {
+    let Some(prefix) = data.get(..4) else {
+        return (
+            data,
+            SpaceCommitMacHeaders {
+                signature_input: String::new(),
+                signature: String::new(),
+                atproto_space_commit: Some(String::new()),
+                atproto_space_record: None,
+            },
+        );
+    };
+    let declared = u32::from_be_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]) as usize;
+    let rest = data.get(4..).unwrap_or_default();
+    let archive_len = declared.min(rest.len());
+    let (archive, header_bytes) = rest.split_at(archive_len);
+
+    let mut fields = header_bytes.splitn(3, |byte| *byte == 0);
+    let signature_input = text(fields.next().unwrap_or_default());
+    let signature = text(fields.next().unwrap_or_default());
+    let commit = text(fields.next().unwrap_or_default());
+    (
+        archive,
+        SpaceCommitMacHeaders {
+            signature_input: signature_input.to_string(),
+            signature: signature.to_string(),
+            atproto_space_commit: Some(commit.to_string()),
+            atproto_space_record: None,
+        },
+    )
+}
+
 #[test]
 fn repo_car_corpus_replays() {
     let key = RepoVerifyingKey::from_did_key(REPO_DID_KEY).expect("fixed repo key");
@@ -87,49 +125,35 @@ fn repo_car_corpus_replays() {
 fn star_and_header_corpus_replays() {
     let secret = Zeroizing::new(STAR_SECRET);
     let limits = StarLimits::default();
-    let no_headers = SpaceCommitMacHeaders {
-        signature_input: String::new(),
-        signature: String::new(),
-        atproto_space_commit: None,
-        atproto_space_record: None,
-    };
     replay("star_headers", |bytes| {
-        let _ = verify_space_repo_star(bytes, STAR_REPO, STAR_SPACE, &no_headers, &secret, &limits);
+        let (archive, headers) = split_star_input(bytes);
+        let commit_header = headers.atproto_space_commit.as_deref().unwrap_or_default();
 
-        let mut fields = bytes.splitn(3, |byte| *byte == 0);
-        let signature_input = text(fields.next().unwrap_or_default());
-        let signature = text(fields.next().unwrap_or_default());
-        let header = text(fields.next().unwrap_or_default());
+        let _ = verify_space_repo_star(archive, STAR_REPO, STAR_SPACE, &headers, &secret, &limits);
 
         let _ = verify_hmac_sha256(
             MacProfile::Commit,
-            signature_input,
-            signature,
-            header,
+            &headers.signature_input,
+            &headers.signature,
+            commit_header,
             &STAR_SECRET,
         );
         let _ = verify_hmac_sha256(
             MacProfile::Record,
-            signature_input,
-            signature,
-            header,
+            &headers.signature_input,
+            &headers.signature,
+            commit_header,
             &STAR_SECRET,
         );
 
-        let commit_headers = SpaceCommitMacHeaders {
-            signature_input: signature_input.to_string(),
-            signature: signature.to_string(),
-            atproto_space_commit: Some(header.to_string()),
-            atproto_space_record: None,
-        };
-        let _ = verify_space_commit_mac(&commit_headers, &STAR_SECRET);
-        let _ = commit_headers.key_id("mac");
+        let _ = verify_space_commit_mac(&headers, &STAR_SECRET);
+        let _ = headers.key_id("mac");
 
         let record_headers = SpaceCommitMacHeaders {
-            signature_input: signature_input.to_string(),
-            signature: signature.to_string(),
+            signature_input: headers.signature_input.clone(),
+            signature: headers.signature.clone(),
             atproto_space_commit: None,
-            atproto_space_record: Some(header.to_string()),
+            atproto_space_record: Some(commit_header.to_string()),
         };
         let _ = verify_space_record_mac(
             &record_headers,
@@ -139,6 +163,30 @@ fn star_and_header_corpus_replays() {
         );
         let _ = record_headers.key_id(MacProfile::Record.tag());
     });
+}
+
+#[test]
+fn star_valid_mac_seed_reaches_records_and_lt_hash() {
+    let path = corpus_root()
+        .join("corpus")
+        .join("star_headers")
+        .join("valid_mac_with_record.star");
+    let bytes =
+        std::fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let (archive, headers) = split_star_input(&bytes);
+    let secret = Zeroizing::new(STAR_SECRET);
+    let verified = verify_space_repo_star(
+        archive,
+        STAR_REPO,
+        STAR_SPACE,
+        &headers,
+        &secret,
+        &StarLimits::default(),
+    )
+    .expect("the seed must pass the commit MAC and LtHash gates");
+    assert_eq!(verified.rev, "3mwcj3b6uak2f");
+    assert_eq!(verified.records.len(), 1);
+    assert_eq!(verified.records[0].key, "dev.keytog.citem/3mwcj3b6uak2g");
 }
 
 #[test]

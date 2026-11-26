@@ -19,6 +19,11 @@ never contributes to workspace `Cargo.lock`, `cargo deny`, or MSRV checks.
 
 - `corpus/<target>/` holds small deterministic seed inputs.
 - `regressions/<target>/` holds known bad or edge-shaped inputs found by fuzzing.
+- `corpus/star_headers/valid_mac_with_record.star` is framed as a big-endian
+  `u32` archive length, the archive bytes, then NUL-separated
+  `Signature-Input`, `Signature`, and `Atproto-Space-Commit` values. It carries
+  a valid commit MAC under the target's fixed `[0x11; 32]` secret, so replay
+  reaches record parsing and the LtHash gate.
 - `crates/keytog-core/tests/fuzz_corpus.rs` and
   `crates/keytog-atproto/tests/fuzz_corpus.rs` replay every checked-in file under
   `cargo test --workspace --locked` with normal parser limits.
