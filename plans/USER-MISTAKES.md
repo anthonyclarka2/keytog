@@ -400,7 +400,7 @@ The CLI and docs should say what happens, in the user's terms:
 - "Stops future access. Objects this member already decrypted stay readable."
 - "Destroys the key material permanently, including backups."
 - "Access control only. The Space host can still read the bytes."
-- "Records only. Blobs need a separate backup pass."
+- "Records and content-addressed blobs are copied and CID-verified. Keep the manifest, signer file, trust pins, checkpoints, and recovery shares separately."
 - "Local checkpoint. Not an external witness."
 
 Avoid words that imply more than the mechanism provides: "private" for a Space,
@@ -622,4 +622,4 @@ complete the command. Record where they say "private", "revoke", "delete",
 - Code: `crates/keytog-core/src/{container,keys,shamir,wrap}.rs`,
   `crates/keytog-core/src/town/{pin,writer,verifier,manifest,head,anchor}.rs`,
   `crates/keytog-atproto/src/{anchor_store,local,pds,mime,town_repo}.rs`,
-  `crates/keytog-cli/src/main.rs` (placeholder).
+  and `crates/keytog-cli/src/{main,commands,session}.rs`.

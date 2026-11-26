@@ -6,8 +6,22 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Returns whether the pinned Spaces matrix has aged out at the wall clock.
+///
+/// The matrix is intentionally time-bounded (#101); callers assert the
+/// documented fail-closed path once it ages out instead of failing on a
+/// calendar date.
+fn space_matrix_is_stale() -> bool {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock after the Unix epoch");
+    let now = i64::try_from(now.as_secs()).expect("unix seconds fit i64");
+    keytog_atproto::space_compat_for("https://bsky.social", now).is_stale()
+}
 
 struct TestDir(PathBuf);
 
@@ -345,6 +359,12 @@ fn vault_init_space_selection_on_a_supported_host_prints_the_caveat() {
         ])
         .output()
         .expect("run init");
+    if space_matrix_is_stale() {
+        assert_eq!(code(&output), 2, "{}", stderr(&output));
+        assert!(stderr(&output).contains("compatibility matrix is stale"));
+        assert!(!vault.exists());
+        return;
+    }
     assert_eq!(code(&output), 0, "{}", stderr(&output));
     assert!(
         stderr(&output).contains("Access control only. The Space host can still read the bytes.")

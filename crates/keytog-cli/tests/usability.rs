@@ -10,7 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -18,6 +18,19 @@ const REPOSITORY_DID: &str = "did:plc:abcdefghijklmnopqrstuvwx";
 const PLACEHOLDER_WARNING: &str =
     "WARNING: writing dev.keytog.* placeholder records; this namespace is not production-safe";
 const SPACE_CAVEAT: &str = "Access control only. The Space host can still read the bytes.";
+
+/// Returns whether the pinned Spaces matrix has aged out at the wall clock.
+///
+/// The matrix is intentionally time-bounded (#101); the T2 task must assert the
+/// documented fail-closed path once it ages out instead of failing CI on a
+/// calendar date.
+fn space_matrix_is_stale() -> bool {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock after the Unix epoch");
+    let now = i64::try_from(now.as_secs()).expect("unix seconds fit i64");
+    keytog_atproto::space_compat_for("https://bsky.social", now).is_stale()
+}
 
 struct TestDir(PathBuf);
 
@@ -207,13 +220,21 @@ fn t2_space_choice_is_explicit_and_the_caveat_is_exact() {
         ])
         .output()
         .expect("run init");
-    assert_eq!(code(&output), 0, "{}", stderr(&output));
-    assert!(stderr(&output).contains(SPACE_CAVEAT));
-    assert!(stdout(&output).contains("\"storage\": \"space\""));
-    let config: serde_json::Value =
-        serde_json::from_slice(&fs::read(&vault).expect("vault")).expect("vault json");
-    assert_eq!(config["storage"], "space");
-    assert_eq!(config["spaceDid"], REPOSITORY_DID);
+    // The matrix deliberately ages out after its pinned maximum age (#101).
+    // Both documented outcomes are explicit; neither silently falls back.
+    if space_matrix_is_stale() {
+        assert_eq!(code(&output), 2, "{}", stderr(&output));
+        assert!(stderr(&output).contains("compatibility matrix is stale"));
+        assert!(!vault.exists());
+    } else {
+        assert_eq!(code(&output), 0, "{}", stderr(&output));
+        assert!(stderr(&output).contains(SPACE_CAVEAT));
+        assert!(stdout(&output).contains("\"storage\": \"space\""));
+        let config: serde_json::Value =
+            serde_json::from_slice(&fs::read(&vault).expect("vault")).expect("vault json");
+        assert_eq!(config["storage"], "space");
+        assert_eq!(config["spaceDid"], REPOSITORY_DID);
+    }
 
     let other = TestDir::new();
     let (_, _, mut command) = init_command(&other, "https://example.invalid");
