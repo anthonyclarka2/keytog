@@ -1,13 +1,23 @@
 //! SPEC §17.2 Keep gate-chain truth table and R2 independence.
 //!
-//! Rows 3–5 are proven directly with real keys, records, envelopes, and
-//! ciphertext. Rows 1, 2, 6, and 8 (the Town read legs) run through a real
-//! `MemoryAdapter` in `keytog-atproto/tests/keep_gates.rs`, because
-//! `keytog-core` cannot depend on the adapter crate. Row 7 (a principal with
-//! other devices and the PDS offline) is proven end-to-end in
-//! `keytog-atproto/tests/keep_repo.rs`
-//! (`offline_local_replica_round_trips_keep_and_town`), because it needs the
-//! local replica adapter.
+//! The full table is covered by explicit gates:
+//!
+//! | Row | Actor | Gate |
+//! | --- | --- | --- |
+//! | 1 | Anonymous scraper | `keytog-atproto/tests/keep_gates.rs::row1_anonymous_scraper_reads_town_only` |
+//! | 2 | Honest PDS operator | `keytog-atproto/tests/keep_gates.rs::row2_honest_pds_operator_reads_town_only` |
+//! | 3 | Hostile PDS operator | `row3_hostile_pds_tampering_is_detected` (below) |
+//! | 4 | Compliant Castle member | `row4_compliant_castle_member_reads_castle_not_keep` |
+//! | 5 | Compromised Castle device | `row5_compromised_castle_device_reads_old_castle_only` |
+//! | 6 | Principal, own device | `keytog-atproto/tests/keep_gates.rs::row6_principal_on_an_enrolled_device_reads_and_writes_all_three` |
+//! | 7 | Principal, other devices offline | `keytog-atproto/tests/chaos.rs::row7_pds_offline_local_replica_decrypts_keep` |
+//! | 8 | Holder of 2 of 5 shares | `keytog-atproto/tests/keep_gates.rs::row8_two_recovery_shares_confer_no_keep_or_castle_access` |
+//!
+//! Rows 3–5 are proven directly here with real keys, records, envelopes, and
+//! ciphertext. Rows 1, 2, 6, and 8 run through a real `MemoryAdapter` in
+//! `keytog-atproto/tests/keep_gates.rs`, because `keytog-core` cannot depend on
+//! the adapter crate. Row 7 runs end-to-end against a `LocalReplicaAdapter` in
+//! `keytog-atproto/tests/chaos.rs`, because it needs the local replica.
 
 mod keep_support;
 
@@ -293,6 +303,14 @@ fn row5_compromised_castle_device_reads_old_castle_only() {
     ));
     assert!(matches!(
         keep.open_index(&castle.epoch_key),
+        Err(KeepError::Authentication)
+    ));
+    // The compromised device also cannot use its retained Castle epoch key as
+    // a Keep device wrap key for the device envelope.
+    let castle_key_as_keep = DeviceWrapKey::from_seed(castle.epoch_key.expose_secret());
+    assert!(matches!(
+        keep.device_envelope
+            .open_device_verified(&keep.pin, &keep.verified(), &castle_key_as_keep),
         Err(KeepError::Authentication)
     ));
 }
