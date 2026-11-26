@@ -37,10 +37,11 @@ fn keytog() -> Command {
     Command::new(env!("CARGO_BIN_EXE_keytog"))
 }
 
-fn init(dir: &TestDir) -> (PathBuf, PathBuf) {
+fn init_command(dir: &TestDir, pds_url: &str) -> (PathBuf, PathBuf, Command) {
     let vault = dir.path().join("vault.json");
     let signer = dir.path().join("signer.json");
-    let output = keytog()
+    let mut command = keytog();
+    command
         .arg("--vault")
         .arg(&vault)
         .arg("--signer-file")
@@ -51,7 +52,7 @@ fn init(dir: &TestDir) -> (PathBuf, PathBuf) {
             "--repository-did",
             "did:plc:abcdefghijklmnopqrstuvwx",
             "--pds-url",
-            "https://example.invalid",
+            pds_url,
             "--replica-path",
         ])
         .arg(dir.path().join("replica"))
@@ -66,7 +67,14 @@ fn init(dir: &TestDir) -> (PathBuf, PathBuf) {
         .arg("--holder")
         .arg("d")
         .arg("--holder")
-        .arg("e")
+        .arg("e");
+    (vault, signer, command)
+}
+
+fn init(dir: &TestDir) -> (PathBuf, PathBuf) {
+    let (vault, signer, mut command) = init_command(dir, "https://example.invalid");
+    let output = command
+        .args(["--allow-placeholder-namespace", "--storage", "public"])
         .output()
         .expect("run init");
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
@@ -203,9 +211,196 @@ fn production_placeholder_is_blocked() {
         .arg(dir.path().join("signer.json"))
         .arg("--share-dir")
         .arg(dir.path().join("shares"))
+        .args(["--allow-placeholder-namespace", "--storage", "public"])
         .output()
         .expect("run");
     assert_eq!(code(&output), 2);
+}
+
+#[test]
+fn production_flag_is_refused_for_read_only_reports() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let output = keytog()
+        .arg("--production")
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&signer)
+        .arg("status")
+        .output()
+        .expect("run");
+    assert_eq!(code(&output), 2);
+}
+
+#[test]
+fn vault_init_requires_the_placeholder_namespace_flag() {
+    let dir = TestDir::new();
+    let (_, _, mut command) = init_command(&dir, "https://example.invalid");
+    let output = command
+        .args(["--storage", "public"])
+        .output()
+        .expect("run init");
+    assert_eq!(code(&output), 2, "{}", stderr(&output));
+    assert!(stderr(&output).contains("--allow-placeholder-namespace"));
+    assert!(!dir.path().join("vault.json").exists());
+}
+
+#[test]
+fn vault_init_defaults_to_public_with_a_recorded_fallback() {
+    let dir = TestDir::new();
+    let (vault, signer, mut command) = init_command(&dir, "https://example.invalid");
+    let output = command
+        .arg("--allow-placeholder-namespace")
+        .output()
+        .expect("run init");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let warnings = stderr(&output);
+    assert!(warnings.contains("placeholder"));
+    assert!(warnings.contains("public storage"));
+
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&vault).expect("vault file")).expect("json");
+    assert_eq!(config["storage"], "public");
+    assert!(
+        config["storageFallbackReason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("public"))
+    );
+
+    let doctor = run(&vault, &signer, &["doctor"]);
+    assert_eq!(code(&doctor), 0, "{}", stderr(&doctor));
+    let report = stdout(&doctor);
+    assert!(report.contains("\"branchCommit\": \"9ded2074\""));
+    assert!(report.contains("\"checkedDate\": \"2026-12-01\""));
+    assert!(report.contains("\"storage\": \"public\""));
+    assert!(report.contains("storageFallbackReason"));
+    assert!(report.contains("unsupportedReason"));
+    assert!(report.contains("Access control only. The Space host can still read the bytes."));
+
+    let status = run(&vault, &signer, &["status"]);
+    assert_eq!(code(&status), 0, "{}", stderr(&status));
+    let report = stdout(&status);
+    assert!(report.contains("\"spaceCompatStatus\": \"unsupportedHost\""));
+    assert!(report.contains("\"storage\": \"public\""));
+    assert!(!report.contains("branchCommit"));
+    assert!(!report.contains("checkedDate"));
+
+    let payload = dir.path().join("payload.json");
+    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"warning"}"#).expect("payload");
+    let publish = run(
+        &vault,
+        &signer,
+        &[
+            "town",
+            "publish",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&publish), 0, "{}", stderr(&publish));
+    assert!(stderr(&publish).contains("WARNING: writing dev.keytog.* placeholder records"));
+}
+
+#[test]
+fn vault_init_explicit_space_fails_closed_on_an_unsupported_host() {
+    let dir = TestDir::new();
+    let (_, _, mut command) = init_command(&dir, "https://example.invalid");
+    let output = command
+        .args(["--allow-placeholder-namespace", "--storage", "space"])
+        .output()
+        .expect("run init");
+    assert_eq!(code(&output), 2, "{}", stderr(&output));
+    let stderr = stderr(&output);
+    assert!(stderr.contains("not supported"));
+    assert!(stderr.contains("--storage public"));
+    assert!(!dir.path().join("vault.json").exists());
+}
+
+#[test]
+fn vault_init_space_selection_requires_a_space_did() {
+    let dir = TestDir::new();
+    let (_, _, mut command) = init_command(&dir, "https://bsky.social");
+    let output = command
+        .arg("--allow-placeholder-namespace")
+        .output()
+        .expect("run init");
+    assert_eq!(code(&output), 2, "{}", stderr(&output));
+    assert!(stderr(&output).contains("--space-did"));
+}
+
+#[test]
+fn vault_init_space_selection_on_a_supported_host_prints_the_caveat() {
+    let dir = TestDir::new();
+    let (vault, signer, mut command) = init_command(&dir, "https://bsky.social");
+    let output = command
+        .args([
+            "--allow-placeholder-namespace",
+            "--space-did",
+            "did:plc:abcdefghijklmnopqrstuvwx",
+        ])
+        .output()
+        .expect("run init");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("Access control only. The Space host can still read the bytes.")
+    );
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&vault).expect("vault file")).expect("json");
+    assert_eq!(config["storage"], "space");
+    assert_eq!(config["spaceDid"], "did:plc:abcdefghijklmnopqrstuvwx");
+    assert!(config["storageFallbackReason"].is_null());
+
+    let status = run(&vault, &signer, &["status"]);
+    assert_eq!(code(&status), 0, "{}", stderr(&status));
+    assert!(stdout(&status).contains("\"spaceCompatStatus\": \"supported\""));
+}
+
+#[test]
+fn writes_fail_closed_when_the_vault_did_not_allow_the_placeholder_namespace() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&vault).expect("vault file")).expect("json");
+    config["allowPlaceholderNamespace"] = serde_json::json!(false);
+    fs::write(&vault, serde_json::to_vec_pretty(&config).expect("json")).expect("rewrite");
+
+    let status = run(&vault, &signer, &["status"]);
+    assert_eq!(code(&status), 0, "{}", stderr(&status));
+    assert!(stdout(&status).contains("\"placeholderWritesAllowed\": false"));
+
+    let payload = dir.path().join("payload.json");
+    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"blocked"}"#).expect("payload");
+    let publish = run(
+        &vault,
+        &signer,
+        &[
+            "town",
+            "publish",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&publish), 2, "{}", stderr(&publish));
+    assert!(stderr(&publish).contains("--allow-placeholder-namespace"));
+
+    // The global flag only grants permission at `vault init`; passing it to a
+    // later write must not upgrade the vault.
+    let publish = keytog()
+        .arg("--allow-placeholder-namespace")
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&signer)
+        .args([
+            "town",
+            "publish",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ])
+        .output()
+        .expect("run");
+    assert_eq!(code(&publish), 2, "{}", stderr(&publish));
 }
 
 #[test]

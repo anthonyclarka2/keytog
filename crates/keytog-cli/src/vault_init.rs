@@ -7,6 +7,9 @@
 
 use std::path::Path;
 
+use keytog_atproto::space::{
+    SpaceCompat, SpaceCompatStatus, space_compat_for, space_unsupported_reason,
+};
 use keytog_atproto::{
     FileAnchorPublisher, FileCastleHeadStore, FileKeepHeadStore, FileKeepIndexStore,
     LocalReplicaAdapter, StorageAdapter, TownRepository,
@@ -21,11 +24,12 @@ use keytog_core::town::{
 };
 use serde::Serialize;
 
-use crate::cli::VaultInitArgs;
+use crate::cli::{StorageArg, VaultInitArgs};
 use crate::error::CliError;
 use crate::signer::SignerFile;
 use crate::vault::{
-    VAULT_VERSION, VaultConfig, encode_base64, write_new_owner_only, write_new_vault,
+    SPACE_CONFIDENTIALITY_CAVEAT, StoragePlacement, VAULT_VERSION, VaultConfig, encode_base64,
+    write_new_owner_only, write_new_vault,
 };
 
 const BASE64: data_encoding::Encoding = data_encoding::BASE64;
@@ -43,6 +47,7 @@ pub async fn init(
     signer_path: &Path,
     args: &VaultInitArgs,
     production: bool,
+    allow_placeholder_namespace: bool,
 ) -> Result<(), CliError> {
     if production {
         return Err(CliError::config(
@@ -54,6 +59,11 @@ pub async fn init(
             "unsupported namespace; the dev.keytog placeholder is compiled in",
         ));
     }
+    if !allow_placeholder_namespace {
+        return Err(CliError::config(
+            "vault init writes dev.keytog.* placeholder records; pass --allow-placeholder-namespace to acknowledge the placeholder namespace",
+        ));
+    }
     validate_recovery(args)?;
     if vault_path.exists() {
         return Err(CliError::conflict("vault file already exists"));
@@ -62,6 +72,24 @@ pub async fn init(
         return Err(CliError::conflict("signer file already exists"));
     }
     ensure_empty_or_missing(&args.share_dir)?;
+
+    let now = unix_now();
+    let status = space_compat_for(&args.pds_url, i64::try_from(now).unwrap_or(i64::MAX));
+    let selection = select_storage(
+        args.storage,
+        args.space_did.as_deref(),
+        &args.pds_url,
+        status,
+    )?;
+    if selection.confidentiality_caveat {
+        eprintln!("keytog: {SPACE_CONFIDENTIALITY_CAVEAT}");
+    }
+    if let Some(reason) = &selection.fallback_reason {
+        eprintln!("keytog: warning: {reason}");
+    }
+    eprintln!(
+        "keytog: WARNING: writing dev.keytog.* placeholder records; this namespace is not production-safe"
+    );
 
     let mut vault_bytes = [0u8; 16];
     getrandom::fill(&mut vault_bytes)
@@ -77,7 +105,6 @@ pub async fn init(
 
     let town_pin = TownTrustPin::new(&args.repository_did, vault_id, &tak.did_key())
         .map_err(|error| CliError::config(error.to_string()))?;
-    let now = unix_now();
     let not_after = now.saturating_add(DELEGATION_SECONDS);
     let delegation = PublisherDelegation::new(
         vault_id,
@@ -206,6 +233,9 @@ pub async fn init(
         repository_did: args.repository_did.clone(),
         pds_url: args.pds_url.clone(),
         space_did: args.space_did.clone(),
+        storage: selection.storage,
+        storage_fallback_reason: selection.fallback_reason.clone(),
+        allow_placeholder_namespace,
         namespace: args.namespace.clone(),
         tak_did_key: tak.did_key(),
         principal_device_did_key: signing.did_key(),
@@ -234,6 +264,8 @@ pub async fn init(
             repository_did: &config.repository_did,
             signer_file: &signer_path.display().to_string(),
             share_dir: &args.share_dir.display().to_string(),
+            storage: config.storage.as_str(),
+            storage_fallback_reason: config.storage_fallback_reason.as_deref(),
             recovery_threshold: args.recovery_threshold,
             recovery_share_count: args.recovery_share_count,
         })?
@@ -248,8 +280,106 @@ struct InitReport<'a> {
     repository_did: &'a str,
     signer_file: &'a str,
     share_dir: &'a str,
+    storage: &'static str,
+    storage_fallback_reason: Option<&'a str>,
     recovery_threshold: u8,
     recovery_share_count: u8,
+}
+
+/// The storage decision made before any key material is generated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StorageSelection {
+    /// Selected placement.
+    pub storage: StoragePlacement,
+    /// Why Space was rejected and public was selected, when it was.
+    pub fallback_reason: Option<String>,
+    /// Whether the Space confidentiality caveat must be printed.
+    pub confidentiality_caveat: bool,
+}
+
+/// Applies the SM-36 selection rules to one compatibility verdict.
+///
+/// Explicit `--storage public` bypasses the Space matrix. Explicit
+/// `--storage space` requires `Supported` and a usable Space DID. Omitted
+/// `--storage` selects Space on `Supported`, fails closed on `StaleMatrix`, and
+/// falls back to public on `UnsupportedHost` with a doctor-visible reason.
+pub(crate) fn select_storage(
+    requested: Option<StorageArg>,
+    space_did: Option<&str>,
+    pds_url: &str,
+    status: SpaceCompatStatus,
+) -> Result<StorageSelection, CliError> {
+    let space_did = space_did.map(str::trim).filter(|did| !did.is_empty());
+    if let Some(did) = space_did {
+        keytog_atproto::validate_repository_did(did)
+            .map_err(|_| CliError::config("invalid Space DID"))?;
+    }
+    match (requested, status) {
+        (Some(StorageArg::Public), _) => Ok(StorageSelection {
+            storage: StoragePlacement::Public,
+            fallback_reason: None,
+            confidentiality_caveat: false,
+        }),
+        (Some(StorageArg::Space), SpaceCompatStatus::Supported(_)) => {
+            require_space_did(space_did)?;
+            Ok(space_selection())
+        }
+        (Some(StorageArg::Space), SpaceCompatStatus::StaleMatrix(compat)) => {
+            Err(stale_matrix_error(compat, "explicit --storage space"))
+        }
+        (Some(StorageArg::Space), SpaceCompatStatus::UnsupportedHost) => {
+            Err(unsupported_host_error(pds_url, "explicit --storage space"))
+        }
+        (None, SpaceCompatStatus::Supported(_)) => {
+            require_space_did(space_did)?;
+            Ok(space_selection())
+        }
+        (None, SpaceCompatStatus::StaleMatrix(compat)) => {
+            Err(stale_matrix_error(compat, "the default Space placement"))
+        }
+        (None, SpaceCompatStatus::UnsupportedHost) => Ok(StorageSelection {
+            storage: StoragePlacement::Public,
+            fallback_reason: Some(format!(
+                "unsupported Spaces host ({}); fell back to public storage",
+                space_unsupported_reason(pds_url).unwrap_or("host is not in the documented set")
+            )),
+            confidentiality_caveat: false,
+        }),
+    }
+}
+
+fn space_selection() -> StorageSelection {
+    StorageSelection {
+        storage: StoragePlacement::Space,
+        fallback_reason: None,
+        confidentiality_caveat: true,
+    }
+}
+
+fn require_space_did(space_did: Option<&str>) -> Result<(), CliError> {
+    if space_did.is_some() {
+        Ok(())
+    } else {
+        Err(CliError::config(
+            "Space storage requires a usable --space-did; refusing to claim Space placement",
+        ))
+    }
+}
+
+fn stale_matrix_error(compat: SpaceCompat, context: &str) -> CliError {
+    CliError::config(format!(
+        "Spaces compatibility matrix is stale (branch {}, checked {}, max age {} days); refusing {context}. Pass --storage public to initialize public storage",
+        compat.branch_commit,
+        compat.checked_date,
+        compat.max_age_seconds / 86_400
+    ))
+}
+
+fn unsupported_host_error(pds_url: &str, context: &str) -> CliError {
+    CliError::config(format!(
+        "Spaces are not supported for this PDS ({}); refusing {context}. Pass --storage public to initialize public storage",
+        space_unsupported_reason(pds_url).unwrap_or("host is not in the documented set")
+    ))
 }
 
 fn validate_recovery(args: &VaultInitArgs) -> Result<(), CliError> {
@@ -335,4 +465,108 @@ fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keytog_atproto::space::space_compat;
+
+    const DID: &str = "did:plc:abcdefghijklmnopqrstuvwx";
+    const SUPPORTED: &str = "https://bsky.social";
+    const UNSUPPORTED: &str = "https://example.invalid";
+
+    fn supported() -> SpaceCompatStatus {
+        SpaceCompatStatus::Supported(space_compat())
+    }
+
+    fn stale() -> SpaceCompatStatus {
+        SpaceCompatStatus::StaleMatrix(space_compat())
+    }
+
+    #[test]
+    fn default_supported_host_selects_space_with_the_caveat() {
+        let selection = select_storage(None, Some(DID), SUPPORTED, supported()).expect("selection");
+        assert_eq!(selection.storage, StoragePlacement::Space);
+        assert_eq!(selection.fallback_reason, None);
+        assert!(selection.confidentiality_caveat);
+    }
+
+    #[test]
+    fn default_supported_host_without_a_space_did_fails_closed() {
+        let error = select_storage(None, None, SUPPORTED, supported()).expect_err("no DID");
+        assert_eq!(error.code(), crate::error::ExitCode::Config);
+        assert!(error.message().contains("--space-did"));
+    }
+
+    #[test]
+    fn default_stale_matrix_fails_closed() {
+        let error = select_storage(None, Some(DID), SUPPORTED, stale()).expect_err("stale");
+        assert_eq!(error.code(), crate::error::ExitCode::Config);
+        assert!(error.message().contains("stale"));
+        assert!(error.message().contains("--storage public"));
+    }
+
+    #[test]
+    fn explicit_space_fails_on_stale_matrix_and_unsupported_host() {
+        let error = select_storage(Some(StorageArg::Space), Some(DID), SUPPORTED, stale())
+            .expect_err("stale");
+        assert_eq!(error.code(), crate::error::ExitCode::Config);
+        assert!(error.message().contains("explicit --storage space"));
+        let error = select_storage(
+            Some(StorageArg::Space),
+            Some(DID),
+            UNSUPPORTED,
+            SpaceCompatStatus::UnsupportedHost,
+        )
+        .expect_err("unsupported");
+        assert_eq!(error.code(), crate::error::ExitCode::Config);
+        assert!(error.message().contains("not supported"));
+    }
+
+    #[test]
+    fn default_unsupported_host_falls_back_to_public_with_a_reason() {
+        let selection = select_storage(None, None, UNSUPPORTED, SpaceCompatStatus::UnsupportedHost)
+            .expect("fallback");
+        assert_eq!(selection.storage, StoragePlacement::Public);
+        assert!(
+            selection
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("public"))
+        );
+    }
+
+    #[test]
+    fn explicit_public_bypasses_the_matrix() {
+        for status in [supported(), stale(), SpaceCompatStatus::UnsupportedHost] {
+            let selection = select_storage(Some(StorageArg::Public), None, UNSUPPORTED, status)
+                .expect("public");
+            assert_eq!(selection.storage, StoragePlacement::Public);
+            assert_eq!(selection.fallback_reason, None);
+            assert!(!selection.confidentiality_caveat);
+        }
+    }
+
+    #[test]
+    fn malformed_space_dids_are_rejected_even_on_public() {
+        for status in [supported(), SpaceCompatStatus::UnsupportedHost] {
+            let error = select_storage(
+                Some(StorageArg::Public),
+                Some("not-a-did"),
+                SUPPORTED,
+                status,
+            )
+            .expect_err("malformed DID");
+            assert_eq!(error.code(), crate::error::ExitCode::Config);
+        }
+    }
+
+    #[test]
+    fn stale_error_names_the_pinned_release() {
+        let error = select_storage(None, Some(DID), SUPPORTED, stale()).expect_err("stale");
+        assert!(error.message().contains("9ded2074"));
+        assert!(error.message().contains("2026-12-01"));
+        assert!(error.message().contains("30 days"));
+    }
 }

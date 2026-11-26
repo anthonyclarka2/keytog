@@ -20,6 +20,15 @@ Exit codes:
   8  transport (XRPC, HTTP, or timeout)
   9  internal (invariant, canonicalization, or unknown)";
 
+/// Storage placement requested at `vault init`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum StorageArg {
+    /// Access-controlled ATProto Space. The Space host can still read bytes.
+    Space,
+    /// Public ATProto repository.
+    Public,
+}
+
 /// A zone selector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ZoneArg {
@@ -75,6 +84,10 @@ pub struct Cli {
     /// Refuse placeholder-namespace writes; currently always refused.
     #[arg(long, global = true)]
     pub production: bool,
+    /// Initialize a vault that is allowed to write `dev.keytog.*` placeholder
+    /// records. Only meaningful for `vault init`; every later write warns.
+    #[arg(long, global = true)]
+    pub allow_placeholder_namespace: bool,
     /// The command to run.
     #[command(subcommand)]
     pub command: Command,
@@ -171,6 +184,11 @@ pub struct VaultInitArgs {
     /// Optional Space DID for Space-hosted Keep/Castle.
     #[arg(long)]
     pub space_did: Option<String>,
+    /// Storage placement. Omitted: the pinned Space matrix selects Space on a
+    /// supported host, fails closed on a stale matrix, and falls back to public
+    /// on an unsupported host.
+    #[arg(long, value_enum)]
+    pub storage: Option<StorageArg>,
     /// Record namespace.
     #[arg(long, default_value = crate::vault::PLACEHOLDER_NAMESPACE)]
     pub namespace: String,
