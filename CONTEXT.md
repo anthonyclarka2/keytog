@@ -368,8 +368,9 @@ and any user-facing account-setup flow.
    crypto-shredding.
 10. ~~Plan Phase 5 (Multi-Replica Sync, Spaces, Restore Drill, and CLI).~~
     Drafted 2026-11-09 and revised 2026-11-22 in [the phase plan](plans/PHASE-5.md)
-    and [track split](plans/PHASE-5-SPLIT.md). Implementation remains pending.
-    See the [file integrity and security gates](plans/REVIEW-2026-11-22-PHASE-5-INTEGRITY.md).
+    and [track split](plans/PHASE-5-SPLIT.md). The implementation landed
+    2026-11-23; live Public Beta and Space drills remain open. See the
+    [file integrity and security gates](plans/REVIEW-2026-11-22-PHASE-5-INTEGRITY.md).
 11. ~~Plan Phase 6 (Adversarial Harness, Production Hardening, and
     Documentation).~~ Completed 2026-11-09 and revised 2026-11-18 in
     `plans/PHASE-6.md` and `plans/PHASE-6-SPLIT.md`: SPEC §17 adversarial
@@ -386,7 +387,11 @@ and any user-facing account-setup flow.
 13. ~~Execute `plans/PHASE-4.md` (Keep gate).~~ Completed 2026-11-19: Tracks
     4.A1–4.A7 and 4.B1–4.B6, the eight-row §17.2 gate table, reference
     vectors, Lexicon declarations, and the ignored live-PDS Keep smoke.
-14. Execute `plans/PHASE-5.md` (multi-replica sync, Spaces, restore drill, and
-    CLI).
-15. Execute `plans/PHASE-6.md` (adversarial harness, production hardening, and
-    documentation).
+14. ~~Execute `plans/PHASE-5.md` (multi-replica sync, Spaces, restore drill,
+    and CLI).~~ Implementation landed 2026-11-23; live Public Beta and Space
+    drills remain open.
+15. ~~Execute `plans/PHASE-6.md` (adversarial harness, production hardening,
+    and documentation).~~ Implemented 2026-11-26 on the Phase 5 base: all
+    six tracks merged, 927 workspace tests plus three ignored live-profile
+    tests, the seven-task usability suite, and the release gate. Residual
+    live-profile and follow-up items are tracked by issues #101–#107.
