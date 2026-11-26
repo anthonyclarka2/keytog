@@ -258,6 +258,9 @@ Detailed per-track owns and merge order are in `plans/PHASE-6-SPLIT.md`.
 
 - **6.B1 Spaces Public Beta matrix + Space-preferred default (`SM-36`)**: pin 2026-12-01 Public Beta PDS release/commit in `SpaceCompat` (with optional `/xrpc/_health` `spacesMigration` check), implement `space_compat_for` (`Supported`, `StaleMatrix`, `UnsupportedHost`), and wire `vault init` + `doctor`.
 - **6.B2 OAuth 2.1 / DPoP live & adversarial hardening (`SM-33`)**: core `DpopKey`/`PdsAuth`/`SessionV2` landed in Phase 5 (`5.B2b`, OD-1); Phase 6 adds ignored live Public Beta OAuth/DPoP probes and adversarial replay/missing-nonce/downgrade tests.
+  Use the [isolated lab plan](ATPROTO-TEST-LAB.md) for private TLS, PLC,
+  OAuth fixtures and live PDS coverage. The preview capability probe and
+  authenticated Public Beta acceptance have separate evidence.
 - **6.B3 S3 R-2 backend (`SM-34`)**: `S3ReplicaAdapter` over `reqwest` + AWS SigV4 (with official AWS SigV4 KAT vectors), conditional-PUT journal + ETag CAS, mock S3/MinIO tests, and `sync_replica` convergence (`Local` ↔ `S3` ↔ `Public`).
 - **6.B4 `pk_recovery` re-split ceremony (`SM-35`)**: `SupersededRecoveryKey`, `ResplitPlan`, `plan_resplit`, `VerifiedKeepHead::check_resplit_successor`, `KeepRepository::resplit_recovery`, and `keep resplit` CLI command with holder roster output.
 - **6.B5 Backup-keys research**: `plans/BACKUP-KEYS-RESEARCH.md` and, only if the research mandates it, a follow-up code change; otherwise documented recommendation.

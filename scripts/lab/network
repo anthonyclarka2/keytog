@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+lab_scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+repo=$(cd -- "$lab_scripts/../.." && pwd -P)
+release=v0.7.3
+revision=149dd0f57b27eb0b5994459d91ab82222fa93fb0
+upstream=https://tangled.org/kandake.africa/atmosphereinabox.git
+
+die() { printf 'keytog lab: %s\n' "$*" >&2; exit 1; }
+usage() { printf 'Usage: %s {up|test|down [--purge]}\n' "$0"; }
+
+action=${1:-}
+purge=false
+case "$action" in
+    up|test) [[ $# == 1 ]] || die "$(usage)" ;;
+    down)
+        if [[ $# == 2 && $2 == --purge ]]; then
+            purge=true
+        else
+            [[ $# == 1 ]] || die "$(usage)"
+        fi
+        ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "$(usage)" ;;
+esac
+
+# Keep inherited Compose options from activating host access or adding files.
+unset COMPOSE_FILE COMPOSE_PROFILES COMPOSE_PROJECT_NAME COMPOSE_ENV_FILES
+export COMPOSE_DISABLE_ENV_FILE=1
+root=${KEYTOG_LAB_DIR:-"$repo/.keytog-lab"}
+if [[ $action == up ]]; then
+    mkdir -p -- "$root"
+elif [[ ! -d $root/atmosphereinabox ]]; then
+    [[ $action == down ]] && exit 0
+    die 'Run network up first.'
+fi
+root=$(cd -- "$root" && pwd -P)
+checkout=$root/atmosphereinabox
+project=keytog-$(printf '%s' "$root" | git hash-object --stdin | cut -c1-16)
+manifest=$checkout/state/manifest.json
+
+for tool in deno docker flock git jq; do
+    command -v "$tool" >/dev/null || die "Missing command: $tool"
+done
+exec 9>"$root/lock"
+flock -n 9 || die 'Another lab operation is running.'
+
+sandbox() {
+    deno run --cached-only --frozen --allow-read --allow-write --allow-env --allow-run --allow-sys bin/sandbox.ts "$@"
+}
+compose() { docker compose -p "$project" "${compose_files[@]}" "$@"; }
+accounts() {
+    local phase=$1
+    local log
+    log=$(mktemp "$root/$phase.XXXXXXXX.log")
+    if ! compose run --rm --no-deps -T runner \
+        deno run -A --cached-only runtime/accounts.mjs "$phase" >"$log" 2>&1; then
+        die "$phase failed. Inspect the private log at $log."
+    fi
+    rm -- "$log"
+    printf 'Sandbox account %s passed.\n' "$phase"
+}
+
+if [[ ! -d $checkout ]]; then
+    staging=$(mktemp -d "$root/download.XXXXXXXX")
+    trap 'rm -rf -- "$staging"' EXIT
+    git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$release" "$upstream" "$staging/source"
+    [[ $(git -C "$staging/source" rev-parse HEAD) == "$revision" ]] ||
+        die 'Atmosphere in a Box revision does not match its pin.'
+    mv -- "$staging/source" "$checkout"
+fi
+cd -- "$checkout"
+[[ $(git rev-parse --show-toplevel) == "$checkout" &&
+   $(git rev-parse HEAD) == "$revision" ]] || die 'Unexpected sandbox checkout.'
+git diff --quiet HEAD -- || die 'Sandbox source differs from the pinned revision.'
+# Sandbox tasks use private generated files plus the pinned upstream source.
+export DENO_DIR="$root/deno-cache" DENO_NO_PACKAGE_JSON=1
+
+space_image=${KEYTOG_LAB_SPACE_IMAGE:-}
+if [[ -f $root/space-image ]]; then
+    saved_image=$(<"$root/space-image")
+    [[ -z $space_image || $space_image == "$saved_image" || $action == down ]] ||
+        die 'Spaces image differs from the saved pin. Choose a new KEYTOG_LAB_DIR.'
+    space_image=$saved_image
+elif [[ $action == up && -n $space_image ]]; then
+    [[ ! -f $manifest && ! -f state/pending-create.json ]] ||
+        die 'A Spaces image requires a fresh KEYTOG_LAB_DIR.'
+fi
+
+pds_space=()
+if [[ -n $space_image && $action != down ]]; then
+    [[ $space_image =~ ^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$ ]] ||
+        die 'KEYTOG_LAB_SPACE_IMAGE must use an OCI image digest.'
+    pds_space=(--pds-space 1)
+    if [[ $action == up && ! -f $root/space-image ]]; then
+        printf '%s\n' "$space_image" >"$root/space-image"
+    fi
+fi
+
+if [[ $action == up ]]; then
+    docker info --format '{{.ServerVersion}}' >/dev/null
+    docker compose version >/dev/null
+    deno cache --frozen bin/sandbox.ts
+    if [[ ! -f $manifest ]]; then
+        if [[ -f state/pending-create.json ]]; then
+            sandbox resume
+        else
+            sandbox create --project "$project" --subnet "${KEYTOG_LAB_SUBNET:-172.30.249.0/24}" \
+                --pds 2 --users-per-pds 2 "${pds_space[@]}"
+        fi
+    fi
+fi
+
+if [[ ! -f $manifest ]]; then
+    [[ $action == down ]] && exit 0
+    die 'Missing lab manifest. Run network up first.'
+fi
+jq -e --arg project "$project" '.project == $project and .domain == "atmosbox.test"' \
+    "$manifest" >/dev/null || die 'Generated manifest does not identify this lab.'
+
+if [[ $action == down ]]; then
+    if [[ $purge == true ]]; then
+        sandbox destroy --accept-destructive
+    else
+        docker compose -p "$project" -f compose.yaml down --remove-orphans
+    fi
+    exit 0
+fi
+
+sandbox check
+compose_files=(-f compose.yaml -f "$root/overrides.yaml")
+security_options=$(docker info --format '{{json .SecurityOptions}}')
+{
+    printf 'services:\n  runner:\n    image: %s-tools:local\n' "$project"
+    if jq -e 'any(.[]; . == "name=rootless")' <<<"$security_options" >/dev/null; then
+        # Container UID zero is the unprivileged caller in this user namespace.
+        cat <<'YAML'
+    user: "0:0"
+  ca-export:
+    environment:
+      SANDBOX_HOST_UID: "0"
+      SANDBOX_HOST_GID: "0"
+YAML
+    fi
+    # The database entrypoint briefly accepts Unix-socket connections during init.
+    cat <<'YAML'
+  postgres:
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "sandbox", "-d", "plc"]
+YAML
+    if [[ -n $space_image ]]; then
+        cat <<YAML
+  pds-space1:
+    image: $space_image
+    depends_on:
+      pds-space-data-init:
+        condition: service_completed_successfully
+  pds-space-data-init:
+    image: $space_image
+    user: "0:0"
+    entrypoint: ["chown", "node:node", "/data"]
+    command: []
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt: ["no-new-privileges:true"]
+    networks: [atmosinabox]
+    volumes: ["pds-space1-data:/data"]
+YAML
+    fi
+} >"$root/overrides.yaml"
+compose --profile tools config --format json | jq -e --arg space_image "$space_image" '
+    .networks.atmosinabox.internal == true
+    and ((.services["pds-space1"].image // "") == $space_image)
+    and (.services | length > 0 and all(.[];
+        ((.ports // []) | length == 0)
+        and (has("network_mode") | not)
+        and (.networks | keys == ["atmosinabox"])))
+' >/dev/null || die 'Compose configuration does not match the pinned PDS and private network.'
+
+if [[ $action == up ]]; then
+    compose build runner
+    compose up -d --wait --wait-timeout 180
+fi
+
+docker network inspect "${project}_atmosinabox" |
+    jq -e 'length == 1 and .[0].Internal == true' >/dev/null
+if [[ $action == up ]]; then
+    accounts seed
+fi
+accounts smoke
+if [[ -n $space_image ]]; then
+    compose run --rm --no-deps -T runner deno run --cached-only \
+        --allow-net=pds-space1.atmosbox.test,plc.atmosbox.test --allow-read=/ca/root.crt - \
+        <"$lab_scripts/probe-spaces.mjs"
+fi

@@ -13,6 +13,10 @@ chunked authenticated containers).
 - **Adversarial review, protocol findings, corrected key hierarchy, and D1–D10
   principal decisions:** read `plans/RESEARCH-atproto-keybase.md` before
   changing cryptographic designs, record schemas, or scope.
+- **Isolated ATProto lab (2026-11-26, Issue #108):** use
+  [the PDS review and lab plan](plans/ATPROTO-TEST-LAB.md) for the Docker
+  reference lane, separate Spaces preview, CLI scenarios, and live acceptance
+  dependencies. The default application tests continue to run without a live PDS.
 - **ATProto Core & Spaces Public Beta spec updates (2026-11-22, Issue #13,
   OD-1–OD-5):** read `plans/RESEARCH-atproto-spaces-updates.md` before
   implementing OAuth/DPoP, `SpacePdsAdapter`, `keytog-core::star`, or
