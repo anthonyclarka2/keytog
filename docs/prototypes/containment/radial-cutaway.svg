@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="600" viewBox="0 0 960 600" role="img" aria-labelledby="title desc"><title id="title">Radial cutaway</title><desc id="desc">Town is public. River publishes to Town and is the Keep principal. Ash is a Castle member. Keep recovery requires three of five shares.</desc><g font-family="Helvetica, Arial, sans-serif">
+<rect width="960" height="600" fill="#faf9f5"/>
+<text x="40" y="58" font-size="36" fill="#222f33" font-weight="700" text-anchor="start">Radial cutaway</text>
+<text x="40" y="90" font-size="18" fill="#222f33" font-weight="400" text-anchor="start">Access to one vault  /  Example identities</text>
+<path d="M 424.61,440.98 A 200 200 0 1 1 424.61,229.02 L 377.97,258.16 A 145 145 0 1 0 377.97,411.84 Z" fill="#e1ede9" stroke="#206453" stroke-width="2"/>
+<text x="255" y="169" font-size="22" fill="#206453" font-weight="700" text-anchor="middle">Town</text>
+<path d="M 500 151 h 414" stroke="#206453"/>
+<text x="500" y="183" font-size="26" fill="#206453" font-weight="700" text-anchor="start">Town</text>
+<text x="500" y="214" font-size="18" fill="#222f33" font-weight="400" text-anchor="start">Public reading</text>
+<text x="500" y="244" font-size="20" fill="#222f33" font-weight="400" text-anchor="start">Publisher · @river.example</text>
+<path d="M 372.03,408.13 A 138 138 0 1 1 372.03,261.87 L 325.39,291.02 A 83 83 0 1 0 325.39,378.98 Z" fill="#f9e4c7" stroke="#86541e" stroke-width="2"/>
+<text x="255" y="231" font-size="22" fill="#86541e" font-weight="700" text-anchor="middle">Castle</text>
+<path d="M 500 277 h 414" stroke="#86541e"/>
+<text x="500" y="309" font-size="26" fill="#86541e" font-weight="700" text-anchor="start">Castle</text>
+<text x="500" y="340" font-size="18" fill="#222f33" font-weight="400" text-anchor="start">Shared access</text>
+<text x="500" y="370" font-size="20" fill="#222f33" font-weight="400" text-anchor="start">Member · @ash.example</text>
+<path d="M 319.45,375.27 A 76 76 0 1 1 319.45,294.73 L 272.81,323.87 A 21 21 0 1 0 272.81,346.13 Z" fill="#dddff4" stroke="#4b4b86" stroke-width="2"/>
+<text x="255" y="293" font-size="22" fill="#4b4b86" font-weight="700" text-anchor="middle">Keep</text>
+<path d="M 500 403 h 414" stroke="#4b4b86"/>
+<text x="500" y="435" font-size="26" fill="#4b4b86" font-weight="700" text-anchor="start">Keep</text>
+<text x="500" y="466" font-size="18" fill="#222f33" font-weight="400" text-anchor="start">Principal devices</text>
+<text x="500" y="496" font-size="20" fill="#222f33" font-weight="400" text-anchor="start">Principal · @river.example</text>
+<text x="40" y="572" font-size="17" fill="#222f33" font-weight="400" text-anchor="start">Keep recovery requires 3 of 5 shares. Castle membership grants no Keep access.</text></g></svg>
