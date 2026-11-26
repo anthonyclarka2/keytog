@@ -11,6 +11,10 @@ epoch links, index, checkpoints, session cadence, and shred), incorporating the
 SM-37–SM-41 review lessons from Phase 3 and the findings in
 `plans/REVIEW-2026-11-18-PHASE-4-PLAN.md`.
 
+## UI prototype follow-up
+
+The account access prototype adds a planned Castle membership check for ordinary Keep entry. Keep keys retain their independent wrapping and quorum recovery remains available after Castle revocation. See the [prototype plan](ROADMAP.md#account-access-prototype).
+
 ## Implementation notes (2026-11-19)
 
 The reviewed plan holds. The following interface clarifications were needed to
