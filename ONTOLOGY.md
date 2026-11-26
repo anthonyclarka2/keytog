@@ -1,6 +1,6 @@
 # keytog ontology
 
-**Status:** Living terminology reference, 2026-11-06.
+**Status:** Living terminology reference, 2026-11-26.
 **Purpose:** One place to answer: what is this term, who holds it, what does it
 protect, and what is it often confused with?
 **Canonical sources:** `CONTEXT.md`, `plans/RESEARCH-atproto-keybase.md`,
@@ -80,6 +80,9 @@ A **zone** is a cryptographic trust boundary. A **repo**, **Space**, **PDS**, or
 | **PDS URL** | Service endpoint from the DID document. | Yes, with migration. | The DID or the handle. |
 | **`did:key`** | A public key encoded as a DID, e.g. a TAK or Publisher key. | No. | A person's account DID. |
 | **App password** | ATProto session credential for a specific app. | Rotatable. | The account password, a keytog key, or a device key. Read it from a protected file or stdin. |
+| **OAuth session (`SessionV2`)** | ATProto OAuth 2.1 access/refresh session with optional RFC 9449 DPoP binding. | Tokens rotate and can expire; the session can transition to `Dead`. | An app password, a DPoP key, or a zone key. Never accepted in argv. |
+| **`DpopKey`** | P-256 signing key used to mint ES256 DPoP proofs for one client and origin. | Rotatable with a new authorization. | A TAK, Publisher, or device signing key. |
+| **`as_nonce` / `pds_nonce`** | Per-origin DPoP nonces supplied by the authorization server and the PDS. | Yes, on a `use_dpop_nonce` challenge. | Access tokens or refresh tokens. |
 
 `did:plc` `rotationKeys` is an ordered priority list of 1–5 keys, **not** a
 threshold multisig. Any one listed key can update the DID document. A
@@ -109,7 +112,7 @@ remaining keys offline.
 | **Public repo** | The repo your DID points at, readable by anyone. | A Space. |
 | **Space** | ATProto permissioned repo with its own authority, members, and credential. Access control only, not confidentiality. | A zone; a folder; encryption. |
 | **Space repo** | The permissioned repo inside a Space. | A public repo. |
-| **Local replica** | A local directory store (`LocalReplicaAdapter`) for offline access and backup. | A PDS-importable repo; a full backup by itself. |
+| **Local replica** | A local directory store (`LocalReplicaAdapter`) for offline access and backup. | Not PDS-importable; not a full backup by itself. |
 
 ### Tognazzini mapping
 
@@ -122,9 +125,11 @@ remaining keys offline.
 
 ## 3. Keys and wrapping
 
-Town records and `tck-frame/v1` are implemented. Castle/Keep key and record
-terms (`PUK`, `K_castle_e`, `K_keep_e`, `cenvelope`, `kenvelope`, `grant`,
-`citem`, `kitem`) describe the target model for Phases 3–4, not shipped behavior.
+Town records and `tck-frame/v1` are implemented. Castle and Keep keys,
+envelopes, items, grants, recovery, and the encrypted index are implemented
+through Phase 5. Phase 6 additions are marked planned: `pk_recovery` re-split
+with `supersededPkRecovery`, the S3 R-2 replica, and the Space compatibility
+default.
 
 ### Key hierarchy
 
@@ -167,6 +172,7 @@ R2: there is no arrow from any Castle key to any Keep key.
 | **DEK / ObjectDek** | Random 256-bit symmetric key, per object. | Seals all chunks of one object. | Inline in the item record (whole-Castle) or in a `grant` record (mousehole). | An epoch key; a PUK; a file. |
 | **`wrappedDek`** | Ciphertext of a DEK under an epoch key or PUK. | Lets an authorized holder recover the DEK. | Inline in a `citem`/`kitem`, or in a `grant` record. | The DEK itself; a signature. |
 | **`pk_recovery` / `sk_recovery`** | XWing recovery keypair derived from `K_root`. | `sk_recovery` unwraps Keep epoch envelopes; `pk_recovery` is public and checks recovery. | `pk_recovery` in the Keep manifest; `sk_recovery` zeroized after use. | A share; a TAK; a device key. |
+| **`supersededPkRecovery`** | Optional history array on `keepHead`: `SupersededRecoveryKey { pk_recovery, supersededAtSeq, supersededAtEpoch }`. | Records old recovery public keys after a re-split so clients can audit the transition and reject key reuse. | Planned Phase 6 `keepHead`; omitted when empty so Phase 4 vectors stay byte-identical. | The current `pk_recovery`; a share; a recovery envelope. |
 | **Recovery share** | 44-byte Shamir share of `K_root`. | Contributes to reconstructing `K_root`. | Offline media or paper, held by the quorum. | A backup code, a password, or the Keep epoch key. |
 | **Share set** | All shares from one split, identified by a random 4-byte set ID. | Prevents mixing shares from different splits. | With the shares. | A single share; a vault. |
 | **KeyEnvelope** | Raw HPKE ciphertext of a key to a recipient public key. | Carries a wrapped PUK or epoch key. | Inside `cenvelope`/`kenvelope` records. | A signed record; an item. |
@@ -244,6 +250,8 @@ metadata. That is not the same value as the ATProto **Record CID** used in
 | **LocalRecordArchiveV1** | Local record archive rooted at `dev.keytog.localReplicaIndex`. | Not a PDS `getRepo` CAR; not PDS-importable. |
 | **Backup** | A verified copy of records, blobs, keys, shares, and anchor, sufficient to restore and decrypt. | The PDS is not a backup; a records-only CAR is incomplete. |
 | **`StorageAdapter`** | Seam over PDS, Space, local, memory, hostile adapters. | `MemoryAdapter` and `HostilePdsAdapter` are test tools, not production stores. |
+| **S3 replica (R-2)** | `S3ReplicaAdapter` over `reqwest` + AWS SigV4. Stores `replica.json`, `journal.json`, `records/`, and `blobs/` under one bucket prefix. | Planned Phase 6. Conditional writes: `If-None-Match: "*"` on `journal.json` and `create_record`; `If-Match: "<etag>"` on `replica.json` and `put_record`. `open()` rolls back a surviving journal before serving. |
+| **S3 journal** | `journal.json` with `version`, `baseRevision`, and an operations list. | The crash-recovery record for an in-flight batch. It is not a backup manifest or a zone record. |
 
 ### What the host can read
 
@@ -252,6 +260,7 @@ metadata. That is not the same value as the ATProto **Record CID** used in
 | Public repo | Plaintext records and blobs | Ciphertext + metadata | Ciphertext + metadata |
 | Space repo | Not the usual place | Ciphertext + metadata | Ciphertext + metadata |
 | PDS / Space host | Reads Town | Cannot decrypt | Cannot decrypt |
+| S3 object store (R-2) | Plaintext records and blobs if replicated | Ciphertext + metadata | Ciphertext + metadata |
 | Relay / AppView | Reads Town | Cannot decrypt | Cannot decrypt |
 
 ## 6. Processes and states
@@ -265,11 +274,14 @@ metadata. That is not the same value as the ATProto **Record CID** used in
 | **Mousehole grant** | Wrap one object DEK to a selected active Castle member PUK; write a grant record. External counterparties are deferred. | Not a new zone; not a Space ACL. |
 | **Castle revoke** | Rotate `K_castle_e`; wrap the prior epoch key under the new key; send the new key to remaining members; leave old objects. | Forward-only: removed holders keep old keys; epoch links only go backward. |
 | **Keep rotate** | Generate a new `K_keep_e`; wrap it to active devices and `pk_recovery`; chain old epochs. | Does not revoke a leaked recovery share. |
+| **`pk_recovery` re-split** | Active device generates a fresh `RootSeed` and `K_keep_{e+1}`; new shares; new recovery envelope; old recovery envelopes deleted; old key appended to `supersededPkRecovery`. | Planned Phase 6. Not the same as `keep rotate`; rotating alone does not change shares or `pk_recovery`. Forward-only for epochs `>= e + 1`. |
 | **Recovery** | Combine exactly `k` shares; derive `K_root`; check `pk_recovery`; unwrap Keep epochs. | Shares are not passwords; more than `k` shares is an error in the current API. |
 | **Crypto-shredding** | Destroy `K_root`, shares, and/or epoch keys. | Irreversible. Not the same as deleting a record. |
 | **Anchoring** | TAK-sign a checkpoint of manifest + entry head; append locally. | Local only; not an external witness. |
 | **Backup / restore** | Copy records, blobs, keys, shares, and anchor; verify CIDs and decrypt samples. | A records-only CAR is incomplete. |
 | **Migration** | Move storage to a new PDS while preserving the DID and signatures. | `badge.blue` binds the repository DID; re-registration under a new DID is out of scope. |
+| **OAuth/DPoP session** | Exchange or refresh an OAuth 2.1 token; send `Authorization: DPoP` with an ES256 proof; retry a `use_dpop_nonce` challenge once. | Implemented in Phase 5 (`SessionV2`). Not an app password and never an automatic downgrade. |
+| **S3 replica sync** | Copy records and blobs to an S3-compatible bucket; commit through `journal.json` and ETag compare-and-swap. | Planned Phase 6 R-2. Not a backup generation and not a zone. |
 
 ### States and flags
 
@@ -279,12 +291,54 @@ metadata. That is not the same value as the ATProto **Record CID** used in
 | **Published / temporary** | A blob or record is referenced by a repo / still in temporary upload storage. |
 | **Active / expired / revoked delegation** | Current time is inside the interval / outside it / at or after `revokedAt`. Historical signatures remain valid if issued inside the window. |
 | **Current / old epoch** | The epoch used for new wraps / an earlier epoch still needed for old objects. |
+| **`ActiveBearer` / `ActiveDpop` / `Dead`** | App-password session / OAuth 2.1 + DPoP session / a session whose refresh failed or whose token was rejected. `Dead` never silently downgrades. |
+| **Superseded recovery key** | An old `pk_recovery` recorded in `keepHead.supersededPkRecovery` after a re-split. It is audit history, not the current recovery key. |
+| **S3 journaled / committed** | `journal.json` exists for an in-flight batch / the batch updated `replica.json` and deleted the journal. `open()` rolls a journaled batch back before serving. |
 | **Verified** | Signatures, hashes, sequence, `rkey`, and manifest/head bindings check out. |
 | **Anchored** | A local TAK-signed checkpoint matched the chain. |
 | **`rollback_checked`** | True only when an anchor was supplied and matched; not a global freshness proof. |
 | **Referenced / unreferenced blob** | A record points at it / it may be garbage-collected. |
 | **Shredded** | Key material destroyed; data encrypted solely under those keys is permanently unrecoverable. |
 | **Pinned** | Expected identity taken from enrollment or configuration, not from the PDS. |
+
+### Lifecycle entries (Phase 5/6)
+
+**OAuth/DPoP session (`SessionV2`, `SM-33`)**
+
+| State | Entered by | Legal next states |
+| --- | --- | --- |
+| `ActiveBearer` | App-password `createSession`/`refreshSession`. | `Dead` on a failed refresh or rejected token; no automatic switch to DPoP. |
+| `ActiveDpop` | OAuth 2.1 exchange with a `DpopKey` and a `space:` plus standalone `blob:` scope set. | `ActiveDpop` on a valid refresh or a `use_dpop_nonce` challenge (one retry, update the origin nonce); `Dead` on a `400`/`401`/`403` refresh failure. `429`/`5xx` keeps it active. |
+| `Dead` | Refresh failure, invalid token, or policy rejection. | Terminal for that session; a new authorization is required. |
+
+The commit point is the token-endpoint response: a refresh increments
+`server_generation`, and a nonce challenge updates `as_nonce` or `pds_nonce`
+only for that origin. There is no downgrade from `ActiveDpop` to Bearer or app
+password.
+
+**`pk_recovery` re-split (`SM-35`, planned Phase 6)**
+
+| State | Entered by | Legal next states |
+| --- | --- | --- |
+| Current recovery key | Genesis or a committed re-split. | Re-split plan under an active device holding `K_keep_e`. |
+| Resplit pending | `plan_resplit` builds new shares, `K_keep_{e+1}`, a `keepEpochLink`, device/recovery envelopes, and a successor head. | Abort leaves the old head current; commit applies the head-pinned CAS batch. |
+| Superseded | `KeepRepository::resplit_recovery` commits the batch and checkpoints the head. | Current recovery key is now `new_pk_recovery`; the old key is in `supersededPkRecovery`. |
+
+A re-split always increments the head sequence and the Keep epoch by one. It
+does not change the device set. It never uses the old `RootSeed`. Epochs below
+the new one remain forward-only history.
+
+**S3 replica (`SM-34`, planned Phase 6)**
+
+| State | Entered by | Legal next states |
+| --- | --- | --- |
+| No replica | No `replica.json`. | Create it with `If-None-Match: "*"` and validate `formatVersion`, `vaultId`, and `repositoryDid`. |
+| Journaled | `journal.json` written with `If-None-Match: "*"`. | Apply record `PUT`/`DELETE`s, commit `replica.json` with `If-Match`, then delete the journal. A surviving journal at `open()` is rolled back before serving. |
+| Committed | `replica.json` revision advanced and journal deleted. | Next batch, read, or sync. A `412` precondition failure is `StorageError::Conflict`. |
+
+The single-writer rule is enforced by conditional writes, not by a distributed
+lock. A concurrent writer gets a conflict; it must re-read and retry at the
+application layer.
 
 ## 7. Terms that are easy to confuse
 
@@ -306,6 +360,10 @@ metadata. That is not the same value as the ATProto **Record CID** used in
 | **PDS vs Space** | PDS is a server. Space is a permissioned repo. One PDS can host a public repo and one or more Space repos. |
 | **Recovery share vs recovery key** | A share is one piece of `K_root`; the recovery keypair is derived from the reconstructed root. |
 | **Revoke vs rotate vs delete vs crypto-shred** | Revoke stops future access; rotate changes a key; delete removes a record or blob; crypto-shred destroys key material. |
+| **Re-split vs Keep rotate** | Rotate changes `K_keep_e` but keeps the same `RootSeed`/shares/`pk_recovery`. Re-split changes all three and is the only response to a compromised share set. |
+| **Superseded `pk_recovery` vs current `pk_recovery`** | The current key is in `keepHead.pkRecovery`; superseded keys are audit history and must not be used for new wraps. |
+| **OAuth/DPoP session vs app password** | OAuth uses opaque access/refresh tokens and a DPoP proof; an app password uses a Bearer session. There is no automatic downgrade from DPoP. |
+| **S3 replica vs backup** | A replica is a live convergence target with a journal and ETag CAS. A backup is an immutable generation with a manifest and restore evidence. |
 | **R1/R2 vs R-1/R-2/R-3** | R1/R2 are Tognazzini design requirements. R-1/R-2/R-3 are replica tiers (primary PDS, second store, principal mirror). |
 | **A1–A4 vs D1–D10** | A1–A4 are adversary classes. D1–D10 are principal decisions in `CONTEXT.md`. |
 | **`did:plc` vs `did:key` vs handle** | Account identity vs public key identity vs mutable human name. |
@@ -326,7 +384,7 @@ metadata. That is not the same value as the ATProto **Record CID** used in
 | **D1–D10** | Principal decisions in `CONTEXT.md`. D2 is the placeholder `dev.keytog.*` NSID; D6 is PDS rotation-key removal. |
 | **P1–P6** | Metadata rules in the SPEC (fixed 1 MiB chunks, hidden length, bucket padding, generic MIME, padded size, per-object padding). |
 | **B1–B5** | Blob lifecycle rules in the SPEC: upload then reference, 1 MiB chunks, quotas, delete semantics, CID verification. |
-| **Phase 0–5** | KAT harness; container; storage + Town; Castle; Keep; backup, Spaces, and CLI. |
+| **Phase 0–6** | KAT harness; container; storage + Town; Castle; Keep; backup, Spaces, and CLI; Phase 6 harness, S3, re-split, docs, and release gate (in progress). |
 
 ## 9. Naming rules
 
@@ -399,6 +457,11 @@ Use these in docs, CLI help, errors, and UI:
 ## 12. Where to go next
 
 - **Zones and diagrams:** `docs/index.html`, `docs/zones.html`.
+- **Zone reference:** `docs/reference/town.md`, `docs/reference/castle.md`,
+  `docs/reference/keep.md`.
+- **Leak assumptions and production posture:** `docs/posture/leaks.md`,
+  `docs/posture/production-readiness.md`.
+- **Incident runbooks:** `docs/runbooks/`.
 - **ATProto storage and Spaces:** `docs/atproto.html`.
 - **Encryption and chunk layout:** `docs/encryption.html`.
 - **Permissions and key paths:** `docs/permissions.html`.
@@ -417,6 +480,9 @@ Use these in docs, CLI help, errors, and UI:
 | Castle epoch, Keep epoch, DEK, wrappedDek | Section 3 |
 | Manifest, entry, `TownHead`, anchor | Section 4 |
 | Space, repo, CAR, blob, `tck-frame/v1` | Section 5 |
+| OAuth, DPoP, `SessionV2`, `as_nonce`, `pds_nonce` | Sections 1, 6 |
+| re-split, `supersededPkRecovery`, `pk_recovery` | Sections 3, 6 |
+| S3 replica, `journal.json`, ETag CAS, R-2 | Sections 5, 6 |
 | revoke, rotate, crypto-shred, recover | Section 6 |
 | a term that sounds like another term | Section 7 |
 | A1, R1, R-2, D6, P4, B1 | Section 8 |
