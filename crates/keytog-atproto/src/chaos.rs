@@ -1135,15 +1135,15 @@ async fn detect_mutation<A: StorageAdapter>(
             Ok((result.mime_type == *mime_type, true))
         }
         HostileMutation::DeleteMiddleEntry { seq } => {
-            let hostile_page = hostile.list_records(ENTRY_COLLECTION, None, 100).await?;
-            let inner_page = inner.list_records(ENTRY_COLLECTION, None, 100).await?;
-            let contains = |page: &RecordPage| {
-                page.records
+            let hostile_records = list_all_records(hostile, ENTRY_COLLECTION).await?;
+            let inner_records = list_all_records(inner, ENTRY_COLLECTION).await?;
+            let contains = |records: &[StoredRecord]| {
+                records
                     .iter()
                     .any(|record| record.value.get("seq").and_then(Value::as_u64) == Some(*seq))
             };
-            let honest_has = contains(&inner_page);
-            Ok((honest_has && !contains(&hostile_page), honest_has))
+            let honest_has = contains(&inner_records);
+            Ok((honest_has && !contains(&hostile_records), honest_has))
         }
         HostileMutation::SwapManifest { .. } => {
             compare_record(hostile, inner, MANIFEST_COLLECTION, "self").await
@@ -1186,6 +1186,29 @@ async fn detect_mutation<A: StorageAdapter>(
             compare_record(hostile, inner, &from.collection, &from.rkey).await
         }
     }
+}
+
+/// Lists every record in one collection, following cursors.
+async fn list_all_records<A: StorageAdapter>(
+    adapter: &A,
+    collection: &str,
+) -> Result<Vec<StoredRecord>, StorageError> {
+    let mut records = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = adapter
+            .list_records(collection, cursor.as_deref(), 100)
+            .await?;
+        if page.records.is_empty() {
+            break;
+        }
+        records.extend(page.records);
+        match page.cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    Ok(records)
 }
 
 /// Compares one record through the hostile and honest paths.
