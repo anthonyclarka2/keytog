@@ -20,6 +20,15 @@ Exit codes:
   8  transport (XRPC, HTTP, or timeout)
   9  internal (invariant, canonicalization, or unknown)";
 
+/// Storage placement requested at `vault init`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum StorageArg {
+    /// Access-controlled ATProto Space. The Space host can still read bytes.
+    Space,
+    /// Public ATProto repository.
+    Public,
+}
+
 /// A zone selector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ZoneArg {
@@ -75,6 +84,10 @@ pub struct Cli {
     /// Refuse placeholder-namespace writes; currently always refused.
     #[arg(long, global = true)]
     pub production: bool,
+    /// Initialize a vault that is allowed to write `dev.keytog.*` placeholder
+    /// records. Only meaningful for `vault init`; every later write warns.
+    #[arg(long, global = true)]
+    pub allow_placeholder_namespace: bool,
     /// The command to run.
     #[command(subcommand)]
     pub command: Command,
@@ -105,7 +118,7 @@ pub enum Command {
         #[command(subcommand)]
         command: CastleCommand,
     },
-    /// Write, verify, read, recover, or shred the Keep.
+    /// Write, verify, read, recover, re-split, or shred the Keep.
     Keep {
         /// The Keep operation.
         #[command(subcommand)]
@@ -171,6 +184,11 @@ pub struct VaultInitArgs {
     /// Optional Space DID for Space-hosted Keep/Castle.
     #[arg(long)]
     pub space_did: Option<String>,
+    /// Storage placement. Omitted: the pinned Space matrix selects Space on a
+    /// supported host, fails closed on a stale matrix, and falls back to public
+    /// on an unsupported host.
+    #[arg(long, value_enum)]
+    pub storage: Option<StorageArg>,
     /// Record namespace.
     #[arg(long, default_value = crate::vault::PLACEHOLDER_NAMESPACE)]
     pub namespace: String,
@@ -220,8 +238,8 @@ pub struct TownPublishArgs {
     /// Emit machine-readable JSON on stdout.
     #[arg(long)]
     pub json: bool,
-    /// Explicit zone selector; must be `town`.
-    #[arg(long, value_enum)]
+    /// Explicit zone selector; must be `town`. Required before a public write.
+    #[arg(long, value_enum, required = true)]
     pub zone: Option<ZoneArg>,
 }
 
@@ -438,6 +456,12 @@ pub enum KeepCommand {
     Read(KeepReadArgs),
     /// Recover Keep epochs from an exact threshold share subset.
     Recover(KeepRecoverArgs),
+    /// Re-split the recovery key and rotate the Keep epoch.
+    ///
+    /// Uses the principal device's current epoch key and does not require any
+    /// old recovery shares. Requires the typed phrase `resplit keep recovery`.
+    #[command(after_help = EXIT_HELP)]
+    Resplit(KeepResplitArgs),
     /// Rebuild the `KIP1` index after an interrupted session.
     #[command(after_help = EXIT_HELP)]
     RebuildIndex(KeepZoneArgs),
@@ -549,6 +573,29 @@ pub struct KeepRecoverArgs {
 /// Arguments for `keep rebuild-index`.
 #[derive(Debug, Args)]
 pub struct KeepZoneArgs {
+    /// Explicit zone selector; must be `keep`.
+    #[arg(long, value_enum)]
+    pub zone: Option<ZoneArg>,
+}
+
+/// Arguments for `keep resplit`.
+#[derive(Debug, Args)]
+pub struct KeepResplitArgs {
+    /// Output directory for the new share generation; existing files are ignored.
+    #[arg(long)]
+    pub share_dir: PathBuf,
+    /// New recovery threshold.
+    #[arg(long, default_value_t = 3)]
+    pub threshold: u8,
+    /// New recovery share count.
+    #[arg(long, default_value_t = 5)]
+    pub count: u8,
+    /// Holder labels, one per new share.
+    #[arg(long = "holder")]
+    pub holders: Vec<String>,
+    /// Operation-specific typed confirmation phrase.
+    #[arg(long)]
+    pub confirm: Option<String>,
     /// Explicit zone selector; must be `keep`.
     #[arg(long, value_enum)]
     pub zone: Option<ZoneArg>,

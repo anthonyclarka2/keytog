@@ -1,9 +1,28 @@
 # Phase 6: Adversarial Harness, Production Hardening, and Documentation
 
-**Status:** Planned 2026-11-09; revised 2026-11-18 after adversarial review. Pending execution.
-**Execution base:** `dev` containing this revised plan; all three worktrees start there.
+**Status:** Implemented 2026-11-26. All Phase 6 slices 6.A1–6.C5 are merged; the workspace suite is 927 passed plus 3 ignored live-profile tests. The remaining work is live re-verification and the follow-up issues below, not an open code slice.
+**Execution base:** `e8c6834` (`dev` after Phase 5). Six track branches merged in this order: `opencode-phase-6-harness` (6.A1–6.A2), `opencode-phase-6-space` (6.B1, 6.B2, 6.B5), `opencode-phase-6-resplit` (6.B4), `opencode-phase-6-fuzz` (6.A3–6.A4), `opencode-phase-6-s3` (6.B3), `opencode-phase-6-docs` (6.C1–6.C3, 6.C5). The integration branch adds 6.C4, issues #99/#100, and the final reconciliation.
 **Seams under test:** Seam 1 (`keytog-core` adversarial snapshot analyzer + corpus replay), Seam 2 (`keytog-atproto` full deployment simulation, countermeasure ablations, chaos + §17.4 resilience, OAuth/DPoP, `S3ReplicaAdapter`, `KeepRepository::resplit_recovery`), and the `keytog-cli` + docs seam (usability tasks, runbooks, release gate).
 **State machines:** SM-31–SM-36 in `plans/STATE-MACHINES.md` (adversarial harness, fuzz/corpus frame, OAuth/DPoP session with `use_dpop_nonce`, S3 conditional-write journal, `pk_recovery` re-split with mandatory epoch rotation, and Space-preferred default with matrix-staleness check), incorporating the findings in `plans/REVIEW-2026-11-18-PHASE-6-PLAN.md`.
+
+**Execution deviations and remaining limits (2026-11-26):**
+
+- The harness `AttackerView::repo_car_bytes` is a `LocalRecordArchiveV1`
+  record CAR, not a full PDS MST/commit CAR. Firehose commit times are a
+  simulated transcript. Exact-size and MIME metrics are analyzer-sensitivity
+  axes, not deployment claims (issue #105).
+- S3 retains `max_batch_writes = 16_384` and a 64 MiB journal bound. A
+  full-vault sync above that bound can fail after blobs are staged; there is no
+  chunked or resumable path (issue #104). The S3 contract is single-writer per
+  prefix; `open()` has no lease/fencing token and can race an active writer
+  (issue #107).
+- The Space allowlist is `bsky.social` on the default HTTPS port, and the
+  matrix is pinned to `permissioned-data` commit `9ded2074` checked 2026-11-26
+  rather than a published 2026-12-01 release tag (issue #101).
+- OAuth does not yet bind the authorization-server `issuer` metadata to the
+  token/PAR origins (issue #102), and token-response JSON has no public parser
+  seam for the fuzz target (issue #106). The S3 adapter has only mock-provider
+  coverage (issue #103).
 
 Carry forward the [Phase 5 transfer safety contract](PHASE-5.md#transfer-safety-contract-5b4).
 The S3 adapter must preserve its snapshot, publication and recovery

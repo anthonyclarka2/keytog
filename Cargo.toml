@@ -1,5 +1,8 @@
 [workspace]
 members = ["crates/keytog-core", "crates/keytog-atproto", "crates/keytog-cli"]
+# `fuzz/` is a standalone cargo-fuzz crate. Keeping it out of the workspace
+# stops libfuzzer-sys from entering Cargo.lock, `cargo deny`, and MSRV gates.
+exclude = ["fuzz"]
 resolver = "3"
 
 [workspace.package]
@@ -8,7 +11,7 @@ edition = "2024"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
 authors = ["The keytog Authors"]
-description = "Cryptographic personal data management and sharing on ATProto"
+# Each crate keeps its own `description`; a workspace default would be unused.
 publish = false
 
 [workspace.dependencies]

@@ -1,0 +1,530 @@
+//! Phase 6 adversarial OAuth 2.1 / DPoP cases not covered by `tests/oauth.rs`.
+//!
+//! Every case is offline: wiremock stands in for the authorization server and
+//! the PDS. No token, key, or proof is logged.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use data_encoding::BASE64URL_NOPAD;
+use keytog_atproto::{
+    DpopKey, DpopSession, OAuthLoginConfig, PdsAuth, PdsTimeouts, ResponseLimits, SpaceConfig,
+    SpacePdsAdapter, StorageError, oauth_login, space_scope,
+};
+use serde_json::{Value, json};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+use zeroize::Zeroizing;
+
+const DID: &str = "did:plc:abcdefghijklmnopqrstuvwx";
+const OTHER_DID: &str = "did:plc:otherrepository00000000";
+const ACCESS: &str = "opaque-access-token";
+const REFRESH: &str = "opaque-refresh-token";
+const CLIENT_ID: &str = "https://keytog.example/client.json";
+const REDIRECT: &str = "http://127.0.0.1:9999/callback";
+const CODE: &str = "authorization-code";
+const GET_SPACE: &str = "com.atproto.space.getSpace";
+const CREATE_RECORD: &str = "com.atproto.space.createRecord";
+const SPACE_REF: &str = "at://did:plc:abcdefghijklmnopqrstuvwx/space/dev.keytog.castleSpace/self";
+
+fn limits() -> ResponseLimits {
+    ResponseLimits::new(64 * 1024, 64 * 1024, 64 * 1024).expect("limits")
+}
+
+fn timeouts() -> PdsTimeouts {
+    PdsTimeouts::new(Duration::from_secs(2), Duration::from_secs(5)).expect("timeouts")
+}
+
+fn key() -> DpopKey {
+    DpopKey::from_seed(&[21u8; 32]).expect("key")
+}
+
+fn auth(as_server: &MockServer, pds_nonce: Option<&str>) -> PdsAuth {
+    PdsAuth::OAuthDpop {
+        client_id: CLIENT_ID.to_string(),
+        token_endpoint: format!("{}/oauth/token", as_server.uri()),
+        dpop_key: key(),
+        initial_access_token: Zeroizing::new(ACCESS.to_string()),
+        initial_refresh_token: Zeroizing::new(REFRESH.to_string()),
+        as_nonce: Some("as-0".to_string()),
+        pds_nonce: pds_nonce.map(str::to_string),
+    }
+}
+
+fn make_session(server: &MockServer, auth: PdsAuth) -> DpopSession {
+    DpopSession::open(&server.uri(), DID, auth, limits(), timeouts()).expect("session")
+}
+
+fn ok_with_nonce(value: Value, nonce: &'static str) -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .insert_header("DPoP-Nonce", nonce)
+        .set_body_json(value)
+}
+
+fn error_with_nonce(status: u16, value: Value, nonce: &'static str) -> ResponseTemplate {
+    ResponseTemplate::new(status)
+        .insert_header("DPoP-Nonce", nonce)
+        .set_body_json(value)
+}
+
+fn proof_claims(request: &Request) -> Value {
+    let proof = request
+        .headers
+        .get("dpop")
+        .expect("dpop header")
+        .to_str()
+        .expect("ascii");
+    let mut parts = proof.split('.');
+    let _header = parts.next().expect("header");
+    let claims = parts.next().expect("claims");
+    let bytes = BASE64URL_NOPAD
+        .decode(claims.as_bytes())
+        .expect("base64url");
+    serde_json::from_slice(&bytes).expect("json")
+}
+
+fn dpop_nonce(request: &Request) -> Option<String> {
+    proof_claims(request)
+        .get("nonce")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn nonce_is(expected: Option<&'static str>) -> impl Fn(&Request) -> bool + Send + Sync {
+    move |request| dpop_nonce(request).as_deref() == expected
+}
+
+#[tokio::test]
+async fn a_success_nonce_is_reused_and_jti_is_fresh_per_request() {
+    let as_server = MockServer::start().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/xrpc/{GET_SPACE}")))
+        .and(nonce_is(None))
+        .respond_with(ok_with_nonce(json!({"space": SPACE_REF}), "pds-1"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/xrpc/{GET_SPACE}")))
+        .and(nonce_is(Some("pds-1")))
+        .respond_with(ok_with_nonce(json!({"space": SPACE_REF}), "pds-2"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let session = make_session(&server, auth(&as_server, None));
+    session
+        .get(GET_SPACE, &[], limits().max_json_bytes)
+        .await
+        .expect("first read");
+    session
+        .get(GET_SPACE, &[], limits().max_json_bytes)
+        .await
+        .expect("second read");
+    let requests = server.received_requests().await.expect("requests");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(dpop_nonce(&requests[0]), None);
+    assert_eq!(dpop_nonce(&requests[1]).as_deref(), Some("pds-1"));
+    let first_jti = proof_claims(&requests[0])["jti"]
+        .as_str()
+        .expect("jti")
+        .to_string();
+    let second_jti = proof_claims(&requests[1])["jti"]
+        .as_str()
+        .expect("jti")
+        .to_string();
+    assert_ne!(first_jti, second_jti, "jti must not be replayed");
+}
+
+#[tokio::test]
+async fn a_stale_nonce_challenge_retries_once_with_the_latest_nonce() {
+    let as_server = MockServer::start().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/xrpc/{GET_SPACE}")))
+        .and(nonce_is(Some("old")))
+        .respond_with(error_with_nonce(
+            400,
+            json!({"error": "use_dpop_nonce"}),
+            "new",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/xrpc/{GET_SPACE}")))
+        .and(nonce_is(Some("new")))
+        .respond_with(ok_with_nonce(json!({"space": SPACE_REF}), "newer"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/xrpc/{GET_SPACE}")))
+        .and(nonce_is(Some("newer")))
+        .respond_with(ok_with_nonce(json!({"space": SPACE_REF}), "newest"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let session = make_session(&server, auth(&as_server, Some("old")));
+    session
+        .get(GET_SPACE, &[], limits().max_json_bytes)
+        .await
+        .expect("challenge retry");
+    session
+        .get(GET_SPACE, &[], limits().max_json_bytes)
+        .await
+        .expect("next request uses the newest nonce");
+    assert_eq!(session.server_generation().await, 0);
+    let requests = server.received_requests().await.expect("requests");
+    assert_eq!(requests.len(), 3);
+    assert_eq!(dpop_nonce(&requests[0]).as_deref(), Some("old"));
+    assert_eq!(dpop_nonce(&requests[1]).as_deref(), Some("new"));
+    assert_eq!(dpop_nonce(&requests[2]).as_deref(), Some("newer"));
+    assert!(!session.is_dead().await);
+}
+
+#[tokio::test]
+async fn a_non_400_client_nonce_challenge_is_still_retried_once() {
+    for status in [401u16, 403] {
+        let as_server = MockServer::start().await;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/xrpc/{GET_SPACE}")))
+            .and(nonce_is(None))
+            .respond_with(error_with_nonce(
+                status,
+                json!({"error": "use_dpop_nonce"}),
+                "pds-2",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/xrpc/{GET_SPACE}")))
+            .and(nonce_is(Some("pds-2")))
+            .respond_with(ok_with_nonce(json!({"space": SPACE_REF}), "pds-2"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let session = make_session(&server, auth(&as_server, None));
+        session
+            .get(GET_SPACE, &[], limits().max_json_bytes)
+            .await
+            .expect("non-400 challenge retries");
+        let requests = server.received_requests().await.expect("requests");
+        assert_eq!(requests.len(), 2, "status {status}");
+        assert!(!session.is_dead().await);
+        assert_eq!(session.server_generation().await, 0);
+    }
+}
+
+#[tokio::test]
+async fn a_403_nonce_challenge_during_refresh_is_retried_once() {
+    let as_server = MockServer::start().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/xrpc/{GET_SPACE}")))
+        .and(nonce_is(Some("pds-0")))
+        .respond_with(error_with_nonce(
+            401,
+            json!({"error": "AuthMissing"}),
+            "pds-1",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/xrpc/{GET_SPACE}")))
+        .and(nonce_is(Some("pds-1")))
+        .respond_with(ok_with_nonce(json!({"space": SPACE_REF}), "pds-1"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(nonce_is(Some("as-0")))
+        .respond_with(error_with_nonce(
+            403,
+            json!({"error": "use_dpop_nonce"}),
+            "as-1",
+        ))
+        .expect(1)
+        .mount(&as_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(nonce_is(Some("as-1")))
+        .respond_with(ok_with_nonce(
+            json!({
+                "access_token": "new-opaque-access-token",
+                "refresh_token": "new-opaque-refresh-token",
+                "token_type": "DPoP",
+                "sub": DID,
+            }),
+            "as-2",
+        ))
+        .expect(1)
+        .mount(&as_server)
+        .await;
+
+    let session = make_session(&server, auth(&as_server, Some("pds-0")));
+    session
+        .get(GET_SPACE, &[], limits().max_json_bytes)
+        .await
+        .expect("refresh nonce retry");
+    assert_eq!(session.server_generation().await, 1);
+    assert!(!session.is_dead().await);
+    assert_eq!(
+        as_server.received_requests().await.expect("requests").len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn a_nonce_challenge_without_the_header_is_an_auth_failure_without_retry() {
+    let as_server = MockServer::start().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/xrpc/{GET_SPACE}")))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": "use_dpop_nonce"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let session = make_session(&server, auth(&as_server, None));
+    assert!(matches!(
+        session.get(GET_SPACE, &[], limits().max_json_bytes).await,
+        Err(StorageError::Auth)
+    ));
+    let requests = server.received_requests().await.expect("requests");
+    assert_eq!(requests.len(), 1);
+    assert!(!session.is_dead().await);
+}
+
+#[tokio::test]
+async fn a_refresh_nonce_challenge_missing_the_header_marks_the_session_dead() {
+    let as_server = MockServer::start().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/xrpc/{GET_SPACE}")))
+        .respond_with(error_with_nonce(
+            401,
+            json!({"error": "AuthMissing"}),
+            "pds-1",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": "use_dpop_nonce"})))
+        .expect(1)
+        .mount(&as_server)
+        .await;
+    let session = make_session(&server, auth(&as_server, None));
+    assert!(matches!(
+        session.get(GET_SPACE, &[], limits().max_json_bytes).await,
+        Err(StorageError::Auth)
+    ));
+    assert!(session.is_dead().await);
+    assert_eq!(session.server_generation().await, 0);
+}
+
+#[tokio::test]
+async fn a_bearer_challenge_never_downgrades_a_post_write() {
+    let as_server = MockServer::start().await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!("/xrpc/{CREATE_RECORD}")))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .insert_header("DPoP-Nonce", "pds-1")
+                .insert_header("WWW-Authenticate", "Bearer realm=\"pds\"")
+                .set_body_json(json!({"error": "AuthRequired"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let session = make_session(&server, auth(&as_server, None));
+    let error = session
+        .post_json(
+            CREATE_RECORD,
+            &json!({"record": {"$type": "dev.keytog.citem"}}),
+        )
+        .await
+        .expect_err("no downgrade");
+    assert!(matches!(
+        error,
+        StorageError::Xrpc {
+            status: 401,
+            ref code,
+            ..
+        } if code == "AuthRequired"
+    ));
+    let requests = server.received_requests().await.expect("requests");
+    assert_eq!(requests.len(), 1);
+    let authorization = requests[0]
+        .headers
+        .get("authorization")
+        .expect("authorization")
+        .to_str()
+        .expect("ascii");
+    assert!(authorization.starts_with("DPoP "));
+    assert!(!authorization.contains("Bearer"));
+    assert!(!session.is_dead().await);
+}
+
+#[tokio::test]
+async fn initial_login_with_a_wrong_subject_is_rejected() {
+    let as_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/par"))
+        .respond_with(ok_with_nonce(
+            json!({"request_uri": "urn:ietf:params:oauth:request_uri:test"}),
+            "as-1",
+        ))
+        .expect(1)
+        .mount(&as_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ok_with_nonce(
+            json!({
+                "access_token": ACCESS,
+                "refresh_token": REFRESH,
+                "token_type": "DPoP",
+                "sub": OTHER_DID,
+            }),
+            "as-2",
+        ))
+        .expect(1)
+        .mount(&as_server)
+        .await;
+    let config = OAuthLoginConfig::new(
+        &as_server.uri(),
+        CLIENT_ID,
+        REDIRECT,
+        CODE,
+        DID,
+        space_scope("dev.keytog.castleSpace", "self", "*", &[], &["read"], &[]).expect("scope"),
+    )
+    .expect("config")
+    .with_timeouts(timeouts());
+    assert!(matches!(
+        oauth_login(config, key()).await,
+        Err(StorageError::Auth)
+    ));
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "keytog-oauth-dpop-test-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).expect("temp dir");
+        Self(path)
+    }
+
+    fn lock_path(&self) -> PathBuf {
+        self.0.join("space.lock")
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn space_adapter_config(server: &MockServer, lock: &Path) -> SpaceConfig {
+    SpaceConfig::new(
+        &server.uri(),
+        DID,
+        SPACE_REF,
+        PdsAuth::OAuthDpop {
+            client_id: CLIENT_ID.to_string(),
+            token_endpoint: format!("{}/oauth/token", server.uri()),
+            dpop_key: key(),
+            initial_access_token: Zeroizing::new(ACCESS.to_string()),
+            initial_refresh_token: Zeroizing::new(REFRESH.to_string()),
+            as_nonce: None,
+            pds_nonce: None,
+        },
+        lock,
+        limits(),
+    )
+    .expect("config")
+}
+
+fn credential_jwt(iss: &str, sub: &str, kid: &str) -> String {
+    let header = BASE64URL_NOPAD.encode(br#"{"typ":"atproto-space-credential+jwt","alg":"ES256"}"#);
+    let payload = BASE64URL_NOPAD.encode(
+        json!({
+            "iss": iss,
+            "sub": sub,
+            "cnf": {"kid": kid},
+            "exp": 4_000_000_000u64,
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    format!("{header}.{payload}.{}", BASE64URL_NOPAD.encode(b"sig"))
+}
+
+async fn mount_credential_exchange(server: &MockServer, iss: &'static str, sub: &'static str) {
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.space.getDelegationToken"))
+        .respond_with(ok_with_nonce(json!({"token": "delegation-token"}), "pds-1"))
+        .expect(1)
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.space.authorizeSpaceSync"))
+        .respond_with(move |request: &Request| {
+            let body: Value = serde_json::from_slice(&request.body).expect("body");
+            let key = body["credentialKey"].as_str().expect("credential key");
+            ok_with_nonce(
+                json!({
+                    "credential": credential_jwt(iss, sub, key),
+                    "spaceRev": "rev-1",
+                }),
+                "pds-1",
+            )
+        })
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn space_credentials_with_the_wrong_issuer_or_subject_are_rejected() {
+    let server = MockServer::start().await;
+    let temp = TempDir::new();
+    let adapter = SpacePdsAdapter::connect(space_adapter_config(&server, &temp.lock_path()))
+        .await
+        .expect("connect");
+    mount_credential_exchange(&server, OTHER_DID, SPACE_REF).await;
+    assert!(matches!(
+        adapter.authorize_space_sync().await,
+        Err(StorageError::Auth)
+    ));
+
+    server.reset().await;
+    mount_credential_exchange(
+        &server,
+        DID,
+        "at://did:plc:other/space/dev.keytog.castleSpace/self",
+    )
+    .await;
+    assert!(matches!(
+        adapter.authorize_space_sync().await,
+        Err(StorageError::Auth)
+    ));
+}

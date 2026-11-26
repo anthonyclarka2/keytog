@@ -51,6 +51,10 @@ pub struct VaultSession {
 impl VaultSession {
     /// Opens every local store and verifies the signer matches the vault pin.
     ///
+    /// This is the mutating path: it enforces the placeholder write gate and
+    /// prints the placeholder warning. Read-only commands use
+    /// [`VaultSession::open_read_only`].
+    ///
     /// # Errors
     ///
     /// Returns [`CliError`] with exit code `conflict` for a held lock,
@@ -60,7 +64,39 @@ impl VaultSession {
         signer_path: &Path,
         production: bool,
     ) -> Result<Self, CliError> {
-        config.require_writable_namespace(production)?;
+        Self::open_with_mode(config, signer_path, production, true).await
+    }
+
+    /// Opens every local store for a read-only command.
+    ///
+    /// A placeholder vault that was not initialized for placeholder writes can
+    /// still be inspected and read. The write gate and warning are deliberately
+    /// skipped, but `--production` still fails closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] with exit code `conflict` for a held lock,
+    /// `config` for a mismatched signer, or a storage error.
+    pub async fn open_read_only(
+        config: VaultConfig,
+        signer_path: &Path,
+        production: bool,
+    ) -> Result<Self, CliError> {
+        Self::open_with_mode(config, signer_path, production, false).await
+    }
+
+    async fn open_with_mode(
+        config: VaultConfig,
+        signer_path: &Path,
+        production: bool,
+        mutating: bool,
+    ) -> Result<Self, CliError> {
+        if mutating {
+            config.require_writable_namespace(production)?;
+            config.warn_placeholder_namespace();
+        } else {
+            config.require_readable_namespace(production)?;
+        }
         let signer = SignerFile::read(signer_path)?;
         let device = signer.device_signing()?;
         if device.did_key() != config.principal_device_did_key {

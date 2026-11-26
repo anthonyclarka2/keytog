@@ -346,6 +346,7 @@ impl<'a> VerifiedKeepHead<'a> {
             epoch,
             pk_recovery: Bytes::new(trust_pin.pk_recovery_bytes().to_vec()),
             devices,
+            superseded_pk_recovery: self.head().superseded_pk_recovery.clone(),
             signatures: Vec::<KeepSignature>::new(),
         };
         head.validate_common(trust_pin, &crate::keep::KeepHistoryLimits::default())?;

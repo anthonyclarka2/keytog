@@ -175,7 +175,7 @@
       <section class="section prose">
         <h2>What is a Space?</h2>
         <p>A Space is a separate permissioned repo with its own authority DID, members, and space credentials. It is not a folder inside your public repo. It can be hosted by the same PDS or by a separate Space Host. On compliant hosts, space-only blobs are excluded from public <code>sync.getBlob</code> and <code>sync.listBlobs</code>, and served only through <code>space.getBlob</code> after a credential check.</p>
-        <p>That buys metadata isolation, not confidentiality. The Space host still sees the bytes it serves. keytog encrypts Castle and Keep before upload regardless of where they live. Spaces is alpha, so the adapter is a design target, not shipped behavior.</p>
+        <p>That buys metadata isolation, not confidentiality. The Space host still sees the bytes it serves. keytog encrypts Castle and Keep before upload regardless of where they live. The Spaces adapter is implemented against the 2026-11-12 Public Beta protocol and still needs live-profile hardening.</p>
       </section>
 
       <section class="section prose">

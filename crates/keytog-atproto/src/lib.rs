@@ -11,6 +11,7 @@ pub mod backup;
 pub mod castle_checkpoint;
 pub mod castle_repo;
 pub mod castle_session;
+pub mod chaos;
 pub mod hostile;
 pub mod keep_checkpoint;
 pub mod keep_repo;
@@ -20,6 +21,7 @@ pub mod lock;
 pub mod mime;
 pub mod oauth;
 pub mod pds;
+pub mod s3;
 pub mod space;
 pub mod storage;
 pub mod sync;
@@ -40,6 +42,10 @@ pub use castle_repo::{
 pub use castle_session::{
     CastleExistingObject, CastleRealObject, CastleSessionExecutor, SessionDelay, SessionOutcome,
     TokioSessionDelay,
+};
+pub use chaos::{
+    ChaosFault, ChaosPlan, ChaosReport, ChaosStep, ChaosStepReport, TestDeployment, run_chaos,
+    simulate_deployment,
 };
 pub use hostile::{HostileMutation, HostilePdsAdapter, RecordPath};
 pub use keep_checkpoint::{
@@ -70,9 +76,13 @@ pub use oauth::{
     space_scope,
 };
 pub use pds::{PdsConfig, PdsTimeouts, PublicPdsAdapter, ResponseLimits, extract_atproto_repo_key};
+pub use s3::{S3Limits, S3ReplicaAdapter, S3ReplicaConfig, S3Timeouts};
 pub use space::{
-    CASTLE_SPACE_TYPE, KEEP_SPACE_TYPE, SpaceCommitMacHeaders, SpaceConfig, SpaceCredential,
-    SpaceInfo, SpaceMember, SpacePdsAdapter, SpacePolicy,
+    CASTLE_SPACE_TYPE, KEEP_SPACE_TYPE, SPACE_MATRIX_BRANCH_COMMIT, SPACE_MATRIX_CHECKED_DATE,
+    SPACE_MATRIX_CHECKED_UNIX, SPACE_MATRIX_MAX_AGE_SECONDS, SPACE_MATRIX_TARGET_RELEASE_DATE,
+    SpaceCommitMacHeaders, SpaceCompat, SpaceCompatStatus, SpaceConfig, SpaceCredential,
+    SpaceHealth, SpaceInfo, SpaceMember, SpacePdsAdapter, SpacePolicy, probe_space_health,
+    space_compat, space_compat_for, space_host_supported, space_unsupported_reason,
 };
 pub use storage::{
     BlobRef, MAX_PAGE_SIZE, MemoryAdapter, RecordPage, RecordRef, RecordWrite, StorageAdapter,

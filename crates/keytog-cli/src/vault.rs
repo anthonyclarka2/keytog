@@ -19,8 +19,33 @@ use crate::error::CliError;
 pub const VAULT_VERSION: u32 = 1;
 /// Compiled-in placeholder namespace. Production writes are blocked.
 pub const PLACEHOLDER_NAMESPACE: &str = "dev.keytog";
+/// Exact copy shown when a vault is placed in a Space.
+pub const SPACE_CONFIDENTIALITY_CAVEAT: &str =
+    "Access control only. The Space host can still read the bytes.";
 /// Canonical standard-base64 alphabet.
 const BASE64: data_encoding::Encoding = data_encoding::BASE64;
+
+/// Storage placement recorded by `vault init`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StoragePlacement {
+    /// Public ATProto repository storage.
+    #[default]
+    Public,
+    /// ATProto Space storage (access control, not confidentiality).
+    Space,
+}
+
+impl StoragePlacement {
+    /// Returns the serialized name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Space => "space",
+        }
+    }
+}
 
 /// The pinned local vault configuration.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -37,6 +62,17 @@ pub struct VaultConfig {
     /// Space DID when the vault is Space-hosted.
     #[serde(default)]
     pub space_did: Option<String>,
+    /// Selected storage placement. Older vaults without the field load as
+    /// [`StoragePlacement::Public`].
+    #[serde(default)]
+    pub storage: StoragePlacement,
+    /// Why `vault init` fell back from Space to public storage, when it did.
+    #[serde(default)]
+    pub storage_fallback_reason: Option<String>,
+    /// Whether this vault was explicitly initialized to write `dev.keytog.*`
+    /// placeholder records. Defaults to `false` for older vaults.
+    #[serde(default)]
+    pub allow_placeholder_namespace: bool,
     /// Record namespace.
     pub namespace: String,
     /// Pinned Town Authentication Key `did:key`.
@@ -102,6 +138,20 @@ impl VaultConfig {
         if self.namespace.is_empty() || self.namespace.chars().any(char::is_control) {
             return Err(CliError::config("invalid namespace"));
         }
+        if let Some(space_did) = &self.space_did {
+            keytog_atproto::validate_repository_did(space_did)
+                .map_err(|_| CliError::config("invalid Space DID"))?;
+        }
+        if self.storage == StoragePlacement::Space && self.space_did.is_none() {
+            return Err(CliError::config(
+                "Space storage requires a pinned Space DID",
+            ));
+        }
+        if let Some(reason) = &self.storage_fallback_reason
+            && (reason.is_empty() || reason.chars().any(char::is_control) || reason.len() > 512)
+        {
+            return Err(CliError::config("invalid storage fallback reason"));
+        }
         if self.tak_did_key.is_empty() || self.principal_device_did_key.is_empty() {
             return Err(CliError::config("missing pinned key"));
         }
@@ -128,8 +178,19 @@ impl VaultConfig {
         Ok(())
     }
 
-    /// Rejects production writes while the compiled namespace is the
+    /// Reports whether the configured namespace is the compiled
     /// `dev.keytog.*` placeholder.
+    #[must_use]
+    pub fn is_placeholder_namespace(&self) -> bool {
+        self.namespace == PLACEHOLDER_NAMESPACE || self.namespace.starts_with("dev.keytog.")
+    }
+
+    /// Rejects production writes and placeholder writes that the vault was not
+    /// explicitly initialized to allow.
+    ///
+    /// A missing `allowPlaceholderNamespace` field loads as `false`, so an
+    /// older vault keeps writing blocked until it is replaced. This method is
+    /// used by every mutating session; read-only reports do not call it.
     ///
     /// # Errors
     ///
@@ -140,12 +201,45 @@ impl VaultConfig {
                 "production writes are blocked while the dev.keytog namespace is compiled in",
             ));
         }
-        if self.namespace != PLACEHOLDER_NAMESPACE {
+        if self.is_placeholder_namespace() {
+            if !self.allow_placeholder_namespace {
+                return Err(CliError::config(
+                    "dev.keytog.* placeholder writes require a vault initialized with --allow-placeholder-namespace",
+                ));
+            }
+            return Ok(());
+        }
+        Err(CliError::config(
+            "unsupported namespace; the dev.keytog placeholder is compiled in",
+        ))
+    }
+
+    /// Validates the namespace for a read-only session.
+    ///
+    /// Reads are allowed on a placeholder vault even when writes were not
+    /// enabled; only `--production` fails closed. Mutating sessions must call
+    /// [`VaultConfig::require_writable_namespace`] instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] with exit code `config` when `--production` is set
+    /// while the placeholder is compiled in.
+    pub fn require_readable_namespace(&self, production: bool) -> Result<(), CliError> {
+        if production {
             return Err(CliError::config(
-                "unsupported namespace; the dev.keytog placeholder is compiled in",
+                "production writes are blocked while the dev.keytog namespace is compiled in",
             ));
         }
         Ok(())
+    }
+
+    /// Prints the prominent placeholder warning on every mutating session.
+    pub fn warn_placeholder_namespace(&self) {
+        if self.is_placeholder_namespace() && self.allow_placeholder_namespace {
+            eprintln!(
+                "keytog: WARNING: writing dev.keytog.* placeholder records; this namespace is not production-safe"
+            );
+        }
     }
 
     /// Returns the parsed vault identifier.
@@ -206,6 +300,93 @@ pub fn write_new_vault(path: &Path, config: &VaultConfig) -> Result<(), CliError
     let bytes = Zeroizing::new(config.to_json()?);
     write_new_owner_only(path, bytes.as_slice(), "vault file")?;
     Ok(())
+}
+
+/// A vault replacement staged in the target directory and published by an
+/// atomic rename.
+///
+/// Dropping an unpublished value removes the temporary file. The target must be
+/// a regular file (or absent); symlinks are refused.
+pub struct StagedVault {
+    temp: PathBuf,
+    target: PathBuf,
+    published: bool,
+}
+
+impl StagedVault {
+    /// Atomically replaces the target with the staged file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] with exit code `config` for an unsafe target or
+    /// `internal` for an I/O failure. The temporary file is removed on failure.
+    pub fn publish(mut self) -> Result<(), CliError> {
+        if let Ok(metadata) = std::fs::symlink_metadata(&self.target)
+            && !metadata.file_type().is_file()
+        {
+            return Err(CliError::config("vault path is not a regular file"));
+        }
+        std::fs::rename(&self.temp, &self.target)
+            .map_err(|error| CliError::internal(format!("cannot publish vault file: {error}")))?;
+        sync_parent(&self.target)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedVault {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = std::fs::remove_file(&self.temp);
+        }
+    }
+}
+
+/// Stages a new vault file beside `path` for an atomic replacement.
+///
+/// The staged file is owner-only and is never published by this function; call
+/// [`StagedVault::publish`] after the operation that must commit first.
+///
+/// # Errors
+///
+/// Returns [`CliError`] with exit code `config` for an invalid configuration or
+/// unsafe target and `internal` for an I/O failure.
+pub fn stage_vault_replace(path: &Path, config: &VaultConfig) -> Result<StagedVault, CliError> {
+    config.validate()?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| CliError::config("vault path has no parent"))?;
+    if !parent.is_dir() {
+        return Err(CliError::config("vault parent directory is missing"));
+    }
+    if let Ok(metadata) = std::fs::symlink_metadata(path)
+        && !metadata.file_type().is_file()
+    {
+        return Err(CliError::config("vault path is not a regular file"));
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| CliError::config("vault path has no file name"))?;
+    let bytes = Zeroizing::new(config.to_json()?);
+    for attempt in 0..16u32 {
+        let temp = parent.join(format!(".{name}.staged-{}-{attempt}", std::process::id()));
+        if temp.exists() {
+            continue;
+        }
+        match write_new_owner_only(&temp, bytes.as_slice(), "vault file") {
+            Ok(()) => {
+                return Ok(StagedVault {
+                    temp,
+                    target: path.to_path_buf(),
+                    published: false,
+                });
+            }
+            Err(error) if error.code() == crate::error::ExitCode::Conflict => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(CliError::internal("cannot stage the vault file"))
 }
 
 /// Reads an owner-only regular file without following a symlink.
@@ -374,6 +555,9 @@ mod tests {
             repository_did: "did:plc:abcdefghijklmnopqrstuvwx".into(),
             pds_url: "https://example.invalid".into(),
             space_did: None,
+            storage: StoragePlacement::Public,
+            storage_fallback_reason: None,
+            allow_placeholder_namespace: false,
             namespace: PLACEHOLDER_NAMESPACE.into(),
             tak_did_key: "did:key:zDnae".into(),
             principal_device_did_key: "did:key:zDnaf".into(),
@@ -411,10 +595,56 @@ mod tests {
 
     #[test]
     fn production_namespace_is_blocked() {
-        let config = sample();
+        let mut config = sample();
+        config.allow_placeholder_namespace = true;
         assert!(config.require_writable_namespace(true).is_err());
         let mut config = sample();
         config.namespace = "com.example".into();
         assert!(config.require_writable_namespace(false).is_err());
+    }
+
+    #[test]
+    fn placeholder_writes_require_the_init_flag() {
+        let mut config = sample();
+        assert!(config.is_placeholder_namespace());
+        assert!(matches!(
+            config.require_writable_namespace(false),
+            Err(error) if error.code() == crate::error::ExitCode::Config
+        ));
+        config.allow_placeholder_namespace = true;
+        assert!(config.require_writable_namespace(false).is_ok());
+    }
+
+    #[test]
+    fn older_vaults_default_to_public_storage_and_blocked_placeholder_writes() {
+        let mut value = serde_json::to_value(sample()).expect("json");
+        let object = value.as_object_mut().expect("object");
+        object.remove("storage");
+        object.remove("storageFallbackReason");
+        object.remove("allowPlaceholderNamespace");
+        let config: VaultConfig = serde_json::from_value(value).expect("older vault");
+        assert_eq!(config.storage, StoragePlacement::Public);
+        assert_eq!(config.storage_fallback_reason, None);
+        assert!(!config.allow_placeholder_namespace);
+        assert!(config.require_writable_namespace(false).is_err());
+    }
+
+    #[test]
+    fn space_storage_requires_a_valid_space_did() {
+        let mut config = sample();
+        config.storage = StoragePlacement::Space;
+        assert!(config.validate().is_err());
+        config.space_did = Some("not-a-did".into());
+        assert!(config.validate().is_err());
+        config.space_did = Some("did:plc:abcdefghijklmnopqrstuvwx".into());
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn space_caveat_is_exact() {
+        assert_eq!(
+            SPACE_CONFIDENTIALITY_CAVEAT,
+            "Access control only. The Space host can still read the bytes."
+        );
     }
 }

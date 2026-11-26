@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use atproto_dasl::CidCore;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::castle::DevicePublicKey;
 use crate::datamodel;
@@ -27,6 +27,58 @@ pub const DEFAULT_MAX_DEVICES: usize = 1024;
 
 /// Hard ceiling for a caller-selected device history bound.
 pub const MAX_HISTORY_DEVICES: usize = 16_384;
+
+/// Maximum retained superseded recovery keys in one head.
+pub const MAX_SUPERSEDED_RECOVERY_KEYS: usize = 256;
+
+/// One recovery key that a re-split replaced, with the transition that
+/// superseded it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SupersededRecoveryKey {
+    /// The superseded XWing recovery public key.
+    #[serde(with = "xwing_public_serde")]
+    pub pk_recovery: XWingPublicKey,
+    /// The `headSeq` at which the new recovery key became current.
+    pub superseded_at_seq: u64,
+    /// The Keep epoch at which the new recovery key became current.
+    pub superseded_at_epoch: u64,
+}
+
+impl SupersededRecoveryKey {
+    /// Builds one history entry.
+    #[must_use]
+    pub fn new(
+        pk_recovery: XWingPublicKey,
+        superseded_at_seq: u64,
+        superseded_at_epoch: u64,
+    ) -> Self {
+        Self {
+            pk_recovery,
+            superseded_at_seq,
+            superseded_at_epoch,
+        }
+    }
+}
+
+mod xwing_public_serde {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(
+        key: &XWingPublicKey,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        Bytes::new(key.to_bytes().to_vec()).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<XWingPublicKey, D::Error> {
+        let bytes = Bytes::deserialize(deserializer)?;
+        XWingPublicKey::try_from(bytes.as_slice())
+            .map_err(|_| serde::de::Error::custom("invalid XWing recovery public key"))
+    }
+}
 
 /// Caller-selected bounds for Keep head validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +186,12 @@ pub struct KeepHead {
     pub(crate) epoch: u64,
     pub(crate) pk_recovery: Bytes,
     pub(crate) devices: Vec<KeepDevice>,
+    #[serde(
+        rename = "supersededPkRecovery",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub(crate) superseded_pk_recovery: Vec<SupersededRecoveryKey>,
     #[serde(default)]
     pub(crate) signatures: Vec<KeepSignature>,
 }
@@ -261,6 +319,117 @@ impl<'a> VerifiedKeepHead<'a> {
         self.ensure_trust_pin(previous.trust_pin)?;
         self.head.check_successor(previous.head)
     }
+
+    /// Checks that `self` is the direct re-split successor of `previous`.
+    ///
+    /// A re-split changes the recovery key and must advance the epoch by
+    /// exactly one, keep the device table identical, be signed by a device that
+    /// was active in `previous`, and append exactly one
+    /// [`SupersededRecoveryKey`] naming the previous key. A recovery-key change
+    /// without an epoch rotation and an epoch rotation that reuses the
+    /// previous key are both rejected.
+    ///
+    /// The pin fields other than `pkRecovery` must match the previous head's
+    /// pin. This checks structure and signer authorization; it does not
+    /// re-verify signature bytes. Call [`KeepHead::verified_resplit_successor`]
+    /// or [`KeepHead::verify`] under `new_trust_pin` first.
+    ///
+    /// # Errors
+    ///
+    /// Returns a pin-mismatch, sequence, `prev`, epoch, history, recovery-key,
+    /// or signer authorization error.
+    pub fn check_resplit_successor(
+        &self,
+        previous: &VerifiedKeepHead<'_>,
+        new_trust_pin: &KeepTrustPin,
+    ) -> Result<(), KeepError> {
+        self.ensure_trust_pin(new_trust_pin)?;
+        if new_trust_pin.vault_id() != previous.trust_pin.vault_id() {
+            return Err(KeepError::VaultMismatch);
+        }
+        if new_trust_pin.repository_did() != previous.trust_pin.repository_did() {
+            return Err(KeepError::HeadMismatch);
+        }
+        if new_trust_pin.principal_device_did_key() != previous.trust_pin.principal_device_did_key()
+        {
+            return Err(KeepError::PrincipalSignerMismatch);
+        }
+
+        let expected_seq = previous
+            .head_seq()
+            .checked_add(1)
+            .filter(|seq| *seq <= MAX_SAFE_INTEGER)
+            .ok_or(KeepError::SequenceOutOfRange)?;
+        if self.head_seq() != expected_seq {
+            return Err(KeepError::SequenceGap);
+        }
+        let previous_cid = previous.head().record_cid()?.to_string();
+        if self.head().prev() != Some(previous_cid.as_str()) {
+            return Err(KeepError::PrevMismatch);
+        }
+        if self.epoch() < previous.epoch() {
+            return Err(KeepError::EpochRegression);
+        }
+        if self.epoch() == previous.epoch() {
+            return Err(KeepError::RecoveryRotationRequired);
+        }
+        if self.epoch() != next_counter(previous.epoch())? {
+            return Err(KeepError::EpochGap);
+        }
+
+        let previous_key = XWingPublicKey::try_from(previous.head().pk_recovery().as_slice())
+            .map_err(|_| KeepError::InvalidPublicKey)?;
+        let new_key = XWingPublicKey::try_from(self.head().pk_recovery().as_slice())
+            .map_err(|_| KeepError::InvalidPublicKey)?;
+        if previous_key == new_key {
+            return Err(KeepError::RecoveryKeyMismatch);
+        }
+        if previous
+            .head()
+            .superseded_pk_recovery()
+            .iter()
+            .any(|entry| entry.pk_recovery == new_key)
+        {
+            return Err(KeepError::RecoveryKeyMismatch);
+        }
+        if self.head().devices() != previous.head().devices() {
+            return Err(KeepError::InvalidHistory);
+        }
+
+        let expected_history_len = previous.head().superseded_pk_recovery().len() + 1;
+        if self.head().superseded_pk_recovery().len() != expected_history_len
+            || self
+                .head()
+                .superseded_pk_recovery()
+                .get(..expected_history_len - 1)
+                != Some(previous.head().superseded_pk_recovery())
+        {
+            return Err(KeepError::InvalidHistory);
+        }
+        let appended = self
+            .head()
+            .superseded_pk_recovery()
+            .last()
+            .ok_or(KeepError::InvalidHistory)?;
+        if appended.pk_recovery != previous_key
+            || appended.superseded_at_seq != self.head_seq()
+            || appended.superseded_at_epoch != self.epoch()
+        {
+            return Err(KeepError::InvalidHistory);
+        }
+
+        if self.head().signatures().is_empty() {
+            return Err(KeepError::MissingSignatures);
+        }
+        for signature in self.head().signatures() {
+            let device = signing_device(self.head(), &signature.key)
+                .map_err(|_| KeepError::UnknownSigner)?;
+            if !device.is_active_at(self.head_seq()) || !device.is_active_at(previous.head_seq()) {
+                return Err(KeepError::UnauthorizedSender);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl std::ops::Deref for VerifiedKeepHead<'_> {
@@ -320,6 +489,7 @@ impl KeepHead {
             epoch: 1,
             pk_recovery: Bytes::new(trust_pin.pk_recovery_bytes().to_vec()),
             devices,
+            superseded_pk_recovery: Vec::new(),
             signatures: Vec::new(),
         };
         head.validate_common(trust_pin, &KeepHistoryLimits::default())?;
@@ -367,6 +537,12 @@ impl KeepHead {
     #[must_use]
     pub fn pk_recovery(&self) -> &Bytes {
         &self.pk_recovery
+    }
+
+    /// Returns the superseded recovery-key history, oldest first.
+    #[must_use]
+    pub fn superseded_pk_recovery(&self) -> &[SupersededRecoveryKey] {
+        &self.superseded_pk_recovery
     }
 
     /// Returns the retained device history.
@@ -544,6 +720,52 @@ impl KeepHead {
         })
     }
 
+    /// Verifies this head as the direct re-split successor of a verified
+    /// predecessor under the new recovery pin.
+    ///
+    /// This is the chain-replay route for a head whose `pkRecovery` differs
+    /// from the predecessor's. The signer must have been active in both heads.
+    ///
+    /// # Errors
+    ///
+    /// Returns a pin-mismatch, successor, recovery-history, or signature error.
+    pub fn verified_resplit_successor<'a>(
+        &'a self,
+        new_trust_pin: &'a KeepTrustPin,
+        previous: &VerifiedKeepHead<'_>,
+    ) -> Result<VerifiedKeepHead<'a>, KeepError> {
+        self.verified_resplit_successor_with_limits(
+            new_trust_pin,
+            previous,
+            &KeepHistoryLimits::default(),
+        )
+    }
+
+    /// Verifies this head as the direct re-split successor of a verified
+    /// predecessor under the new recovery pin with explicit limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns a pin-mismatch, successor, recovery-history, or signature error.
+    pub fn verified_resplit_successor_with_limits<'a>(
+        &'a self,
+        new_trust_pin: &'a KeepTrustPin,
+        previous: &VerifiedKeepHead<'_>,
+        limits: &KeepHistoryLimits,
+    ) -> Result<VerifiedKeepHead<'a>, KeepError> {
+        self.validate_common(new_trust_pin, limits)?;
+        let verified = VerifiedKeepHead {
+            head: self,
+            trust_pin: new_trust_pin,
+            epoch_start: None,
+        };
+        verified.check_resplit_successor(previous, new_trust_pin)?;
+        self.verify_signatures(new_trust_pin, |device| {
+            device.is_active_at(self.head_seq) && device.is_active_at(previous.head_seq)
+        })?;
+        Ok(verified)
+    }
+
     /// Checks that `self` is the direct structural successor of `previous`.
     ///
     /// This checks continuity, epoch movement, retained history, and signer
@@ -576,6 +798,11 @@ impl KeepHead {
             return Err(KeepError::EpochGap);
         }
         if self.pk_recovery != previous.pk_recovery {
+            return Err(KeepError::RecoveryKeyMismatch);
+        }
+        // Ordinary successors never supersede a recovery key; only a re-split
+        // transition, checked by `check_resplit_successor`, may append history.
+        if self.superseded_pk_recovery != previous.superseded_pk_recovery {
             return Err(KeepError::RecoveryKeyMismatch);
         }
 
@@ -676,6 +903,31 @@ impl KeepHead {
         }
         if self.pk_recovery.as_slice() != trust_pin.pk_recovery_bytes() {
             return Err(KeepError::RecoveryKeyMismatch);
+        }
+        if self.superseded_pk_recovery.len() > MAX_SUPERSEDED_RECOVERY_KEYS {
+            return Err(KeepError::InvalidHistory);
+        }
+        let mut seen_recovery = BTreeSet::new();
+        let mut last_seq = 0u64;
+        let mut last_epoch = 0u64;
+        for entry in &self.superseded_pk_recovery {
+            if entry.superseded_at_seq < 2
+                || entry.superseded_at_seq > self.head_seq
+                || entry.superseded_at_seq <= last_seq
+                || entry.superseded_at_epoch < 2
+                || entry.superseded_at_epoch > self.epoch
+                || entry.superseded_at_epoch <= last_epoch
+            {
+                return Err(KeepError::InvalidHistory);
+            }
+            let bytes = entry.pk_recovery.to_bytes();
+            if bytes.as_slice() == self.pk_recovery.as_slice()
+                || !seen_recovery.insert(bytes.to_vec())
+            {
+                return Err(KeepError::RecoveryKeyMismatch);
+            }
+            last_seq = entry.superseded_at_seq;
+            last_epoch = entry.superseded_at_epoch;
         }
         if limits.max_devices > MAX_HISTORY_DEVICES
             || self.devices.len() > limits.max_devices
@@ -810,6 +1062,7 @@ mod tests {
             epoch: 1,
             pk_recovery: Bytes::new(plan.pin().pk_recovery_bytes().to_vec()),
             devices,
+            superseded_pk_recovery: Vec::new(),
             signatures: Vec::new(),
         };
         head.sign_in_place(&principal, plan.pin().repository_did())

@@ -88,7 +88,9 @@ async fn create(
     args: &BackupCreateArgs,
     dry_run: bool,
 ) -> Result<(), CliError> {
-    consequence("Records only. Blobs need a separate backup pass.");
+    consequence(
+        "Records and content-addressed blobs are copied and CID-verified. Keep the backup manifest, signer file, trust pins, checkpoints, and recovery shares separately.",
+    );
     let transfer = transfer_context(session, true, true);
     let limits = BackupLimits::DEFAULT;
     let manifest = plan_backup(&session.adapter, &transfer, &limits).await?;

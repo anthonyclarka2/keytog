@@ -155,7 +155,8 @@ chunked authenticated containers).
   workspace suite is 504 passed plus two ignored live-PDS tests; all gates
   pass, including MSRV 1.90 and `cargo deny check`. Phase 4 interface
   clarifications are recorded in `plans/PHASE-4.md` and `plans/PHASE-4-SPLIT.md`.
-- Phase 5 implementation (2026-11-23, in progress): `keytog-core::car`
+- Phase 5 implementation (2026-11-23; landed before the Phase 6 merge, with
+  live-profile drills still open): `keytog-core::car`
   verifies v3 commits and strict MSTs against an independently supplied
   `#atproto` key (`0x1200` only; `0xe7` fails closed on RUSTSEC-2026-0387);
   `keytog-core::star` verifies STAR, BLAKE3-XOF LtHash, P-256 HPKE Secret
@@ -174,6 +175,22 @@ chunked authenticated containers).
   blob, credential, and raw-export surfaces; `export_repo_verified` feeds raw
   STAR bytes and MAC headers to `keytog-core::star`. See `plans/PHASE-5.md` for
   the remaining hardening and live-profile work.
+- Phase 6 implemented (2026-11-26) from the `e8c6834` execution base. Six
+  track branches merged in order: `opencode-phase-6-harness` (6.A1–6.A2),
+  `opencode-phase-6-space` (6.B1, 6.B2, 6.B5), `opencode-phase-6-resplit`
+  (6.B4), `opencode-phase-6-fuzz` (6.A3–6.A4), `opencode-phase-6-s3` (6.B3),
+  and `opencode-phase-6-docs` (6.C1–6.C3, 6.C5); the integration branch adds
+  6.C4 and the final reconciliation. The workspace suite is 927 passed plus 3
+  ignored live-profile tests. The adversarial harness, fuzz-corpus replay,
+  OAuth 2.1/DPoP hardening, `S3ReplicaAdapter`, `pk_recovery` re-split with
+  `supersededPkRecovery`, the Space-preferred default, the seven-task usability
+  suite, and the release gate are in place. Residual live-profile and follow-up
+  work is tracked by issues #101–#107 (Space host allowlist, OAuth issuer
+  binding, live S3 probe, full-vault S3 batch cap, full PDS CAR harness
+  fidelity, OAuth token-JSON fuzz seam, and S3 open-versus-writer lease). The
+  `dev.keytog.*` namespace remains a hard-blocked placeholder: writes require
+  `--allow-placeholder-namespace` at `vault init`, warn on every write, and
+  release tags stay blocked while the constant is compiled in.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key
@@ -351,8 +368,9 @@ and any user-facing account-setup flow.
    crypto-shredding.
 10. ~~Plan Phase 5 (Multi-Replica Sync, Spaces, Restore Drill, and CLI).~~
     Drafted 2026-11-09 and revised 2026-11-22 in [the phase plan](plans/PHASE-5.md)
-    and [track split](plans/PHASE-5-SPLIT.md). Implementation remains pending.
-    See the [file integrity and security gates](plans/REVIEW-2026-11-22-PHASE-5-INTEGRITY.md).
+    and [track split](plans/PHASE-5-SPLIT.md). The implementation landed
+    2026-11-23; live Public Beta and Space drills remain open. See the
+    [file integrity and security gates](plans/REVIEW-2026-11-22-PHASE-5-INTEGRITY.md).
 11. ~~Plan Phase 6 (Adversarial Harness, Production Hardening, and
     Documentation).~~ Completed 2026-11-09 and revised 2026-11-18 in
     `plans/PHASE-6.md` and `plans/PHASE-6-SPLIT.md`: SPEC §17 adversarial
@@ -369,7 +387,11 @@ and any user-facing account-setup flow.
 13. ~~Execute `plans/PHASE-4.md` (Keep gate).~~ Completed 2026-11-19: Tracks
     4.A1–4.A7 and 4.B1–4.B6, the eight-row §17.2 gate table, reference
     vectors, Lexicon declarations, and the ignored live-PDS Keep smoke.
-14. Execute `plans/PHASE-5.md` (multi-replica sync, Spaces, restore drill, and
-    CLI).
-15. Execute `plans/PHASE-6.md` (adversarial harness, production hardening, and
-    documentation).
+14. ~~Execute `plans/PHASE-5.md` (multi-replica sync, Spaces, restore drill,
+    and CLI).~~ Implementation landed 2026-11-23; live Public Beta and Space
+    drills remain open.
+15. ~~Execute `plans/PHASE-6.md` (adversarial harness, production hardening,
+    and documentation).~~ Implemented 2026-11-26 on the Phase 5 base: all
+    six tracks merged, 927 workspace tests plus three ignored live-profile
+    tests, the seven-task usability suite, and the release gate. Residual
+    live-profile and follow-up items are tracked by issues #101–#107.

@@ -105,6 +105,9 @@ pub enum KeepError {
     /// A device removal did not advance the Keep epoch.
     #[error("device removal requires an epoch rotation")]
     RotationRequired,
+    /// A recovery-key change did not advance the Keep epoch.
+    #[error("recovery-key change requires an epoch rotation")]
+    RecoveryRotationRequired,
     /// A valid head has no active device.
     #[error("the Keep head has no active device")]
     NoActiveDevice,

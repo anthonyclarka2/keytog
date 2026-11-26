@@ -6,8 +6,22 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Returns whether the pinned Spaces matrix has aged out at the wall clock.
+///
+/// The matrix is intentionally time-bounded (#101); callers assert the
+/// documented fail-closed path once it ages out instead of failing on a
+/// calendar date.
+fn space_matrix_is_stale() -> bool {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock after the Unix epoch");
+    let now = i64::try_from(now.as_secs()).expect("unix seconds fit i64");
+    keytog_atproto::space_compat_for("https://bsky.social", now).is_stale()
+}
 
 struct TestDir(PathBuf);
 
@@ -37,10 +51,11 @@ fn keytog() -> Command {
     Command::new(env!("CARGO_BIN_EXE_keytog"))
 }
 
-fn init(dir: &TestDir) -> (PathBuf, PathBuf) {
+fn init_command(dir: &TestDir, pds_url: &str) -> (PathBuf, PathBuf, Command) {
     let vault = dir.path().join("vault.json");
     let signer = dir.path().join("signer.json");
-    let output = keytog()
+    let mut command = keytog();
+    command
         .arg("--vault")
         .arg(&vault)
         .arg("--signer-file")
@@ -51,7 +66,7 @@ fn init(dir: &TestDir) -> (PathBuf, PathBuf) {
             "--repository-did",
             "did:plc:abcdefghijklmnopqrstuvwx",
             "--pds-url",
-            "https://example.invalid",
+            pds_url,
             "--replica-path",
         ])
         .arg(dir.path().join("replica"))
@@ -66,7 +81,14 @@ fn init(dir: &TestDir) -> (PathBuf, PathBuf) {
         .arg("--holder")
         .arg("d")
         .arg("--holder")
-        .arg("e")
+        .arg("e");
+    (vault, signer, command)
+}
+
+fn init(dir: &TestDir) -> (PathBuf, PathBuf) {
+    let (vault, signer, mut command) = init_command(dir, "https://example.invalid");
+    let output = command
+        .args(["--allow-placeholder-namespace", "--storage", "public"])
         .output()
         .expect("run init");
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
@@ -165,6 +187,8 @@ fn vault_init_status_and_town_round_trip() {
         &[
             "town",
             "publish",
+            "--zone",
+            "town",
             "--payload-file",
             payload.to_str().expect("path"),
         ],
@@ -203,9 +227,208 @@ fn production_placeholder_is_blocked() {
         .arg(dir.path().join("signer.json"))
         .arg("--share-dir")
         .arg(dir.path().join("shares"))
+        .args(["--allow-placeholder-namespace", "--storage", "public"])
         .output()
         .expect("run");
     assert_eq!(code(&output), 2);
+}
+
+#[test]
+fn production_flag_is_refused_for_read_only_reports() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let output = keytog()
+        .arg("--production")
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&signer)
+        .arg("status")
+        .output()
+        .expect("run");
+    assert_eq!(code(&output), 2);
+}
+
+#[test]
+fn vault_init_requires_the_placeholder_namespace_flag() {
+    let dir = TestDir::new();
+    let (_, _, mut command) = init_command(&dir, "https://example.invalid");
+    let output = command
+        .args(["--storage", "public"])
+        .output()
+        .expect("run init");
+    assert_eq!(code(&output), 2, "{}", stderr(&output));
+    assert!(stderr(&output).contains("--allow-placeholder-namespace"));
+    assert!(!dir.path().join("vault.json").exists());
+}
+
+#[test]
+fn vault_init_defaults_to_public_with_a_recorded_fallback() {
+    let dir = TestDir::new();
+    let (vault, signer, mut command) = init_command(&dir, "https://example.invalid");
+    let output = command
+        .arg("--allow-placeholder-namespace")
+        .output()
+        .expect("run init");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let warnings = stderr(&output);
+    assert!(warnings.contains("placeholder"));
+    assert!(warnings.contains("public storage"));
+
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&vault).expect("vault file")).expect("json");
+    assert_eq!(config["storage"], "public");
+    assert!(
+        config["storageFallbackReason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("public"))
+    );
+
+    let doctor = run(&vault, &signer, &["doctor"]);
+    assert_eq!(code(&doctor), 0, "{}", stderr(&doctor));
+    let report = stdout(&doctor);
+    assert!(report.contains("\"branchCommit\": \"9ded2074\""));
+    assert!(report.contains("\"checkedDate\": \"2026-11-26\""));
+    assert!(report.contains("\"storage\": \"public\""));
+    assert!(report.contains("storageFallbackReason"));
+    assert!(report.contains("unsupportedReason"));
+    assert!(report.contains("Access control only. The Space host can still read the bytes."));
+
+    let status = run(&vault, &signer, &["status"]);
+    assert_eq!(code(&status), 0, "{}", stderr(&status));
+    let report = stdout(&status);
+    assert!(report.contains("\"spaceCompatStatus\": \"unsupportedHost\""));
+    assert!(report.contains("\"storage\": \"public\""));
+    assert!(!report.contains("branchCommit"));
+    assert!(!report.contains("checkedDate"));
+
+    let payload = dir.path().join("payload.json");
+    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"warning"}"#).expect("payload");
+    let publish = run(
+        &vault,
+        &signer,
+        &[
+            "town",
+            "publish",
+            "--zone",
+            "town",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&publish), 0, "{}", stderr(&publish));
+    assert!(stderr(&publish).contains("WARNING: writing dev.keytog.* placeholder records"));
+}
+
+#[test]
+fn vault_init_explicit_space_fails_closed_on_an_unsupported_host() {
+    let dir = TestDir::new();
+    let (_, _, mut command) = init_command(&dir, "https://example.invalid");
+    let output = command
+        .args(["--allow-placeholder-namespace", "--storage", "space"])
+        .output()
+        .expect("run init");
+    assert_eq!(code(&output), 2, "{}", stderr(&output));
+    let stderr = stderr(&output);
+    assert!(stderr.contains("not supported"));
+    assert!(stderr.contains("--storage public"));
+    assert!(!dir.path().join("vault.json").exists());
+}
+
+#[test]
+fn vault_init_space_selection_requires_a_space_did() {
+    let dir = TestDir::new();
+    let (_, _, mut command) = init_command(&dir, "https://bsky.social");
+    let output = command
+        .arg("--allow-placeholder-namespace")
+        .output()
+        .expect("run init");
+    assert_eq!(code(&output), 1, "{}", stderr(&output));
+    assert!(stderr(&output).contains("--space-did"));
+}
+
+#[test]
+fn vault_init_space_selection_on_a_supported_host_prints_the_caveat() {
+    let dir = TestDir::new();
+    let (vault, signer, mut command) = init_command(&dir, "https://bsky.social");
+    let output = command
+        .args([
+            "--allow-placeholder-namespace",
+            "--space-did",
+            "did:plc:abcdefghijklmnopqrstuvwx",
+        ])
+        .output()
+        .expect("run init");
+    if space_matrix_is_stale() {
+        assert_eq!(code(&output), 2, "{}", stderr(&output));
+        assert!(stderr(&output).contains("compatibility matrix is stale"));
+        assert!(!vault.exists());
+        return;
+    }
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("Access control only. The Space host can still read the bytes.")
+    );
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&vault).expect("vault file")).expect("json");
+    assert_eq!(config["storage"], "space");
+    assert_eq!(config["spaceDid"], "did:plc:abcdefghijklmnopqrstuvwx");
+    assert!(config["storageFallbackReason"].is_null());
+
+    let status = run(&vault, &signer, &["status"]);
+    assert_eq!(code(&status), 0, "{}", stderr(&status));
+    assert!(stdout(&status).contains("\"spaceCompatStatus\": \"supported\""));
+}
+
+#[test]
+fn writes_fail_closed_when_the_vault_did_not_allow_the_placeholder_namespace() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&vault).expect("vault file")).expect("json");
+    config["allowPlaceholderNamespace"] = serde_json::json!(false);
+    fs::write(&vault, serde_json::to_vec_pretty(&config).expect("json")).expect("rewrite");
+
+    let status = run(&vault, &signer, &["status"]);
+    assert_eq!(code(&status), 0, "{}", stderr(&status));
+    assert!(stdout(&status).contains("\"placeholderWritesAllowed\": false"));
+
+    let payload = dir.path().join("payload.json");
+    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"blocked"}"#).expect("payload");
+    let publish = run(
+        &vault,
+        &signer,
+        &[
+            "town",
+            "publish",
+            "--zone",
+            "town",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&publish), 2, "{}", stderr(&publish));
+    assert!(stderr(&publish).contains("--allow-placeholder-namespace"));
+
+    // The global flag only grants permission at `vault init`; passing it to a
+    // later write must not upgrade the vault.
+    let publish = keytog()
+        .arg("--allow-placeholder-namespace")
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&signer)
+        .args([
+            "town",
+            "publish",
+            "--zone",
+            "town",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ])
+        .output()
+        .expect("run");
+    assert_eq!(code(&publish), 2, "{}", stderr(&publish));
 }
 
 #[test]
@@ -245,6 +468,8 @@ fn dry_run_leaves_the_replica_byte_identical() {
         .args([
             "town",
             "publish",
+            "--zone",
+            "town",
             "--payload-file",
             payload.to_str().expect("path"),
         ])
@@ -299,6 +524,8 @@ fn missing_records_are_not_found_and_tampering_is_verification() {
         &[
             "town",
             "publish",
+            "--zone",
+            "town",
             "--payload-file",
             payload.to_str().expect("path"),
         ],
@@ -338,6 +565,194 @@ fn destructive_commands_require_the_typed_phrase_without_hanging() {
         ],
     );
     assert_eq!(code(&drill), 1, "{}", stderr(&drill));
+}
+
+#[test]
+fn backup_create_reports_records_and_blobs_with_a_truthful_consequence() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let payload = dir.path().join("payload.json");
+    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"backup"}"#).expect("payload");
+    let keep = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&keep), 0, "{}", stderr(&keep));
+
+    let manifest = dir.path().join("manifest.json");
+    let created = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "create",
+            "--dest",
+            dir.path().join("backup").to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&created), 0, "{}", stderr(&created));
+    let consequence = stderr(&created);
+    assert!(
+        consequence.contains("Records and content-addressed blobs are copied and CID-verified.")
+    );
+    assert!(consequence.contains("Keep the backup manifest, signer file, trust pins, checkpoints, and recovery shares separately."));
+    assert!(!consequence.contains("Records only"));
+    assert!(!consequence.to_lowercase().contains("separate backup pass"));
+
+    let report: serde_json::Value = serde_json::from_str(&stdout(&created)).expect("report");
+    assert!(report["records"].as_u64().expect("records") > 0);
+    assert!(report["blobs"].as_u64().expect("blobs") > 0);
+    let inventory: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).expect("manifest")).expect("manifest");
+    assert_eq!(
+        inventory["records"].as_array().expect("records").len() as u64,
+        report["records"].as_u64().expect("records")
+    );
+    assert_eq!(
+        inventory["blobs"].as_array().expect("blobs").len() as u64,
+        report["blobs"].as_u64().expect("blobs")
+    );
+
+    let verified = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "verify",
+            "--manifest",
+            manifest.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&verified), 0, "{}", stderr(&verified));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout(&verified)).expect("verify")["verified"],
+        true
+    );
+}
+
+#[test]
+fn castle_verify_labels_grants_without_claiming_an_item_count() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let payload = dir.path().join("payload.json");
+    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"castle"}"#).expect("payload");
+
+    let whole = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--whole-castle",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&whole), 0, "{}", stderr(&whole));
+    let verify = run(&vault, &signer, &["castle", "verify"]);
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&verify)).expect("report");
+    assert_eq!(report["grants"], 0);
+    assert!(report.get("items").is_none());
+
+    let other = TestDir::new();
+    let (vault, signer) = init(&other);
+    let signer_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&signer).expect("signer")).expect("json");
+    let member = signer_json["castleMemberId"]
+        .as_str()
+        .expect("member")
+        .to_string();
+    let payload = other.path().join("payload.json");
+    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"grant"}"#).expect("payload");
+    let write = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--recipient",
+            &member,
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&write), 0, "{}", stderr(&write));
+    let write_report: serde_json::Value =
+        serde_json::from_str(&stdout(&write)).expect("write report");
+    let item_rkey = write_report["itemRkey"].as_str().expect("item rkey");
+    fs::remove_file(
+        other
+            .path()
+            .join("replica/records/dev.keytog.citem")
+            .join(format!("{item_rkey}.json")),
+    )
+    .expect("remove citem");
+
+    let verify = run(&vault, &signer, &["castle", "verify"]);
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&verify)).expect("report");
+    assert_eq!(report["grants"], 1);
+    assert!(report.get("items").is_none());
+}
+
+#[test]
+fn read_only_commands_do_not_print_the_placeholder_warning() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    for args in [
+        &["town", "list"][..],
+        &["castle", "list"][..],
+        &["keep", "list"][..],
+        &["keep", "verify"][..],
+        &["doctor"][..],
+    ] {
+        let output = run(&vault, &signer, args);
+        assert_eq!(code(&output), 0, "{args:?}: {}", stderr(&output));
+        assert!(
+            !stderr(&output).contains("WARNING: writing dev.keytog.* placeholder records"),
+            "{args:?} printed the write warning: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn read_only_commands_open_a_vault_with_placeholder_writes_blocked() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&vault).expect("vault")).expect("json");
+    config["allowPlaceholderNamespace"] = serde_json::json!(false);
+    fs::write(&vault, serde_json::to_vec_pretty(&config).expect("json")).expect("rewrite");
+
+    let list = run(&vault, &signer, &["town", "list"]);
+    assert_eq!(code(&list), 0, "{}", stderr(&list));
+
+    let payload = dir.path().join("payload.json");
+    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"blocked"}"#).expect("payload");
+    let publish = run(
+        &vault,
+        &signer,
+        &[
+            "town",
+            "publish",
+            "--zone",
+            "town",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&publish), 2, "{}", stderr(&publish));
+    assert!(stderr(&publish).contains("--allow-placeholder-namespace"));
 }
 
 #[test]
@@ -528,4 +943,349 @@ fn space_commands_require_protected_oauth_inputs() {
         ],
     );
     assert_eq!(code(&policy), 2, "{}", stderr(&policy));
+}
+
+#[test]
+fn keep_resplit_rotates_recovery_and_writes_a_new_generation() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let shares = dir.path().join("shares");
+    let vault_before: serde_json::Value =
+        serde_json::from_slice(&fs::read(&vault).expect("vault")).expect("json");
+    let old_pk = vault_before["pkRecovery"]
+        .as_str()
+        .expect("old pk")
+        .to_string();
+
+    // A lost-share re-split needs only a threshold subset of the old set.
+    for id in [4, 5] {
+        fs::remove_file(shares.join(format!("share-{id}.json"))).expect("remove share");
+    }
+
+    let resplit = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "resplit",
+            "--share-dir",
+            shares.to_str().expect("path"),
+            "--holder",
+            "alice",
+            "--holder",
+            "bob",
+            "--holder",
+            "carol",
+            "--holder",
+            "dave",
+            "--holder",
+            "erin",
+            "--confirm",
+            "resplit keep recovery",
+        ],
+    );
+    assert_eq!(code(&resplit), 0, "{}", stderr(&resplit));
+    assert!(!stdout(&resplit).contains("\"share\":"));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&resplit)).expect("report json");
+    assert_eq!(report["epoch"], 2);
+    assert_eq!(report["headSeq"], 2);
+    assert_eq!(report["threshold"], 3);
+    assert_eq!(report["count"], 5);
+    assert_eq!(report["holders"][0]["holder"], "alice");
+    assert_eq!(report["holders"][4]["holder"], "erin");
+    let new_pk = report["pkRecoveryCid"]
+        .as_str()
+        .expect("fingerprint")
+        .to_string();
+    assert!(report.get("pkRecovery").is_none());
+    assert!(
+        report["pkRecoveryCid"]
+            .as_str()
+            .is_some_and(|cid| !cid.is_empty())
+    );
+    let generation = PathBuf::from(report["shareDirectory"].as_str().expect("share generation"));
+    assert!(generation.is_dir());
+    for id in 1..=5 {
+        let file = generation.join(format!("share-{id}.json"));
+        assert!(file.is_file(), "share {id}");
+        let mode = fs::metadata(&file)
+            .expect("share metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "share {id} must be owner-only");
+    }
+    let generation_mode = fs::metadata(&generation)
+        .expect("generation metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(generation_mode, 0o700);
+    for id in 1..=3 {
+        // The original generation is never overwritten.
+        assert!(shares.join(format!("share-{id}.json")).is_file());
+    }
+    let vault_mode = fs::metadata(&vault)
+        .expect("vault metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(vault_mode, 0o600);
+
+    let vault_after: serde_json::Value =
+        serde_json::from_slice(&fs::read(&vault).expect("vault")).expect("json");
+    assert_ne!(vault_after["pkRecovery"], old_pk);
+    let stored_pk = vault_after["pkRecovery"].as_str().expect("stored pk");
+    let stored_bytes = data_encoding::BASE64
+        .decode(stored_pk.as_bytes())
+        .expect("pk base64");
+    assert_eq!(
+        atproto_dasl::compute_raw_cid(&stored_bytes).to_string(),
+        new_pk
+    );
+    assert_eq!(vault_after["recoveryThreshold"], 3);
+    assert_eq!(vault_after["recoveryShareCount"], 5);
+    assert_eq!(vault_after["recoveryHolders"][0], "alice");
+
+    let verify = run(&vault, &signer, &["keep", "verify"]);
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+    let verify_report: serde_json::Value =
+        serde_json::from_str(&stdout(&verify)).expect("verify json");
+    assert_eq!(verify_report["epoch"], 2);
+    assert_eq!(verify_report["rollbackChecked"], true);
+
+    let recover = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "recover",
+            "--share-dir",
+            generation.to_str().expect("path"),
+            "--share-id",
+            "1",
+            "--share-id",
+            "2",
+            "--share-id",
+            "3",
+        ],
+    );
+    assert_eq!(code(&recover), 0, "{}", stderr(&recover));
+    assert!(stdout(&recover).contains("\"epochsRecovered\": 2"));
+
+    // The superseded share set no longer opens the current epoch.
+    let old_recover = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "recover",
+            "--share-dir",
+            shares.to_str().expect("path"),
+            "--share-id",
+            "1",
+            "--share-id",
+            "2",
+            "--share-id",
+            "3",
+        ],
+    );
+    assert_eq!(code(&old_recover), 4, "{}", stderr(&old_recover));
+}
+
+#[test]
+fn keep_resplit_refuses_unchecked_state() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let shares = dir.path().join("shares");
+    // An unchecked head cannot be re-split.
+    fs::remove_file(dir.path().join("replica/keep.head.jsonl")).expect("remove head log");
+    let resplit = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "resplit",
+            "--share-dir",
+            shares.to_str().expect("path"),
+            "--confirm",
+            "resplit keep recovery",
+        ],
+    );
+    assert_eq!(code(&resplit), 2, "{}", stderr(&resplit));
+    let verify = run(&vault, &signer, &["keep", "verify"]);
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+    assert!(stdout(&verify).contains("\"epoch\": 1"));
+}
+
+#[test]
+fn keep_resplit_requires_the_typed_phrase() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let shares = dir.path().join("shares");
+    let before = snapshot(dir.path());
+
+    let missing = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "resplit",
+            "--share-dir",
+            shares.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&missing), 1, "{}", stderr(&missing));
+    assert!(stderr(&missing).contains("resplit keep recovery"));
+
+    let wrong = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "resplit",
+            "--share-dir",
+            shares.to_str().expect("path"),
+            "--confirm",
+            "rotate keep epoch",
+        ],
+    );
+    assert_eq!(code(&wrong), 1, "{}", stderr(&wrong));
+    assert_eq!(snapshot(dir.path()), before, "refusal must change nothing");
+
+    let accepted = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "resplit",
+            "--share-dir",
+            shares.to_str().expect("path"),
+            "--confirm",
+            "resplit keep recovery",
+        ],
+    );
+    assert_eq!(code(&accepted), 0, "{}", stderr(&accepted));
+    assert!(snapshot(dir.path()) != before);
+}
+
+#[test]
+fn keep_resplit_works_when_every_old_share_is_lost() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let shares = dir.path().join("shares");
+    let vault_before: serde_json::Value =
+        serde_json::from_slice(&fs::read(&vault).expect("vault")).expect("json");
+    let old_pk = vault_before["pkRecovery"]
+        .as_str()
+        .expect("old pk")
+        .to_string();
+
+    // The lost-share runbook: no old shares survive. The directory only holds
+    // an unrelated file, and the principal device still holds the epoch key.
+    for entry in fs::read_dir(&shares).expect("shares") {
+        let path = entry.expect("entry").path();
+        if path.extension().and_then(|extension| extension.to_str()) == Some("json") {
+            fs::remove_file(path).expect("remove share");
+        }
+    }
+    fs::write(shares.join("README.txt"), b"old shares lost").expect("note");
+
+    let resplit = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "resplit",
+            "--share-dir",
+            shares.to_str().expect("path"),
+            "--threshold",
+            "2",
+            "--count",
+            "3",
+            "--holder",
+            "alice",
+            "--holder",
+            "bob",
+            "--holder",
+            "carol",
+            "--confirm",
+            "resplit keep recovery",
+        ],
+    );
+    assert_eq!(code(&resplit), 0, "{}", stderr(&resplit));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&resplit)).expect("report json");
+    assert_eq!(report["epoch"], 2);
+    assert_eq!(report["threshold"], 2);
+    assert_eq!(report["count"], 3);
+    let generation = PathBuf::from(report["shareDirectory"].as_str().expect("share generation"));
+    for id in 1..=3 {
+        let file = generation.join(format!("share-{id}.json"));
+        assert!(file.is_file(), "share {id}");
+        let mode = fs::metadata(&file)
+            .expect("share metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    // The unrelated file is left alone.
+    assert_eq!(
+        fs::read(shares.join("README.txt")).expect("note"),
+        b"old shares lost"
+    );
+
+    let vault_after: serde_json::Value =
+        serde_json::from_slice(&fs::read(&vault).expect("vault")).expect("json");
+    assert_ne!(vault_after["pkRecovery"], old_pk);
+    assert_eq!(vault_after["recoveryThreshold"], 2);
+    assert_eq!(vault_after["recoveryShareCount"], 3);
+
+    let verify = run(&vault, &signer, &["keep", "verify"]);
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+    let verify_report: serde_json::Value =
+        serde_json::from_str(&stdout(&verify)).expect("verify json");
+    assert_eq!(verify_report["epoch"], 2);
+    assert_eq!(verify_report["rollbackChecked"], true);
+
+    let recover = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "recover",
+            "--share-dir",
+            generation.to_str().expect("path"),
+            "--share-id",
+            "1",
+            "--share-id",
+            "2",
+        ],
+    );
+    assert_eq!(code(&recover), 0, "{}", stderr(&recover));
+    assert!(stdout(&recover).contains("\"epochsRecovered\": 2"));
+}
+
+#[test]
+fn keep_resplit_dry_run_writes_nothing() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let shares = dir.path().join("shares");
+    let before = snapshot(dir.path());
+    let output = keytog()
+        .arg("--dry-run")
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&signer)
+        .args(["keep", "resplit", "--share-dir"])
+        .arg(&shares)
+        .args(["--confirm", "resplit keep recovery"])
+        .output()
+        .expect("run");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    assert!(stdout(&output).contains("\"dryRun\": true"));
+    assert!(stdout(&output).contains("\"shareDirectory\": null"));
+    let after = snapshot(dir.path());
+    assert_eq!(before, after);
 }
