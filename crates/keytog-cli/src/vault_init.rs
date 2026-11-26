@@ -414,9 +414,45 @@ fn ensure_empty_or_missing(directory: &Path) -> Result<(), CliError> {
 
 fn write_shares(directory: &Path, shares: &[Share], holders: &[String]) -> Result<(), CliError> {
     create_owner_only_dir(directory)?;
+    write_share_files(directory, shares, holders)
+}
+
+/// Writes a new owner-only share generation below `directory` and returns it.
+///
+/// The generation directory is named from the share set ID and is never
+/// overwritten; a second generation with the same set ID is refused.
+///
+/// # Errors
+///
+/// Returns [`CliError`] with exit code `conflict` for an existing generation or
+/// share file and `internal` for I/O failures.
+pub(crate) fn write_resplit_generation(
+    directory: &Path,
+    shares: &[Share],
+    holders: &[String],
+) -> Result<std::path::PathBuf, CliError> {
+    let first = shares
+        .first()
+        .ok_or_else(|| CliError::internal("empty recovery share set"))?;
+    let generation = directory.join(format!("generation-{}", hex_set_id(first.set_id())));
+    if generation.exists() {
+        return Err(CliError::conflict("share generation already exists"));
+    }
+    create_owner_only_dir(directory)?;
+    create_owner_only_dir(&generation)?;
+    write_share_files(&generation, shares, holders)?;
+    Ok(generation)
+}
+
+fn write_share_files(
+    directory: &Path,
+    shares: &[Share],
+    holders: &[String],
+) -> Result<(), CliError> {
     for share in shares {
+        // Share participants are 1-based; holder labels are not.
         let label = holders
-            .get(usize::from(share.id()))
+            .get(usize::from(share.id()).saturating_sub(1))
             .cloned()
             .unwrap_or_else(|| format!("share-{}", share.id()));
         let file = directory.join(format!("share-{}.json", share.id()));
@@ -435,6 +471,10 @@ fn write_shares(directory: &Path, shares: &[Share], holders: &[String]) -> Resul
         write_new_owner_only(&file, &bytes, "recovery share")?;
     }
     Ok(())
+}
+
+fn hex_set_id(id: [u8; 4]) -> String {
+    format!("{:02x}{:02x}{:02x}{:02x}", id[0], id[1], id[2], id[3])
 }
 
 #[derive(Serialize)]

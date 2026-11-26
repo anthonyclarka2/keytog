@@ -151,6 +151,7 @@ fn validate_zone(command: &Command) -> Result<(), CliError> {
                 cli::KeepCommand::List(args) => args.zone,
                 cli::KeepCommand::Read(args) => args.zone,
                 cli::KeepCommand::Recover(args) => args.zone,
+                cli::KeepCommand::Resplit(args) => args.zone,
                 cli::KeepCommand::RebuildIndex(args) => args.zone,
                 cli::KeepCommand::Shred(args) => args.zone,
             };

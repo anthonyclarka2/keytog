@@ -81,7 +81,7 @@ pub async fn run(
         }
         Command::Keep { command } => {
             let session = open_session(config, signer_file, &vault, production).await?;
-            crate::keep_cmd::run(&session, command, dry_run).await
+            crate::keep_cmd::run(&session, command, dry_run, &vault).await
         }
         Command::Backup { command } => {
             let session = open_session(config, signer_file, &vault, production).await?;

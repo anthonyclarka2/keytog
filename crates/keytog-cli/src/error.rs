@@ -86,6 +86,19 @@ impl CliError {
         Self::new(ExitCode::Internal, message)
     }
 
+    /// Creates an error with a larger repair-instruction bound.
+    ///
+    /// Repair diagnostics sometimes must include a full public key so an
+    /// operator can restore a vault pin. The message is still sanitized,
+    /// control-stripped, and bounded.
+    #[must_use]
+    pub fn new_repair(code: ExitCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: sanitize_with_limit(&message.into(), MAX_REPAIR_MESSAGE_CHARS),
+        }
+    }
+
     /// Returns the exit code.
     #[must_use]
     pub const fn code(&self) -> ExitCode {
@@ -208,12 +221,18 @@ pub fn exit_code_for(error: &StorageError) -> ExitCode {
 }
 
 const MAX_MESSAGE_CHARS: usize = 512;
+/// Larger bound for repair instructions that must include a public key.
+const MAX_REPAIR_MESSAGE_CHARS: usize = 4096;
 
 /// Strips control characters, redacts credential-bearing prefixes, and bounds
 /// the diagnostic length.
 #[must_use]
 pub fn sanitize(message: &str) -> String {
-    let mut cleaned = String::with_capacity(message.len().min(MAX_MESSAGE_CHARS));
+    sanitize_with_limit(message, MAX_MESSAGE_CHARS)
+}
+
+fn sanitize_with_limit(message: &str, limit: usize) -> String {
+    let mut cleaned = String::with_capacity(message.len().min(limit));
     for character in message.chars() {
         if character.is_control() {
             if character == '\n' || character == '\t' {
@@ -222,13 +241,13 @@ pub fn sanitize(message: &str) -> String {
         } else {
             cleaned.push(character);
         }
-        if cleaned.chars().count() >= MAX_MESSAGE_CHARS {
+        if cleaned.chars().count() >= limit {
             break;
         }
     }
     let cleaned = redact_credentials(&cleaned);
-    if cleaned.chars().count() >= MAX_MESSAGE_CHARS {
-        let mut truncated: String = cleaned.chars().take(MAX_MESSAGE_CHARS).collect();
+    if cleaned.chars().count() >= limit {
+        let mut truncated: String = cleaned.chars().take(limit).collect();
         truncated.push('…');
         truncated
     } else {
