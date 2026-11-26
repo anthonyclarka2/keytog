@@ -62,7 +62,9 @@ pub struct BlobInput<'a> {
     ///
     /// `keytog` never sets this: plaintext lengths are encrypted inside
     /// chunk 0. The field exists so the inspector can report a metadata
-    /// leak when some other writer records one.
+    /// leak when some other writer records one. The Seam 2 harness sets it
+    /// only as an analyzer-sensitivity input; it is not a deployment
+    /// behavior of the signed record format.
     pub declared_plaintext_len: Option<u64>,
 }
 
@@ -358,16 +360,25 @@ pub struct AttackerView<'a> {
     /// count-bucket metrics.
     pub records: Vec<Value>,
     /// Commit times in repository order, in milliseconds.
+    ///
+    /// Seam 2 supplies a simulated transcript because `MemoryAdapter` has no
+    /// timestamped commit log. The real [`crate::castle::JitterPolicy`] path is
+    /// exercised by its own tests and by the session executors.
     pub firehose_commit_times_ms: Vec<u64>,
-    /// Full repository CAR bytes when the attacker can export them.
+    /// Record-archive CAR bytes when the attacker can export them.
+    ///
+    /// Seam 2 supplies a `LocalRecordArchiveV1` record-only CAR;
+    /// `keytog-core` cannot name the adapter type. This is not a full ATProto
+    /// repository CAR with an MST and signed commit. Full PDS CAR export is
+    /// tracked as issue #105.
     pub repo_car_bytes: Option<&'a [u8]>,
     /// The repository DID document.
     pub did_document: Option<Value>,
     /// Whether local Town anchors were available to the attacker.
     ///
-    /// The analyzer does not currently score this; the field is part of the
-    /// §17.1 attacker's complete-download assumption and is reported by the
-    /// Seam 2 harness.
+    /// Seam 2 persists a TAK-signed anchor in its local anchor log and reports
+    /// whether that log exists. The analyzer does not currently score this; it
+    /// is part of the §17.1 complete-download assumption.
     pub local_anchors_present: bool,
 }
 
@@ -413,8 +424,14 @@ pub struct AdversaryReport {
     /// or DID-document bytes.
     pub plaintext_bytes_recovered: u64,
     /// Blobs whose metadata exposes an exact plaintext length.
+    ///
+    /// This is an analyzer-sensitivity counter: Seam 2 supplies the metadata a
+    /// leaky writer would publish; the signed record format never carries it.
     pub exact_sizes_recovered: u64,
     /// Groups of two or more byte-identical chunk references.
+    ///
+    /// Honest sealing uses a fresh 24-byte nonce per chunk, so the probability
+    /// of a false equality class is negligible (2^-192 per chunk pair).
     pub equality_classes_found: u64,
     /// Blobs whose bytes match a known magic signature or MPEG-TS sync pair.
     pub mime_sniff_matches: u64,

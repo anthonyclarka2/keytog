@@ -2,8 +2,12 @@
 //! chaos tests.
 //!
 //! Every deployment is seeded. The only OS entropy is inside the real
-//! ciphertext and envelope producers; no assertion depends on those bytes.
+//! ciphertext and envelope producers and the focused jitter-policy test; no
+//! assertion depends on specific random bytes. The baseline equality-class
+//! check relies on distinct 24-byte nonces, whose collision probability is
+//! negligible.
 
+use async_trait::async_trait;
 use keytog_atproto::backup::{
     KeepRestoreVerify, RestoreVerifyContext, backup_vault, restore_vault,
 };
@@ -11,10 +15,12 @@ use keytog_atproto::chaos::{
     ChaosFault, ChaosPlan, ChaosStep, TestDeployment, run_chaos, simulate_deployment,
 };
 use keytog_atproto::{
-    HostileMutation, HostilePdsAdapter, MemoryAdapter, RecordPath, StorageAdapter,
+    BlobRef, FileAnchorPublisher, HostileMutation, HostilePdsAdapter, MemoryAdapter, RecordPage,
+    RecordPath, RecordRef, RecordWrite, StorageAdapter, StorageError, StoreRevision, StoredRecord,
 };
 use keytog_core::adversary::Countermeasures;
 use keytog_core::backup::BackupLimits;
+use keytog_core::castle::JitterPolicy;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -135,6 +141,10 @@ async fn mime_gate_ablation_leaks_a_public_label() {
     assert_eq!(report.non_power_of_two_object_counts, 0);
     assert_eq!(report.plaintext_private_timestamps, 0);
     assert!(report.timestamps_jittered);
+    // The signed records keep the generic blob label; only upload metadata
+    // leaks, so the real verifier and auditor still pass.
+    assert_eq!(report.signature_failures_detected, 0);
+    assert_eq!(report.audit_failures_detected, 0);
 }
 
 #[tokio::test]
@@ -436,4 +446,136 @@ async fn row7_pds_offline_local_replica_decrypts_keep() {
         object.content(),
         deployment.keep_content(0).expect("keep content")
     );
+}
+
+#[test]
+fn real_jitter_policy_produces_non_uniform_delays() {
+    let policy = JitterPolicy::new(100, 200).expect("jitter policy");
+    let samples: Vec<u64> = (0..32)
+        .map(|_| policy.sample().expect("OS entropy"))
+        .collect();
+    assert!(samples.iter().all(|sample| (100..=200).contains(sample)));
+    assert!(
+        samples.iter().any(|sample| *sample != samples[0]),
+        "32 samples from a 101-value range must not all be equal"
+    );
+}
+
+#[tokio::test]
+async fn attacker_view_reports_a_persisted_local_anchor() {
+    let deployment = TestDeployment::build(SEED + 6, baseline())
+        .await
+        .expect("deployment");
+    assert!(deployment.anchor_log_path().exists());
+    let anchors = FileAnchorPublisher::open(deployment.anchor_log_path())
+        .await
+        .expect("anchor log");
+    let stored = anchors
+        .anchors(deployment.keep_pin().vault_id_text())
+        .await
+        .expect("anchors");
+    assert_eq!(stored.len(), 1);
+    assert!(deployment.attacker_view().local_anchors_present);
+}
+
+#[tokio::test]
+async fn mime_override_is_not_recovered_when_the_honest_path_leaks() {
+    let adapter = WrongMimeAdapter(
+        MemoryAdapter::new(keytog_atproto::chaos::HARNESS_REPOSITORY).expect("memory"),
+    );
+    let plan = ChaosPlan::new(vec![ChaosStep::Mutation(HostileMutation::MimeOverride {
+        mime_type: "image/png".to_string(),
+    })]);
+    let report = run_chaos(&adapter, plan).await.expect("chaos");
+
+    let step = &report.steps()[0];
+    assert!(
+        !step.detected,
+        "the override is indistinguishable from the honest leak"
+    );
+    assert!(
+        !step.recovered,
+        "the honest path did not return generic MIME"
+    );
+    assert!(!report.all_recovered());
+}
+
+/// An adapter whose honest upload path already reports a non-generic label.
+struct WrongMimeAdapter(MemoryAdapter);
+
+#[async_trait]
+impl StorageAdapter for WrongMimeAdapter {
+    fn repository_did(&self) -> Option<&str> {
+        Some(self.0.repository_did())
+    }
+
+    fn vault_id(&self) -> Option<&str> {
+        self.0.vault_id()
+    }
+
+    async fn get_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<Option<StoredRecord>, StorageError> {
+        self.0.get_record(collection, rkey).await
+    }
+
+    async fn list_records(
+        &self,
+        collection: &str,
+        cursor: Option<&str>,
+        limit: u8,
+    ) -> Result<RecordPage, StorageError> {
+        self.0.list_records(collection, cursor, limit).await
+    }
+
+    async fn create_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &serde_json::Value,
+    ) -> Result<RecordRef, StorageError> {
+        self.0.create_record(collection, rkey, value).await
+    }
+
+    async fn put_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &serde_json::Value,
+        swap_cid: Option<&str>,
+    ) -> Result<RecordRef, StorageError> {
+        self.0.put_record(collection, rkey, value, swap_cid).await
+    }
+
+    async fn delete_record(&self, collection: &str, rkey: &str) -> Result<(), StorageError> {
+        self.0.delete_record(collection, rkey).await
+    }
+
+    async fn upload_blob(&self, bytes: &[u8], content_type: &str) -> Result<BlobRef, StorageError> {
+        let mut blob = self.0.upload_blob(bytes, content_type).await?;
+        blob.mime_type = "image/png".to_string();
+        Ok(blob)
+    }
+
+    async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError> {
+        self.0.get_blob(cid).await
+    }
+
+    async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
+        self.0.repo_revision().await
+    }
+
+    async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
+        self.0.apply_writes(writes).await
+    }
+
+    async fn apply_writes_at(
+        &self,
+        expected: Option<&StoreRevision>,
+        writes: &[RecordWrite],
+    ) -> Result<(), StorageError> {
+        self.0.apply_writes_at(expected, writes).await
+    }
 }

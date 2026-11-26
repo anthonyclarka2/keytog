@@ -7,26 +7,37 @@
 //! [`keytog_core::adversary::analyze_view`].
 //!
 //! The builder is deterministic in its key material, payload shapes, record
-//! set, and jitter transcript. `seal_object` and the Castle/Keep envelope
-//! wrappers still draw OS entropy for ciphertext, but no assertion depends on
-//! those random bytes: the report scores structural and metadata properties
-//! that hold for every honest run.
+//! set, and commit transcript. `seal_object` and the Castle/Keep envelope
+//! wrappers still draw OS entropy for ciphertext. Assertions score structural
+//! and metadata properties that hold for every honest run; the baseline
+//! equality-class counter relies on distinct 24-byte nonces, whose collision
+//! probability is negligible (2^-192 per chunk pair).
 //!
-//! Countermeasure ablations are modeled by the deployment itself:
+//! The harness models the five ablation axes:
 //!
 //! - `encryption = false` publishes the real plaintext payload bytes in
 //!   fixed-size chunks instead of sealing them. Identical Castle objects then
 //!   produce identical chunks, and the plaintext payload header exposes its
 //!   RFC 3339 `logicalCreatedAt` value.
 //! - `bucket_padding = false` publishes only the meaningful ciphertext chunks,
-//!   so the signed `blobs` array carries the exact object chunk count, and the
-//!   attacker view carries the exact plaintext length as metadata.
-//! - `jitter = false` emits a fixed commit cadence.
-//! - `mime_gate = false` reports a non-generic upload label for every blob.
+//!   so the signed `blobs` array carries the exact object chunk count.
+//! - `jitter = false` emits a fixed commit transcript. The transcript is
+//!   simulated because `MemoryAdapter` has no timestamped commit log; the real
+//!   `JitterPolicy` path is exercised by a focused integration test and by the
+//!   Castle/Keep session executors.
+//! - `mime_gate = false` uploads the real blob with a non-generic adapter MIME
+//!   label and records the returned label per CID. Signed Castle/Keep records
+//!   stay `application/octet-stream` because the record validator forbids any
+//!   other label; the leak is the upload metadata, not the record.
 //! - `audit_and_signatures = false` strips signatures from one Castle item and
 //!   one Keep item and deletes a current-epoch Castle and Keep envelope. The
 //!   report's detection counters are then filled from the real verifier and
 //!   repository-audit outcomes, not from a hard-coded value.
+//!
+//! Exact plaintext lengths are an analyzer-sensitivity input, not a
+//! deployment-behavior claim: `declared_plaintext_len` is harness-only and
+//! represents what a leaky writer would publish. The signed keytog record
+//! format never carries it.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -59,6 +70,7 @@ use keytog_core::wire::BlobRef;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::anchor_store::AnchorPublisher;
 use crate::backup::TransferVerifyContext;
 use crate::castle_checkpoint::{CastleHeadStore, StoredCastleHead};
 use crate::castle_repo::{CastleLoadLimits, CastleRepository};
@@ -271,6 +283,7 @@ pub struct TestDeployment {
     repo_car_bytes: Vec<u8>,
     did_document: Value,
     local_anchors_present: bool,
+    anchor_path: PathBuf,
     _dir: TestDir,
 }
 
@@ -285,6 +298,7 @@ impl TestDeployment {
         let vault_id = VaultId::new(derive16(seed, b"vault"));
         let vault_text = keytog_core::town::vault_id_to_string(vault_id);
         let adapter = MemoryAdapter::new(HARNESS_REPOSITORY)?;
+        let dir = TestDir::new(seed);
         let principal = DeviceSigningKey::from_seed(&derive32(seed, b"principal"))?;
 
         // Town: manifest, genesis head, three public entries, and one real
@@ -322,7 +336,11 @@ impl TestDeployment {
             town_head = next;
             observed_heads.push(serde_json::to_value(&town_head)?);
         }
-        let _anchor = TownAnchor::new(&manifest, &town_head, &town_pin, HARNESS_NOW + 10, &tak)?;
+        let anchor = TownAnchor::new(&manifest, &town_head, &town_pin, HARNESS_NOW + 10, &tak)?;
+        let anchor_path = dir.0.join("anchors.jsonl");
+        let anchors = crate::anchor_store::FileAnchorPublisher::open(&anchor_path).await?;
+        anchors.append(&anchor).await?;
+        drop(anchors);
 
         // Castle: one principal member, one device, one current-epoch envelope.
         let puk = Puk::from_seed(&derive32(seed, b"castle-puk"));
@@ -375,6 +393,7 @@ impl TestDeployment {
         observed_heads.push(serde_json::to_value(&castle_head)?);
 
         let mut blob_plaintext_lens = BTreeMap::new();
+        let mut upload_mimes = BTreeMap::new();
         let mut castle_item_rkeys = Vec::new();
         for (index, (chunks, marker)) in [
             (1u32, &b"castle shared secret alpha"[..]),
@@ -397,6 +416,7 @@ impl TestDeployment {
                 &dek,
                 countermeasures,
                 &mut blob_plaintext_lens,
+                &mut upload_mimes,
             )
             .await?;
             let item = Citem::seal(
@@ -457,6 +477,7 @@ impl TestDeployment {
             &first_index_dek,
             countermeasures,
             &mut blob_plaintext_lens,
+            &mut upload_mimes,
         )
         .await?;
         let first_index = KeepIndex::seal(
@@ -512,6 +533,7 @@ impl TestDeployment {
                 &dek,
                 countermeasures,
                 &mut blob_plaintext_lens,
+                &mut upload_mimes,
             )
             .await?;
             if first_keep_blob_cid.is_none() {
@@ -550,6 +572,7 @@ impl TestDeployment {
             &second_index_dek,
             countermeasures,
             &mut blob_plaintext_lens,
+            &mut upload_mimes,
         )
         .await?;
         let second_index = KeepIndex::seal(
@@ -572,7 +595,6 @@ impl TestDeployment {
 
         // R-3 copy through the guarded sync path, then export the record CAR
         // bytes the attacker could obtain from a replica.
-        let dir = TestDir::new(seed);
         let replica =
             LocalReplicaAdapter::open(&dir.0.join("r3"), HARNESS_REPOSITORY, &vault_text).await?;
         let transfer = TransferVerifyContext {
@@ -584,21 +606,21 @@ impl TestDeployment {
             keep_pin: Some(&keep_pin),
         };
         sync_replica(&adapter, &replica, &transfer, &BackupLimits::default()).await?;
-        let archive = replica
-            .export_records(&LocalRecordArchiveLimits::new(
-                16 * 1024 * 1024,
-                4096,
-                32,
-                100_000,
-            )?)
-            .await?;
+        let archive = replica.export_records(&record_archive_limits()?).await?;
 
         let records = collect_records(&adapter).await?;
-        let blobs =
-            collect_blobs(&records, &adapter, countermeasures, &blob_plaintext_lens).await?;
+        let blobs = collect_blobs(
+            &records,
+            &adapter,
+            countermeasures,
+            &blob_plaintext_lens,
+            &upload_mimes,
+        )
+        .await?;
         let firehose_times = commit_times(seed, countermeasures.jitter);
         let did_document = did_document(&tak.did_key());
         let castle_envelope_rkey = cenvelope_rkey(&adapter).await?;
+        let local_anchors_present = anchor_path.exists();
 
         Ok(Self {
             adapter,
@@ -624,7 +646,8 @@ impl TestDeployment {
             firehose_times,
             repo_car_bytes: archive.bytes,
             did_document,
-            local_anchors_present: true,
+            local_anchors_present,
+            anchor_path,
             _dir: dir,
         })
     }
@@ -639,6 +662,12 @@ impl TestDeployment {
     #[must_use]
     pub fn replica(&self) -> &LocalReplicaAdapter {
         &self.replica
+    }
+
+    /// Returns the persisted TAK-signed Town anchor log path.
+    #[must_use]
+    pub fn anchor_log_path(&self) -> &std::path::Path {
+        &self.anchor_path
     }
 
     /// Returns the Town trust pin.
@@ -866,6 +895,28 @@ impl TestDeployment {
             .await?;
 
         self.records = collect_records(&self.adapter).await?;
+        self.refresh_record_archive().await?;
+        Ok(())
+    }
+
+    /// Re-exports the current (possibly ablated) records as a record archive.
+    ///
+    /// The archive must describe the same record values the attacker view
+    /// exposes, so an ablation never pairs post-ablation records with a
+    /// pre-ablation CAR.
+    async fn refresh_record_archive(&mut self) -> Result<(), StorageError> {
+        let path = self._dir.0.join(format!(
+            "record-export-{}",
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let exporter =
+            LocalReplicaAdapter::open(&path, HARNESS_REPOSITORY, self.keep_pin.vault_id_text())
+                .await?;
+        for (collection, rkey, value) in collect_record_paths(&self.adapter).await? {
+            exporter.create_record(&collection, &rkey, &value).await?;
+        }
+        let archive = exporter.export_records(&record_archive_limits()?).await?;
+        self.repo_car_bytes = archive.bytes;
         Ok(())
     }
 
@@ -1129,10 +1180,16 @@ async fn detect_mutation<A: StorageAdapter>(
             Ok((detected, recovered))
         }
         HostileMutation::MimeOverride { mime_type } => {
-            let result = hostile
-                .upload_blob(b"keytog chaos MIME probe", crate::mime::GENERIC_MIME)
+            let probe = b"keytog chaos MIME probe";
+            let hostile = hostile
+                .upload_blob(probe, crate::mime::GENERIC_MIME)
                 .await?;
-            Ok((result.mime_type == *mime_type, true))
+            let honest = inner.upload_blob(probe, crate::mime::GENERIC_MIME).await?;
+            let detected = hostile.mime_type == *mime_type && hostile.mime_type != honest.mime_type;
+            let recovered = honest
+                .mime_type
+                .eq_ignore_ascii_case(crate::mime::GENERIC_MIME);
+            Ok((detected, recovered))
         }
         HostileMutation::DeleteMiddleEntry { seq } => {
             let hostile_records = list_all_records(hostile, ENTRY_COLLECTION).await?;
@@ -1461,6 +1518,7 @@ async fn publish_object<A: StorageAdapter>(
     dek: &ObjectDek,
     countermeasures: Countermeasures,
     plaintext_lens: &mut BTreeMap<String, u64>,
+    upload_mimes: &mut BTreeMap<String, String>,
 ) -> Result<Vec<BlobRef>, StorageError> {
     let context = ObjectContext {
         vault_id,
@@ -1494,11 +1552,18 @@ async fn publish_object<A: StorageAdapter>(
         chunks
     };
 
+    let upload_mime = if countermeasures.mime_gate {
+        crate::mime::GENERIC_MIME
+    } else {
+        PUBLIC_LABEL
+    };
     let mut blobs = Vec::with_capacity(chunks.len());
     for chunk in chunks {
-        let blob = adapter
-            .upload_blob(&chunk, crate::mime::GENERIC_MIME)
-            .await?;
+        let mut blob = adapter.upload_blob(&chunk, upload_mime).await?;
+        // Record what the adapter actually reported. The signed record must
+        // stay generic because the record validator rejects any other label.
+        upload_mimes.insert(blob.cid.clone(), blob.mime_type.clone());
+        blob.mime_type = crate::mime::GENERIC_MIME.to_string();
         plaintext_lens.insert(
             blob.cid.clone(),
             u64::try_from(plaintext.len()).map_err(|_| StorageError::ResourceLimit)?,
@@ -1525,9 +1590,16 @@ fn raw_chunks(plaintext: &[u8]) -> Vec<Vec<u8>> {
     chunks
 }
 
-/// Collects every record value in deterministic collection/rkey order.
-async fn collect_records<A: StorageAdapter>(adapter: &A) -> Result<Vec<Value>, StorageError> {
-    let mut values = Vec::new();
+/// Limits for the harness-owned record archive exports.
+fn record_archive_limits() -> Result<LocalRecordArchiveLimits, StorageError> {
+    LocalRecordArchiveLimits::new(16 * 1024 * 1024, 4096, 32, 100_000)
+}
+
+/// Collects every record path and value in deterministic order.
+async fn collect_record_paths<A: StorageAdapter>(
+    adapter: &A,
+) -> Result<Vec<(String, String, Value)>, StorageError> {
+    let mut records = Vec::new();
     for collection in keytog_core::backup::VAULT_COLLECTIONS {
         let mut cursor: Option<String> = None;
         loop {
@@ -1537,14 +1609,31 @@ async fn collect_records<A: StorageAdapter>(adapter: &A) -> Result<Vec<Value>, S
             if page.records.is_empty() {
                 break;
             }
-            values.extend(page.records.into_iter().map(|record| record.value));
+            for record in page.records {
+                let rkey = record
+                    .uri
+                    .rsplit('/')
+                    .next()
+                    .ok_or(StorageError::InvalidPath)?
+                    .to_string();
+                records.push((collection.to_string(), rkey, record.value));
+            }
             match page.cursor {
                 Some(next) => cursor = Some(next),
                 None => break,
             }
         }
     }
-    Ok(values)
+    Ok(records)
+}
+
+/// Collects every record value in deterministic collection/rkey order.
+async fn collect_records<A: StorageAdapter>(adapter: &A) -> Result<Vec<Value>, StorageError> {
+    Ok(collect_record_paths(adapter)
+        .await?
+        .into_iter()
+        .map(|(_, _, value)| value)
+        .collect())
 }
 
 /// Collects one blob record per published object chunk reference.
@@ -1553,6 +1642,7 @@ async fn collect_blobs<A: StorageAdapter>(
     adapter: &A,
     countermeasures: Countermeasures,
     plaintext_lens: &BTreeMap<String, u64>,
+    upload_mimes: &BTreeMap<String, String>,
 ) -> Result<Vec<BlobRecord>, StorageError> {
     let mut blobs = Vec::new();
     for record in records {
@@ -1566,11 +1656,10 @@ async fn collect_blobs<A: StorageAdapter>(
                 .and_then(Value::as_str)
                 .ok_or(StorageError::InvalidRecord)?;
             let bytes = adapter.get_blob(cid).await?;
-            let declared_mime = if countermeasures.mime_gate {
-                crate::mime::GENERIC_MIME.to_string()
-            } else {
-                PUBLIC_LABEL.to_string()
-            };
+            let declared_mime = upload_mimes
+                .get(cid)
+                .cloned()
+                .unwrap_or_else(|| crate::mime::GENERIC_MIME.to_string());
             let declared_plaintext_len = if countermeasures.bucket_padding {
                 None
             } else {
@@ -1639,4 +1728,39 @@ fn did_document(tak_did_key: &str) -> Value {
             "serviceEndpoint": "https://pds.example",
         }],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local::{LocalRecordArchive, LocalRecordArchiveFormat};
+
+    #[tokio::test]
+    async fn audit_ablation_re_exports_a_consistent_record_archive() {
+        let mut deployment = TestDeployment::build(7, Countermeasures::default())
+            .await
+            .expect("deployment");
+        deployment.apply_audit_ablation().await.expect("ablation");
+        let view = deployment.attacker_view();
+        let car = view.repo_car_bytes.expect("record archive").to_vec();
+        assert!(!car.is_empty());
+
+        let check = LocalReplicaAdapter::open(
+            &deployment._dir.0.join("archive-check"),
+            HARNESS_REPOSITORY,
+            deployment.keep_pin.vault_id_text(),
+        )
+        .await
+        .expect("archive check replica");
+        let archive = LocalRecordArchive {
+            format: LocalRecordArchiveFormat::LocalRecordArchiveV1,
+            bytes: car,
+        };
+        check
+            .import_records(&archive, &record_archive_limits().expect("limits"))
+            .await
+            .expect("import archive");
+        let imported = collect_records(&check).await.expect("imported records");
+        assert_eq!(imported, view.records);
+    }
 }
