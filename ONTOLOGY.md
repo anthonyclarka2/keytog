@@ -195,7 +195,7 @@ key with a narrow job.
 | **TownAnchor** | TAK-signed local checkpoint of manifest and entry head. | TAK. | A PDS record; an external witness; a backup. |
 | **`castleEpochLink`** | One backward Castle epoch-key link; the current head supplies the terminal epoch. | Principal device. | A membership change; a `cenvelope`; a forward key derivation. |
 | **InlineSignature** | `key`, `issuedAt`, content CID, 64-byte P-256 signature. | The named key. | A certificate; an account DID. |
-| **`citem` / `kitem`** | Planned Castle/Keep encrypted item record: `blobs[]`, `objectId`, epoch, key material, signatures. | The item's authorized writer. | A plaintext record; a blob; a PDS commit. |
+| **`citem` / `kitem`** | Castle/Keep encrypted item record with a random `rkey`: `blobs[]` (1-64 one-MiB chunks), `objectId`, creation `epoch`, `wrappedDek`, sender device, `senderHeadSeq`, and signatures. A Castle `citem` is whole-Castle or a mousehole (`wrappedDek = null`); a Keep `kitem` has no grants and carries its `KBP1` header inside ciphertext. | The item's authorized writer: an active Castle member device for `citem`; an active Keep device for `kitem`. | A plaintext record; a blob; a PDS commit; a `grant`, which carries the mousehole DEK. |
 | **CID** | Content identifier. A record CID hashes DAG-CBOR; a blob CID hashes raw bytes. | Nobody; it is a hash. | A signature; an rkey; an identity. |
 | **Content CID** | CID over a record plus signature metadata, used by `badge.blue`. | The signer signs it. | The same as the ATProto Record CID. |
 | **`badge.blue`** | ATProto attestation format for CID-first ECDSA signatures. | TAK and Publisher for Town records. | A certificate authority; a DID method; a device envelope signature. |
@@ -384,7 +384,7 @@ application layer.
 | **D1–D10** | Principal decisions in `CONTEXT.md`. D2 is the placeholder `dev.keytog.*` NSID; D6 is PDS rotation-key removal. |
 | **P1–P6** | Metadata rules in the SPEC (fixed 1 MiB chunks, hidden length, bucket padding, generic MIME, padded size, per-object padding). |
 | **B1–B5** | Blob lifecycle rules in the SPEC: upload then reference, 1 MiB chunks, quotas, delete semantics, CID verification. |
-| **Phase 0–6** | KAT harness; container; storage + Town; Castle; Keep; backup, Spaces, and CLI; Phase 6 harness, S3, re-split, docs, and release gate (in progress). |
+| **Phase 0–6** | KAT harness; container; storage + Town; Castle; Keep; backup, Spaces, and CLI; Phase 6 harness, S3, re-split, and usability (in progress); this branch contains the Phase 6 docs and release gate. |
 
 ## 9. Naming rules
 

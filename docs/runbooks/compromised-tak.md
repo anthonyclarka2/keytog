@@ -63,6 +63,19 @@ OLD_SHARE_DIR=/absolute/path/old/shares
 OLD_BACKUP_DIR=/absolute/path/empty-old-backup
 OLD_MANIFEST=/absolute/path/old-backup/manifest.json
 OLD_EVIDENCE=/absolute/path/old-backup/evidence.json
+OLD_RKEY="<old keep item rkey>"
+PROTECTED_PLAINTEXT=/absolute/path/protected/old-keep-plaintext
+
+NEW_VAULT=/absolute/path/new/keytog.vault.json
+NEW_SIGNER=/absolute/path/new/keytog.signer.json
+NEW_REPLICA=/absolute/path/new/replica
+NEW_SHARE_DIR=/absolute/path/new/shares
+NEW_DID="<new repository did>"
+NEW_PDS="https://<pds>"
+NEW_PAYLOAD=/absolute/path/new/payload.bin
+NEW_BACKUP_DIR=/absolute/path/empty-new-backup
+NEW_MANIFEST=/absolute/path/new-backup/manifest.json
+NEW_EVIDENCE=/absolute/path/new-backup/evidence.json
 
 keytog --vault "$OLD_VAULT" --signer-file "$OLD_SIGNER" doctor
 keytog --vault "$OLD_VAULT" --signer-file "$OLD_SIGNER" town verify --zone town
@@ -86,13 +99,6 @@ Keep, and recovery set. `vault init` generates a fresh random `vaultId`; the
 vault, signer, and share paths must not already exist.
 
 ```sh
-NEW_VAULT=/absolute/path/new/keytog.vault.json
-NEW_SIGNER=/absolute/path/new/keytog.signer.json
-NEW_REPLICA=/absolute/path/new/replica
-NEW_SHARE_DIR=/absolute/path/new/shares
-NEW_DID=<new repository did>
-NEW_PDS=https://<pds>
-
 keytog --vault "$NEW_VAULT" --signer-file "$NEW_SIGNER" vault init \
   --repository-did "$NEW_DID" --pds-url "$NEW_PDS" \
   --replica-path "$NEW_REPLICA" --share-dir "$NEW_SHARE_DIR" \

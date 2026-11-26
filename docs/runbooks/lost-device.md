@@ -52,9 +52,15 @@ in these variables.
 ```sh
 VAULT=/absolute/path/keytog.vault.json
 SIGNER=/absolute/path/keytog.signer.json
-MEMBER_ID=<castle member id>
-CASTLE_DEVICE_ID=<castle device id>
-KEEP_DEVICE_ID=<keep device id>
+MEMBER_ID="<castle member id>"
+CASTLE_DEVICE_ID="<castle device id>"
+KEEP_DEVICE_ID="<keep device id>"
+NEW_KEEP_DEVICE_ID="<replacement keep device id>"
+NEW_DEVICE_SIGNING_SEED=/absolute/path/protected/new-device-signing.seed
+NEW_DEVICE_WRAP_SEED=/absolute/path/protected/new-device-wrap.seed
+EMPTY_BACKUP_DIR=/absolute/path/empty-backup-dir
+PROTECTED_MANIFEST=/absolute/path/backup/manifest.json
+PROTECTED_EVIDENCE=/absolute/path/backup/evidence.json
 ```
 
 First inspect the current state. `doctor` shows the pinned identity, namespace,

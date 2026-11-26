@@ -39,17 +39,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          assignments="$(
-            grep -RInE \
-              '^[[:space:]]*(pub([[:space:]]*\([^)]*\))?[[:space:]]+)?const[[:space:]]+(DEFAULT_NAMESPACE|PLACEHOLDER_NAMESPACE)[[:space:]]*:[^=]*=[[:space:]]*"dev\.keytog"' \
-              crates || true
-          )"
-          if [ -n "$assignments" ]; then
-            printf '%s\n' "$assignments"
-            echo "::error title=Release blocked::The CLI still compiles the dev.keytog placeholder namespace. Replace DEFAULT_NAMESPACE/PLACEHOLDER_NAMESPACE with the production reverse-DNS namespace, update the guard and tests, and re-run this workflow."
-            exit 1
-          fi
-          echo "Namespace gate passed: no CLI constant assigns \"dev.keytog\"."
+          pattern='^[[:space:]]*(pub([[:space:]]*\([^)]*\))?[[:space:]]+)?const[[:space:]]+(DEFAULT_NAMESPACE|PLACEHOLDER_NAMESPACE)[[:space:]]*:[^=]*=[[:space:]]*"dev\.keytog"'
+          set +e
+          assignments="$(git grep -nE "$pattern" -- crates)"
+          status=$?
+          set -e
+          case "$status" in
+            0)
+              printf '%s\n' "$assignments"
+              echo "::error title=Release blocked::The CLI still compiles the dev.keytog placeholder namespace. Replace DEFAULT_NAMESPACE/PLACEHOLDER_NAMESPACE with the production reverse-DNS namespace, update the guard and tests, and re-run this workflow."
+              exit 1
+              ;;
+            1)
+              echo "Namespace gate passed: no CLI constant assigns \"dev.keytog\"."
+              ;;
+            *)
+              echo "::error title=Namespace gate failed::git grep exited with status $status. The placeholder-namespace guard could not complete; fix the search or repository state before releasing."
+              exit "$status"
+              ;;
+          esac
 
   gates:
     name: Release gates (stable)

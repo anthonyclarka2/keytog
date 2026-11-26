@@ -87,6 +87,7 @@ A provider may also hold a separate rotation key that does not appear as
 Optionally inspect the PLC audit log for operations you did not submit.
 
 ```sh
+DID=did:plc:xxxxxxxxxxxxxxxxxxxxxxxx
 DID_AUDIT=/absolute/path/did-audit.json
 curl -fsS "https://plc.directory/${DID}/log/audit" -o "$DID_AUDIT"
 python3 - "$DID_AUDIT" <<'PY'

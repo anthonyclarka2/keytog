@@ -48,6 +48,9 @@ Inspect the recovery roster and Keep state. Do not pass shares as arguments.
 VAULT=/absolute/path/keytog.vault.json
 SIGNER=/absolute/path/keytog.signer.json
 SHARE_DIR=/absolute/path/protected/shares
+EMPTY_BACKUP_DIR=/absolute/path/empty-backup-dir
+PROTECTED_MANIFEST=/absolute/path/backup/manifest.json
+PROTECTED_EVIDENCE=/absolute/path/backup/evidence.json
 
 keytog --vault "$VAULT" --signer-file "$SIGNER" doctor
 keytog --vault "$VAULT" --signer-file "$SIGNER" keep verify --zone keep
