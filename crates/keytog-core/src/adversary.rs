@@ -431,9 +431,9 @@ pub struct AdversaryReport {
     /// Plaintext timestamp fields visible to the attacker.
     ///
     /// Counts `createdAt`/`issuedAt` keys in Castle/Keep records plus any
-    /// RFC 3339-shaped string in a Castle/Keep record and any RFC 3339-shaped
-    /// string in blob bytes. Town timestamps are public by design and are not
-    /// counted.
+    /// RFC 3339-shaped string in a Castle/Keep record and in a blob referenced
+    /// by a Castle/Keep record. Town timestamps and Town blobs are public by
+    /// design and are not counted.
     pub plaintext_private_timestamps: u64,
     /// Whether the commit transcript has at least two differing, non-zero
     /// consecutive gaps.
@@ -580,16 +580,31 @@ fn count_non_power_of_two_objects(records: &[Value]) -> u64 {
     total
 }
 
-/// Counts plaintext timestamps visible in private records and blob bytes.
+/// Counts plaintext timestamps visible in private records and their blobs.
 fn count_private_timestamps(view: &AttackerView<'_>) -> u64 {
     let mut total = 0u64;
+    let mut private_blobs = HashSet::new();
     for record in &view.records {
-        if is_private_zone_record(record) {
-            total = total.saturating_add(count_timestamp_fields(record));
+        if !is_private_zone_record(record) {
+            continue;
+        }
+        total = total.saturating_add(count_timestamp_fields(record));
+        if let Some(blobs) = record.get("blobs").and_then(Value::as_array) {
+            for blob in blobs {
+                if let Some(cid) = blob
+                    .get("ref")
+                    .and_then(|reference| reference.get("$link"))
+                    .and_then(Value::as_str)
+                {
+                    private_blobs.insert(cid);
+                }
+            }
         }
     }
     for blob in &view.blobs {
-        total = total.saturating_add(count_rfc3339_prefixes(blob.bytes));
+        if private_blobs.contains(blob.cid) {
+            total = total.saturating_add(count_rfc3339_prefixes(blob.bytes));
+        }
     }
     total
 }

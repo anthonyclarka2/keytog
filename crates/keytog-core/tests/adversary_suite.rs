@@ -199,6 +199,12 @@ fn plaintext_private_timestamps_ignore_town_and_count_castle_keep_fields() {
                 "$type": "dev.keytog.kitem",
                 "createdAt": "2027-01-01T00:00:00.000Z",
                 "note": "2027-01-02T03:04:05.000Z",
+                "blobs": [{
+                    "$type": "blob",
+                    "ref": {"$link": "bafkreitimestamps"},
+                    "mimeType": "application/octet-stream",
+                    "size": 1048576,
+                }],
             }),
             json!({
                 "$type": "dev.keytog.citem",
