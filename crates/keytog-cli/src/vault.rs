@@ -214,6 +214,25 @@ impl VaultConfig {
         ))
     }
 
+    /// Validates the namespace for a read-only session.
+    ///
+    /// Reads are allowed on a placeholder vault even when writes were not
+    /// enabled; only `--production` fails closed. Mutating sessions must call
+    /// [`VaultConfig::require_writable_namespace`] instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] with exit code `config` when `--production` is set
+    /// while the placeholder is compiled in.
+    pub fn require_readable_namespace(&self, production: bool) -> Result<(), CliError> {
+        if production {
+            return Err(CliError::config(
+                "production writes are blocked while the dev.keytog namespace is compiled in",
+            ));
+        }
+        Ok(())
+    }
+
     /// Prints the prominent placeholder warning on every mutating session.
     pub fn warn_placeholder_namespace(&self) {
         if self.is_placeholder_namespace() && self.allow_placeholder_namespace {

@@ -238,8 +238,8 @@ pub struct TownPublishArgs {
     /// Emit machine-readable JSON on stdout.
     #[arg(long)]
     pub json: bool,
-    /// Explicit zone selector; must be `town`.
-    #[arg(long, value_enum)]
+    /// Explicit zone selector; must be `town`. Required before a public write.
+    #[arg(long, value_enum, required = true)]
     pub zone: Option<ZoneArg>,
 }
 

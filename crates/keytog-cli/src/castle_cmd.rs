@@ -585,7 +585,7 @@ async fn verify(session: &VaultSession) -> Result<(), CliError> {
         "cenvelopes": state.cenvelopes().len(),
         "deviceEnvelopes": state.device_envelopes().len(),
         "epochLinks": state.epoch_links().len(),
-        "items": state.grants().len().saturating_add(0),
+        "grants": state.grants().len(),
         "localCheckpointWarning": "Local checkpoint. Not an external witness.",
     }))
 }

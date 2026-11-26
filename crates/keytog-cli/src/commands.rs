@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use zeroize::Zeroizing;
 
-use crate::cli::{Cli, Command};
+use crate::cli::{
+    BackupCommand, CastleCommand, Cli, Command, KeepCommand, SpaceCommand, TownCommand,
+    VaultCommand,
+};
 use crate::error::CliError;
 use crate::session::VaultSession;
 use crate::vault::VaultConfig;
@@ -27,6 +30,7 @@ pub async fn run(
     let dry_run = cli.dry_run;
     let production = cli.production;
     let allow_placeholder_namespace = cli.allow_placeholder_namespace;
+    let mutating = command_is_mutating(&cli.command);
     let signer_file = cli.signer_file.clone();
     let vault = vault_path.clone();
     let oauth = crate::space_cmd::OAuthInputs {
@@ -61,12 +65,13 @@ pub async fn run(
                 .await
             }
             crate::cli::VaultCommand::Checkpoint(args) => {
-                let session = open_session(config, signer_file, &vault, production).await?;
+                let session =
+                    open_session(config, signer_file, &vault, production, mutating).await?;
                 crate::checkpoint::checkpoint(&session, args.zone, dry_run).await
             }
         },
         Command::Town { command } => {
-            let session = open_session(config, signer_file, &vault, production).await?;
+            let session = open_session(config, signer_file, &vault, production, mutating).await?;
             match command {
                 crate::cli::TownCommand::Publish(args) => {
                     crate::town::publish(&session, &args, dry_run).await
@@ -76,15 +81,15 @@ pub async fn run(
             }
         }
         Command::Castle { command } => {
-            let session = open_session(config, signer_file, &vault, production).await?;
+            let session = open_session(config, signer_file, &vault, production, mutating).await?;
             crate::castle_cmd::run(&session, command, dry_run).await
         }
         Command::Keep { command } => {
-            let session = open_session(config, signer_file, &vault, production).await?;
+            let session = open_session(config, signer_file, &vault, production, mutating).await?;
             crate::keep_cmd::run(&session, command, dry_run, &vault).await
         }
         Command::Backup { command } => {
-            let session = open_session(config, signer_file, &vault, production).await?;
+            let session = open_session(config, signer_file, &vault, production, mutating).await?;
             crate::backup_cmd::backup(&session, command, dry_run, cli.yes).await
         }
         Command::Restore {
@@ -95,18 +100,18 @@ pub async fn run(
             evidence,
             confirm,
         } => {
-            let session = open_session(config, signer_file, &vault, production).await?;
+            let session = open_session(config, signer_file, &vault, production, mutating).await?;
             crate::backup_cmd::restore(
                 &session, action, manifest, source, dest, evidence, confirm, dry_run, cli.yes,
             )
             .await
         }
         Command::Space { command } => {
-            let session = open_session(config, signer_file, &vault, production).await?;
+            let session = open_session(config, signer_file, &vault, production, mutating).await?;
             crate::space_cmd::run(&session, command, oauth, dry_run, cli.yes).await
         }
         Command::Sync(args) => {
-            let session = open_session(config, signer_file, &vault, production).await?;
+            let session = open_session(config, signer_file, &vault, production, mutating).await?;
             crate::sync_cmd::sync(&session, &args, dry_run).await
         }
     }
@@ -117,10 +122,59 @@ async fn open_session(
     signer_file: Option<PathBuf>,
     vault_path: &Path,
     production: bool,
+    mutating: bool,
 ) -> Result<VaultSession, CliError> {
     let config = require_config(config)?;
     let signer_path = signer_file.unwrap_or_else(|| default_signer_path(vault_path));
-    VaultSession::open(config, &signer_path, production).await
+    if mutating {
+        VaultSession::open(config, &signer_path, production).await
+    } else {
+        VaultSession::open_read_only(config, &signer_path, production).await
+    }
+}
+
+/// Returns whether a command can write to the vault.
+///
+/// The placeholder warning belongs on these commands only. Read-only reports
+/// and decrypt-to-file commands use [`VaultSession::open_read_only`].
+fn command_is_mutating(command: &Command) -> bool {
+    match command {
+        Command::Vault { command } => {
+            matches!(command, VaultCommand::Init(_) | VaultCommand::Checkpoint(_))
+        }
+        Command::Doctor | Command::Status => false,
+        Command::Town { command } => matches!(command, TownCommand::Publish(_)),
+        Command::Castle { command } => matches!(
+            command,
+            CastleCommand::Write(_)
+                | CastleCommand::AddMember(_)
+                | CastleCommand::AddDevice(_)
+                | CastleCommand::RevokeMember(_)
+                | CastleCommand::RevokeDevice(_)
+                | CastleCommand::Rotate(_)
+                | CastleCommand::Grant(_)
+        ),
+        Command::Keep { command } => matches!(
+            command,
+            KeepCommand::Write(_)
+                | KeepCommand::AddDevice(_)
+                | KeepCommand::RevokeDevice(_)
+                | KeepCommand::Rotate(_)
+                | KeepCommand::Resplit(_)
+                | KeepCommand::RebuildIndex(_)
+                | KeepCommand::Shred(_)
+        ),
+        Command::Backup { command } => matches!(command, BackupCommand::Create(_)),
+        Command::Restore { .. } => true,
+        Command::Space { command } => matches!(
+            command,
+            SpaceCommand::Create(_)
+                | SpaceCommand::Policy(_)
+                | SpaceCommand::Members(_)
+                | SpaceCommand::Delete(_)
+        ),
+        Command::Sync(_) => true,
+    }
 }
 
 fn default_signer_path(vault_path: &Path) -> PathBuf {

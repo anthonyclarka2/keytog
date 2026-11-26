@@ -173,6 +173,8 @@ fn vault_init_status_and_town_round_trip() {
         &[
             "town",
             "publish",
+            "--zone",
+            "town",
             "--payload-file",
             payload.to_str().expect("path"),
         ],
@@ -294,6 +296,8 @@ fn vault_init_defaults_to_public_with_a_recorded_fallback() {
         &[
             "town",
             "publish",
+            "--zone",
+            "town",
             "--payload-file",
             payload.to_str().expect("path"),
         ],
@@ -377,6 +381,8 @@ fn writes_fail_closed_when_the_vault_did_not_allow_the_placeholder_namespace() {
         &[
             "town",
             "publish",
+            "--zone",
+            "town",
             "--payload-file",
             payload.to_str().expect("path"),
         ],
@@ -395,6 +401,8 @@ fn writes_fail_closed_when_the_vault_did_not_allow_the_placeholder_namespace() {
         .args([
             "town",
             "publish",
+            "--zone",
+            "town",
             "--payload-file",
             payload.to_str().expect("path"),
         ])
@@ -440,6 +448,8 @@ fn dry_run_leaves_the_replica_byte_identical() {
         .args([
             "town",
             "publish",
+            "--zone",
+            "town",
             "--payload-file",
             payload.to_str().expect("path"),
         ])
@@ -494,6 +504,8 @@ fn missing_records_are_not_found_and_tampering_is_verification() {
         &[
             "town",
             "publish",
+            "--zone",
+            "town",
             "--payload-file",
             payload.to_str().expect("path"),
         ],
@@ -533,6 +545,194 @@ fn destructive_commands_require_the_typed_phrase_without_hanging() {
         ],
     );
     assert_eq!(code(&drill), 1, "{}", stderr(&drill));
+}
+
+#[test]
+fn backup_create_reports_records_and_blobs_with_a_truthful_consequence() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let payload = dir.path().join("payload.json");
+    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"backup"}"#).expect("payload");
+    let keep = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&keep), 0, "{}", stderr(&keep));
+
+    let manifest = dir.path().join("manifest.json");
+    let created = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "create",
+            "--dest",
+            dir.path().join("backup").to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&created), 0, "{}", stderr(&created));
+    let consequence = stderr(&created);
+    assert!(
+        consequence.contains("Records and content-addressed blobs are copied and CID-verified.")
+    );
+    assert!(consequence.contains("Keep the backup manifest, signer file, trust pins, checkpoints, and recovery shares separately."));
+    assert!(!consequence.contains("Records only"));
+    assert!(!consequence.to_lowercase().contains("separate backup pass"));
+
+    let report: serde_json::Value = serde_json::from_str(&stdout(&created)).expect("report");
+    assert!(report["records"].as_u64().expect("records") > 0);
+    assert!(report["blobs"].as_u64().expect("blobs") > 0);
+    let inventory: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).expect("manifest")).expect("manifest");
+    assert_eq!(
+        inventory["records"].as_array().expect("records").len() as u64,
+        report["records"].as_u64().expect("records")
+    );
+    assert_eq!(
+        inventory["blobs"].as_array().expect("blobs").len() as u64,
+        report["blobs"].as_u64().expect("blobs")
+    );
+
+    let verified = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "verify",
+            "--manifest",
+            manifest.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&verified), 0, "{}", stderr(&verified));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout(&verified)).expect("verify")["verified"],
+        true
+    );
+}
+
+#[test]
+fn castle_verify_labels_grants_without_claiming_an_item_count() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let payload = dir.path().join("payload.json");
+    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"castle"}"#).expect("payload");
+
+    let whole = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--whole-castle",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&whole), 0, "{}", stderr(&whole));
+    let verify = run(&vault, &signer, &["castle", "verify"]);
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&verify)).expect("report");
+    assert_eq!(report["grants"], 0);
+    assert!(report.get("items").is_none());
+
+    let other = TestDir::new();
+    let (vault, signer) = init(&other);
+    let signer_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&signer).expect("signer")).expect("json");
+    let member = signer_json["castleMemberId"]
+        .as_str()
+        .expect("member")
+        .to_string();
+    let payload = other.path().join("payload.json");
+    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"grant"}"#).expect("payload");
+    let write = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--recipient",
+            &member,
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&write), 0, "{}", stderr(&write));
+    let write_report: serde_json::Value =
+        serde_json::from_str(&stdout(&write)).expect("write report");
+    let item_rkey = write_report["itemRkey"].as_str().expect("item rkey");
+    fs::remove_file(
+        other
+            .path()
+            .join("replica/records/dev.keytog.citem")
+            .join(format!("{item_rkey}.json")),
+    )
+    .expect("remove citem");
+
+    let verify = run(&vault, &signer, &["castle", "verify"]);
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&verify)).expect("report");
+    assert_eq!(report["grants"], 1);
+    assert!(report.get("items").is_none());
+}
+
+#[test]
+fn read_only_commands_do_not_print_the_placeholder_warning() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    for args in [
+        &["town", "list"][..],
+        &["castle", "list"][..],
+        &["keep", "list"][..],
+        &["keep", "verify"][..],
+        &["doctor"][..],
+    ] {
+        let output = run(&vault, &signer, args);
+        assert_eq!(code(&output), 0, "{args:?}: {}", stderr(&output));
+        assert!(
+            !stderr(&output).contains("WARNING: writing dev.keytog.* placeholder records"),
+            "{args:?} printed the write warning: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn read_only_commands_open_a_vault_with_placeholder_writes_blocked() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&vault).expect("vault")).expect("json");
+    config["allowPlaceholderNamespace"] = serde_json::json!(false);
+    fs::write(&vault, serde_json::to_vec_pretty(&config).expect("json")).expect("rewrite");
+
+    let list = run(&vault, &signer, &["town", "list"]);
+    assert_eq!(code(&list), 0, "{}", stderr(&list));
+
+    let payload = dir.path().join("payload.json");
+    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"blocked"}"#).expect("payload");
+    let publish = run(
+        &vault,
+        &signer,
+        &[
+            "town",
+            "publish",
+            "--zone",
+            "town",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&publish), 2, "{}", stderr(&publish));
+    assert!(stderr(&publish).contains("--allow-placeholder-namespace"));
 }
 
 #[test]
