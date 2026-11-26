@@ -441,7 +441,7 @@ pub enum KeepCommand {
     /// Re-split the recovery key and rotate the Keep epoch.
     ///
     /// Uses the principal device's current epoch key and does not require any
-    /// old recovery shares.
+    /// old recovery shares. Requires the typed phrase `resplit keep recovery`.
     #[command(after_help = EXIT_HELP)]
     Resplit(KeepResplitArgs),
     /// Rebuild the `KIP1` index after an interrupted session.
@@ -575,6 +575,9 @@ pub struct KeepResplitArgs {
     /// Holder labels, one per new share.
     #[arg(long = "holder")]
     pub holders: Vec<String>,
+    /// Operation-specific typed confirmation phrase.
+    #[arg(long)]
+    pub confirm: Option<String>,
     /// Explicit zone selector; must be `keep`.
     #[arg(long, value_enum)]
     pub zone: Option<ZoneArg>,

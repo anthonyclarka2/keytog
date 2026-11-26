@@ -565,6 +565,8 @@ fn keep_resplit_rotates_recovery_and_writes_a_new_generation() {
             "dave",
             "--holder",
             "erin",
+            "--confirm",
+            "resplit keep recovery",
         ],
     );
     assert_eq!(code(&resplit), 0, "{}", stderr(&resplit));
@@ -691,12 +693,65 @@ fn keep_resplit_refuses_unchecked_state() {
             "resplit",
             "--share-dir",
             shares.to_str().expect("path"),
+            "--confirm",
+            "resplit keep recovery",
         ],
     );
     assert_eq!(code(&resplit), 2, "{}", stderr(&resplit));
     let verify = run(&vault, &signer, &["keep", "verify"]);
     assert_eq!(code(&verify), 0, "{}", stderr(&verify));
     assert!(stdout(&verify).contains("\"epoch\": 1"));
+}
+
+#[test]
+fn keep_resplit_requires_the_typed_phrase() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let shares = dir.path().join("shares");
+    let before = snapshot(dir.path());
+
+    let missing = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "resplit",
+            "--share-dir",
+            shares.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&missing), 1, "{}", stderr(&missing));
+    assert!(stderr(&missing).contains("resplit keep recovery"));
+
+    let wrong = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "resplit",
+            "--share-dir",
+            shares.to_str().expect("path"),
+            "--confirm",
+            "rotate keep epoch",
+        ],
+    );
+    assert_eq!(code(&wrong), 1, "{}", stderr(&wrong));
+    assert_eq!(snapshot(dir.path()), before, "refusal must change nothing");
+
+    let accepted = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "resplit",
+            "--share-dir",
+            shares.to_str().expect("path"),
+            "--confirm",
+            "resplit keep recovery",
+        ],
+    );
+    assert_eq!(code(&accepted), 0, "{}", stderr(&accepted));
+    assert!(snapshot(dir.path()) != before);
 }
 
 #[test]
@@ -739,6 +794,8 @@ fn keep_resplit_works_when_every_old_share_is_lost() {
             "bob",
             "--holder",
             "carol",
+            "--confirm",
+            "resplit keep recovery",
         ],
     );
     assert_eq!(code(&resplit), 0, "{}", stderr(&resplit));
@@ -808,6 +865,7 @@ fn keep_resplit_dry_run_writes_nothing() {
         .arg(&signer)
         .args(["keep", "resplit", "--share-dir"])
         .arg(&shares)
+        .args(["--confirm", "resplit keep recovery"])
         .output()
         .expect("run");
     assert_eq!(code(&output), 0, "{}", stderr(&output));
