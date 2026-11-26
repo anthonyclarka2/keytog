@@ -904,6 +904,10 @@ impl KeepRepository {
             .updated_head
             .verified_with_limits(&plan.new_trust_pin, &old.limits.history_limits())?;
         new_verified.check_resplit_successor(&old_verified, &plan.new_trust_pin)?;
+        // The transition introduces the new epoch at this head sequence. Bind
+        // the window so a re-signed envelope that claims the new epoch from an
+        // older head cannot pass coverage.
+        let new_verified = new_verified.with_epoch_start(plan.updated_head.head_seq());
         for envelope in &plan.envelopes {
             envelope.verify(&plan.new_trust_pin, &new_verified)?;
         }

@@ -157,6 +157,30 @@ fn plan_for(setup: &Setup, verified: &keytog_core::keep::VerifiedKeepHead<'_>) -
     .expect("resplit plan")
 }
 
+fn json(record: &impl serde::Serialize) -> Value {
+    serde_json::to_value(record).expect("json")
+}
+
+fn resign_principal<T: serde::de::DeserializeOwned>(mut value: Value) -> T {
+    use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+
+    let key = signing(3).did_key();
+    let metadata = serde_json::json!({
+        "$type": keytog_core::keep::KEEP_SIGNATURE_TYPE,
+        "key": key,
+    });
+    let cid = keytog_core::attest::content_cid(&value, &metadata, REPOSITORY).expect("content cid");
+    let signing_key = SigningKey::from_slice(&[3u8; 32]).expect("signing key");
+    let signature: Signature = signing_key.sign(cid.to_bytes().as_slice());
+    value["signatures"] = serde_json::to_value([keytog_core::keep::KeepSignature::new(
+        key,
+        cid.to_string(),
+        keytog_core::town::Bytes::new(signature.normalize_s().to_bytes().to_vec()),
+    )])
+    .expect("signature json");
+    serde_json::from_value(value).expect("re-signed record")
+}
+
 impl Setup {
     fn envelopes(&self) -> Vec<Kenvelope> {
         let mut envelopes = self.genesis.device_envelopes().to_vec();
@@ -438,6 +462,53 @@ async fn resplit_deletes_every_historical_recovery_envelope_and_recovers_all_epo
 }
 
 #[tokio::test]
+async fn a_new_epoch_envelope_claiming_an_older_head_is_rejected() {
+    let setup = setup().await;
+    let pin = setup.genesis.pin().clone();
+    let (head_store, index_store) = open_stores(&setup, &pin).await;
+    let state = KeepRepository::load_state(
+        &setup.adapter,
+        &pin,
+        &head_store,
+        &index_store,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("state");
+    let checked = state.require_checked().expect("checked");
+    let verified = state.verified_head(&pin).expect("verified");
+    let mut plan = plan_for(&setup, &verified);
+    let index = plan
+        .envelopes
+        .iter()
+        .position(|envelope| !envelope.is_recovery())
+        .expect("device envelope");
+    let mut value = json(&plan.envelopes[index]);
+    value["senderHeadSeq"] = serde_json::json!(1);
+    let forged: Kenvelope = resign_principal(value);
+    let new_head = plan
+        .updated_head
+        .verified(&plan.new_trust_pin)
+        .expect("new head");
+    // Without the epoch window this envelope is structurally valid and would
+    // count as current-epoch device coverage.
+    forged
+        .verify(&plan.new_trust_pin, &new_head)
+        .expect("valid without the window");
+    plan.envelopes[index] = forged;
+
+    let result =
+        KeepRepository::resplit_recovery(&setup.adapter, &pin, &head_store, &checked, &plan).await;
+    assert!(
+        matches!(
+            result,
+            Err(StorageError::Keep(KeepError::EnvelopeAuthority))
+        ),
+        "unexpected result: {result:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_failed_batch_leaves_the_old_head_and_recovery_envelope() {
     struct FailWrites<'a>(&'a MemoryAdapter);
 
@@ -706,31 +777,6 @@ async fn a_hostile_head_cannot_change_the_recovery_key_without_rotation() {
         }
     }
 
-    fn json(record: &impl serde::Serialize) -> Value {
-        serde_json::to_value(record).expect("json")
-    }
-
-    fn resign_principal(mut value: Value) -> KeepHead {
-        use p256::ecdsa::{Signature, SigningKey, signature::Signer};
-
-        let key = signing(3).did_key();
-        let metadata = serde_json::json!({
-            "$type": keytog_core::keep::KEEP_SIGNATURE_TYPE,
-            "key": key,
-        });
-        let cid =
-            keytog_core::attest::content_cid(&value, &metadata, REPOSITORY).expect("content cid");
-        let signing_key = SigningKey::from_slice(&[3u8; 32]).expect("signing key");
-        let signature: Signature = signing_key.sign(cid.to_bytes().as_slice());
-        value["signatures"] = serde_json::to_value([keytog_core::keep::KeepSignature::new(
-            key,
-            cid.to_string(),
-            keytog_core::town::Bytes::new(signature.normalize_s().to_bytes().to_vec()),
-        )])
-        .expect("signature json");
-        serde_json::from_value(value).expect("head")
-    }
-
     let setup = setup().await;
     let pin = setup.genesis.pin().clone();
     let (head_store, index_store) = open_stores(&setup, &pin).await;
@@ -760,7 +806,7 @@ async fn a_hostile_head_cannot_change_the_recovery_key_without_rotation() {
         .as_object_mut()
         .expect("object")
         .remove("supersededPkRecovery");
-    let forged = resign_principal(value);
+    let forged: KeepHead = resign_principal(value);
     let forged_cid = forged.record_cid().expect("cid").to_string();
     let forged_record = StoredRecord {
         uri: format!(
