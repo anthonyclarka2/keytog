@@ -2,8 +2,10 @@
 //! adapter: rows 1, 2, 6, and 8. `keytog-core` cannot dev-depend on
 //! `keytog-atproto` (a dependency cycle), so these rows live here and drive a
 //! real Town fixture plus a real Keep fixture through [`MemoryAdapter`].
-//! Rows 3–5 stay in `keytog-core/tests/keep_gates.rs`, and row 7 (offline
-//! replica) stays in `keytog-atproto/tests/keep_repo.rs`.
+//! Rows 3–5 stay in `keytog-core/tests/keep_gates.rs`. Row 7 (offline replica)
+//! is an explicit gate in
+//! `keytog-atproto/tests/chaos.rs::row7_pds_offline_local_replica_decrypts_keep`;
+//! `tests/keep_repo.rs` also has an offline round-trip regression.
 
 use std::path::PathBuf;
 use std::sync::Mutex;

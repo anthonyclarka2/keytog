@@ -22,6 +22,22 @@ const CASTLE_HEAD_TYPE: &str = "dev.keytog.castleHead";
 const KEEP_HEAD_COLLECTION: &str = "dev.keytog.keepHead";
 const KEEP_HEAD_TYPE: &str = "dev.keytog.keepHead";
 
+/// Maximum bytes retained in the `recorded` observation log.
+///
+/// The log keeps the most recent entries (including one separator byte each),
+/// discards the oldest when appending would exceed this cap, and truncates a
+/// single oversized entry to the cap. It exists only for tests; it is not a
+/// production audit log. (`SM-15`)
+pub const MAX_RECORDED_BYTES: usize = 64 * 1024;
+
+/// Maximum number of head snapshots retained for truncation mutations.
+///
+/// The history keeps the most recent entries; older entries are discarded so a
+/// long test cannot grow the wrapper without bound. (`SM-15`)
+pub const MAX_HEAD_HISTORY: usize = 64;
+
+const _: () = assert!(MAX_RECORDED_BYTES > 0 && MAX_HEAD_HISTORY > 0);
+
 /// A record path inside a repository.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordPath {
@@ -161,6 +177,15 @@ pub enum HostileMutation {
         /// Donor record key.
         donor_rkey: String,
     },
+    /// Return corrupted bytes for one blob.
+    ///
+    /// The target is the raw blob CID. The wrapper flips the first byte of the
+    /// stored value, so the bytes no longer hash to the requested CID. An empty
+    /// stored blob is reported as [`StorageError::CidMismatch`] instead.
+    CorruptBlob {
+        /// Raw blob CID to corrupt.
+        cid: String,
+    },
 }
 
 /// A wrapper that applies one mutation to a backing adapter.
@@ -168,7 +193,7 @@ pub enum HostileMutation {
 pub struct HostilePdsAdapter<A: StorageAdapter> {
     inner: A,
     mutation: HostileMutation,
-    recorded: Mutex<Vec<u8>>,
+    recorded: Mutex<Vec<Vec<u8>>>,
     heads: Mutex<Vec<Value>>,
 }
 
@@ -184,12 +209,22 @@ impl<A: StorageAdapter> HostilePdsAdapter<A> {
         }
     }
 
-    /// Returns the bytes returned to callers so far, newline-delimited JSON.
+    /// Returns the most recent recorded entries as newline-delimited JSON.
+    ///
+    /// The returned buffer is at most [`MAX_RECORDED_BYTES`] bytes; the newest
+    /// entries are kept and an oversized entry is truncated.
     #[must_use]
     pub fn recorded_bytes(&self) -> Vec<u8> {
         self.recorded
             .lock()
-            .map(|recorded| recorded.clone())
+            .map(|recorded| {
+                let mut bytes = Vec::new();
+                for entry in &*recorded {
+                    bytes.extend_from_slice(entry);
+                    bytes.push(b'\n');
+                }
+                bytes
+            })
             .unwrap_or_default()
     }
 
@@ -225,12 +260,22 @@ impl<A: StorageAdapter> HostilePdsAdapter<A> {
     }
 
     fn record<T: serde::Serialize>(&self, value: &T) {
-        let Ok(bytes) = serde_json::to_vec(value) else {
+        let Ok(mut bytes) = serde_json::to_vec(value) else {
             return;
         };
-        if let Ok(mut recorded) = self.recorded.lock() {
-            recorded.extend_from_slice(&bytes);
-            recorded.push(b'\n');
+        if bytes.len() >= MAX_RECORDED_BYTES {
+            bytes.truncate(MAX_RECORDED_BYTES - 1);
+        }
+        let Ok(mut recorded) = self.recorded.lock() else {
+            return;
+        };
+        recorded.push(bytes);
+        // Count one separator byte per entry so `recorded_bytes` stays within
+        // the advertised cap.
+        let mut total: usize = recorded.iter().map(|entry| entry.len() + 1).sum();
+        while total > MAX_RECORDED_BYTES && recorded.len() > 1 {
+            let removed = recorded.remove(0);
+            total = total.saturating_sub(removed.len() + 1);
         }
     }
 
@@ -244,6 +289,9 @@ impl<A: StorageAdapter> HostilePdsAdapter<A> {
             return;
         }
         if let Ok(mut heads) = self.heads.lock() {
+            if heads.len() >= MAX_HEAD_HISTORY {
+                heads.remove(0);
+            }
             heads.push(value.clone());
         }
     }
@@ -416,7 +464,8 @@ impl<A: StorageAdapter> HostilePdsAdapter<A> {
             | HostileMutation::StripSignatures { .. }
             | HostileMutation::DeleteCastleRecord { .. }
             | HostileMutation::StaleCastleEnvelope { .. }
-            | HostileMutation::SwapGrant { .. } => {}
+            | HostileMutation::SwapGrant { .. }
+            | HostileMutation::CorruptBlob { .. } => {}
         }
         Some(record)
     }
@@ -566,7 +615,21 @@ impl<A: StorageAdapter> StorageAdapter for HostilePdsAdapter<A> {
     }
 
     async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError> {
-        let result = self.inner.get_blob(cid).await;
+        let result = match self.inner.get_blob(cid).await {
+            Ok(mut bytes)
+                if matches!(
+                    &self.mutation,
+                    HostileMutation::CorruptBlob { cid: target } if target == cid
+                ) =>
+            {
+                let Some(first) = bytes.first_mut() else {
+                    return Err(StorageError::CidMismatch);
+                };
+                *first ^= 0x01;
+                Ok(bytes)
+            }
+            other => other,
+        };
         if let Ok(bytes) = &result {
             self.record(bytes);
         }
@@ -840,6 +903,152 @@ mod tests {
             .expect("get")
             .expect("present");
         assert_eq!(head.value["headSeq"], 1);
+    }
+
+    #[tokio::test]
+    async fn corrupt_blob_changes_bytes_and_no_longer_matches_the_cid() {
+        let inner = MemoryAdapter::new(REPOSITORY).expect("memory");
+        let bytes = b"original blob bytes".to_vec();
+        let cid = atproto_dasl::compute_raw_cid(&bytes).to_string();
+        inner
+            .upload_blob(&bytes, crate::mime::GENERIC_MIME)
+            .await
+            .expect("upload");
+        let hostile =
+            HostilePdsAdapter::new(inner, HostileMutation::CorruptBlob { cid: cid.clone() });
+        let corrupted = hostile.get_blob(&cid).await.expect("corrupted read");
+        assert_ne!(corrupted, bytes);
+        assert_ne!(atproto_dasl::compute_raw_cid(&corrupted).to_string(), cid);
+        let recorded = hostile.recorded_bytes();
+        assert!(!recorded.is_empty());
+        assert!(recorded.len() <= MAX_RECORDED_BYTES);
+    }
+
+    #[tokio::test]
+    async fn oversized_recorded_entries_are_truncated_to_the_cap() {
+        let inner = MemoryAdapter::new(REPOSITORY).expect("memory");
+        let bytes = vec![0x5A; keytog_core::container::CHUNK_TOTAL_LEN];
+        let cid = atproto_dasl::compute_raw_cid(&bytes).to_string();
+        inner
+            .upload_blob(&bytes, crate::mime::GENERIC_MIME)
+            .await
+            .expect("upload");
+        let hostile =
+            HostilePdsAdapter::new(inner, HostileMutation::CorruptBlob { cid: cid.clone() });
+        hostile.get_blob(&cid).await.expect("read");
+        let recorded = hostile.recorded_bytes();
+        assert!(!recorded.is_empty());
+        assert!(recorded.len() <= MAX_RECORDED_BYTES);
+    }
+
+    #[tokio::test]
+    async fn corrupt_blob_leaves_other_cids_untouched() {
+        let inner = MemoryAdapter::new(REPOSITORY).expect("memory");
+        let target = b"target blob".to_vec();
+        let other = b"other blob".to_vec();
+        let target_cid = atproto_dasl::compute_raw_cid(&target).to_string();
+        let other_cid = atproto_dasl::compute_raw_cid(&other).to_string();
+        inner
+            .upload_blob(&target, crate::mime::GENERIC_MIME)
+            .await
+            .expect("target");
+        inner
+            .upload_blob(&other, crate::mime::GENERIC_MIME)
+            .await
+            .expect("other");
+        let hostile =
+            HostilePdsAdapter::new(inner, HostileMutation::CorruptBlob { cid: target_cid });
+        assert_eq!(hostile.get_blob(&other_cid).await.expect("other"), other);
+    }
+
+    #[tokio::test]
+    async fn recorded_log_caps_to_the_most_recent_entries() {
+        let inner = MemoryAdapter::new(REPOSITORY).expect("memory");
+        let payload = "x".repeat(4096);
+        for seq in 1..=40u64 {
+            inner
+                .create_record(
+                    ENTRY,
+                    &format!("{seq:012}"),
+                    &json!({"$type": "dev.keytog.entry", "seq": seq, "payload": payload}),
+                )
+                .await
+                .expect("create");
+        }
+        let hostile = HostilePdsAdapter::new(
+            inner,
+            HostileMutation::RelocateRkey {
+                from: RecordPath::new(ENTRY, "000000000001"),
+                to: "000000000099".to_string(),
+            },
+        );
+        hostile
+            .get_record(ENTRY, "000000000001")
+            .await
+            .expect("old read");
+        for seq in 2..=40u64 {
+            hostile
+                .get_record(ENTRY, &format!("{seq:012}"))
+                .await
+                .expect("new read");
+        }
+        let recorded = hostile.recorded_bytes();
+        assert!(recorded.len() <= MAX_RECORDED_BYTES);
+        let text = String::from_utf8(recorded).expect("json text");
+        assert!(text.contains("\"seq\":40"));
+        assert!(!text.contains("\"seq\":1,"));
+    }
+
+    #[tokio::test]
+    async fn head_history_caps_to_the_most_recent_entries() {
+        let inner = MemoryAdapter::new(REPOSITORY).expect("memory");
+        let hostile = HostilePdsAdapter::new(inner, HostileMutation::TruncateHead { seq: 1 });
+        let total = u64::try_from(MAX_HEAD_HISTORY).expect("cap") + 5;
+        for seq in 1..=total {
+            let value = json!({"$type": "dev.keytog.townHead", "entrySeq": seq});
+            if seq == 1 {
+                hostile
+                    .create_record("dev.keytog.townHead", "self", &value)
+                    .await
+                    .expect("create");
+            } else {
+                hostile
+                    .put_record("dev.keytog.townHead", "self", &value, None)
+                    .await
+                    .expect("put");
+            }
+        }
+        let head = hostile
+            .get_record("dev.keytog.townHead", "self")
+            .await
+            .expect("get")
+            .expect("present");
+        // Sequence 1 was evicted, so the wrapper cannot truncate to it.
+        assert_eq!(head.value["entrySeq"], json!(total));
+
+        let inner = MemoryAdapter::new(REPOSITORY).expect("memory");
+        let hostile =
+            HostilePdsAdapter::new(inner, HostileMutation::TruncateHead { seq: total - 1 });
+        for seq in 1..=total {
+            let value = json!({"$type": "dev.keytog.townHead", "entrySeq": seq});
+            if seq == 1 {
+                hostile
+                    .create_record("dev.keytog.townHead", "self", &value)
+                    .await
+                    .expect("create");
+            } else {
+                hostile
+                    .put_record("dev.keytog.townHead", "self", &value, None)
+                    .await
+                    .expect("put");
+            }
+        }
+        let head = hostile
+            .get_record("dev.keytog.townHead", "self")
+            .await
+            .expect("get")
+            .expect("present");
+        assert_eq!(head.value["entrySeq"], json!(total - 1));
     }
 
     #[tokio::test]

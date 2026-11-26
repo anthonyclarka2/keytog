@@ -11,6 +11,7 @@ pub mod backup;
 pub mod castle_checkpoint;
 pub mod castle_repo;
 pub mod castle_session;
+pub mod chaos;
 pub mod hostile;
 pub mod keep_checkpoint;
 pub mod keep_repo;
@@ -40,6 +41,10 @@ pub use castle_repo::{
 pub use castle_session::{
     CastleExistingObject, CastleRealObject, CastleSessionExecutor, SessionDelay, SessionOutcome,
     TokioSessionDelay,
+};
+pub use chaos::{
+    ChaosFault, ChaosPlan, ChaosReport, ChaosStep, ChaosStepReport, TestDeployment, run_chaos,
+    simulate_deployment,
 };
 pub use hostile::{HostileMutation, HostilePdsAdapter, RecordPath};
 pub use keep_checkpoint::{
