@@ -1,0 +1,61 @@
+name: Harness
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+  schedule:
+    # Nightly, off the hour. Fuzz exploration is slow and not a merge gate.
+    - cron: "43 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  corpus:
+    name: Harness and corpus replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Harness suites and deterministic corpus replay
+        run: cargo test --workspace --locked
+
+  fuzz-smoke:
+    name: Nightly cargo-fuzz smoke
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install nightly toolchain
+        run: rustup toolchain install nightly --profile minimal
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Fuzz every target with a bounded run
+        shell: bash
+        run: |
+          set -euo pipefail
+          targets=(
+            repo_car
+            star_headers
+            record_json
+            encrypted_headers
+            local_archive
+            backup_manifest
+            space_oauth_json
+          )
+          for target in "${targets[@]}"; do
+            echo "::group::fuzz ${target}"
+            cargo +nightly fuzz run "${target}" -- \
+              -runs=2000 \
+              -max_total_time=60 \
+              -timeout=10 \
+              -rss_limit_mb=2048
+            echo "::endgroup::"
+          done
