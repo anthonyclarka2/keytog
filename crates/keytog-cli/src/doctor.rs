@@ -2,10 +2,15 @@
 //!
 //! Reports use pinned vault fields and local verification only. Nothing is
 //! derived from a PDS response, and every report that mentions freshness also
-//! prints the local-only warning.
+//! prints the local-only warning. `doctor` is read-only, so a vault whose
+//! placeholder-namespace write permission is absent still reports; `status`
+//! is a compact subset of the same fields.
 
 use std::path::Path;
 
+use keytog_atproto::space::{
+    SpaceCompatStatus, space_compat, space_compat_for, space_unsupported_reason,
+};
 use keytog_atproto::{
     CastleLoadLimits, CastleRepository, FileAnchorPublisher, FileCastleHeadStore,
     FileKeepHeadStore, FileKeepIndexStore, KeepLoadLimits, KeepRepository, LocalReplicaAdapter,
@@ -18,7 +23,9 @@ use keytog_core::town::TownTrustPin;
 use serde::Serialize;
 
 use crate::error::CliError;
-use crate::vault::{VaultConfig, decode_pk_recovery};
+use crate::vault::{
+    SPACE_CONFIDENTIALITY_CAVEAT, StoragePlacement, VaultConfig, decode_pk_recovery,
+};
 
 /// Local checkpoint freshness for one zone.
 #[derive(Debug, Serialize)]
@@ -30,7 +37,20 @@ struct CheckpointStatus {
     rollback_checked: Option<bool>,
 }
 
-/// The full report.
+/// The pinned Space matrix verdict plus host facts.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SpaceMatrixStatus {
+    status: &'static str,
+    branch_commit: Option<&'static str>,
+    checked_date: Option<&'static str>,
+    checked_unix: Option<i64>,
+    max_age_seconds: Option<i64>,
+    host_supported: bool,
+    unsupported_reason: Option<&'static str>,
+}
+
+/// The full `doctor` report.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Report<'a> {
@@ -41,8 +61,13 @@ struct Report<'a> {
     repository_did: &'a str,
     pds_url: &'a str,
     space_did: Option<&'a str>,
+    storage: StoragePlacement,
+    storage_fallback_reason: Option<&'a str>,
+    space_matrix: SpaceMatrixStatus,
+    space_confidentiality_caveat: &'static str,
     namespace: &'a str,
     namespace_placeholder: bool,
+    placeholder_writes_allowed: bool,
     tak_did_key: &'a str,
     principal_device_did_key: &'a str,
     anchor: CheckpointStatus,
@@ -60,14 +85,40 @@ struct Report<'a> {
     local_checkpoint_warning: &'static str,
 }
 
-/// Renders `doctor`/`status` JSON on stdout.
+/// The compact `status` report.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompactReport<'a> {
+    version: u32,
+    binary_version: &'static str,
+    vault_id: &'a str,
+    repository_did: &'a str,
+    pds_url: &'a str,
+    space_did: Option<&'a str>,
+    storage: StoragePlacement,
+    storage_fallback_reason: Option<&'a str>,
+    space_compat_status: &'static str,
+    space_host_supported: bool,
+    namespace: &'a str,
+    namespace_placeholder: bool,
+    placeholder_writes_allowed: bool,
+    local_checkpoint_warning: &'static str,
+}
+
+/// Renders `doctor` (`compact == false`) or `status` (`compact == true`) JSON
+/// on stdout.
 pub async fn render(
     config: &VaultConfig,
     _vault: &Path,
     production: bool,
     _dry_run: bool,
+    compact: bool,
 ) -> Result<(), CliError> {
-    config.require_writable_namespace(production)?;
+    if production {
+        return Err(CliError::config(
+            "production writes are blocked while the dev.keytog namespace is compiled in",
+        ));
+    }
     let vault_id = config.vault_id_parsed()?;
     let town_pin = TownTrustPin::new(&config.repository_did, vault_id, &config.tak_did_key)
         .map_err(|error| CliError::config(error.to_string()))?;
@@ -81,6 +132,35 @@ pub async fn render(
         &config.principal_device_did_key,
     )
     .map_err(|error| CliError::config(error.to_string()))?;
+
+    let space_status = space_compat_for(
+        &config.pds_url,
+        i64::try_from(crate::commands::unix_now()).unwrap_or(i64::MAX),
+    );
+    let space_host_supported = !space_status.is_unsupported_host();
+    let placeholder_writes_allowed =
+        config.is_placeholder_namespace() && config.allow_placeholder_namespace;
+
+    if compact {
+        let report = CompactReport {
+            version: config.version,
+            binary_version: env!("CARGO_PKG_VERSION"),
+            vault_id: &config.vault_id,
+            repository_did: &config.repository_did,
+            pds_url: &config.pds_url,
+            space_did: config.space_did.as_deref(),
+            storage: config.storage,
+            storage_fallback_reason: config.storage_fallback_reason.as_deref(),
+            space_compat_status: status_name(space_status),
+            space_host_supported,
+            namespace: &config.namespace,
+            namespace_placeholder: config.is_placeholder_namespace(),
+            placeholder_writes_allowed,
+            local_checkpoint_warning: "Local checkpoint. Not an external witness.",
+        };
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
 
     let mut anchor = checkpoint(&config.anchor_path);
     let mut castle_head = checkpoint(&config.castle_checkpoint_path);
@@ -141,6 +221,7 @@ pub async fn render(
         }
     }
 
+    let pinned = space_compat();
     let report = Report {
         version: config.version,
         binary_version: env!("CARGO_PKG_VERSION"),
@@ -149,8 +230,25 @@ pub async fn render(
         repository_did: &config.repository_did,
         pds_url: &config.pds_url,
         space_did: config.space_did.as_deref(),
+        storage: config.storage,
+        storage_fallback_reason: config.storage_fallback_reason.as_deref(),
+        space_matrix: SpaceMatrixStatus {
+            status: status_name(space_status),
+            branch_commit: Some(pinned.branch_commit),
+            checked_date: Some(pinned.checked_date),
+            checked_unix: Some(pinned.checked_unix),
+            max_age_seconds: Some(pinned.max_age_seconds),
+            host_supported: space_host_supported,
+            unsupported_reason: if space_host_supported {
+                None
+            } else {
+                space_unsupported_reason(&config.pds_url)
+            },
+        },
+        space_confidentiality_caveat: SPACE_CONFIDENTIALITY_CAVEAT,
         namespace: &config.namespace,
-        namespace_placeholder: config.namespace == crate::vault::PLACEHOLDER_NAMESPACE,
+        namespace_placeholder: config.is_placeholder_namespace(),
+        placeholder_writes_allowed,
         tak_did_key: &config.tak_did_key,
         principal_device_did_key: &config.principal_device_did_key,
         anchor,
@@ -172,6 +270,14 @@ pub async fn render(
     };
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
+}
+
+fn status_name(status: SpaceCompatStatus) -> &'static str {
+    match status {
+        SpaceCompatStatus::Supported(_) => "supported",
+        SpaceCompatStatus::StaleMatrix(_) => "staleMatrix",
+        SpaceCompatStatus::UnsupportedHost => "unsupportedHost",
+    }
 }
 
 fn checkpoint(path: &Path) -> CheckpointStatus {

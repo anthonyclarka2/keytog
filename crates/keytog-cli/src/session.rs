@@ -61,6 +61,7 @@ impl VaultSession {
         production: bool,
     ) -> Result<Self, CliError> {
         config.require_writable_namespace(production)?;
+        config.warn_placeholder_namespace();
         let signer = SignerFile::read(signer_path)?;
         let device = signer.device_signing()?;
         if device.did_key() != config.principal_device_did_key {

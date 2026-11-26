@@ -76,8 +76,11 @@ pub use oauth::{
 };
 pub use pds::{PdsConfig, PdsTimeouts, PublicPdsAdapter, ResponseLimits, extract_atproto_repo_key};
 pub use space::{
-    CASTLE_SPACE_TYPE, KEEP_SPACE_TYPE, SpaceCommitMacHeaders, SpaceConfig, SpaceCredential,
-    SpaceInfo, SpaceMember, SpacePdsAdapter, SpacePolicy,
+    CASTLE_SPACE_TYPE, KEEP_SPACE_TYPE, SPACE_MATRIX_BRANCH_COMMIT, SPACE_MATRIX_CHECKED_DATE,
+    SPACE_MATRIX_CHECKED_UNIX, SPACE_MATRIX_MAX_AGE_SECONDS, SPACE_MATRIX_TARGET_RELEASE_DATE,
+    SpaceCommitMacHeaders, SpaceCompat, SpaceCompatStatus, SpaceConfig, SpaceCredential,
+    SpaceHealth, SpaceInfo, SpaceMember, SpacePdsAdapter, SpacePolicy, probe_space_health,
+    space_compat, space_compat_for, space_host_supported, space_unsupported_reason,
 };
 pub use storage::{
     BlobRef, MAX_PAGE_SIZE, MemoryAdapter, RecordPage, RecordRef, RecordWrite, StorageAdapter,

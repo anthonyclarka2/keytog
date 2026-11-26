@@ -26,6 +26,7 @@ pub async fn run(
 ) -> Result<(), CliError> {
     let dry_run = cli.dry_run;
     let production = cli.production;
+    let allow_placeholder_namespace = cli.allow_placeholder_namespace;
     let signer_file = cli.signer_file.clone();
     let vault = vault_path.clone();
     let oauth = crate::space_cmd::OAuthInputs {
@@ -36,9 +37,13 @@ pub async fn run(
         client_id: cli.client_id.clone(),
     };
     match cli.command {
-        Command::Doctor | Command::Status => {
+        Command::Doctor => {
             let config = require_config(config)?;
-            crate::doctor::render(&config, &vault_path, production, dry_run).await
+            crate::doctor::render(&config, &vault_path, production, dry_run, false).await
+        }
+        Command::Status => {
+            let config = require_config(config)?;
+            crate::doctor::render(&config, &vault_path, production, dry_run, true).await
         }
         Command::Vault { command } => match command {
             crate::cli::VaultCommand::Init(args) => {
@@ -46,7 +51,14 @@ pub async fn run(
                     return Err(CliError::usage("vault init has no dry-run"));
                 }
                 let signer_path = signer_file.unwrap_or_else(|| default_signer_path(&vault));
-                crate::vault_init::init(&vault_path, &signer_path, &args, production).await
+                crate::vault_init::init(
+                    &vault_path,
+                    &signer_path,
+                    &args,
+                    production,
+                    allow_placeholder_namespace,
+                )
+                .await
             }
             crate::cli::VaultCommand::Checkpoint(args) => {
                 let session = open_session(config, signer_file, &vault, production).await?;
