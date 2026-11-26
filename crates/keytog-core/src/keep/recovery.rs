@@ -23,8 +23,10 @@ use zeroize::Zeroize;
 
 /// A complete recovery-key re-split plan.
 ///
-/// The plan contains the new recovery shares and the next epoch key. Drop it
-/// after the repository commit; secrets are zeroized on drop.
+/// The plan contains the new recovery shares and the next epoch key. Persist
+/// [`Self::new_shares`] to owner-only storage before committing the successor
+/// head: losing the new shares loses the new recovery key. Drop the plan after
+/// the repository commit; secrets are zeroized on drop.
 #[derive(Debug)]
 pub struct ResplitPlan {
     /// Trust pin for the successor head's recovery key.

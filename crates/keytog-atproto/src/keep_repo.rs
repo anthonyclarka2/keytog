@@ -876,7 +876,9 @@ impl KeepRepository {
     /// must verify under the new trust pin, and the deletion set must name
     /// exactly the live recovery envelopes. The post-resplit record set is
     /// audited before the first write. A failing batch leaves the old head and
-    /// old recovery envelopes intact.
+    /// old recovery envelopes intact. Persist `plan.new_shares` before calling
+    /// this: the committed head names a recovery key that those shares are the
+    /// only way to reconstruct.
     ///
     /// # Errors
     ///
