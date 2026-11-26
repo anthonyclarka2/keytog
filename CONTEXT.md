@@ -339,6 +339,18 @@ the 72-hour PLC recovery window is the only mitigation. `keytog` never treats th
 PDS as a trusted rotation authority. This warning must also appear in `README.md`
 and any user-facing account-setup flow.
 
+## Account access levels (UI prototype)
+
+The prototype presents Town, Castle, and Keep as three columns. Each row is a
+person identified by an ATProto handle. Several accounts can share one physical
+device. Enrollment is one access check for the selected account.
+
+For ordinary Keep access, the planned policy requires active Castle membership
+followed by the independent Keep checks. D3 still governs key wrapping. After
+Castle revocation, three of five recovery shares can recover Keep while Castle
+membership stays revoked. The Castle prerequisite is a design decision for
+future implementation. See the [prototype plan](plans/ROADMAP.md#account-access-prototype).
+
 ## Near-term sequence
 
 1. ~~Principal review of `plans/RESEARCH-atproto-keybase.md` §9 and confirmation

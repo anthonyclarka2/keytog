@@ -59,6 +59,34 @@ Every phase writes failing tests first at one of two seams before writing implem
 The [isolated AT Protocol test lab](ATPROTO-TEST-LAB.md) tracks the reference
 PDS, Spaces preview, CLI scenarios and independent PDS checks for Phase 6.
 
+## Account access prototype
+
+Use the [three-column sketch](../docs/prototypes/containment/account-levels.svg)
+as the working design. Reading across a person's row answers which levels they
+can enter. Reading down a column answers who has access. Town has public
+readership, including people outside the displayed roster.
+
+| Account on the shared tablet | Town | Castle | Keep |
+| --- | --- | --- | --- |
+| @river.example | Public entry | Member | Principal, subject to Keep checks |
+| @ash.example | Public entry | Member | No ordinary access |
+
+**Castle sharing.** When River shares an item with the whole Castle, Ash's view
+of who can read it includes both River and Ash, along with every other active
+member. Show River even though River shared the item and also has Keep access.
+For an item with a narrower grant, show its actual access scope separately from
+the Castle roster. A person viewing the list should be able to tell whether it
+describes the group or the item.
+
+**Revocation and recovery.** In the planned ordinary flow, revoking River's Castle
+membership blocks ordinary Keep entry. Keep offers a separate recovery route
+using three of five shares. Successful Keep recovery leaves River's Castle
+membership revoked.
+
+This milestone covers SVG prototypes. Enforcing the Castle prerequisite across
+clients and binding displayed handles to verified member identities are future
+implementation work.
+
 ## Metadata and security gates
 
 Each gate must pass before the phase it names is complete. They come from the
