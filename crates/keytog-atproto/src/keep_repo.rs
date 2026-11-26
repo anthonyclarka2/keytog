@@ -986,13 +986,22 @@ impl KeepRepository {
             return Err(StorageError::ResourceLimit);
         }
 
+        // Match `update_head`: refuse before writing when the local checkpoint
+        // cannot retain the successor. Otherwise every later load fails with
+        // ResourceLimit after the remote head is already committed.
+        let new_cid = plan.updated_head.record_cid()?.to_string();
+        let local = head_store.chain(old_trust_pin.vault_id_text()).await?;
+        let already_stored = local.last().is_some_and(|stored| stored.cid() == new_cid);
+        if !already_stored && local.len().saturating_add(1) > old.limits.max_head_chain {
+            return Err(StorageError::ResourceLimit);
+        }
+
         let revision = adapter.repo_revision().await?.ok_or(StorageError::Config(
             "Keep mutations require a revision-capable adapter",
         ))?;
         ensure_live_records(adapter, old.head_cid(), old.index_cid()).await?;
         adapter.apply_writes_at(Some(&revision), &writes).await?;
 
-        let new_cid = plan.updated_head.record_cid()?.to_string();
         let live_head = adapter
             .get_record(KEEP_HEAD_TYPE, SINGLETON_RKEY)
             .await?

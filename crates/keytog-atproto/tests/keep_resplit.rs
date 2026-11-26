@@ -529,6 +529,59 @@ async fn resplit_deletes_every_historical_recovery_envelope_and_recovers_all_epo
 }
 
 #[tokio::test]
+async fn a_full_local_head_chain_refuses_the_resplit_before_writing() {
+    let setup = setup().await;
+    let pin = setup.genesis.pin().clone();
+    let (head_store, index_store) = open_stores(&setup, &pin).await;
+    let limits = KeepLoadLimits {
+        max_head_chain: 1,
+        ..KeepLoadLimits::default()
+    };
+    let state =
+        KeepRepository::load_state(&setup.adapter, &pin, &head_store, &index_store, &limits)
+            .await
+            .expect("state");
+    let checked = state.require_checked().expect("checked");
+    let verified = state.verified_head(&pin).expect("verified");
+    let plan = plan_for(&setup, &verified);
+    let old_cid = state.head_cid().to_string();
+
+    assert!(matches!(
+        KeepRepository::resplit_recovery(&setup.adapter, &pin, &head_store, &checked, &plan).await,
+        Err(StorageError::ResourceLimit)
+    ));
+
+    let after =
+        KeepRepository::load_state(&setup.adapter, &pin, &head_store, &index_store, &limits)
+            .await
+            .expect("old state still loads");
+    assert_eq!(after.head_cid(), old_cid);
+    assert_eq!(after.head().epoch(), 1);
+    let after_verified = after.verified_head(&pin).expect("old head verifies");
+    let recovered = recover_latest_epoch(
+        &setup.genesis.shares()[..3],
+        &pin,
+        setup.genesis.recovery_envelope(),
+        &after_verified,
+    )
+    .expect("old recovery key still usable");
+    assert_eq!(
+        recovered.expose_secret(),
+        setup.genesis.epoch_key().expose_secret()
+    );
+    let live = setup
+        .adapter
+        .get_record(
+            keytog_core::keep::KEEP_HEAD_TYPE,
+            keytog_core::keep::SINGLETON_RKEY,
+        )
+        .await
+        .expect("read")
+        .expect("head");
+    assert_eq!(live.cid, old_cid);
+}
+
+#[tokio::test]
 async fn a_new_epoch_envelope_claiming_an_older_head_is_rejected() {
     let setup = setup().await;
     let pin = setup.genesis.pin().clone();
@@ -572,6 +625,151 @@ async fn a_new_epoch_envelope_claiming_an_older_head_is_rejected() {
             Err(StorageError::Keep(KeepError::EnvelopeAuthority))
         ),
         "unexpected result: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_post_commit_delete_failure_leaves_the_new_head_committed() {
+    struct IgnoreDeletes<'a>(&'a MemoryAdapter);
+
+    #[async_trait]
+    impl StorageAdapter for IgnoreDeletes<'_> {
+        fn repository_did(&self) -> Option<&str> {
+            Some(self.0.repository_did())
+        }
+
+        async fn get_record(
+            &self,
+            collection: &str,
+            rkey: &str,
+        ) -> Result<Option<StoredRecord>, StorageError> {
+            self.0.get_record(collection, rkey).await
+        }
+
+        async fn list_records(
+            &self,
+            collection: &str,
+            cursor: Option<&str>,
+            limit: u8,
+        ) -> Result<RecordPage, StorageError> {
+            self.0.list_records(collection, cursor, limit).await
+        }
+
+        async fn create_record(
+            &self,
+            collection: &str,
+            rkey: &str,
+            value: &Value,
+        ) -> Result<RecordRef, StorageError> {
+            self.0.create_record(collection, rkey, value).await
+        }
+
+        async fn put_record(
+            &self,
+            collection: &str,
+            rkey: &str,
+            value: &Value,
+            swap_cid: Option<&str>,
+        ) -> Result<RecordRef, StorageError> {
+            self.0.put_record(collection, rkey, value, swap_cid).await
+        }
+
+        async fn delete_record(&self, collection: &str, rkey: &str) -> Result<(), StorageError> {
+            self.0.delete_record(collection, rkey).await
+        }
+
+        async fn upload_blob(
+            &self,
+            bytes: &[u8],
+            content_type: &str,
+        ) -> Result<keytog_atproto::BlobRef, StorageError> {
+            self.0.upload_blob(bytes, content_type).await
+        }
+
+        async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError> {
+            self.0.get_blob(cid).await
+        }
+
+        async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
+            let kept: Vec<RecordWrite> = writes
+                .iter()
+                .filter(|write| !matches!(write, RecordWrite::Delete { .. }))
+                .cloned()
+                .collect();
+            self.0.apply_writes(&kept).await
+        }
+
+        async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
+            self.0.repo_revision().await
+        }
+
+        async fn apply_writes_at(
+            &self,
+            expected: Option<&StoreRevision>,
+            writes: &[RecordWrite],
+        ) -> Result<(), StorageError> {
+            let kept: Vec<RecordWrite> = writes
+                .iter()
+                .filter(|write| !matches!(write, RecordWrite::Delete { .. }))
+                .cloned()
+                .collect();
+            self.0.apply_writes_at(expected, &kept).await
+        }
+    }
+
+    let setup = setup().await;
+    let pin = setup.genesis.pin().clone();
+    let (head_store, index_store) = open_stores(&setup, &pin).await;
+    let state = KeepRepository::load_state(
+        &setup.adapter,
+        &pin,
+        &head_store,
+        &index_store,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("state");
+    let checked = state.require_checked().expect("checked");
+    let verified = state.verified_head(&pin).expect("verified");
+    let plan = plan_for(&setup, &verified);
+    let hostile = IgnoreDeletes(&setup.adapter);
+
+    assert!(matches!(
+        KeepRepository::resplit_recovery(&hostile, &pin, &head_store, &checked, &plan).await,
+        Err(StorageError::Keep(KeepError::DeleteNotApplied))
+    ));
+
+    // The head and new records committed before the delete confirmation
+    // failed. The CLI must treat this as a committed re-split.
+    let live = setup
+        .adapter
+        .get_record(
+            keytog_core::keep::KEEP_HEAD_TYPE,
+            keytog_core::keep::SINGLETON_RKEY,
+        )
+        .await
+        .expect("read")
+        .expect("head");
+    let live_head: KeepHead = serde_json::from_value(live.value).expect("head json");
+    assert_eq!(
+        live.cid,
+        plan.updated_head.record_cid().expect("cid").to_string()
+    );
+    assert_eq!(
+        live_head.pk_recovery().as_slice(),
+        plan.new_trust_pin.pk_recovery_bytes()
+    );
+    assert!(
+        setup
+            .adapter
+            .get_record(
+                keytog_core::keep::KENVELOPE_TYPE,
+                &setup.genesis.recovery_envelope().rkey().to_text()
+            )
+            .await
+            .expect("read")
+            .is_some(),
+        "the hostile adapter skipped the delete that failed the commit"
     );
 }
 
