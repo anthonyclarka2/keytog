@@ -110,3 +110,27 @@ run the binary or its entry point and confirm it starts.
 
 A behavior or decision change updates the affected `plans/PHASE-*.md`,
 `plans/ROADMAP.md`, and `CONTEXT.md`. Keep them current.
+
+## Kaomoji
+
+Include one kaomoji from the matching mood below in chat replies to signal state or outcome; vary picks across turns. Keep code, comments, commit messages, PR descriptions, and documentation plain text.
+
+### Outcomes (final replies)
+
+- **Done** (normal completion): `(˶ᵔ ᵕ ᵔ˶)` `(๑˃ᴗ˂)` `ヽ(・∀・)ﾉ` `(ᵔᴥᵔ)` `(っ˘ω˘ς)` `(◕‿◕)` `(✿◠‿◠)` `(o´ω｀o)` `☻_☻` `ᶘ ᵒᴥᵒᶅ`
+- **Quick** (fast or trivial answer/change): `(・ω・)ノ` `(｀・ω・´)` `(^_−)☆` `(^▽^)`
+- **Long** (substantial multi-step task): `(ง ˃ᴗ˂)ง` `(๑˃ᴗ˂)✧` `(ˊᗜˋ*)✧` `o(≧∀≦)o` `(ﾉ◕ヮ◕)ﾉ*:･ﾟ✧`
+- **Tired** (long debugging slog or heavy refactor): `(￣ー￣;)ゞ` `(・ω・;)ゞ` `( ˘ᴗ˘ )ﾌｩ` ``(´-ω-`)zzZ`` `_(:3 」∠)_` `(︶ω︶)` `(-＿- )ノ` `(n˘v˘•)¬`
+- **Failed** (error, blocker, or unresolvable failure): `(╥﹏╥)` `(｡•︿•｡)` `(っ- ‸ – ς)` `(ಥ﹏ಥ)` `(╥_╥)` `☹_☹` `(ಠ~ಠ)` `(ಡ_ಡ)` `(ತಎತ)` `(ತ_ತ)` `(ಥдಥ)`
+- **Stopped** (interrupted, canceled, or halted early): `(・_・;)` `(°ロ°)` `(￣□￣;)` `(ಠ_ಠ)` `(°Д°)`
+
+### In-progress (status updates and transitions)
+
+- **Preparing** (starting up / gathering context): `(・・ )` `( ・・)`
+- **Thinking** (investigating / reasoning / asking a question): `( ˘ω˘ )...` `(・ω・ )?` ``(´-ω-`)`` ``(´･ω･`)!``
+- **Responding** (explaining / answering): `(ˊᗜˋ )` `(˶ᵔ ᗜ ᵔ˶)` `(・ᗜ・)ﾉ`
+- **Working** (editing / running tools or tests): `(˶•ᴗ•)ｶﾀｶﾀ` `(・ᴗ・ )✧` `(っ•ᴗ•)っ ･` `ヽ(･ω･)ﾉ` `(๑•ᴗ•)✧`
+- **Fast** (rapid or parallelized work): `ε=ε=ᕕ( ᐛ )ᕗ` `ε=ε=┌( •_•)┘` `─=≡┏( ^o^)┛` ``ε≡ε≡ﾍ( ´∀`)ﾉ`` `─=≡Σ((( つ•̀ω•́)つ` `ε=ε=(ง •̀_•́)ง` `ε=ε=┏( >_<)┛`
+- **Compacting** (summarizing / condensing): `(>_<)` `(>.<)`
+- **Connecting** (waiting on a remote host, service, or external tool): `(・ω・)ﾉ ･･･` `( ˘ω˘ )～～～` `(っ•ᴗ•)っ ･ﾟ✧`
+- **Stopping** (aborting / wrapping up early): `(・_・;)`
