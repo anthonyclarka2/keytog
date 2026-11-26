@@ -39,11 +39,8 @@ async fn baseline_deployment_meets_the_spec_targets() {
     assert!(report.timestamps_jittered);
     assert_eq!(report.signature_failures_detected, 0);
     assert_eq!(report.audit_failures_detected, 0);
-    assert!(
-        report.distinct_count_buckets >= 3,
-        "expected the 1/2/4 bucket set, got {}",
-        report.distinct_count_buckets
-    );
+    // Castle [1, 1, 4] and Keep [2, 4] plus one-chunk indexes give {1, 2, 4}.
+    assert_eq!(report.distinct_count_buckets, 3);
 }
 
 #[tokio::test]
@@ -59,7 +56,8 @@ async fn encryption_ablation_exposes_plaintext_and_private_timestamps() {
     .expect("encryption ablation");
 
     assert!(report.plaintext_bytes_recovered > 0);
-    assert!(report.equality_classes_found > 0);
+    // The two identical Castle objects publish identical plaintext chunks.
+    assert_eq!(report.equality_classes_found, 1);
     assert!(report.plaintext_private_timestamps > 0);
     assert_eq!(report.exact_sizes_recovered, 0);
     assert_eq!(report.non_power_of_two_object_counts, 0);
@@ -85,7 +83,9 @@ async fn bucket_padding_ablation_exposes_sizes_counts_and_buckets() {
     .expect("bucket-padding ablation");
 
     assert!(report.exact_sizes_recovered > 0);
-    assert!(report.non_power_of_two_object_counts > 0);
+    // Only the three-chunk Castle object is non-power-of-two.
+    assert_eq!(report.non_power_of_two_object_counts, 1);
+    assert_eq!(report.distinct_count_buckets, 4);
     assert!(report.distinct_count_buckets > baseline_report.distinct_count_buckets);
     assert_eq!(report.plaintext_bytes_recovered, 0);
     assert_eq!(report.equality_classes_found, 0);
@@ -149,8 +149,11 @@ async fn audit_and_signature_ablation_is_detected_by_real_checks() {
     .await
     .expect("audit ablation");
 
-    assert!(report.signature_failures_detected > 0);
-    assert!(report.audit_failures_detected > 0);
+    // One stripped citem and one stripped kitem; one missing Castle
+    // cenvelope and one missing Keep device envelope are detected by the real
+    // verifier and repository audit.
+    assert_eq!(report.signature_failures_detected, 2);
+    assert_eq!(report.audit_failures_detected, 2);
     assert_eq!(report.plaintext_bytes_recovered, 0);
     assert_eq!(report.exact_sizes_recovered, 0);
     assert_eq!(report.equality_classes_found, 0);
