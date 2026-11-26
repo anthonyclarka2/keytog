@@ -6,7 +6,8 @@
 audited. **Do not use it to protect real secrets, production accounts, or other
 people's data.**
 
-Phases 0 through 5 are complete. Phase 6 is implemented as of 2026-11-26: the
+Phases 0 through 4 are complete. The Phase 5 implementation has landed with
+live-profile drills still open. Phase 6 is implemented as of 2026-11-26: the
 adversarial harness, fuzz-corpus replay, S3 replica, `pk_recovery` re-split,
 Space compatibility default, task-based usability suite, and release gate have
 landed. The workspace suite is 927 passed plus 3 ignored live-profile tests. The

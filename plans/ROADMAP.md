@@ -1,11 +1,12 @@
 # Roadmap: `keytog` (ATProto Town / Castle / Keep)
 
 **Status:** Active. Principal decisions D1–D10 confirmed 2026-11-03.
-**Phase status:** Phases 0–5 complete; Phase 6 is implemented (2026-11-26:
-adversarial harness, fuzz-corpus replay, OAuth/DPoP hardening,
-`S3ReplicaAdapter`, `pk_recovery` re-split, Space-preferred default, seven-task
-usability suite, and release gate). Residual live-profile and follow-up items
-are tracked by issues #101–#107. Phase 0 built the scaffold
+**Phase status:** Phases 0–4 complete; Phase 5 implementation landed with
+live-profile drills still open; Phase 6 is implemented (2026-11-26: adversarial
+harness, fuzz-corpus replay, OAuth/DPoP hardening, `S3ReplicaAdapter`,
+`pk_recovery` re-split, Space-preferred default, seven-task usability suite,
+and release gate). Residual live-profile and follow-up items are tracked by
+issues #101–#107. Phase 0 built the scaffold
 and KAT harness; Phase 1 added
 `tck-frame/v1` and the adversary inspector; Phase 2 added the storage seam, MIME
 gate, Town gate, local anchor log, and `TownRepository`; Phase 3 completed

@@ -155,7 +155,8 @@ chunked authenticated containers).
   workspace suite is 504 passed plus two ignored live-PDS tests; all gates
   pass, including MSRV 1.90 and `cargo deny check`. Phase 4 interface
   clarifications are recorded in `plans/PHASE-4.md` and `plans/PHASE-4-SPLIT.md`.
-- Phase 5 implementation (2026-11-23; complete before the Phase 6 merge): `keytog-core::car`
+- Phase 5 implementation (2026-11-23; landed before the Phase 6 merge, with
+  live-profile drills still open): `keytog-core::car`
   verifies v3 commits and strict MSTs against an independently supplied
   `#atproto` key (`0x1200` only; `0xe7` fails closed on RUSTSEC-2026-0387);
   `keytog-core::star` verifies STAR, BLAKE3-XOF LtHash, P-256 HPKE Secret
