@@ -1,8 +1,8 @@
 # Leak assumptions and security posture
 
-**Status:** applies to the Phase 5 implementation and the Phase 6 plan. The
-project is pre-alpha and unaudited. This page states what `keytog` protects,
-what it deliberately leaks, and what it does not claim. It does not replace
+**Status:** applies to the Phase 6 implementation (2026-11-26). The project is
+pre-alpha and unaudited. This page states what `keytog` protects, what it
+deliberately leaks, and what it does not claim. It does not replace
 `SECURITY.md` or the phase plans.
 
 ## Summary
@@ -75,9 +75,10 @@ decrypted. Future `kitem`s and future `keepIndex` versions are sealed under
 
 ### Re-split is also forward-only
 
-A compromised or lost recovery share set is addressed by `keep resplit`
-(planned Phase 6). Re-split generates a fresh `RootSeed`, a new `pk_recovery`,
-and a new share set, rotates the Keep epoch to `e + 1`, deletes the old recovery
+A compromised or lost recovery share set is addressed by `keep resplit`,
+which requires the typed phrase `resplit keep recovery` and does not read the
+old share set. Re-split generates a fresh `RootSeed`, a new `pk_recovery`, and
+a new share set, rotates the Keep epoch to `e + 1`, deletes the old recovery
 `kenvelope`s, and appends the old key to `keepHead.supersededPkRecovery`.
 
 - Epochs `>= e + 1` are protected from an attacker who holds old shares.
@@ -107,7 +108,7 @@ before zeroizing the in-memory `KeepKeyring`. After a successful shred, the
 repository has no key path to the remaining `kitem` ciphertext.
 
 The operation requires a rollback-checked Keep state and an explicit
-confirmation guard. The Phase 5 CLI refuses `keep shred` with a configuration
+confirmation guard. The current CLI refuses `keep shred` with a configuration
 error until terminal replication fencing is implemented.
 
 ### What it cannot reach
@@ -168,15 +169,17 @@ a substitute for keeping shares offline and distributed.
 ## 5. Placeholder namespace posture
 
 The CLI compiles in `dev.keytog` as `PLACEHOLDER_NAMESPACE` in
-`crates/keytog-cli/src/vault.rs`. The Phase 6 plan refers to the same concept as
-`DEFAULT_NAMESPACE`.
+`crates/keytog-cli/src/vault.rs`. `--production` is still refused while it is
+compiled in, with exit code `2` (`config`).
 
-- The Phase 5 CLI refuses `--production` while the placeholder is compiled in,
-  with exit code `2` (`config`).
-- The Phase 6 plan changes this to a default hard block on writes unless the
-  vault was initialized with `--allow-placeholder-namespace`, which prints a
-  warning on every write. That flag and behavior are planned, not shipped in
-  this worktree.
+- Writes are blocked by default with exit code `2` unless the vault was
+  initialized with `--allow-placeholder-namespace`.
+- Every mutating command on such a vault prints a prominent stderr warning.
+  Read-only commands do not print it, and a blocked-write vault can still be
+  inspected.
+- The flag is recorded as `allowPlaceholderNamespace` in the vault config. It
+  is only accepted at `vault init`; passing it to a later write does not
+  upgrade a vault.
 - `.github/workflows/release.yml` blocks `v*` tags while a
   `DEFAULT_NAMESPACE` or `PLACEHOLDER_NAMESPACE` constant assigns
   `"dev.keytog"`.

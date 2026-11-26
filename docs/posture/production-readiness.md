@@ -2,25 +2,38 @@
 
 **Status:** not production-ready. `keytog` is pre-alpha and unaudited. This page
 records the release gate, the current constraints, and the work that must land
-before any production claim. It does not claim that the planned items are
-implemented.
+before any production claim.
 
 ## Current position
 
-- Phases 0 through 4 are complete. The Phase 5 implementation has landed in
-  `dev`; its live-profile and hardening gates remain open. The container, Town,
-  Castle, Keep, backup and restore, local and hostile adapters, OAuth/DPoP, the
-  Space adapter, and the CLI exist.
-- Phase 6 is in progress. The adversarial harness, S3 replica, `pk_recovery`
-  re-split, Space compatibility default, and usability suite are planned in
-  `plans/PHASE-6.md`; this change adds the documentation and release-gate
-  slices.
+- Phases 0 through 5 are complete. Phase 6 is implemented as of 2026-11-26:
+  the adversarial harness, fuzz-corpus replay, S3 replica, `pk_recovery`
+  re-split, Space compatibility default, task-based usability suite, and
+  release gate have landed. The workspace suite is 927 passed plus 3 ignored
+  live-profile tests.
+- The container, Town, Castle, Keep, backup and restore, local and hostile
+  adapters, OAuth/DPoP, Space adapter, S3 adapter, and CLI exist.
 - The record namespace is the placeholder `dev.keytog`. Production records are
-  not supported.
+  not supported. Writes are blocked by default unless the vault was initialized
+  with `--allow-placeholder-namespace`.
 - The CLI reads and writes a local replica for Town, Castle, and Keep. PDS and
   Space publication paths exist in `keytog-atproto` but are not wired through
   the Town/Castle/Keep CLI commands. Do not describe the CLI as a production
   PDS client.
+
+### Remaining Phase 6 tracked limitations
+
+These are real gaps, not planned features. Each links to its tracking issue.
+
+| Limitation | Issue |
+| --- | --- |
+| Public Beta Space host allowlist is only `bsky.social`, and the matrix still targets the 2026-12-01 release rather than an authoritative published tag. | [#101](https://github.com/anthonyclarka2/keytog/issues/101) |
+| OAuth login pins `sub` and the token endpoint but does not bind the authorization-server `issuer` metadata to the token/PAR origins. | [#102](https://github.com/anthonyclarka2/keytog/issues/102) |
+| The S3 adapter is validated against a mock, not a live B2/R2/MinIO provider; ETag quoting and conditional writes differ between providers. | [#103](https://github.com/anthonyclarka2/keytog/issues/103) |
+| A full-vault S3 sync can exceed the adapter's per-batch write cap and fail after blobs are staged; there is no chunked or resumable path. | [#104](https://github.com/anthonyclarka2/keytog/issues/104) |
+| The adversarial harness uses a local record CAR, not a full PDS MST/commit CAR, and its firehose transcript is simulated. | [#105](https://github.com/anthonyclarka2/keytog/issues/105) |
+| OAuth token-response JSON has no public parser seam for the fuzz target; only Space policy/member JSON is fuzzed. | [#106](https://github.com/anthonyclarka2/keytog/issues/106) |
+| S3 has no lease or fencing token, so `open()` can mistake a live journal for a crashed one and roll back an in-flight batch. The contract is single-writer per prefix. | [#107](https://github.com/anthonyclarka2/keytog/issues/107) |
 
 ## The release gate
 
@@ -48,21 +61,19 @@ The workflow pins every third-party action to the same commit SHA used in
 
 ### Namespace state in this worktree
 
-The Phase 5 CLI has a global `--production` flag. Setting it makes the CLI
-refuse with exit code `2` while `dev.keytog` is compiled in. `vault init` also
-refuses any namespace other than the compiled placeholder.
+The CLI has a global `--production` flag. Setting it makes the CLI refuse with
+exit code `2` while `dev.keytog` is compiled in. `vault init` also refuses any
+namespace other than the compiled placeholder.
 
-The Phase 6 plan changes this to:
+The Phase 6 guard is shipped:
 
-- writes refused by default with exit code `2` (`config`) unless the vault was
-  initialized with `--allow-placeholder-namespace`;
-- `allowPlaceholderNamespace: true` recorded in the vault config;
-- a prominent stderr warning on every write;
-- `release.yml` blocking `v*` tags while the constant is `"dev.keytog"`.
-
-The `--allow-placeholder-namespace` flag and the vault-config field are planned
-in the hardening track and are not present in this worktree. Do not instruct a
-user to run them against the Phase 5 CLI.
+- writes are refused by default with exit code `2` (`config`) unless the vault
+  was initialized with `--allow-placeholder-namespace`;
+- `allowPlaceholderNamespace: true` is recorded in the vault config;
+- every mutating command prints a prominent stderr warning; read-only commands
+  do not;
+- a vault whose placeholder writes are blocked can still be inspected and read;
+- `release.yml` blocks `v*` tags while the constant is `"dev.keytog"`.
 
 ## Reproducible builds
 
@@ -102,9 +113,12 @@ independent rebuild comparison; neither is implemented here.
 - Independent security audit of the container, HPKE composition, Shamir
   handling, Castle/Keep authority rules, and CLI secret handling.
 - A sustained fuzzing campaign for every untrusted parser, with regression
-  corpus replay in CI.
+  corpus replay in CI. The Phase 6 corpus replay is in place, but the OAuth
+  token-response harness seam is still missing (#106).
 - Live validation of OAuth 2.1/DPoP, the Space Public Beta profile, STAR
-  export, and the S3 replica against the supported service versions.
+  export, and the S3 replica against the supported service versions. The Space
+  host matrix (#101), issuer binding (#102), and S3 provider probe (#103) remain
+  open.
 - A recovery ceremony tested from shares, including the clean-device path. The
   current CLI has a recovery gap: shares prove the quorum can recover epoch
   keys, but a fresh device with a new signer cannot open the vault session and
@@ -120,6 +134,9 @@ independent rebuild comparison; neither is implemented here.
 - Define backup generation rotation and off-site retention. The current backup
   writes one generation to an empty destination and does not rotate an older
   generation.
+- Resolve the S3 per-batch cap for full-vault sync (#104) and the
+  open-versus-writer lease gap (#107). The current S3 contract is single-writer
+  per prefix, enforced by conditional writes, not by a distributed lock.
 - Document the operator's PDS, Space, and S3 provider trust assumptions,
   including provider snapshots, logs, and retention.
 

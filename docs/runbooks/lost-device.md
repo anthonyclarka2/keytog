@@ -174,7 +174,9 @@ keytog --vault "$VAULT" --signer-file "$SIGNER" vault checkpoint --zone town
 - If the signer file was on the device, the TAK and Publisher keys are exposed.
   Device revocation does not fix that; vault supersession may be required.
 - If the device held a recovery share, the share set is compromised. Rotating
-  the Keep epoch does not invalidate shares; a re-split is required.
+  the Keep epoch does not invalidate shares; run `keep resplit` with the typed
+  phrase `resplit keep recovery`. Old shares are not required for the new
+  generation, and the old ones remain valid only for historical epochs.
 - The local checkpoint is not an external witness. Local write access can
   rewrite it.
 - The PDS may have copied records, blobs, or sessions before containment.

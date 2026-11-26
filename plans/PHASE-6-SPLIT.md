@@ -1,8 +1,27 @@
 # Phase 6 Parallel Split
 
-**Status:** Planned 2026-11-09; revised 2026-11-18 after adversarial review.
-**Execution base:** `dev` containing this revised plan; all three worktrees start there.
+**Status:** Executed 2026-11-26. All six branches merged; Phase 6 is implemented.
+**Execution base:** `e8c6834` (`dev` after Phase 5).
 **Plan:** `plans/PHASE-6.md` and `plans/REVIEW-2026-11-18-PHASE-6-PLAN.md`.
+
+## Execution record (2026-11-26)
+
+The three-track split ran as six branches and merged into `opencode-phase-6-integration`
+in this order:
+
+| Order | Branch | Slices | Merge |
+| --- | --- | --- | --- |
+| 1 | `opencode-phase-6-harness` | 6.A1–6.A2 | `b41ad8f` |
+| 2 | `opencode-phase-6-space` | 6.B1, 6.B2, 6.B5 | `3604059` |
+| 3 | `opencode-phase-6-resplit` | 6.B4 | `7e465b4` |
+| 4 | `opencode-phase-6-fuzz` | 6.A3–6.A4 | `6c861af` |
+| 5 | `opencode-phase-6-s3` | 6.B3 | `0f45bce` |
+| 6 | `opencode-phase-6-docs` | 6.C1–6.C3, 6.C5 | `d98dd87` |
+
+The integration branch adds 6.C4 (`crates/keytog-cli/tests/usability.rs`),
+issues #99 and #100, the read-only placeholder-session split, the workspace
+metadata warning cleanup, and the documentation/status reconciliation. The full
+gate set passes on the integration branch: 927 passed, 3 ignored.
 
 ## Tracks
 

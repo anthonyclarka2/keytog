@@ -6,17 +6,15 @@
 audited. **Do not use it to protect real secrets, production accounts, or other
 people's data.**
 
-Phases 0 through 4 are complete. The Phase 5 implementation has landed in
-`dev` with live-profile and hardening gates still open: the container, Town,
-Castle, Keep, backup/restore/sync, OAuth 2.1 with DPoP, the Space adapter, and
-the CLI. Phase 6 is in progress; the adversarial harness, S3 replica,
-`pk_recovery` re-split, Space compatibility default, and usability suite are
-planned in `plans/PHASE-6.md`; this change adds the documentation and release
-workflow. The CLI reads and writes a local replica for Town, Castle, and Keep;
-PDS and Space publication paths exist in `keytog-atproto` but are not wired
-through those zone commands. Known-answer tests (KATs) show format
-compatibility with the named references; they do not prove the absence of
-implementation flaws.
+Phases 0 through 5 are complete. Phase 6 is implemented as of 2026-11-26: the
+adversarial harness, fuzz-corpus replay, S3 replica, `pk_recovery` re-split,
+Space compatibility default, task-based usability suite, and release gate have
+landed. The workspace suite is 927 passed plus 3 ignored live-profile tests. The
+CLI reads and writes a local replica for Town, Castle, and Keep; PDS and Space
+publication paths exist in `keytog-atproto` but are not wired through those zone
+commands. Known-answer tests (KATs) show format compatibility with the named
+references; they do not prove the absence of implementation flaws. Live-profile
+and follow-up gaps are tracked in issues #101–#107.
 
 ## Production readiness
 
@@ -24,8 +22,9 @@ No version is production-ready. The release workflow
 (`.github/workflows/release.yml`) blocks `v*` tags while the CLI compiles the
 `dev.keytog` placeholder namespace and runs the full gates, `cargo deny`, MSRV
 1.90, and a release build. The current CLI refuses `--production` while the
-placeholder is compiled in; the Phase 6 `--allow-placeholder-namespace` vault
-flag is planned, not shipped.
+placeholder is compiled in. Writes are blocked by default unless the vault was
+initialized with `--allow-placeholder-namespace`; every such write warns, and
+read-only commands still work on a blocked-write vault.
 
 Read the detail pages before deploying anything:
 
@@ -115,10 +114,12 @@ bounty.
   sequence, and current membership; preventing old-key writes needs
   re-encryption or a trusted append-only log.
 - Castle and Keep revocation is forward-only. A removed member or device keeps
-  the epoch keys and objects it already held. `keep resplit` (planned Phase 6)
-  protects epochs `>= e + 1`; it does not re-encrypt or revoke epochs `<= e`,
-  and old shares can still decrypt historical ciphertext if the attacker has
-  it. `docs/posture/leaks.md` records the exact claim.
+  the epoch keys and objects it already held. `keep resplit` protects epochs
+  `>= e + 1`; it does not re-encrypt or revoke epochs `<= e`, and old shares can
+  still decrypt historical ciphertext if the attacker has it. The command
+  requires the typed phrase `resplit keep recovery` and does not read the old
+  share set, so it works when every old share is lost. `docs/posture/leaks.md`
+  records the exact claim.
 - Commit `rev` and firehose `time` remain visible for every write. Fixed write
   cadence and jitter blur when a session happened, not whether it happened.
   There is no constant-rate cover traffic. Phase 3/4 "zero bits" claims cover
@@ -136,7 +137,7 @@ bounty.
   about 128-bit classical, not a formal proof. Fewer than the threshold shares
   reveal nothing information-theoretically. A sub-threshold share holder is not
   a computational attacker.
-- The Phase 5 CLI has no clean-device Keep recovery path. `keep recover`
+- The current CLI has no clean-device Keep recovery path. `keep recover`
   verifies a share subset and reports recovered epochs, but it needs the
   existing vault and a signer matching `principal_device_did_key`. A fresh
   signer cannot open the session, and no command enrolls a new device from
@@ -145,9 +146,9 @@ bounty.
 - The CLI operates on the local replica for Town, Castle, and Keep. The PDS and
   Space adapters exist in `keytog-atproto`, but the zone commands do not upload
   to them in Phase 5. A local write is not a remote publication.
-- `keep resplit` and `supersededPkRecovery` are planned Phase 6 behavior. They
-  are not implemented in this worktree; do not run or document them as shipped
-  commands.
+- `keep resplit` and `supersededPkRecovery` are implemented. The re-split is
+  forward-only and replaces the recovery share set; it does not change the
+  principal device set. Old shares remain useful only for historical epochs.
 - Castle sender authentication, fixed write cadence, and timing jitter landed in
   Phase 3. Keep sender authentication, fixed write cadence, and timing jitter
   landed in Phase 4. Town timestamps are public by design.
@@ -208,16 +209,47 @@ bounty.
   DID-document refresh retry.
 - Town payloads are public and caller-supplied. There is no EXIF or location
   scrubber; a future media writer must add one.
-- `dev.keytog.*` NSIDs are placeholders. The Phase 5 CLI refuses `--production`
-  and refuses any namespace other than the compiled placeholder. The Phase 6
-  plan changes this to a default write block with exit code `2` unless the
-  vault is initialized with `--allow-placeholder-namespace`, and
-  `.github/workflows/release.yml` blocks `v*` tags while the constant is
-  `"dev.keytog"`. Do not publish placeholder records as production data.
+- `dev.keytog.*` NSIDs are placeholders. The CLI refuses `--production` and
+  refuses any namespace other than the compiled placeholder. Writes are blocked
+  by default with exit code `2` unless the vault is initialized with
+  `--allow-placeholder-namespace`, and `.github/workflows/release.yml` blocks
+  `v*` tags while the constant is `"dev.keytog"`. Do not publish placeholder
+  records as production data.
 - `hpke 0.15.1` X-Wing is used in Base mode. HPKE alone does not authenticate the
   sender; Castle/Keep must add a signature over the envelope before accepting a
   key wrap.
 - `MemoryAdapter` and `HostilePdsAdapter` are test tools, not production stores.
+
+## Tracked Phase 6 limitations
+
+These are open engineering gaps with tracking issues, not accepted design
+choices.
+
+- **Space host matrix.** The allowlist is `bsky.social` on the default HTTPS
+  port, and the matrix still needs the published Public Beta fleet and release
+  tag. Other hosts fail closed as `UnsupportedHost`; the default falls back to
+  public with a doctor-visible reason. See #101.
+- **OAuth issuer binding.** Login validates `sub`, the configured token
+  endpoint, and DPoP key possession, but does not fetch and pin the
+  authorization-server `issuer` metadata or prove the token/PAR origins belong
+  to it. See #102.
+- **S3 live probe.** `S3ReplicaAdapter` is validated against a stateful mock S3.
+  Provider differences in `If-Match`/`If-None-Match`, ETag quoting, ListObjectsV2
+  pagination, and SigV4 path-style/session-token canonicalization are not yet
+  exercised against a live B2/R2/MinIO bucket. See #103.
+- **S3 full-vault batch cap.** `sync_replica` can exceed the adapter's
+  per-batch write cap or 64 MiB journal bound, failing after blobs are staged.
+  There is no chunked or resumable path. See #104.
+- **Harness CAR fidelity.** The adversarial harness uses a local
+  `LocalRecordArchiveV1` record CAR, not a full PDS MST/commit CAR. Commit times
+  come from a simulated firehose transcript. Exact-size and MIME metrics are
+  analyzer-sensitivity axes, not claims that the deployment exposes them. See
+  #105.
+- **OAuth fuzz seam.** Only Space policy/member JSON is fuzzed; the private
+  token-response parser has no public seam for the fuzz target. See #106.
+- **S3 open-versus-writer lease.** A second process that calls `open()` while
+  another process is mid-batch cannot distinguish a live journal from a crashed
+  one. The contract is single-writer per prefix. See #107.
 
 ## Dependency policy
 

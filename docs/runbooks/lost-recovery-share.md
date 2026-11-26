@@ -6,9 +6,9 @@ One or more Keep recovery shares are lost, destroyed, or no longer trusted. A
 recovery share is one 44-byte Shamir piece of `K_root`. It is not a Keep
 password and not a backup. Keep requires exactly `k` shares from one set.
 
-This runbook uses the Phase 6 `keep resplit` command. That command is planned in
-`6.B4` and is not present in the Phase 5 CLI. The rest of the runbook is
-current behavior.
+This runbook uses the Phase 6 `keep resplit` command, which is shipped and
+requires the typed phrase `resplit keep recovery`. Old shares are not required:
+the ceremony reads none of them and works after every old share is lost.
 
 ## Symptoms
 
@@ -67,34 +67,40 @@ keytog --vault "$VAULT" --signer-file "$SIGNER" \
 ```
 
 If a share is lost or stolen, re-split from an active principal device. The
-planned Phase 6 command is:
+command is:
 
 ```sh
+NEW_SHARE_DIR=/absolute/path/protected/new-shares
+
 keytog --vault "$VAULT" --signer-file "$SIGNER" keep resplit \
-  --threshold 3 --count 5 \
+  --share-dir "$NEW_SHARE_DIR" --threshold 3 --count 5 \
   --holder offline-card-1 --holder offline-card-2 --holder offline-card-3 \
-  --holder offline-card-4 --holder offline-card-5 --zone keep
+  --holder offline-card-4 --holder offline-card-5 --zone keep \
+  --confirm "resplit keep recovery"
 ```
 
-The planned behavior, from `plans/PHASE-6.md`:
+The typed phrase is required even with `--yes`. Behavior:
 
 - It requires an active principal device holding the current `K_keep_e`, not the
-  old `K_root`.
+  old `K_root`. It does not read the old share set; old shares are not required.
 - It generates a fresh `RootSeed`, a new `pk_recovery`, and new shares for the
-  requested threshold and count.
+  requested threshold and count in a new `generation-<set-id>` directory. The
+  directory is `0700` and the shares are `0600`.
 - It rotates the Keep epoch to `e + 1`, creates one signed `keepEpochLink`, and
   wraps the new epoch key to every active device and to the new
   `pk_recovery`.
 - It deletes the old recovery `kenvelope`s and appends the old `pk_recovery` to
   `keepHead.supersededPkRecovery`.
 - It commits the new link, new envelopes, old recovery-envelope deletions, and
-  the new `keepHead` in one head-pinned compare-and-swap batch.
+  the new `keepHead` in one head-pinned compare-and-swap batch, then updates the
+  vault pin.
 
-Until that command lands, there is no CLI operation that changes `pk_recovery`.
-A library ceremony is required. Do not hand-edit `keepHead` or any record.
+Do not hand-edit `keepHead` or any record.
 
 After a successful re-split, take a fresh backup and checkpoint. Keep the old
-vault configuration and old share set offline only for historical decryption.
+vault configuration and old share set offline only for historical decryption;
+destroy them after the new set is verified if historical epochs do not need to
+remain accessible.
 
 ```sh
 keytog --vault "$VAULT" --signer-file "$SIGNER" \
@@ -132,5 +138,5 @@ keytog --vault "$VAULT" --signer-file "$SIGNER" vault checkpoint --zone keep
   PDS. It does not remove copies held by the PDS or a Space host.
 - The old `pk_recovery` remains visible in `supersededPkRecovery` for audit. It
   does not decrypt anything by itself.
-- The Phase 5 CLI cannot enroll a fresh device from shares alone. Keep the
+- The current CLI cannot enroll a fresh device from shares alone. Keep the
   protected signer material and a tested recovery plan.

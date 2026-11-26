@@ -41,10 +41,11 @@ commands, verification, and residual risk.
 - A removed member or device keeps old epoch keys and old plaintext. Revocation
   stops future access only.
 - The recovery shares can prove the quorum can recover epoch keys, but the
-  Phase 5 CLI has no clean-device enrollment command. Keep a protected offline
+  current CLI has no clean-device enrollment command. Keep a protected offline
   copy of the signer material as part of the recovery plan.
-- The Phase 6 `keep resplit` command and the `--allow-placeholder-namespace`
-  vault flag are planned, not shipped in this worktree. They are labelled
-  "planned" where used.
+- `keep resplit` is shipped and requires the typed phrase
+  `resplit keep recovery`; it does not read the old share set.
+- `--allow-placeholder-namespace` is shipped. Writes to `dev.keytog.*` are
+  blocked without it, and warned on every write when it is set.
 - There is no external anchor, external timestamp, or trusted clock. A
   compromised Publisher can claim an earlier `issuedAt`.

@@ -9,7 +9,7 @@ or an anchor.
 
 This runbook uses the in-band revocation path: a TAK-signed manifest revision at
 `manifestSeq + 1` that appends a same-key delegation carrying `revokedAt` and,
-if needed, a new Publisher delegation. The Phase 5 CLI has no command for this
+if needed, a new Publisher delegation. The current CLI has no command for this
 ceremony; it is a reviewed library operation. The commands below are the
 inspection, backup, and verification commands that do exist.
 
@@ -91,7 +91,7 @@ The revocation ceremony, using the library and the offline TAK:
    old manifest.
 
 The exact confirmation phrase and CLI surface for this ceremony are not frozen.
-The planned Phase 6 CLI guard and release gate do not add a manifest command.
+The shipped placeholder guard and release gate do not add a manifest command.
 Do not invent a command name or edit JSON to simulate one.
 
 ## Verification

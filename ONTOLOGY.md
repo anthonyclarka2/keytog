@@ -1,6 +1,6 @@
 # keytog ontology
 
-**Status:** Living terminology reference, 2026-11-26.
+**Status:** Living terminology reference, Phase 6 implemented 2026-11-26.
 **Purpose:** One place to answer: what is this term, who holds it, what does it
 protect, and what is it often confused with?
 **Canonical sources:** `CONTEXT.md`, `plans/RESEARCH-atproto-keybase.md`,
@@ -126,10 +126,11 @@ remaining keys offline.
 ## 3. Keys and wrapping
 
 Town records and `tck-frame/v1` are implemented. Castle and Keep keys,
-envelopes, items, grants, recovery, and the encrypted index are implemented
-through Phase 5. Phase 6 additions are marked planned: `pk_recovery` re-split
-with `supersededPkRecovery`, the S3 R-2 replica, and the Space compatibility
-default.
+envelopes, items, grants, recovery, and the encrypted index are implemented.
+Phase 6 adds the `pk_recovery` re-split with `supersededPkRecovery`, the S3 R-2
+replica, and the Space compatibility default. All three are implemented in the
+current tree; their live-profile gaps are tracked in issues #101, #103, #104,
+and #107.
 
 ### Key hierarchy
 
@@ -172,7 +173,7 @@ R2: there is no arrow from any Castle key to any Keep key.
 | **DEK / ObjectDek** | Random 256-bit symmetric key, per object. | Seals all chunks of one object. | Inline in the item record (whole-Castle) or in a `grant` record (mousehole). | An epoch key; a PUK; a file. |
 | **`wrappedDek`** | Ciphertext of a DEK under an epoch key or PUK. | Lets an authorized holder recover the DEK. | Inline in a `citem`/`kitem`, or in a `grant` record. | The DEK itself; a signature. |
 | **`pk_recovery` / `sk_recovery`** | XWing recovery keypair derived from `K_root`. | `sk_recovery` unwraps Keep epoch envelopes; `pk_recovery` is public and checks recovery. | `pk_recovery` in the Keep manifest; `sk_recovery` zeroized after use. | A share; a TAK; a device key. |
-| **`supersededPkRecovery`** | Optional history array on `keepHead`: `SupersededRecoveryKey { pk_recovery, supersededAtSeq, supersededAtEpoch }`. | Records old recovery public keys after a re-split so clients can audit the transition and reject key reuse. | Planned Phase 6 `keepHead`; omitted when empty so Phase 4 vectors stay byte-identical. | The current `pk_recovery`; a share; a recovery envelope. |
+| **`supersededPkRecovery`** | Optional history array on `keepHead`: `SupersededRecoveryKey { pk_recovery, supersededAtSeq, supersededAtEpoch }`. | Records old recovery public keys after a re-split so clients can audit the transition and reject key reuse. | Phase 6 `keepHead`; omitted when empty so Phase 4 vectors stay byte-identical. | The current `pk_recovery`; a share; a recovery envelope. |
 | **Recovery share** | 44-byte Shamir share of `K_root`. | Contributes to reconstructing `K_root`. | Offline media or paper, held by the quorum. | A backup code, a password, or the Keep epoch key. |
 | **Share set** | All shares from one split, identified by a random 4-byte set ID. | Prevents mixing shares from different splits. | With the shares. | A single share; a vault. |
 | **KeyEnvelope** | Raw HPKE ciphertext of a key to a recipient public key. | Carries a wrapped PUK or epoch key. | Inside `cenvelope`/`kenvelope` records. | A signed record; an item. |
@@ -250,7 +251,7 @@ metadata. That is not the same value as the ATProto **Record CID** used in
 | **LocalRecordArchiveV1** | Local record archive rooted at `dev.keytog.localReplicaIndex`. | Not a PDS `getRepo` CAR; not PDS-importable. |
 | **Backup** | A verified copy of records, blobs, keys, shares, and anchor, sufficient to restore and decrypt. | The PDS is not a backup; a records-only CAR is incomplete. |
 | **`StorageAdapter`** | Seam over PDS, Space, local, memory, hostile adapters. | `MemoryAdapter` and `HostilePdsAdapter` are test tools, not production stores. |
-| **S3 replica (R-2)** | `S3ReplicaAdapter` over `reqwest` + AWS SigV4. Stores `replica.json`, `journal.json`, `records/`, and `blobs/` under one bucket prefix. | Planned Phase 6. Conditional writes: `If-None-Match: "*"` on `journal.json` and `create_record`; `If-Match: "<etag>"` on `replica.json` and `put_record`. `open()` rolls back a surviving journal before serving. |
+| **S3 replica (R-2)** | `S3ReplicaAdapter` over `reqwest` + AWS SigV4. Stores `replica.json`, `journal.json`, `records/`, and `blobs/` under one bucket prefix. | Implemented Phase 6. Conditional writes: `If-None-Match: "*"` on `journal.json` and `create_record`; `If-Match: "<etag>"` on `replica.json` and `put_record`. `open()` rolls back a surviving journal before serving. The contract is single-writer per prefix; the open-versus-writer lease gap is issue #107. |
 | **S3 journal** | `journal.json` with `version`, `baseRevision`, and an operations list. | The crash-recovery record for an in-flight batch. It is not a backup manifest or a zone record. |
 
 ### What the host can read
@@ -274,14 +275,15 @@ metadata. That is not the same value as the ATProto **Record CID** used in
 | **Mousehole grant** | Wrap one object DEK to a selected active Castle member PUK; write a grant record. External counterparties are deferred. | Not a new zone; not a Space ACL. |
 | **Castle revoke** | Rotate `K_castle_e`; wrap the prior epoch key under the new key; send the new key to remaining members; leave old objects. | Forward-only: removed holders keep old keys; epoch links only go backward. |
 | **Keep rotate** | Generate a new `K_keep_e`; wrap it to active devices and `pk_recovery`; chain old epochs. | Does not revoke a leaked recovery share. |
-| **`pk_recovery` re-split** | Active device generates a fresh `RootSeed` and `K_keep_{e+1}`; new shares; new recovery envelope; old recovery envelopes deleted; old key appended to `supersededPkRecovery`. | Planned Phase 6. Not the same as `keep rotate`; rotating alone does not change shares or `pk_recovery`. Forward-only for epochs `>= e + 1`. |
+| **`pk_recovery` re-split** | Active device generates a fresh `RootSeed` and `K_keep_{e+1}`; new shares; new recovery envelope; old recovery envelopes deleted; old key appended to `supersededPkRecovery`. Requires the typed phrase `resplit keep recovery`; old shares are not read. | Implemented Phase 6. Not the same as `keep rotate`; rotating alone does not change shares or `pk_recovery`. Forward-only for epochs `>= e + 1`. |
 | **Recovery** | Combine exactly `k` shares; derive `K_root`; check `pk_recovery`; unwrap Keep epochs. | Shares are not passwords; more than `k` shares is an error in the current API. |
 | **Crypto-shredding** | Destroy `K_root`, shares, and/or epoch keys. | Irreversible. Not the same as deleting a record. |
 | **Anchoring** | TAK-sign a checkpoint of manifest + entry head; append locally. | Local only; not an external witness. |
 | **Backup / restore** | Copy records, blobs, keys, shares, and anchor; verify CIDs and decrypt samples. | A records-only CAR is incomplete. |
 | **Migration** | Move storage to a new PDS while preserving the DID and signatures. | `badge.blue` binds the repository DID; re-registration under a new DID is out of scope. |
 | **OAuth/DPoP session** | Exchange or refresh an OAuth 2.1 token; send `Authorization: DPoP` with an ES256 proof; retry a `use_dpop_nonce` challenge once. | Implemented in Phase 5 (`SessionV2`). Not an app password and never an automatic downgrade. |
-| **S3 replica sync** | Copy records and blobs to an S3-compatible bucket; commit through `journal.json` and ETag compare-and-swap. | Planned Phase 6 R-2. Not a backup generation and not a zone. |
+| **S3 replica sync** | Copy records and blobs to an S3-compatible bucket; commit through `journal.json` and ETag compare-and-swap. | Implemented Phase 6 R-2. Not a backup generation and not a zone. A full-vault sync can hit the batch cap (#104); the contract is single-writer per prefix (#107). |
+| **Space placement default** | `space_compat_for` returns `Supported`, `StaleMatrix`, or `UnsupportedHost`; `vault init` selects Space on `Supported`, fails closed on `StaleMatrix`, and falls back to public with a doctor-visible reason on `UnsupportedHost`. | Implemented Phase 6. The host allowlist and live Public Beta matrix remain issue #101. |
 
 ### States and flags
 
@@ -316,7 +318,7 @@ The commit point is the token-endpoint response: a refresh increments
 only for that origin. There is no downgrade from `ActiveDpop` to Bearer or app
 password.
 
-**`pk_recovery` re-split (`SM-35`, planned Phase 6)**
+**`pk_recovery` re-split (`SM-35`, Phase 6)**
 
 | State | Entered by | Legal next states |
 | --- | --- | --- |
@@ -328,7 +330,7 @@ A re-split always increments the head sequence and the Keep epoch by one. It
 does not change the device set. It never uses the old `RootSeed`. Epochs below
 the new one remain forward-only history.
 
-**S3 replica (`SM-34`, planned Phase 6)**
+**S3 replica (`SM-34`, Phase 6)**
 
 | State | Entered by | Legal next states |
 | --- | --- | --- |
@@ -338,7 +340,9 @@ the new one remain forward-only history.
 
 The single-writer rule is enforced by conditional writes, not by a distributed
 lock. A concurrent writer gets a conflict; it must re-read and retry at the
-application layer.
+application layer. A separate process that opens while a writer is mid-batch
+cannot distinguish a live journal from a crashed one; the lease/fencing gap is
+issue #107.
 
 ## 7. Terms that are easy to confuse
 
@@ -384,7 +388,7 @@ application layer.
 | **D1–D10** | Principal decisions in `CONTEXT.md`. D2 is the placeholder `dev.keytog.*` NSID; D6 is PDS rotation-key removal. |
 | **P1–P6** | Metadata rules in the SPEC (fixed 1 MiB chunks, hidden length, bucket padding, generic MIME, padded size, per-object padding). |
 | **B1–B5** | Blob lifecycle rules in the SPEC: upload then reference, 1 MiB chunks, quotas, delete semantics, CID verification. |
-| **Phase 0–6** | KAT harness; container; storage + Town; Castle; Keep; backup, Spaces, and CLI; Phase 6 harness, S3, re-split, and usability (in progress); this branch contains the Phase 6 docs and release gate. |
+| **Phase 0–6** | KAT harness; container; storage + Town; Castle; Keep; backup, Spaces, and CLI; Phase 6 harness, S3, re-split, and usability (implemented 2026-11-26). Live-profile gaps are tracked in issues #101–#107. |
 
 ## 9. Naming rules
 

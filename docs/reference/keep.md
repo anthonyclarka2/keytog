@@ -1,10 +1,10 @@
 # Keep reference
 
 **Zone:** principal-only encrypted zone, also called the Castle Keep.
-**Status:** implemented through Phase 5. `keep resplit` and the re-split record
-changes are planned for Phase 6 and are not in the Phase 5 CLI. The project is
-pre-alpha and unaudited. The record namespace is still the placeholder
-`dev.keytog`.
+**Status:** implemented through Phase 6 (2026-11-26), including `keep resplit`
+and `supersededPkRecovery`. The project is pre-alpha and unaudited. The record
+namespace is still the placeholder `dev.keytog`; writes are hard-blocked
+unless the vault was initialized with `--allow-placeholder-namespace`.
 **Audience:** the principal, principal devices, and the recovery quorum.
 
 This page answers the operational questions from the document alone. The
@@ -28,6 +28,12 @@ Keep is the principal-only zone. It is encrypted with keys that no Castle
 member receives through Castle membership. It can live in a personal Space or
 as ciphertext in the public repository; a personal Space adds access control
 and metadata isolation, not confidentiality from the Space host.
+
+`vault init` prefers a Space when the pinned compatibility matrix returns
+`Supported` for the PDS host, fails closed with exit code `2` on a stale matrix,
+and falls back to public storage with a doctor-visible reason on an unsupported
+host. Space placement requires `--space-did` and prints
+"Access control only. The Space host can still read the bytes."
 
 Keep records:
 
@@ -193,24 +199,28 @@ A recovery share is not a password and not a backup. It is one piece of
 `K_root`. It does not contain Keep plaintext, and it does not grant write
 access.
 
-## `pk_recovery` re-split (planned Phase 6)
+## `pk_recovery` re-split
 
-The Phase 6 plan adds a re-split ceremony for a lost or compromised share set.
-It is not implemented in this worktree. The planned command is:
+The re-split ceremony replaces a lost or compromised share set. The command is:
 
 ```sh
 keytog --vault "$VAULT" --signer-file "$SIGNER" keep resplit \
-  --threshold 3 --count 5 \
+  --share-dir "$NEW_SHARE_DIR" --threshold 3 --count 5 \
   --holder offline-card-1 --holder offline-card-2 --holder offline-card-3 \
-  --holder offline-card-4 --holder offline-card-5 --zone keep
+  --holder offline-card-4 --holder offline-card-5 --zone keep \
+  --confirm "resplit keep recovery"
 ```
 
-The planned behavior:
+The typed phrase `resplit keep recovery` is required even with `--yes`.
+Old shares are not required: the command reads no old share and works after
+every old share is lost. It needs an active principal device holding the current
+`K_keep_e`.
 
-- Requires an active principal device holding the current `K_keep_e`. It does
-  not require the old `K_root`, so it works when `k` or more shares are lost.
+Behavior:
+
 - Generates a fresh `RootSeed`, a new `pk_recovery`, and new threshold/count
-  shares.
+  shares in a new `generation-<set-id>` directory below `--share-dir`. The new
+  share files are `0600` and the directory is `0700`.
 - Rotates the Keep epoch to `e + 1`, creates one signed `keepEpochLink`, and
   wraps the new epoch key to every active device and to the new
   `pk_recovery`.
@@ -218,12 +228,15 @@ The planned behavior:
   `keepHead.supersededPkRecovery` with the sequence and epoch at which it was
   superseded.
 - Commits the new link, envelopes, deletions, and `keepHead` in one head-pinned
-  store-revision batch, then checkpoints the new head.
+  store-revision batch, then publishes the new vault pin and checkpoints the
+  new head.
 
 Forward-only limit: the re-split protects epochs `>= e + 1`. An attacker who
 already has old shares and captured old ciphertext can still decrypt epochs
 `<= e`. It does not re-encrypt historical objects, and it does not recover
-plaintext that was never stored in the repository.
+plaintext that was never stored in the repository. Keep the old shares only if
+historical access is still wanted; a subset containing an old share fails the
+`pk_recovery` check for the current epoch.
 
 ## Device loss and revocation
 
@@ -239,11 +252,11 @@ plaintext that was never stored in the repository.
   remove the last active device. Use the recovery quorum and a protected copy
   of the principal signer, or follow the recovery gap note above.
 - **Lost recovery share**: if at least `k` shares remain, the quorum still
-  works, but the margin is smaller. Re-split when the planned command is
-  available. A stolen share is different: rotating the Keep epoch does not
-  invalidate shares, because shares reconstruct `K_root` and can unwrap the new
-  recovery envelope. Only a re-split changes `pk_recovery` and the recovery
-  envelopes.
+  works, but the margin is smaller. Run `keep resplit` with the typed phrase
+  `resplit keep recovery` to replace the set; the old shares are not required.
+  A stolen share is different: rotating the Keep epoch does not invalidate
+  shares, because shares reconstruct `K_root` and can unwrap the new recovery
+  envelope. Only a re-split changes `pk_recovery` and the recovery envelopes.
 
 ## Crypto-shred
 
@@ -253,7 +266,7 @@ store-revision compare-and-swap, then zeroizes the in-memory keyring. It
 re-reads every deleted record before zeroizing. `kitem` ciphertext may remain,
 but no key path remains in that repository.
 
-The Phase 5 CLI deliberately refuses `keep shred` until terminal replication
+The current CLI deliberately refuses `keep shred` until terminal replication
 fencing is defined. It returns a configuration error. A working CLI shred is
 not claimed.
 
@@ -281,11 +294,11 @@ happened. See `docs/posture/leaks.md`.
 
 Keep does not claim that Castle membership grants access, that a removed device
 forgets old plaintext, or that revocation unshares old objects. It does not
-claim that `keep resplit` is available yet, that a fresh device can recover
-without an existing signer, or that shredding reaches PDS copies, backups, or
-provider snapshots. It does not claim metadata confidentiality from the Space
-host, constant-rate traffic, denial of service resistance, or production
-readiness while `dev.keytog.*` is the namespace. It does not claim that a
+claim that a fresh device can recover without an existing signer, or that
+shredding reaches PDS copies, backups, or provider snapshots. It does not claim
+metadata confidentiality from the Space host, constant-rate traffic, denial of
+service resistance, or production readiness while `dev.keytog.*` is the
+namespace. It does not claim that a
 removed device cannot create an old-looking record with an earlier
 `senderHeadSeq`; the signature checks only that the device was active at the
 claimed sequence.
@@ -324,6 +337,12 @@ keytog --vault "$VAULT" --signer-file "$SIGNER" \
   keep recover --share-dir "$SHARE_DIR" --share-id 1 --share-id 2 --share-id 3 \
   --zone keep
 
+# Replace a lost or compromised share set. No old share is required.
+keytog --vault "$VAULT" --signer-file "$SIGNER" \
+  keep resplit --share-dir "$NEW_SHARE_DIR" --threshold 3 --count 5 \
+  --holder alice --holder bob --holder carol --holder dave --holder erin \
+  --zone keep --confirm "resplit keep recovery"
+
 # Rebuild the encrypted index after an interrupted session.
 keytog --vault "$VAULT" --signer-file "$SIGNER" keep rebuild-index --zone keep
 
@@ -332,8 +351,9 @@ keytog --vault "$VAULT" --signer-file "$SIGNER" vault checkpoint --zone keep
 ```
 
 `keep shred` exists in the argument parser but is refused with a configuration
-error until terminal replication fencing is implemented. The planned Phase 6
-re-split command is documented above and is not in the Phase 5 CLI.
+error until terminal replication fencing is implemented. `keep resplit` is
+available; it requires the typed phrase `resplit keep recovery` and does not
+read the old share set.
 
 ## Related
 

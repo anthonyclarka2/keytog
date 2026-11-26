@@ -152,8 +152,8 @@ revocation.
 
 - **Removing a Publisher**: the TAK signs a new manifest with `manifestSeq + 1`
   and a `revokedAt` value on the old delegation, and adds a new delegation if
-  needed. Existing entries remain valid. The Phase 5 CLI has no manifest-revision
-  command; see `docs/runbooks/compromised-publisher.md`.
+  needed. Existing entries remain valid. The current CLI has no
+  manifest-revision command; see `docs/runbooks/compromised-publisher.md`.
 - **Lost Publisher signing device**: if another protected copy of the Publisher
   key exists, continue with it. Otherwise revoke the delegation and delegate a
   new Publisher. A Publisher key is online; losing it is not a Town data loss.

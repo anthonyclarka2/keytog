@@ -99,15 +99,14 @@ are required to view the pages. The benchmark charts are hand-authored; edit
 
 ## Status
 
-The reference and posture pages describe the Phase 5 implementation and label
-Phase 6 planned commands as planned. The HTML chapters are a design guide, not a
-usage manual; their status labels predate Phases 3 through 5. Town, Castle, and
-Keep are implemented in the Phase 5 code line; Phase 5 live-profile hardening
-remains open. The Spaces adapter is implemented against the 2026-11-12
-Public Beta protocol and still needs live-profile hardening. Phase 6
-adversarial, S3, re-split, and usability work is in progress. The project is
-pre-alpha and unaudited; see `../SECURITY.md` and
-`posture/production-readiness.md`.
+The reference and posture pages describe the Phase 6 implementation
+(2026-11-26), including `keep resplit`, the Space compatibility default, and the
+S3 replica. The HTML chapters are a design guide, not a usage manual; their
+status labels predate Phases 3 through 6. Town, Castle, and Keep are implemented
+in the current code line; live-profile hardening is tracked in issues #101–#107.
+The Spaces adapter is implemented against the 2026-11-12 Public Beta protocol
+and still needs live-profile hardening. The project is pre-alpha and unaudited;
+see `../SECURITY.md` and `posture/production-readiness.md`.
 
 The pages use short prose and large diagrams deliberately. When changing a
 diagram, keep direct labels, redundant encoding (color plus pattern), and the

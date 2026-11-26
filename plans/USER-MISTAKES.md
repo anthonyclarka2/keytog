@@ -1,8 +1,9 @@
 # User Mistake Model: keytog
 
-**Status:** Design research, 2026-11-06. This is not a command reference.
-**Scope:** The current library surface and the planned Town, Castle, Keep,
-Spaces, backup, and CLI flows.
+**Status:** Design research, 2026-11-06; usability validation added 2026-11-26.
+This is not a command reference.
+**Scope:** The current library and CLI surface and the Town, Castle, Keep,
+Spaces, backup, recovery, and release flows.
 **Audience:** CLI and UX designers, operators, security reviewers, docs writers,
 and test authors.
 
@@ -60,31 +61,43 @@ in library code is marked `API`; a guardrail that exists only in prose is marked
 "User" here includes the principal operating the CLI, a Castle member, a
 counterparty, a recovery share holder, and a library integrator.
 
-There is no user-facing CLI yet. `crates/keytog-cli/src/main.rs` is a placeholder;
-the final command surface and exit-code contract are Phase 5 work. The current
-"user" is a library consumer or test author.
+The Phase 5/6 CLI is the user surface (`crates/keytog-cli`). It exposes
+`vault init` and `vault checkpoint`; `doctor` and `status`; Town
+`publish`/`verify`/`list`; Castle `write`/`add-member`/`add-device`/
+`revoke-member`/`revoke-device`/`rotate`/`grant`/`verify`/`list`/`read`; Keep
+`write`/`add-device`/`revoke-device`/`rotate`/`verify`/`list`/`read`/`recover`/
+`resplit`/`rebuild-index`/`shred`; `backup create`/`verify`; `restore` and
+`restore drill`; Space `create`/`policy`/`members`/`delete`; and `sync`.
 
 What exists today:
 
-- Town records, TAK/Publisher signing, hash-chained entries, `TownHead`, and the
-  incremental verifier.
-- A local anchor log, `TownRepository`, and the six hostile-PDS mutations.
-- `StorageAdapter` implementations for memory, local directories, hostile PDS,
-  and a public PDS.
-- The blocking upload MIME/reseal gate.
-- `tck-frame/v1` chunk sealing/opening, bucket padding, and AAD checks.
-- Shamir 3-of-5 recovery shares with set IDs and a `pk_recovery` check.
+- Town, Castle, and Keep records, keys, envelopes, grants, encrypted indexes,
+  auditors, fixed write cadence, and jitter.
+- Local, memory, hostile, public-PDS, Space, and S3 storage adapters.
+- Backup and restore over records plus content-addressed blobs, with manifests,
+  CID checks, sample decryption, and a restore drill.
+- Recovery-share generation, `keep recover`, and `keep resplit` for a lost or
+  compromised share set. Re-split does not require any old share.
+- OAuth 2.1 + DPoP, the Space compatibility matrix, the adversarial harness,
+  fuzz-corpus replay, and the release gate.
+- Frozen exit codes `0`–`9`, typed confirmation phrases, owner-only key and
+  share files, and a non-TTY refusal path that never prompts.
 
-What does not exist yet:
+Current limits that matter to the guardrails below:
 
-- Castle and Keep writes, grants, revocation, and encrypted indexes.
-- The Spaces adapter and space credentials.
-- The CLI, onboarding, recovery ceremony, backup/restore flow, and restore drill.
-- External anchoring, multi-replica sync, and OAuth/DPoP.
+- Town, Castle, and Keep CLI commands read and write the local replica. PDS and
+  Space publication paths exist in `keytog-atproto` but are not yet wired
+  through those zone commands.
+- `dev.keytog.*` remains a placeholder. Writes are blocked by default unless
+  the vault was initialized with `--allow-placeholder-namespace`, and every
+  write then prints a prominent warning.
+- `keep shred` is refused until terminal replication fencing is defined.
+- A fresh device with a new signer still cannot be enrolled from shares alone.
 
-The register uses status labels such as `API`, `P3`, `P4`, `P5`, `Docs`, and
-`Accepted`, sometimes in combination. `API` means the current library refuses
-the bad state. It does not mean a future CLI will present the refusal well.
+The register uses status labels such as `API`, `P3`, `P4`, `P5`, `CLI`, `Docs`,
+and `Accepted`, sometimes in combination. `API` means the library refuses the
+bad state. `CLI` means the command path itself refuses or warns; it does not
+mean the refusal has been validated with human participants.
 
 ## Out of scope
 
@@ -163,9 +176,9 @@ flow before a public beta.
 
 | ID | Mistake | Consequence | Guardrail / detection | Risk | Status |
 | --- | --- | --- | --- | --- | --- |
-| B1 | Publishing private data to Town | Public, permanent disclosure. | Explicit zone argument; a "readable by anyone" preview; no silent default. | S1/H | Docs; CLI missing |
+| B1 | Publishing private data to Town | Public, permanent disclosure. | Explicit zone argument; a "readable by anyone" preview; no silent default. | S1/H | CLI: required `--zone town` + warning |
 | B2 | Assuming a zone name means encryption | Plaintext in Town, or a Castle/Keep write that never encrypts. | Show "encrypted / not encrypted" before the write; private zones accept sealed objects only. | S1/M | P3/P4 |
-| B3 | Assuming a Space is confidential | The Space host and anyone with a credential can read the bytes. | Copy says "access control, not confidentiality"; encryption happens before upload. | S1/M | Docs |
+| B3 | Assuming a Space is confidential | The Space host and anyone with a credential can read the bytes. | Copy says "access control, not confidentiality"; encryption happens before upload. | S1/M | CLI + Docs |
 | B4 | Putting Castle/Keep records in the public repo with plaintext metadata | Filenames, sizes, recipients, or timing leak even when the body is encrypted. | Random rkey, no public `createdAt`, encrypted index, no filename in the record. | S2/M | P3/P4 |
 | B5 | Mixing work, family, and principal data in one vault | The wrong audience gets a key or a grant. | Separate vault/repo per context; show the vault name and DID on every write. | S2/M | Docs |
 | B6 | Putting an object in the wrong zone | Over-sharing or self-lockout; the AAD binds the zone. | Zone is part of the sealed object context; reject cross-zone opens; show the zone in the prompt. | S2/M | API |
@@ -178,7 +191,7 @@ flow before a public beta.
 | ID | Mistake | Consequence | Guardrail / detection | Risk | Status |
 | --- | --- | --- | --- | --- | --- |
 | C1 | Publishing an entry before the manifest and genesis head exist | Failed or partial initialization. | Atomic `initialize`; preflight manifest and head; refuse append without a verified head. | S2/H | API |
-| C2 | Publishing with the `dev.keytog.*` placeholder namespace | Records are not production data and may be ignored or invalid later. | Hard block production writes while the namespace is a placeholder; banner in `--status`. | S2/H | Convention only |
+| C2 | Publishing with the `dev.keytog.*` placeholder namespace | Records are not production data and may be ignored or invalid later. | Hard block production writes while the namespace is a placeholder; banner in `--status`. | S2/H | CLI hard block (exit `2`) |
 | C3 | Using the wrong TAK or a Publisher that is not delegated | Write rejected; or a false belief that the Publisher can sign the manifest. | Writer checks the signer role; Publisher cannot sign a manifest. | S3/M | API |
 | C4 | Two writers, or a manifest update while a writer is running | Lost update, duplicate entry rkey, or a head that no longer matches. | One writer per repo; quiesce on manifest changes; lock and compare-and-swap. | S2/M | Phase 2 rule |
 | C5 | Backdating `issuedAt` or assuming it proves signing time | Historical signatures can be made to look earlier than they were. | Do not claim trusted time; external timestamp or witness in Phase 5. | S2/M | Docs; P5 |
@@ -190,7 +203,7 @@ flow before a public beta.
 | C11 | Treating the local anchor as tamper-proof | An attacker with write access to the anchor file can rewrite history. | Owner-only file, `O_NOFOLLOW`, backup; external anchoring in Phase 5. | S2/M | API/ Docs |
 | C12 | Using `importRepo` or a CAR import as a client-signed migration | The PDS re-signs commits and historical signatures are not preserved. | Do not promise client-signed migration on a hosted PDS; use the documented export/restore path. | S2/M | Docs |
 | C13 | Using local time or a timezone for `createdAt`/`issuedAt` | Wrong timestamps, failed delegation windows, confusing history. | UTC RFC 3339; reject invalid times; display UTC or the local equivalent clearly. | S3/M | API |
-| C14 | Publishing a payload with nested ATProto blob objects | Town writer rejects it; media workflow is not supported yet. | Reject at the CLI boundary with a clear "Town media is not implemented" message. | S3/M | API |
+| C14 | Publishing a payload with nested ATProto blob objects | Town writer rejects it; media workflow is not supported yet. | Reject at the CLI boundary with a clear "Town media is not implemented" message. | S3/M | CLI/API (exit `4`) |
 | C15 | Overwriting the manifest or head with `put_record` when a create was intended | Lost history or a head/manifest mismatch. | Use atomic writes; require explicit replacement; compare the current CID. | S1/L | API partly |
 | C16 | Reusing one Publisher key across unrelated Towns | A delegated write for one vault can be attempted against another; the vault binding catches it, but the key's blast radius is wider. | One Publisher per Town; display the vault and Publisher fingerprint; rotate on context change. | S2/M | API/Docs |
 
@@ -225,15 +238,15 @@ flow before a public beta.
 | E5 | Mixing shares from different splits | Combine fails with a set mismatch. | Set ID in every share; `combine` rejects mixed sets. | S3/M | API |
 | E6 | Supplying all shares when the threshold is 3 | `combine` requires exactly the threshold, so 5 shares fail. | CLI says "provide exactly k shares"; accept a chosen subset; explain. | S3/H | API behavior |
 | E7 | Using the wrong `pk_recovery` or skipping the check | A forged or mistyped share can yield a wrong seed. | `combine` checks the reconstructed seed against `pk_recovery`. | S1/L | API |
-| E8 | Assuming rotating the Keep epoch invalidates old shares | Shares recover `K_root`, not one epoch; a compromised share set is still a problem. | Explain recovery-key rotation and re-split; do not imply epoch rotation revokes shares. | S1/M | P4/Docs |
-| E9 | Crypto-shredding `K_root` by accident | Permanent, including backups. | Separate command; typed confirmation; list affected shares and backups; no silent default. | S1/L | P4 |
+| E8 | Assuming rotating the Keep epoch invalidates old shares | Shares recover `K_root`, not one epoch; a compromised share set is still a problem. | Explain recovery-key rotation and re-split; do not imply epoch rotation revokes shares. | S1/M | CLI re-split + Docs |
+| E9 | Crypto-shredding `K_root` by accident | Permanent, including backups. | Separate command; typed confirmation; list affected shares and backups; no silent default. | S1/L | P4; shred disabled |
 | E10 | Recovering on a compromised device | The reconstructed seed or decrypted Keep leaks. | Recommend a clean offline device; warn; do not auto-open the Keep after recovery. | S1/M | P4/Docs |
 | E11 | Assuming a recovery quorum can read every Keep object | Recovery unlocks the epoch; it does not mean the shares hold plaintext. | Explain the key path; show "recovery only" in the role matrix. | S2/M | Docs |
 | E12 | Assuming a lost device loses access to old objects | It keeps what it already decrypted. | Rotate the epoch; say "future objects only". | S1/M | P4 |
 | E13 | Adding a new device but wrapping to a stale device key | The new device cannot open the Keep; the old one may still. | Device enrollment with key fingerprint; verify the new device opens a test object. | S2/M | P4 |
 | E14 | Not telling heirs or share holders how recovery works | The quorum exists but cannot be used when needed. | Printed recovery instructions, holder list, scheduled drill. | S1/M | Docs |
 | E15 | Deriving `K_root` from a passphrase | Offline dictionary attack against the public `pk_recovery`. | Only a random 256-bit seed; the CLI never accepts a passphrase as the root. | S1/L | API |
-| E16 | Printing a share to a network printer or terminal scrollback | Secret exposure. | File output with owner-only permissions; no stdout; explicit "this is secret" warning. | S1/M | CLI missing |
+| E16 | Printing a share to a network printer or terminal scrollback | Secret exposure. | File output with owner-only permissions; no stdout; explicit "this is secret" warning. | S1/M | CLI: 0600 files, 0700 directory |
 | E17 | Reusing one `K_root` or recovery key across vaults | One recovery compromise or mistaken share set affects every vault. | One root and one `pk_recovery` per vault; display the vault ID with every share set. | S1/L | P4/Docs |
 
 ### F. Encryption, files, and blobs
@@ -246,7 +259,7 @@ flow before a public beta.
 | F4 | Truncating, reordering, or mixing chunks | Open fails; a partial object may be mistaken for a complete one. | AAD binds chunk index, count, dummy flag, object, zone, epoch, and nonce. | S2/M | API |
 | F5 | Uploading a blob and waiting before creating the record | Temporary blobs are garbage-collected. | Upload-then-reference helper; no delay; retry from the start. | S2/M | API helper |
 | F6 | Creating a record before the blob exists | Missing blob; broken object. | Enforce upload-then-record order; verify the blob CID before the record. | S2/M | API helper |
-| F7 | Backing up records only | Every ciphertext blob is missing on restore. | Backup includes a separate blob pass; restore drill verifies CIDs. | S1/H | P5 |
+| F7 | Backing up records only | Every ciphertext blob is missing on restore. | Backup copies and inventories blobs before records; restore drills verify CIDs. | S1/H | CLI/API |
 | F8 | Treating `export_repo` as a verified CAR | The bytes are untrusted until commit/MST verification lands. | Do not claim verification; Phase 5 restore drill verifies. | S2/M | API/ Docs |
 | F9 | Assuming the exact file size is hidden | The padded bucket reveals a range; a bucket of 4 means 3 or 4. | Show the bucket range, not "size hidden"; docs. | S2/H | Docs |
 | F10 | Assuming write timing is hidden | Commit `rev` and firehose `time` remain visible; jitter does not hide a session. | Fixed cadence and jitter are Phase 3/4; document the accepted leak. | S2/M | P3/P4 |
@@ -264,7 +277,7 @@ flow before a public beta.
 | ID | Mistake | Consequence | Guardrail / detection | Risk | Status |
 | --- | --- | --- | --- | --- | --- |
 | G1 | Treating the PDS as a backup | Account deletion or operator loss removes the only copy. | Three-replica model; backup command; docs. | S1/H | Docs |
-| G2 | Taking a records-only CAR backup | Blobs are not in the CAR. | Backup wizard includes `listBlobs` and a separate blob pass. | S1/H | P5 |
+| G2 | Taking a records-only CAR backup | Blobs are not in the CAR. | Backup inventories records and blobs and copies both; a records-only CAR is not a backup. | S1/H | CLI/API |
 | G3 | Never testing a restore | A backup that has never been restored is not a backup. | Scheduled restore drill; random-sample decrypt and hash compare. | S1/M | P5 |
 | G4 | Restoring into the wrong repo DID or vault | Refused, or data is placed in the wrong identity. | Local adapter metadata check; CLI preflight and explicit destination. | S2/M | API/CLI |
 | G5 | Importing a PDS CAR as a local record archive, or the reverse | The formats are not interchangeable. | Distinct types and commands; docs. | S3/M | API/Docs |
@@ -284,21 +297,21 @@ flow before a public beta.
 | --- | --- | --- | --- | --- | --- |
 | H1 | Passing a secret in argv | Shell history, process list, or CI logs expose it. | Secret from a protected file or stdin; reject secret flags; redact. | S1/H | CLI missing |
 | H2 | Putting a secret in an environment variable or committed `.env` | Leaks through process environments, backups, or git. | Protected file with owner-only permissions; no secret env by default. | S1/M | CLI missing |
-| H3 | Prompting when stdin is not a TTY | Hangs automation or consumes the next input line. | No prompt when stdin is not a TTY; require `--yes` or explicit flags. | S2/H | CLI missing |
+| H3 | Prompting when stdin is not a TTY | Hangs automation or consumes the next input line. | No prompt when stdin is not a TTY; require `--yes` or explicit flags. | S2/H | CLI (typed phrase, no prompt) |
 | H4 | Ignoring the exit code or parsing stderr as data | Automation reports success on a failed or partial write. | Documented exit codes; data on stdout, diagnostics on stderr. | S2/H | CLI missing |
 | H5 | Printing plaintext or secret material to stdout | Logs, scrollback, and pipes capture it. | No plaintext/secret on stdout; output to a file or TTY with warning. | S1/M | CLI missing |
 | H6 | Running from the wrong directory with relative paths | Overwrites the wrong replica, anchor, or output file. | Resolve and show absolute paths; refuse ambiguous defaults. | S2/M | CLI missing |
 | H7 | Running as root or the wrong user | Files become unreadable or over-privileged. | Warn on root; owner-only files; explicit service user. | S2/M | Docs |
 | H8 | Following a symlink for the anchor or local replica | Redirects a write to an attacker path. | `O_NOFOLLOW`; reject symlink roots and parent dirs. | S2/L | API |
 | H9 | Running two commands against the same writer | Duplicate rkey, lost update, or partial state. | Lock file; one writer; compare-and-swap. | S2/M | Phase 2 rule |
-| H10 | Habitually passing `--force` or `--yes` | Destructive actions become muscle memory. | No global force; high-risk commands require a typed phrase or a separate step. | S1/M | CLI missing |
+| H10 | Habitually passing `--force` or `--yes` | Destructive actions become muscle memory. | No global force; high-risk commands require a typed phrase or a separate step. | S1/M | CLI typed phrases |
 | H11 | Too many confirmations, so the user stops reading | A dangerous action is accepted blindly. | Reserve confirmations for irreversible or public actions; make the consequence specific. | S2/H | UX |
 | H12 | Copy-pasting the wrong DID, key, rkey, or share | Wrong recipient or unrecoverable data. | Show fingerprints/checksums; validate syntax; select from a verified list. | S1/M | CLI missing |
 | H13 | Using test keys or fixtures against real data | Fake records, failed verification, or a false sense of security. | Environment banner; refuse test keys for production namespaces. | S2/L | Docs |
 | H14 | Interrupting a multi-record write | Partial state if the adapter is not atomic. | Atomic batches and journals; resume or roll back cleanly. | S2/M | API |
 | H15 | Running an old binary against a new format | Misparse or an invalid write. | Version min/max; `--version`; explicit format migration. | S2/M | P5 |
 | H16 | Posting a log or error report containing a token | Credential exposure. | Redact known tokens; strip control characters; length-bound messages. | S1/M | API |
-| H17 | Disabling write validation for the placeholder namespace in production | Invalid records or writes the PDS will not serve. | Production config guard; hard block `dev.keytog.*`. | S2/M | P5 |
+| H17 | Disabling write validation for the placeholder namespace in production | Invalid records or writes the PDS will not serve. | Production config guard; hard block `dev.keytog.*`. | S2/M | CLI hard block |
 
 ### I. Mental-model and permission errors
 
@@ -309,7 +322,7 @@ flow before a public beta.
 | I3 | Assuming the Town Publisher can read Castle or Keep | The Publisher signs public entries only. | Role matrix and command boundaries. | S2/M | Docs |
 | I4 | Assuming the TAK can read Castle or Keep | The TAK is a Town authority key, not a zone key. | Role matrix; separate keys in the CLI. | S2/M | Docs |
 | I5 | Treating "Castle member" as "family" for every object | Over-sharing. | Object-level access list; whole-Castle is explicit. | S1/M | P3 |
-| I6 | Treating a Space as encryption | The host still sees the bytes it serves. | Copy and UI: "access control, not confidentiality". | S1/M | Docs |
+| I6 | Treating a Space as encryption | The host still sees the bytes it serves. | Copy and UI: "access control, not confidentiality". | S1/M | CLI + Docs |
 | I7 | Treating recovery shares as a Castle vote | Recovery is a 3-of-5 key quorum, not a membership policy. | Explain R2; separate recovery command. | S2/M | Docs |
 | I8 | Treating revocation as deletion | Revocation is forward-only; old data remains readable by whoever already has it. | Say "future access"; show the old-object limit. | S1/H | P3/P4 |
 | I9 | Confusing "delete record" with "crypto-shred" | Deleting a record may remove a blob; crypto-shredding destroys keys permanently. | Separate commands and warnings; different confirmation levels. | S1/M | P4 |
@@ -341,10 +354,10 @@ flow before a public beta.
 | ID | Mistake | Consequence | Guardrail / detection | Risk | Status |
 | --- | --- | --- | --- | --- | --- |
 | K1 | Using the pre-alpha build for real secrets | Data loss or disclosure; no audit. | Prominent banner; refuse production mode until a release flag is set. | S1/H | Docs |
-| K2 | Using `dev.keytog.*` NSIDs in production | Non-production namespace; records may be ignored or invalid. | Hard block; production namespace configuration check. | S2/H | Convention |
+| K2 | Using `dev.keytog.*` NSIDs in production | Non-production namespace; records may be ignored or invalid. | Hard block; production namespace configuration check. | S2/H | CLI hard block (exit `2`) |
 | K3 | Using `MemoryAdapter` or `HostilePdsAdapter` as production storage | Data is not durable or is intentionally mutated. | Type/config guard; explicit test-only flag. | S2/L | Docs |
 | K4 | Mixing binary, format, or schema versions | Misparse or invalid records. | Version negotiation; min/max format; migration command. | S2/M | P5 |
-| K5 | Assuming Spaces is stable, audited, or confidential | Alpha behavior changes; the host reads bytes. | Status chip, docs, encryption before upload. | S1/M | Docs |
+| K5 | Assuming Spaces is stable, audited, or confidential | Alpha behavior changes; the host reads bytes. | Status chip, docs, encryption before upload. | S1/M | CLI + Docs |
 | K6 | Trusting stale documentation or old examples | Wrong commands or wrong assumptions. | Versioned docs; `--version`; examples tested in CI. | S3/M | Docs |
 | K7 | Ignoring dependency advisories | Known vulnerability. | `cargo deny`; daily advisory job; release notes. | S1/L | CI |
 | K8 | Assuming a self-hosted PDS is trusted | A self-hosted PDS is still a host; keys stay client-side. | Same threat model; no key custody on the PDS. | S2/M | Docs |
@@ -522,8 +535,37 @@ At minimum, add integration tests for these user-failure paths:
 
 ## Usability validation
 
-Run task-based tests with technical non-experts once the Phase 4 flows exist.
-Do not ask "is this clear?" Ask the user to complete the task, then observe.
+### Automated task suite (6.C4, 2026-11-26)
+
+`crates/keytog-cli/tests/usability.rs` drives the real binary as a subprocess.
+It is seven tasks, one for each guardrail cluster in the top 15. Every
+assertion is observable CLI behavior: exit code, stdout/stderr text, JSON
+fields, file modes, and post-command state. Run it with:
+
+```sh
+cargo test -p keytog-cli --locked --test usability
+```
+
+| Task | Command path | Observed result (2026-11-26) | Finding |
+| --- | --- | --- | --- |
+| T1 Town disclosure | `town publish` | Missing `--zone` and `--zone keep` exit `1`; `--zone town` prints "Readable by anyone on the network"; a nested blob payload exits `4`. | Zone was optional on a public write. Fixed: `town publish` now requires `--zone town`. |
+| T2 Space choice | `vault init --storage space --pds-url https://bsky.social --space-did <did>` | Selects `space`, prints the exact caveat, records `spaceDid`; `--storage space` on an unsupported host exits `2` with no vault. | None. |
+| T3 Placeholder gate | `vault init` and six write paths | Init without `--allow-placeholder-namespace` exits `2`; flagged init, Town/Castle/Keep writes, Keep rotate, checkpoint, and backup create each print the prominent warning. Read-only commands stay silent. | Write warning had also appeared on reads. Fixed with the read-only session path. |
+| T4 Non-TTY confirmation | `keep rotate` | Missing phrase exits `1` in under 10 s with stdin null and no prompt; the exact phrase rotates to epoch 2. | None. |
+| T5 Owner-only recovery | `vault init`, `keep recover` | Share directory `0700`, shares `0600`, stdout/stderr contain no share payload or root seed; recovery from three shares reports one epoch. | None. |
+| T6 Lost-share re-split | `keep resplit ... --confirm "resplit keep recovery"` | After deleting every old share, the re-split succeeds, writes a new `0700` generation with `0600` shares, updates the vault pin, leaves `keep verify` at epoch 2 with `rollbackChecked: true`, and two new shares recover both epochs. | None; the old shares are not read. |
+| T7 Backup completeness | `backup create`, `backup verify` | Reports nonzero `records` and `blobs`, writes a `0600` manifest with both inventories, prints the CID-verified contract, and verify returns `true`. | Consequence text wrongly said records-only (#99). Fixed; see `docs/reference/keep.md` and issue #99. |
+
+The integration also fixed the `castle verify` summary that labelled the grant
+count as `items` (#100). It now reports `grants` and does not claim a citem
+count; tests cover one citem with zero grants and zero citems with one grant.
+
+### Moderated human sessions (future)
+
+Run task-based tests with technical non-experts when the PDS/Space write paths
+are wired through the zone commands. Do not ask "is this clear?" Ask the
+participant to complete the task, then observe. Cover the manual recovery and
+rotation-key tasks that the automated suite cannot exercise:
 
 1. Set up a vault and remove the PDS from `rotationKeys`.
 2. Generate five recovery shares, distribute three, and destroy the working

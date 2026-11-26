@@ -172,6 +172,6 @@ keytog --vault "$VAULT" --signer-file "$SIGNER" vault checkpoint --zone town
   leaving the PDS key in place. Keep protected, independent backups and test
   them.
 - **No keytog automation.** Detection is a manual PLC query, and remediation is
-  a manual PLC operation. The Phase 5 CLI does not inspect or edit
+  a manual PLC operation. The current CLI does not inspect or edit
   `rotationKeys`; the usability question about automatic detection remains
   open in `plans/USER-MISTAKES.md`.

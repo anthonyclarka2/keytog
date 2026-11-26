@@ -12,17 +12,16 @@ authenticated containers.
 
 ## Status
 
-Phases 0 through 4 are complete. The Phase 5 implementation has landed in
-`dev`; its live-profile and hardening gates remain open in
-`plans/ROADMAP.md`. Phase 6 is in progress: the adversarial harness, S3 R-2
-replica, `pk_recovery` re-split, Space compatibility default, usability tasks,
-and release gate are tracked in `plans/PHASE-6.md`; this slice adds the
-documentation and release workflow. Phase status is recorded in
-`plans/ROADMAP.md`.
+Phases 0 through 5 are complete. Phase 6 is implemented as of 2026-11-26: the
+adversarial harness, fuzz-corpus replay, S3 R-2 replica, `pk_recovery` re-split,
+Space compatibility default, task-based usability suite, and release gate have
+landed. The workspace suite is 927 passed plus 3 ignored live-profile tests.
+Residual live-profile and follow-up gaps are tracked in issues #101–#107 and
+recorded in `plans/ROADMAP.md`.
 
 The CLI reads and writes a local replica for Town, Castle, and Keep. The PDS and
 Space adapters exist in `keytog-atproto`, but the zone commands do not upload to
-them in Phase 5. Principal decisions D1–D10 were confirmed on 2026-11-03 and are
+them yet. Principal decisions D1–D10 were confirmed on 2026-11-03 and are
 recorded in `CONTEXT.md`. Pre-alpha: wire formats, record schemas, and command
 names may change.
 
@@ -35,8 +34,9 @@ The release gate is `.github/workflows/release.yml` on `v*` tags. It blocks the
 release while the CLI still compiles the `dev.keytog` placeholder namespace and
 runs the format, lint, test, check, rustdoc, `cargo deny`, MSRV 1.90, and
 release-build gates. It uses no secrets and does not publish artifacts.
-`--production` currently refuses placeholder writes; the Phase 6
-`--allow-placeholder-namespace` vault flag is planned, not shipped.
+`--production` refuses placeholder writes. A vault must be initialized with
+`--allow-placeholder-namespace` before it can write `dev.keytog.*` records, and
+every such write prints a prominent warning.
 
 Read the detail before making any deployment decision:
 
@@ -147,8 +147,8 @@ policy. `.github/workflows/advisories.yml` rechecks advisories daily.
 - `plans/UPSTREAM-ISSUES.md` — dependency defects and their filing status.
 - `plans/upstream-reports/` — filed upstream reports, links, and archived bodies.
 - `plans/PHASE-0.md` through `plans/PHASE-5.md` — phase plans;
-  `plans/PHASE-6.md` and `plans/PHASE-6-SPLIT.md` — current Phase 6 plan and
-  three-track split.
+  `plans/PHASE-6.md` and `plans/PHASE-6-SPLIT.md` — Phase 6 implementation,
+  deviations, and the six-branch execution record.
 - `plans/PHASE-2-SPLIT.md` — the Phase 2 two-track split and cross-track
   contracts.
 - `crates/keytog-atproto/tests/live_pds.rs` — ignored live-PDS smoke test; it
