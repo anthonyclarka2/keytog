@@ -37,7 +37,7 @@ pub use error::{KeepAuditError, KeepError};
 pub use genesis::KeepGenesis;
 pub use head::{
     DEFAULT_MAX_DEVICES, KeepDevice, KeepHead, KeepHistoryLimits, MAX_HISTORY_DEVICES,
-    VerifiedKeepHead,
+    MAX_SUPERSEDED_RECOVERY_KEYS, SupersededRecoveryKey, VerifiedKeepHead,
 };
 pub use id::{KEEP_ID_TEXT_LEN, KeepId};
 pub use index::{
@@ -50,7 +50,7 @@ pub use payload::{
     KEEP_PAYLOAD_MAGIC, KeepPayloadHeader, MAX_KEEP_HEADER_LEN, MAX_KEEP_KIND_LEN,
     MAX_KEEP_MEDIA_TYPE_LEN, MAX_KEEP_NAME_LEN,
 };
-pub use recovery::{recover_all_epochs, recover_latest_epoch};
+pub use recovery::{ResplitPlan, plan_resplit, recover_all_epochs, recover_latest_epoch};
 pub use rotation::{KeepDeviceAdditionPlan, KeepRotation};
 pub use shred::{KeepShredPlan, MAX_KEEP_SHRED_RECORDS, MAX_KEEP_SHRED_WRITES};
 
