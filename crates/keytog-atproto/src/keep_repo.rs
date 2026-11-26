@@ -20,9 +20,10 @@ use keytog_core::keep::{
     KENVELOPE_TYPE, KITEM_TYPE, KeepAuditReport, KeepAuditor, KeepCheckpointStatus, KeepEpochLink,
     KeepError, KeepHead, KeepHistoryLimits, KeepId, KeepIndex, KeepIndexEntry, KeepIndexPayloadV1,
     KeepPayloadHeader, KeepShredPlan, KeepTrustPin, Kenvelope, Kitem, MAX_KEEP_INDEX_ENTRIES,
-    MAX_KEEP_SHRED_RECORDS, MAX_KEEP_SHRED_WRITES, SINGLETON_RKEY, VerifiedKeepHead, resolve_epoch,
+    MAX_KEEP_SHRED_RECORDS, MAX_KEEP_SHRED_WRITES, ResplitPlan, SINGLETON_RKEY, VerifiedKeepHead,
+    resolve_epoch,
 };
-use keytog_core::keys::{EpochKey, ObjectDek};
+use keytog_core::keys::{EpochKey, ObjectDek, XWingPublicKey};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use zeroize::Zeroizing;
@@ -135,6 +136,7 @@ pub struct KeepState {
     envelopes: Vec<Kenvelope>,
     epoch_links: Vec<KeepEpochLink>,
     chain: Vec<KeepHead>,
+    chain_pins: Vec<KeepTrustPin>,
     limits: KeepLoadLimits,
 }
 
@@ -203,7 +205,12 @@ impl KeepState {
         &'a self,
         trust_pin: &'a KeepTrustPin,
     ) -> Result<VerifiedKeepHead<'a>, StorageError> {
-        verified_chain(&self.chain, trust_pin, &self.limits.history_limits())
+        verified_chain(
+            &self.chain,
+            &self.chain_pins,
+            trust_pin,
+            &self.limits.history_limits(),
+        )
     }
 
     /// Requires proven continuity back to both local checkpoints.
@@ -652,7 +659,8 @@ impl KeepRepository {
         if chain.len() > limits.max_head_chain {
             return Err(StorageError::ResourceLimit);
         }
-        let verified = verified_chain(&chain, trust_pin, &limits.history_limits())?;
+        let chain_pins = chain_pins(trust_pin, &chain)?;
+        let verified = verified_chain(&chain, &chain_pins, trust_pin, &limits.history_limits())?;
 
         let envelopes: Vec<Kenvelope> = load_records(
             adapter,
@@ -767,6 +775,7 @@ impl KeepRepository {
             envelopes,
             epoch_links,
             chain,
+            chain_pins,
             limits: *limits,
         })
     }
@@ -852,6 +861,152 @@ impl KeepRepository {
         head_store
             .append(&StoredKeepHead::from_verified(
                 update.head.clone(),
+                new_cid,
+                &new_verified,
+            )?)
+            .await
+    }
+
+    /// Commits one recovery-key re-split: new epoch link, new envelopes,
+    /// deletion of every old recovery envelope, and the `keepHead` CAS, then
+    /// appends the successor head to the local checkpoint.
+    ///
+    /// The plan is re-checked against the loaded state: its successor head must
+    /// be the direct re-split successor of the state head, every staged record
+    /// must verify under the new trust pin, and the deletion set must name
+    /// exactly the live recovery envelopes. The post-resplit record set is
+    /// audited before the first write. A failing batch leaves the old head and
+    /// old recovery envelopes intact.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] for a revision-less adapter,
+    /// [`StorageError::Conflict`] for a stale head or index, a Keep
+    /// verification or audit error for an invalid plan, and adapter or
+    /// checkpoint errors.
+    pub async fn resplit_recovery<A, H>(
+        adapter: &A,
+        old_trust_pin: &KeepTrustPin,
+        head_store: &H,
+        old_state: &CheckedKeepState<'_>,
+        plan: &ResplitPlan,
+    ) -> Result<(), StorageError>
+    where
+        A: StorageAdapter,
+        H: KeepHeadStore + ?Sized,
+    {
+        let old = old_state.state();
+        let old_verified = old.verified_head(old_trust_pin)?;
+        if plan.updated_head.prev() != Some(old.head_cid()) {
+            return Err(KeepError::PrevMismatch.into());
+        }
+        let new_verified = plan
+            .updated_head
+            .verified_with_limits(&plan.new_trust_pin, &old.limits.history_limits())?;
+        new_verified.check_resplit_successor(&old_verified, &plan.new_trust_pin)?;
+        for envelope in &plan.envelopes {
+            envelope.verify(&plan.new_trust_pin, &new_verified)?;
+        }
+        plan.epoch_link.verify(&plan.new_trust_pin, &new_verified)?;
+
+        // The deletion set must be exactly the live recovery envelopes; a
+        // missing or extra entry would delete a record that is not there (the
+        // adapter rejects the batch) or leave an old recovery key live.
+        let live_recovery: BTreeSet<KeepId> = old
+            .envelopes()
+            .iter()
+            .filter(|envelope| envelope.is_recovery())
+            .map(Kenvelope::rkey)
+            .collect();
+        let planned_deletes: BTreeSet<KeepId> = plan
+            .delete_recovery_envelope_rkeys
+            .iter()
+            .copied()
+            .collect();
+        if planned_deletes.len() != plan.delete_recovery_envelope_rkeys.len()
+            || planned_deletes != live_recovery
+        {
+            return Err(KeepError::HeadMismatch.into());
+        }
+
+        let mut envelopes: Vec<Kenvelope> = old
+            .envelopes()
+            .iter()
+            .filter(|envelope| !planned_deletes.contains(&envelope.rkey()))
+            .cloned()
+            .collect();
+        envelopes.extend(plan.envelopes.iter().cloned());
+        let mut epoch_links = old.epoch_links().to_vec();
+        epoch_links.retain(|link| link.rkey() != plan.epoch_link.rkey());
+        epoch_links.push(plan.epoch_link.clone());
+        KeepAuditor::audit(
+            &plan.new_trust_pin,
+            &new_verified,
+            None,
+            None,
+            &envelopes,
+            &epoch_links,
+            old.index(),
+        )?
+        .require_clean()?;
+
+        let mut writes = Vec::with_capacity(
+            plan.envelopes.len() + plan.delete_recovery_envelope_rkeys.len() + 2,
+        );
+        for envelope in &plan.envelopes {
+            writes.push(RecordWrite::Create {
+                collection: KENVELOPE_TYPE.to_string(),
+                rkey: envelope.rkey().to_text(),
+                value: serde_json::to_value(envelope)?,
+            });
+        }
+        writes.push(RecordWrite::Create {
+            collection: KEEP_EPOCH_LINK_TYPE.to_string(),
+            rkey: plan.epoch_link.rkey().to_text(),
+            value: serde_json::to_value(&plan.epoch_link)?,
+        });
+        for rkey in &plan.delete_recovery_envelope_rkeys {
+            writes.push(RecordWrite::Delete {
+                collection: KENVELOPE_TYPE.to_string(),
+                rkey: rkey.to_text(),
+            });
+        }
+        writes.push(RecordWrite::Put {
+            collection: KEEP_HEAD_TYPE.to_string(),
+            rkey: SINGLETON_RKEY.to_string(),
+            value: serde_json::to_value(&plan.updated_head)?,
+        });
+        if writes.len() > MAX_KEEP_UPDATE_RECORDS {
+            return Err(StorageError::ResourceLimit);
+        }
+
+        let revision = adapter.repo_revision().await?.ok_or(StorageError::Config(
+            "Keep mutations require a revision-capable adapter",
+        ))?;
+        ensure_live_records(adapter, old.head_cid(), old.index_cid()).await?;
+        adapter.apply_writes_at(Some(&revision), &writes).await?;
+
+        let new_cid = plan.updated_head.record_cid()?.to_string();
+        let live_head = adapter
+            .get_record(KEEP_HEAD_TYPE, SINGLETON_RKEY)
+            .await?
+            .ok_or(StorageError::NotFound)?;
+        if live_head.cid != new_cid {
+            return Err(StorageError::CidMismatch);
+        }
+        for rkey in &plan.delete_recovery_envelope_rkeys {
+            if adapter
+                .get_record(KENVELOPE_TYPE, &rkey.to_text())
+                .await?
+                .is_some()
+            {
+                return Err(KeepError::DeleteNotApplied.into());
+            }
+        }
+
+        head_store
+            .append(&StoredKeepHead::from_verified(
+                plan.updated_head.clone(),
                 new_cid,
                 &new_verified,
             )?)
@@ -1458,19 +1613,76 @@ fn at_uri(trust_pin: &KeepTrustPin, collection: &str, rkey: &str) -> String {
     format!("at://{}/{collection}/{rkey}", trust_pin.repository_did())
 }
 
+fn pin_for_head(trust_pin: &KeepTrustPin, head: &KeepHead) -> Result<KeepTrustPin, StorageError> {
+    let pk = XWingPublicKey::try_from(head.pk_recovery().as_slice())
+        .map_err(|_| KeepError::InvalidPublicKey)?;
+    Ok(KeepTrustPin::new(
+        trust_pin.repository_did(),
+        trust_pin.vault_id(),
+        &pk,
+        trust_pin.principal_device_did_key(),
+    )?)
+}
+
+fn chain_pins(
+    trust_pin: &KeepTrustPin,
+    chain: &[KeepHead],
+) -> Result<Vec<KeepTrustPin>, StorageError> {
+    chain
+        .iter()
+        .map(|head| pin_for_head(trust_pin, head))
+        .collect()
+}
+
+/// Replays a contiguous head chain, accepting one recovery-key re-split
+/// transition at a time.
+///
+/// The returned view borrows `pins`, so callers keep the derived pins alive for
+/// as long as the view is used.
+fn replay_chain<'a>(
+    chain: &'a [KeepHead],
+    pins: &'a [KeepTrustPin],
+    limits: &KeepHistoryLimits,
+) -> Result<VerifiedKeepHead<'a>, StorageError> {
+    if chain.len() != pins.len() {
+        return Err(StorageError::MalformedArchive);
+    }
+    let mut previous: Option<VerifiedKeepHead<'a>> = None;
+    for (head, pin) in chain.iter().zip(pins) {
+        let Some(verified) = &previous else {
+            previous = Some(head.verified_with_limits(pin, limits)?);
+            continue;
+        };
+        if head.head_seq() < verified.head_seq() {
+            return Err(KeepError::HeadRollback.into());
+        }
+        if head.head_seq() == verified.head_seq() {
+            if head.record_cid()? != verified.head().record_cid()? {
+                return Err(KeepError::HeadEquivocation.into());
+            }
+            continue;
+        }
+        previous = Some(if head.pk_recovery() == verified.head().pk_recovery() {
+            head.verified_successor_with_limits(pin, verified, limits)?
+        } else {
+            head.verified_resplit_successor_with_limits(pin, verified, limits)?
+        });
+    }
+    previous.ok_or(StorageError::NotFound)
+}
+
 fn verified_chain<'a>(
     chain: &'a [KeepHead],
+    pins: &'a [KeepTrustPin],
     trust_pin: &'a KeepTrustPin,
     limits: &KeepHistoryLimits,
 ) -> Result<VerifiedKeepHead<'a>, StorageError> {
-    let mut previous: Option<VerifiedKeepHead<'a>> = None;
-    for head in chain {
-        previous = Some(match &previous {
-            None => head.verified_with_limits(trust_pin, limits)?,
-            Some(verified) => head.verified_successor_with_limits(trust_pin, verified, limits)?,
-        });
+    let verified = replay_chain(chain, pins, limits)?;
+    // The caller's pin is the current trust root. A local chain may retain
+    // older recovery keys, but its tip must name the pin the caller supplied.
+    if verified.head().pk_recovery().as_slice() != trust_pin.pk_recovery_bytes() {
+        return Err(KeepError::RecoveryKeyMismatch.into());
     }
-    let verified = previous.ok_or(StorageError::NotFound)?;
     Ok(match epoch_start_seq(chain) {
         Some(start) => verified.with_epoch_start(start),
         None => verified,
@@ -1523,13 +1735,24 @@ fn build_chain(
     }
     if tail_seq.checked_add(1) == Some(remote_seq) {
         {
-            // Bind the successor proof before the chain is moved.
-            let tail_verified = verified_chain(&local_heads, trust_pin, &limits.history_limits())?;
-            remote.verified_successor_with_limits(
-                trust_pin,
-                &tail_verified,
-                &limits.history_limits(),
-            )?;
+            // Bind the successor proof before the chain is moved. A checkpoint
+            // that predates a re-split still verifies under its own derived pin.
+            let pins = chain_pins(trust_pin, &local_heads)?;
+            let tail_verified = replay_chain(&local_heads, &pins, &limits.history_limits())?;
+            let next_pin = pin_for_head(trust_pin, remote)?;
+            if remote.pk_recovery() == tail_verified.head().pk_recovery() {
+                remote.verified_successor_with_limits(
+                    &next_pin,
+                    &tail_verified,
+                    &limits.history_limits(),
+                )?;
+            } else {
+                remote.verified_resplit_successor_with_limits(
+                    &next_pin,
+                    &tail_verified,
+                    &limits.history_limits(),
+                )?;
+            }
         }
         let mut chain = local_heads;
         chain.push(remote.clone());

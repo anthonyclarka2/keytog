@@ -15,9 +15,10 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use keytog_core::keep::{
-    KeepError, KeepHead, KeepHeadCheckpoint, KeepIndex, KeepIndexCheckpoint, KeepTrustPin,
-    VerifiedKeepHead,
+    KeepError, KeepHead, KeepHeadCheckpoint, KeepHistoryLimits, KeepIndex, KeepIndexCheckpoint,
+    KeepTrustPin, VerifiedKeepHead,
 };
+use keytog_core::keys::XWingPublicKey;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
@@ -326,46 +327,88 @@ fn validate_appended_head(
     candidate: &StoredKeepHead,
     trust_pin: &KeepTrustPin,
 ) -> Result<(), KeepError> {
-    let Some((tail, prefix)) = existing.split_last() else {
-        candidate.head.verified(trust_pin)?;
-        return Ok(());
-    };
-    if tail.head.head_seq() == candidate.head.head_seq() {
-        if tail.cid == candidate.cid {
-            return Ok(());
-        }
-        return Err(KeepError::HeadEquivocation);
+    if let Some(tail) = existing.last()
+        && tail.head.head_seq() == candidate.head.head_seq()
+    {
+        return if tail.cid == candidate.cid {
+            Ok(())
+        } else {
+            Err(KeepError::HeadEquivocation)
+        };
     }
-    let mut previous: Option<VerifiedKeepHead<'_>> = None;
-    for entry in prefix.iter().chain(std::iter::once(tail)) {
-        previous = Some(match &previous {
-            None => entry.head.verified(trust_pin)?,
-            Some(verified) => entry.head.verified_successor(trust_pin, verified)?,
-        });
-    }
-    let previous = previous.ok_or(KeepError::InvalidSequence)?;
-    candidate.head.verified_successor(trust_pin, &previous)?;
+    let mut heads: Vec<KeepHead> = existing.iter().map(|stored| stored.head.clone()).collect();
+    heads.push(candidate.head.clone());
+    let pins = chain_pins(trust_pin, &heads)?;
+    replay_chain(&heads, &pins, &KeepHistoryLimits::default())?;
     Ok(())
 }
 
-fn replay_heads(parsed: &[StoredKeepHead], trust_pin: &KeepTrustPin) -> Result<(), StorageError> {
-    let mut previous: Option<VerifiedKeepHead<'_>> = None;
-    for stored in parsed {
-        let Some(prev) = previous else {
-            previous = Some(stored.head.verified(trust_pin)?);
+/// Derives the recovery pin for one head from the store's fixed trust identity.
+///
+/// A checkpoint may span a recovery-key re-split, so each line is verified
+/// under the pin its own signed `pkRecovery` names. Vault, repository, and
+/// principal device remain bound to the store pin.
+fn pin_for_head(trust_pin: &KeepTrustPin, head: &KeepHead) -> Result<KeepTrustPin, KeepError> {
+    let pk = XWingPublicKey::try_from(head.pk_recovery().as_slice())
+        .map_err(|_| KeepError::InvalidPublicKey)?;
+    KeepTrustPin::new(
+        trust_pin.repository_did(),
+        trust_pin.vault_id(),
+        &pk,
+        trust_pin.principal_device_did_key(),
+    )
+}
+
+fn chain_pins(
+    trust_pin: &KeepTrustPin,
+    heads: &[KeepHead],
+) -> Result<Vec<KeepTrustPin>, KeepError> {
+    heads
+        .iter()
+        .map(|head| pin_for_head(trust_pin, head))
+        .collect()
+}
+
+/// Replays a head chain, accepting a recovery-key re-split transition.
+fn replay_chain<'a>(
+    heads: &'a [KeepHead],
+    pins: &'a [KeepTrustPin],
+    limits: &KeepHistoryLimits,
+) -> Result<Option<VerifiedKeepHead<'a>>, KeepError> {
+    if heads.len() != pins.len() {
+        return Err(KeepError::InvalidHistory);
+    }
+    let mut previous: Option<VerifiedKeepHead<'a>> = None;
+    for (head, pin) in heads.iter().zip(pins) {
+        let Some(verified) = &previous else {
+            previous = Some(head.verified_with_limits(pin, limits)?);
             continue;
         };
-        if stored.head.head_seq() < prev.head_seq() {
-            return Err(KeepError::HeadRollback.into());
+        if head.head_seq() < verified.head_seq() {
+            return Err(KeepError::HeadRollback);
         }
-        if stored.head.head_seq() == prev.head_seq() {
-            if stored.cid != prev.head().record_cid()?.to_string() {
-                return Err(KeepError::HeadEquivocation.into());
+        if head.head_seq() == verified.head_seq() {
+            if head.record_cid()? != verified.head().record_cid()? {
+                return Err(KeepError::HeadEquivocation);
             }
             continue;
         }
-        previous = Some(stored.head.verified_successor(trust_pin, &prev)?);
+        previous = Some(if head.pk_recovery() == verified.head().pk_recovery() {
+            head.verified_successor_with_limits(pin, verified, limits)?
+        } else {
+            head.verified_resplit_successor_with_limits(pin, verified, limits)?
+        });
     }
+    Ok(previous)
+}
+
+fn replay_heads(parsed: &[StoredKeepHead], trust_pin: &KeepTrustPin) -> Result<(), StorageError> {
+    let heads: Vec<KeepHead> = parsed.iter().map(|stored| stored.head.clone()).collect();
+    if heads.is_empty() {
+        return Ok(());
+    }
+    let pins = chain_pins(trust_pin, &heads)?;
+    replay_chain(&heads, &pins, &KeepHistoryLimits::default())?;
     Ok(())
 }
 
