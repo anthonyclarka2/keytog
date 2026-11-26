@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="380" viewBox="0 0 960 380" role="img" aria-labelledby="t d"><title id="t">Account access levels</title><desc id="d">Both accounts can enter public Town and pass Castle as members. Ash stops there. River continues through the independent Keep check.</desc><rect width="960" height="380" fill="#faf7ee"/><g font-family="Helvetica,Arial,sans-serif" fill="#243633">
+<text x="32" y="48" font-size="32" font-weight="700">Account access levels</text>
+<rect x="236" y="85" width="218" height="240" rx="8" fill="#dfebe3"/>
+<text x="252" y="124" font-size="25" font-weight="700">Town</text>
+<text x="252" y="154" font-size="18" font-weight="400">Public entry</text>
+<rect x="468" y="85" width="218" height="240" rx="8" fill="#f6e1bb"/>
+<text x="484" y="124" font-size="25" font-weight="700">Castle</text>
+<text x="484" y="154" font-size="18" font-weight="400">Member access</text>
+<rect x="700" y="85" width="218" height="240" rx="8" fill="#e4dfef"/>
+<text x="716" y="124" font-size="25" font-weight="700">Keep</text>
+<text x="716" y="154" font-size="18" font-weight="400">Principal access</text>
+<text x="32" y="223" font-size="20" font-weight="700">@ash.example</text>
+<path d="M254 230v-25h18v25" stroke="#486256" fill="none" stroke-width="3"/>
+<text x="286" y="223" font-size="18" font-weight="400">Enter</text>
+<text x="419" y="223" font-size="22" font-weight="400">→</text>
+<path d="M486 230v-25h18v25" stroke="#486256" fill="none" stroke-width="3"/>
+<text x="518" y="223" font-size="18" font-weight="400">Member</text>
+<text x="721" y="223" font-size="18" font-weight="400">No access</text>
+<text x="32" y="288" font-size="20" font-weight="700">@river.example</text>
+<path d="M254 295v-25h18v25" stroke="#486256" fill="none" stroke-width="3"/>
+<text x="286" y="288" font-size="18" font-weight="400">Enter</text>
+<text x="419" y="288" font-size="22" font-weight="400">→</text>
+<path d="M486 295v-25h18v25" stroke="#486256" fill="none" stroke-width="3"/>
+<text x="518" y="288" font-size="18" font-weight="400">Member</text>
+<text x="651" y="288" font-size="22" font-weight="400">→</text>
+<path d="M718 295v-25h18v25" stroke="#486256" fill="none" stroke-width="3"/>
+<text x="750" y="288" font-size="18" font-weight="400">Principal</text>
+</g></svg>
