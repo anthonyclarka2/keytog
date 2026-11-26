@@ -829,8 +829,8 @@ mod tests {
     use keytog_core::town::Bytes;
 
     use crate::vault::{
-        PLACEHOLDER_NAMESPACE, VAULT_VERSION, VaultConfig, open_vault, stage_vault_replace,
-        write_new_vault,
+        PLACEHOLDER_NAMESPACE, StoragePlacement, VAULT_VERSION, VaultConfig, open_vault,
+        stage_vault_replace, write_new_vault,
     };
 
     const REPOSITORY: &str = "did:plc:abcdefghijklmnopqrstuvwx";
@@ -872,6 +872,9 @@ mod tests {
             repository_did: REPOSITORY.into(),
             pds_url: "https://example.invalid".into(),
             space_did: None,
+            storage: StoragePlacement::Public,
+            storage_fallback_reason: None,
+            allow_placeholder_namespace: true,
             namespace: PLACEHOLDER_NAMESPACE.into(),
             tak_did_key: "did:key:zDnae".into(),
             principal_device_did_key: "did:key:zDnaf".into(),
