@@ -11,7 +11,7 @@ edition = "2024"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
 authors = ["The keytog Authors"]
-description = "Cryptographic personal data management and sharing on ATProto"
+# Each crate keeps its own `description`; a workspace default would be unused.
 publish = false
 
 [workspace.dependencies]
