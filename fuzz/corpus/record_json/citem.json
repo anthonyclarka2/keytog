@@ -1,0 +1,1 @@
+{"$type":"dev.keytog.citem","vaultId":"11111111-1111-1111-1111-111111111111","zone":"castle","rkey":"aaaaaaaaaaaaaaaaaaaaaaaaaa","objectId":"bbbbbbbbbbbbbbbbbbbbbbbbbb","epoch":1,"blobs":[],"wrappedDek":{"$bytes":"AA=="},"senderDeviceId":"cccccccccccccccccccccccccc","senderHeadSeq":1,"signatures":[]}

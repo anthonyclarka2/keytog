@@ -1,5 +1,8 @@
 [workspace]
 members = ["crates/keytog-core", "crates/keytog-atproto", "crates/keytog-cli"]
+# `fuzz/` is a standalone cargo-fuzz crate. Keeping it out of the workspace
+# stops libfuzzer-sys from entering Cargo.lock, `cargo deny`, and MSRV gates.
+exclude = ["fuzz"]
 resolver = "3"
 
 [workspace.package]
