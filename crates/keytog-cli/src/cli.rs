@@ -439,6 +439,9 @@ pub enum KeepCommand {
     /// Recover Keep epochs from an exact threshold share subset.
     Recover(KeepRecoverArgs),
     /// Re-split the recovery key and rotate the Keep epoch.
+    ///
+    /// Uses the principal device's current epoch key and does not require any
+    /// old recovery shares.
     #[command(after_help = EXIT_HELP)]
     Resplit(KeepResplitArgs),
     /// Rebuild the `KIP1` index after an interrupted session.
@@ -560,7 +563,7 @@ pub struct KeepZoneArgs {
 /// Arguments for `keep resplit`.
 #[derive(Debug, Args)]
 pub struct KeepResplitArgs {
-    /// Directory holding the current share set; receives a new generation.
+    /// Output directory for the new share generation; existing files are ignored.
     #[arg(long)]
     pub share_dir: PathBuf,
     /// New recovery threshold.

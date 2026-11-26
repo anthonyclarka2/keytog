@@ -8,7 +8,7 @@ use keytog_core::castle::{DeviceSigningKey, DeviceWrapKey, JitterPolicy};
 use keytog_core::container::{chunk_count_for_len, padded_chunk_count};
 use keytog_core::keep::{
     KeepCadence, KeepDevice, KeepId, KeepIndexEntry, KeepIndexPayloadV1, KeepPayloadHeader,
-    plan_resplit, recover_all_epochs, recover_latest_epoch,
+    plan_resplit, recover_all_epochs,
 };
 use keytog_core::keys::{EpochKey, ObjectDek, RootSeed};
 use keytog_core::shamir::Share;
@@ -446,7 +446,7 @@ async fn resplit(
     vault_path: &std::path::Path,
 ) -> Result<(), CliError> {
     consequence(
-        "Replaces the recovery key and rotates the Keep epoch. Old shares stop opening future epochs; retain them until the new set is verified.",
+        "Replaces the recovery key and rotates the Keep epoch. Old shares are not needed and remain valid only for historical epochs. Retain them until the new set is verified.",
     );
     validate_resplit_args(args)?;
     let state = session.keep_state().await?;
@@ -457,20 +457,10 @@ async fn resplit(
             "keep resplit requires the principal device signer",
         ));
     }
+    // The principal device already holds the current epoch key. Old shares are
+    // deliberately not read: a lost-share runbook must work when fewer than a
+    // threshold of old shares survive.
     let current_epoch_key = session.keep_epoch_key(&state)?;
-    let old_shares = select_share_set(&args.share_dir)?;
-    let recovery_envelope = state
-        .envelopes()
-        .iter()
-        .find(|envelope| envelope.is_recovery() && envelope.epoch() == verified.epoch())
-        .ok_or_else(|| CliError::verification("no recovery envelope for the current epoch"))?;
-    let recovered =
-        recover_latest_epoch(&old_shares, &session.keep_pin, recovery_envelope, &verified)?;
-    if recovered.expose_secret() != current_epoch_key.expose_secret() {
-        return Err(CliError::verification(
-            "the old share set does not recover the current epoch key",
-        ));
-    }
 
     let next_epoch = verified
         .epoch()
@@ -619,43 +609,6 @@ fn holder_reports(holders: &[String]) -> Vec<HolderReport> {
             holder: holder.clone(),
         })
         .collect()
-}
-
-/// Reads the on-disk share directory and selects one complete set.
-///
-/// Exactly one set must be present. Shares for the set's own threshold are
-/// returned in participant order.
-fn select_share_set(directory: &std::path::Path) -> Result<Vec<Share>, CliError> {
-    let available = read_share_files(directory)?;
-    if available.is_empty() {
-        return Err(CliError::verification("no recovery shares found"));
-    }
-    let mut groups: std::collections::BTreeMap<(u8, u8, [u8; 4]), Vec<Share>> =
-        std::collections::BTreeMap::new();
-    for share in available.into_values() {
-        groups
-            .entry((share.threshold(), share.count(), share.set_id()))
-            .or_default()
-            .push(share);
-    }
-    if groups.len() != 1 {
-        return Err(CliError::config(
-            "multiple recovery share sets in the directory",
-        ));
-    }
-    let (_, mut shares) = groups
-        .into_iter()
-        .next()
-        .ok_or_else(|| CliError::verification("no recovery shares found"))?;
-    shares.sort_by_key(Share::id);
-    let threshold = shares.first().map(Share::threshold).unwrap_or_default();
-    if shares.len() < usize::from(threshold) {
-        return Err(CliError::verification(
-            "not enough shares to recover the current epoch key",
-        ));
-    }
-    shares.truncate(usize::from(threshold));
-    Ok(shares)
 }
 
 async fn rebuild_index(session: &VaultSession, dry_run: bool) -> Result<(), CliError> {

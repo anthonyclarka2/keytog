@@ -200,6 +200,73 @@ async fn open_stores(setup: &Setup, pin: &KeepTrustPin) -> (FileKeepHeadStore, F
 }
 
 #[tokio::test]
+async fn resplit_commits_from_the_current_epoch_key_alone() {
+    let setup = setup().await;
+    let pin = setup.genesis.pin().clone();
+    let (head_store, index_store) = open_stores(&setup, &pin).await;
+    let state = KeepRepository::load_state(
+        &setup.adapter,
+        &pin,
+        &head_store,
+        &index_store,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("state");
+    let checked = state.require_checked().expect("checked");
+    let verified = state.verified_head(&pin).expect("verified");
+
+    // The caller supplies the current epoch key and never reads the old share
+    // set (a lost-share re-split must not need a threshold of old shares).
+    let plan = plan_resplit(
+        &verified,
+        &pin,
+        &signing(3),
+        &state.head().record_cid().expect("cid"),
+        setup.genesis.epoch_key(),
+        EpochKey::generate(2).expect("epoch"),
+        &RootSeed::generate().expect("root"),
+        state.envelopes(),
+        3,
+        5,
+    )
+    .expect("plan");
+    KeepRepository::resplit_recovery(&setup.adapter, &pin, &head_store, &checked, &plan)
+        .await
+        .expect("resplit");
+
+    drop(head_store);
+    drop(index_store);
+    let (new_head_store, new_index_store) = open_stores(&setup, &plan.new_trust_pin).await;
+    let new_state = KeepRepository::load_state(
+        &setup.adapter,
+        &plan.new_trust_pin,
+        &new_head_store,
+        &new_index_store,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("post-resplit state");
+    assert_eq!(new_state.head().epoch(), 2);
+    let new_verified = new_state
+        .verified_head(&plan.new_trust_pin)
+        .expect("new head");
+    let recovery_envelope = new_state
+        .envelopes()
+        .iter()
+        .find(|envelope| envelope.is_recovery())
+        .expect("recovery envelope");
+    let latest = recover_latest_epoch(
+        &plan.new_shares[..3],
+        &plan.new_trust_pin,
+        recovery_envelope,
+        &new_verified,
+    )
+    .expect("new shares recover the new epoch");
+    assert_eq!(latest.epoch(), 2);
+}
+
+#[tokio::test]
 async fn resplit_commits_new_records_and_deletes_old_recovery_envelopes() {
     let setup = setup().await;
     let pin = setup.genesis.pin().clone();

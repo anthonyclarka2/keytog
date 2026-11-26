@@ -677,28 +677,10 @@ fn keep_resplit_rotates_recovery_and_writes_a_new_generation() {
 }
 
 #[test]
-fn keep_resplit_refuses_missing_shares_and_unchecked_state() {
+fn keep_resplit_refuses_unchecked_state() {
     let dir = TestDir::new();
     let (vault, signer) = init(&dir);
     let shares = dir.path().join("shares");
-    for id in [3, 4, 5] {
-        fs::remove_file(shares.join(format!("share-{id}.json"))).expect("remove share");
-    }
-    let resplit = run(
-        &vault,
-        &signer,
-        &[
-            "keep",
-            "resplit",
-            "--share-dir",
-            shares.to_str().expect("path"),
-        ],
-    );
-    assert_eq!(code(&resplit), 4, "{}", stderr(&resplit));
-    let verify = run(&vault, &signer, &["keep", "verify"]);
-    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
-    assert!(stdout(&verify).contains("\"epoch\": 1"));
-
     // An unchecked head cannot be re-split.
     fs::remove_file(dir.path().join("replica/keep.head.jsonl")).expect("remove head log");
     let resplit = run(
@@ -715,6 +697,101 @@ fn keep_resplit_refuses_missing_shares_and_unchecked_state() {
     let verify = run(&vault, &signer, &["keep", "verify"]);
     assert_eq!(code(&verify), 0, "{}", stderr(&verify));
     assert!(stdout(&verify).contains("\"epoch\": 1"));
+}
+
+#[test]
+fn keep_resplit_works_when_every_old_share_is_lost() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let shares = dir.path().join("shares");
+    let vault_before: serde_json::Value =
+        serde_json::from_slice(&fs::read(&vault).expect("vault")).expect("json");
+    let old_pk = vault_before["pkRecovery"]
+        .as_str()
+        .expect("old pk")
+        .to_string();
+
+    // The lost-share runbook: no old shares survive. The directory only holds
+    // an unrelated file, and the principal device still holds the epoch key.
+    for entry in fs::read_dir(&shares).expect("shares") {
+        let path = entry.expect("entry").path();
+        if path.extension().and_then(|extension| extension.to_str()) == Some("json") {
+            fs::remove_file(path).expect("remove share");
+        }
+    }
+    fs::write(shares.join("README.txt"), b"old shares lost").expect("note");
+
+    let resplit = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "resplit",
+            "--share-dir",
+            shares.to_str().expect("path"),
+            "--threshold",
+            "2",
+            "--count",
+            "3",
+            "--holder",
+            "alice",
+            "--holder",
+            "bob",
+            "--holder",
+            "carol",
+        ],
+    );
+    assert_eq!(code(&resplit), 0, "{}", stderr(&resplit));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&resplit)).expect("report json");
+    assert_eq!(report["epoch"], 2);
+    assert_eq!(report["threshold"], 2);
+    assert_eq!(report["count"], 3);
+    let generation = PathBuf::from(report["shareDirectory"].as_str().expect("share generation"));
+    for id in 1..=3 {
+        let file = generation.join(format!("share-{id}.json"));
+        assert!(file.is_file(), "share {id}");
+        let mode = fs::metadata(&file)
+            .expect("share metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    // The unrelated file is left alone.
+    assert_eq!(
+        fs::read(shares.join("README.txt")).expect("note"),
+        b"old shares lost"
+    );
+
+    let vault_after: serde_json::Value =
+        serde_json::from_slice(&fs::read(&vault).expect("vault")).expect("json");
+    assert_ne!(vault_after["pkRecovery"], old_pk);
+    assert_eq!(vault_after["recoveryThreshold"], 2);
+    assert_eq!(vault_after["recoveryShareCount"], 3);
+
+    let verify = run(&vault, &signer, &["keep", "verify"]);
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+    let verify_report: serde_json::Value =
+        serde_json::from_str(&stdout(&verify)).expect("verify json");
+    assert_eq!(verify_report["epoch"], 2);
+    assert_eq!(verify_report["rollbackChecked"], true);
+
+    let recover = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "recover",
+            "--share-dir",
+            generation.to_str().expect("path"),
+            "--share-id",
+            "1",
+            "--share-id",
+            "2",
+        ],
+    );
+    assert_eq!(code(&recover), 0, "{}", stderr(&recover));
+    assert!(stdout(&recover).contains("\"epochsRecovered\": 2"));
 }
 
 #[test]
