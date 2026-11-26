@@ -21,6 +21,7 @@ pub mod lock;
 pub mod mime;
 pub mod oauth;
 pub mod pds;
+pub mod s3;
 pub mod space;
 pub mod storage;
 pub mod sync;
@@ -75,6 +76,7 @@ pub use oauth::{
     space_scope,
 };
 pub use pds::{PdsConfig, PdsTimeouts, PublicPdsAdapter, ResponseLimits, extract_atproto_repo_key};
+pub use s3::{S3Limits, S3ReplicaAdapter, S3ReplicaConfig, S3Timeouts};
 pub use space::{
     CASTLE_SPACE_TYPE, KEEP_SPACE_TYPE, SPACE_MATRIX_BRANCH_COMMIT, SPACE_MATRIX_CHECKED_DATE,
     SPACE_MATRIX_CHECKED_UNIX, SPACE_MATRIX_MAX_AGE_SECONDS, SPACE_MATRIX_TARGET_RELEASE_DATE,
