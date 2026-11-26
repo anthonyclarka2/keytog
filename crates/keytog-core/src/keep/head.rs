@@ -331,8 +331,8 @@ impl<'a> VerifiedKeepHead<'a> {
     ///
     /// The pin fields other than `pkRecovery` must match the previous head's
     /// pin. This checks structure and signer authorization; it does not
-    /// re-verify signature bytes. Call [`Self::verified_resplit_successor`] or
-    /// [`KeepHead::verify`] under `new_trust_pin` first.
+    /// re-verify signature bytes. Call [`KeepHead::verified_resplit_successor`]
+    /// or [`KeepHead::verify`] under `new_trust_pin` first.
     ///
     /// # Errors
     ///
