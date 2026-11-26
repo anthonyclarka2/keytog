@@ -589,15 +589,31 @@ fn keep_resplit_rotates_recovery_and_writes_a_new_generation() {
     let generation = PathBuf::from(report["shareDirectory"].as_str().expect("share generation"));
     assert!(generation.is_dir());
     for id in 1..=5 {
-        assert!(
-            generation.join(format!("share-{id}.json")).is_file(),
-            "share {id}"
-        );
+        let file = generation.join(format!("share-{id}.json"));
+        assert!(file.is_file(), "share {id}");
+        let mode = fs::metadata(&file)
+            .expect("share metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "share {id} must be owner-only");
     }
+    let generation_mode = fs::metadata(&generation)
+        .expect("generation metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(generation_mode, 0o700);
     for id in 1..=3 {
         // The original generation is never overwritten.
         assert!(shares.join(format!("share-{id}.json")).is_file());
     }
+    let vault_mode = fs::metadata(&vault)
+        .expect("vault metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(vault_mode, 0o600);
 
     let vault_after: serde_json::Value =
         serde_json::from_slice(&fs::read(&vault).expect("vault")).expect("json");
