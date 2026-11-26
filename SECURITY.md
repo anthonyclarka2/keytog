@@ -6,12 +6,42 @@
 audited. **Do not use it to protect real secrets, production accounts, or other
 people's data.**
 
-Phase 2 implements public Town records and local Town storage. Phase 3
-implements the Castle head, envelopes, PUK and epoch chains, items, grants,
-auditor, repository, and fixed-cadence session executor; Keep (the
-principal-only zone) is not implemented. Known-answer tests (KATs) show format
+Phases 0 through 4 are complete. The Phase 5 implementation has landed in
+`dev` with live-profile and hardening gates still open: the container, Town,
+Castle, Keep, backup/restore/sync, OAuth 2.1 with DPoP, the Space adapter, and
+the CLI. Phase 6 is in progress; the adversarial harness, S3 replica,
+`pk_recovery` re-split, Space compatibility default, and usability suite are
+planned in `plans/PHASE-6.md`; this change adds the documentation and release
+workflow. The CLI reads and writes a local replica for Town, Castle, and Keep;
+PDS and Space publication paths exist in `keytog-atproto` but are not wired
+through those zone commands. Known-answer tests (KATs) show format
 compatibility with the named references; they do not prove the absence of
 implementation flaws.
+
+## Production readiness
+
+No version is production-ready. The release workflow
+(`.github/workflows/release.yml`) blocks `v*` tags while the CLI compiles the
+`dev.keytog` placeholder namespace and runs the full gates, `cargo deny`, MSRV
+1.90, and a release build. The current CLI refuses `--production` while the
+placeholder is compiled in; the Phase 6 `--allow-placeholder-namespace` vault
+flag is planned, not shipped.
+
+Read the detail pages before deploying anything:
+
+- [`docs/posture/production-readiness.md`](docs/posture/production-readiness.md)
+  — release gate, reproducible-build note, and the pre-production checklist.
+- [`docs/posture/leaks.md`](docs/posture/leaks.md) — timing, forward-only
+  revocation, crypto-shred limits, computational recovery, and
+  placeholder-namespace posture.
+- [`docs/reference/town.md`](docs/reference/town.md),
+  [`docs/reference/castle.md`](docs/reference/castle.md), and
+  [`docs/reference/keep.md`](docs/reference/keep.md) — per-zone readers,
+  writers, host visibility, pins, epochs, grants, recovery, and device-loss
+  behavior.
+- [`docs/runbooks/README.md`](docs/runbooks/README.md) — incident response for
+  lost device, lost recovery share, compromised Publisher, compromised TAK,
+  and a PDS in `rotationKeys`.
 
 ## Supported versions
 
@@ -80,9 +110,47 @@ bounty.
   not checkpointed; local write access can rewrite the log.
 - Castle `senderHeadSeq` is self-asserted. A removed device can create a new
   envelope or citem claiming an older sequence and still verify as a historical
-  sender. Readers must display the author, claimed sequence, and current
-  membership; preventing old-key writes needs re-encryption or a trusted
-  append-only log.
+  sender. The same historical-sender limitation applies to Keep records that
+  claim an earlier `senderHeadSeq`. Readers must display the author, claimed
+  sequence, and current membership; preventing old-key writes needs
+  re-encryption or a trusted append-only log.
+- Castle and Keep revocation is forward-only. A removed member or device keeps
+  the epoch keys and objects it already held. `keep resplit` (planned Phase 6)
+  protects epochs `>= e + 1`; it does not re-encrypt or revoke epochs `<= e`,
+  and old shares can still decrypt historical ciphertext if the attacker has
+  it. `docs/posture/leaks.md` records the exact claim.
+- Commit `rev` and firehose `time` remain visible for every write. Fixed write
+  cadence and jitter blur when a session happened, not whether it happened.
+  There is no constant-rate cover traffic. Phase 3/4 "zero bits" claims cover
+  plaintext and key material, not timing. Castle heads expose membership,
+  device public keys, PUK generations, and epochs; Keep heads expose the device
+  set, `pkRecovery`, and superseded recovery keys. Envelopes and grants expose
+  recipient IDs.
+- Crypto-shredding is a library operation. `keep shred` is refused by the Phase
+  5 CLI until terminal replication fencing is implemented. A shred removes the
+  key path in the repository it operates on; it does not reach PDS copies,
+  Space host copies, S3 replicas, backups, snapshots, or keys and plaintext
+  held elsewhere. It is not secure erase.
+- Keep recovery is computational against a public-key attacker. `pk_recovery`
+  is public; the intended XWing margin is about 128-bit post-quantum and
+  about 128-bit classical, not a formal proof. Fewer than the threshold shares
+  reveal nothing information-theoretically. A sub-threshold share holder is not
+  a computational attacker.
+- The Phase 5 CLI has no clean-device Keep recovery path. `keep recover`
+  verifies a share subset and reports recovered epochs, but it needs the
+  existing vault and a signer matching `principal_device_did_key`. A fresh
+  signer cannot open the session, and no command enrolls a new device from
+  shares alone. Keep a protected offline copy of the signer material and test
+  the recovery plan.
+- The CLI operates on the local replica for Town, Castle, and Keep. The PDS and
+  Space adapters exist in `keytog-atproto`, but the zone commands do not upload
+  to them in Phase 5. A local write is not a remote publication.
+- `keep resplit` and `supersededPkRecovery` are planned Phase 6 behavior. They
+  are not implemented in this worktree; do not run or document them as shipped
+  commands.
+- Castle sender authentication, fixed write cadence, and timing jitter landed in
+  Phase 3. Keep sender authentication, fixed write cadence, and timing jitter
+  landed in Phase 4. Town timestamps are public by design.
 - The local replica and the anchor/Castle/Keep checkpoint files take an
   exclusive advisory interprocess lock for the lifetime of the open adapter or
   store (`<root>/.keytog-lock` and `<path>.lock`, owner-only, `O_NOFOLLOW`). A
@@ -138,13 +206,14 @@ bounty.
   LtHash digest). Do not claim a verified restore from raw bytes before that
   check runs; the adapter does not request `Accept-Signature` or perform a
   DID-document refresh retry.
-- Castle sender authentication, fixed write cadence, and timing jitter landed in
-  Phase 3. Keep sender authentication, fixed write cadence, and timing jitter are
-  Phase 4. Town timestamps are public by design.
 - Town payloads are public and caller-supplied. There is no EXIF or location
   scrubber; a future media writer must add one.
-- `dev.keytog.*` NSIDs are placeholders. Production Town writes are blocked by
-  convention until the namespace is replaced; do not publish them.
+- `dev.keytog.*` NSIDs are placeholders. The Phase 5 CLI refuses `--production`
+  and refuses any namespace other than the compiled placeholder. The Phase 6
+  plan changes this to a default write block with exit code `2` unless the
+  vault is initialized with `--allow-placeholder-namespace`, and
+  `.github/workflows/release.yml` blocks `v*` tags while the constant is
+  `"dev.keytog"`. Do not publish placeholder records as production data.
 - `hpke 0.15.1` X-Wing is used in Base mode. HPKE alone does not authenticate the
   sender; Castle/Keep must add a signature over the envelope before accepting a
   key wrap.

@@ -12,18 +12,45 @@ authenticated containers.
 
 ## Status
 
-Phases 0–3 complete: workspace scaffold, cryptographic known-answer harness,
-`tck-frame/v1` container, adversary byte inspector, `StorageAdapter` adapters
-(memory, local replica, hostile PDS, public PDS), the blocking upload MIME/reseal
-gate, the Town authenticity gate (TAK-signed manifest, delegated Publisher
-entries and `TownHead`, incremental verifier, local anchor log, and
-`TownRepository`), and the Castle/Ramparts gate (TAK-signed head, PUK and epoch
-chains, envelopes, items, grants, auditor, checkpoint, repository, and
-fixed-cadence session executor). Phase 4 (Keep) is next; the user-facing CLI
-lands in Phase 5. Phase status is recorded in `plans/ROADMAP.md`. The 2026-11-17
-Phase 2/3 review fixes closed the pre-Phase-4 window. Pre-alpha: wire formats,
-record schemas, and command names may change. Principal decisions D1–D10 were
-confirmed on 2026-11-03 and are recorded in `CONTEXT.md`.
+Phases 0 through 4 are complete. The Phase 5 implementation has landed in
+`dev`; its live-profile and hardening gates remain open in
+`plans/ROADMAP.md`. Phase 6 is in progress: the adversarial harness, S3 R-2
+replica, `pk_recovery` re-split, Space compatibility default, usability tasks,
+and release gate are tracked in `plans/PHASE-6.md`; this slice adds the
+documentation and release workflow. Phase status is recorded in
+`plans/ROADMAP.md`.
+
+The CLI reads and writes a local replica for Town, Castle, and Keep. The PDS and
+Space adapters exist in `keytog-atproto`, but the zone commands do not upload to
+them in Phase 5. Principal decisions D1–D10 were confirmed on 2026-11-03 and are
+recorded in `CONTEXT.md`. Pre-alpha: wire formats, record schemas, and command
+names may change.
+
+## Production readiness
+
+`keytog` is not production-ready. It is pre-alpha and unaudited. Do not use it
+to protect real secrets, production accounts, or other people's data.
+
+The release gate is `.github/workflows/release.yml` on `v*` tags. It blocks the
+release while the CLI still compiles the `dev.keytog` placeholder namespace and
+runs the format, lint, test, check, rustdoc, `cargo deny`, MSRV 1.90, and
+release-build gates. It uses no secrets and does not publish artifacts.
+`--production` currently refuses placeholder writes; the Phase 6
+`--allow-placeholder-namespace` vault flag is planned, not shipped.
+
+Read the detail before making any deployment decision:
+
+- [`docs/posture/production-readiness.md`](docs/posture/production-readiness.md)
+  - release gate, reproducible-build note, and the pre-production checklist.
+- [`docs/posture/leaks.md`](docs/posture/leaks.md) - timing, forward-only
+  revocation, crypto-shred limits, computational recovery, placeholder
+  namespace, and accepted metadata leaks.
+- [`docs/reference/town.md`](docs/reference/town.md),
+  [`docs/reference/castle.md`](docs/reference/castle.md), and
+  [`docs/reference/keep.md`](docs/reference/keep.md) - who can read and write
+  each zone, what the host sees, and what happens on device loss.
+- [`docs/runbooks/`](docs/runbooks/README.md) - lost device, lost recovery
+  share, compromised Publisher, compromised TAK, and a PDS in `rotationKeys`.
 
 ## Scope
 
@@ -46,9 +73,10 @@ This warning also applies to any account-setup flow, documentation, or
 onboarding material added later.
 
 The PDS is untrusted, Town data is public, verification is client-side, and the
-local anchor is the only rollback check in Phase 2. No external security audit
-has been performed. [`SECURITY.md`](SECURITY.md) lists the full threat model,
-known limitations, and reporting process.
+local Town anchor and Castle/Keep checkpoints are the only rollback checks; they
+are not external witnesses. No external security audit has been performed.
+[`SECURITY.md`](SECURITY.md) lists the full threat model, known limitations, and
+reporting process.
 
 ## Cryptographic baseline
 
@@ -100,8 +128,16 @@ policy. `.github/workflows/advisories.yml` rechecks advisories daily.
 - `docs/index.html` — visual concept guide for the Town / Castle / Keep model,
   ATProto storage, encryption, and permissions, with six selected SVG diagrams
   and an archive of twelve treatments.
+- `docs/reference/` — current zone reference for Town, Castle, and Keep,
+  including readers, writers, host visibility, pins, epochs, grants, recovery,
+  device loss, and accepted leaks.
+- `docs/posture/` — leak assumptions and production-readiness posture, with the
+  release gate and reproducible-build note.
+- `docs/runbooks/` — incident runbooks for lost device, lost recovery share,
+  compromised Publisher, compromised TAK, and a PDS in `rotationKeys`.
 - `ONTOLOGY.md` — canonical terminology for actors, zones, keys, records,
-  storage, formats, and commonly confused terms.
+  storage, formats, and commonly confused terms, including the session,
+  re-split, and S3 replica lifecycles.
 - `CONTEXT.md` — scope, confirmed decisions, non-negotiables.
 - `plans/RESEARCH-atproto-keybase.md` — adversarial review, corrected
   architecture, and evidence.
@@ -110,8 +146,9 @@ policy. `.github/workflows/advisories.yml` rechecks advisories daily.
   CLI, recovery, backup, and destructive flows.
 - `plans/UPSTREAM-ISSUES.md` — dependency defects and their filing status.
 - `plans/upstream-reports/` — filed upstream reports, links, and archived bodies.
-- `plans/PHASE-0.md`, `plans/PHASE-1.md`, `plans/PHASE-2.md` — completed phase
-  plans.
+- `plans/PHASE-0.md` through `plans/PHASE-5.md` — phase plans;
+  `plans/PHASE-6.md` and `plans/PHASE-6-SPLIT.md` — current Phase 6 plan and
+  three-track split.
 - `plans/PHASE-2-SPLIT.md` — the Phase 2 two-track split and cross-track
   contracts.
 - `crates/keytog-atproto/tests/live_pds.rs` — ignored live-PDS smoke test; it
