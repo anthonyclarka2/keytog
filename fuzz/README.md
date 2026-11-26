@@ -1,0 +1,33 @@
+# keytog fuzz targets
+
+`fuzz/` is a standalone cargo-fuzz crate, excluded from the main workspace. It
+never contributes to workspace `Cargo.lock`, `cargo deny`, or MSRV checks.
+
+## Targets
+
+| Target | Parser family |
+| --- | --- |
+| `repo_car` | `keytog_core::car::verify_repo_car` |
+| `star_headers` | `verify_space_repo_star` and the RFC 9421 header verifiers |
+| `record_json` | Town, Castle, and Keep record JSON decoders |
+| `encrypted_headers` | `CKP1`, `KBP1`, and `KIP1` payload headers |
+| `local_archive` | `LocalRecordArchiveV1` import |
+| `backup_manifest` | `BackupManifest` JSON import and validation |
+| `space_oauth_json` | Space policy/member JSON and OAuth scope parsing |
+
+## Corpora
+
+- `corpus/<target>/` holds small deterministic seed inputs.
+- `regressions/<target>/` holds known bad or edge-shaped inputs found by fuzzing.
+- `crates/keytog-core/tests/fuzz_corpus.rs` and
+  `crates/keytog-atproto/tests/fuzz_corpus.rs` replay every checked-in file under
+  `cargo test --workspace --locked` with normal parser limits.
+
+## Running
+
+```sh
+cargo +nightly fuzz run repo_car -- -max_total_time=60 -runs=2000
+```
+
+Nightly smoke runs in `.github/workflows/harness.yml`. A crash is copied into
+`regressions/<target>/` before any fix lands.
