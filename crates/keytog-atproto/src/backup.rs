@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use keytog_core::backup::{
-    BackupBlobEntry, BackupLimits, BackupManifest, BackupRecordEntry, RestoreReport,
+    BackupBlobEntry, BackupLimits, BackupManifest, BackupRecordEntry, EvidenceKey, RestoreReport,
     SampleEvidence, referenced_blob_refs, require_blob_inventory, verify_record_entry_with,
 };
 use keytog_core::castle::{CastleId, Citem, Puk};
@@ -80,8 +80,13 @@ pub struct CastleRestoreVerify<'a> {
     pub member_id: CastleId,
     /// Caller's member PUK.
     pub puk: &'a Puk,
-    /// Independently captured `(rkey, SHA-256(content))` samples.
+    /// Independently captured sample fingerprints.
+    ///
+    /// With [`Self::evidence`] these are generation-bound HMAC-SHA-256 values;
+    /// without it they are raw `SHA-256(content)` test values.
     pub samples: &'a [(String, [u8; 32])],
+    /// Optional key and vault/manifest binding for HMAC samples.
+    pub evidence: Option<EvidenceKey<'a>>,
 }
 
 /// Protected keys and independent sample evidence for a Keep restore.
@@ -90,8 +95,13 @@ pub struct KeepRestoreVerify<'a> {
     pub trust_pin: &'a KeepTrustPin,
     /// Caller's current Keep epoch key.
     pub epoch_key: &'a EpochKey,
-    /// Independently captured `(rkey, SHA-256(content))` samples.
+    /// Independently captured sample fingerprints.
+    ///
+    /// With [`Self::evidence`] these are generation-bound HMAC-SHA-256 values;
+    /// without it they are raw `SHA-256(content)` test values.
     pub samples: &'a [(String, [u8; 32])],
+    /// Optional key and vault/manifest binding for HMAC samples.
+    pub evidence: Option<EvidenceKey<'a>>,
 }
 
 /// Restore verification inputs.
@@ -536,13 +546,23 @@ where
                 &CastleLoadLimits::default(),
             )
             .await?;
-            let evidence = SampleEvidence::verify(
-                ZoneId::Castle,
-                rkey.clone(),
-                object.item().object_id().to_text(),
-                object.content(),
-                expected,
-            )?;
+            let evidence = match castle.evidence {
+                Some(evidence) => SampleEvidence::verify_hmac(
+                    ZoneId::Castle,
+                    rkey.clone(),
+                    object.item().object_id().to_text(),
+                    object.content(),
+                    expected,
+                    &evidence,
+                )?,
+                None => SampleEvidence::verify(
+                    ZoneId::Castle,
+                    rkey.clone(),
+                    object.item().object_id().to_text(),
+                    object.content(),
+                    expected,
+                )?,
+            };
             let sample = evidence
                 .into_verified_sample()
                 .ok_or(StorageError::SampleMismatch)?;
@@ -571,13 +591,23 @@ where
                 &KeepLoadLimits::default(),
             )
             .await?;
-            let evidence = SampleEvidence::verify(
-                ZoneId::Keep,
-                rkey.clone(),
-                object.item().object_id().to_text(),
-                object.content(),
-                expected,
-            )?;
+            let evidence = match keep.evidence {
+                Some(evidence) => SampleEvidence::verify_hmac(
+                    ZoneId::Keep,
+                    rkey.clone(),
+                    object.item().object_id().to_text(),
+                    object.content(),
+                    expected,
+                    &evidence,
+                )?,
+                None => SampleEvidence::verify(
+                    ZoneId::Keep,
+                    rkey.clone(),
+                    object.item().object_id().to_text(),
+                    object.content(),
+                    expected,
+                )?,
+            };
             let sample = evidence
                 .into_verified_sample()
                 .ok_or(StorageError::SampleMismatch)?;

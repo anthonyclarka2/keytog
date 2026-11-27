@@ -241,6 +241,15 @@ chunked authenticated containers).
   suppressed. A crash before journal removal therefore converges to the
   journal's pre-batch state, and a crash after removal finds the deletions
   already durable.
+- Phase 5 backup evidence (#59): `backup create --evidence` writes evidence
+  format v2 with `vaultId`, `manifestCid`, and per-sample HMAC-SHA-256 values
+  instead of plaintext SHA-256 digests. The evidence key is
+  HKDF-SHA-256(TAK seed, info `keytog/evidence/v1`) from the vetted `hkdf`
+  crate (already in the tree through `hpke`) and is held in `Zeroizing`. Each
+  HMAC binds the domain, vault ID, manifest CID, zone, rkey, and
+  SHA-256(content), so a sample cannot be replayed across generations or
+  vaults. Restore validates HMACs in constant time; v1 evidence is rejected.
+  Raw SHA-256 sample mode remains only for unit tests.
 - Phase 5 trusted zone inventory (#56): `PinnedSource::verify` requires each
   zone either to be absent from both the caller's pins and the source or to be
   present in both. A zone head without its pin is `StorageError::Config`; an

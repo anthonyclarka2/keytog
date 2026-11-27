@@ -24,6 +24,9 @@ crc32fast = "1.4.2"
 data-encoding = "2.11.1"
 getrandom = { version = "0.4.3", features = ["sys_rng"] }
 hex = "0.4.3"
+# RFC 5869 HKDF-SHA-256 for the backup evidence key. Already in the tree via
+# `hpke`; the direct dependency makes the KDF boundary explicit.
+hkdf = "0.13.0"
 hmac = "0.13.0"
 # nistp enables DHKEM(P-256, HKDF-SHA256) for Space MAC secret export.
 hpke = { version = "0.15.1", features = ["nistp"] }

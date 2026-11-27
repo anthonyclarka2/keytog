@@ -9,7 +9,7 @@ use keytog_atproto::{
     StorageError, StoreRevision, StoredRecord, TransferVerifyContext, backup_vault, replicas_match,
     restore_vault, sync_replica, verify_backup,
 };
-use keytog_core::backup::{BackupLimits, BackupManifest};
+use keytog_core::backup::{BackupLimits, BackupManifest, EvidenceKey};
 use keytog_core::castle::{
     CastleDevice, CastleHead, CastleId, CastleMember, CastlePayloadHeader, Cenvelope, Citem,
     DeviceEnvelope, DeviceSigningKey, DeviceWrapKey, Puk,
@@ -245,6 +245,7 @@ async fn backup_and_restore_reproduce_every_cid_and_sample() {
             member_id: fixture.member_id,
             puk: &fixture.puk,
             samples: &samples,
+            evidence: None,
         }),
         keep: None,
     };
@@ -256,6 +257,97 @@ async fn backup_and_restore_reproduce_every_cid_and_sample() {
     assert_eq!(report.verified_samples.len(), 1);
     assert_eq!(report.verified_samples[0].rkey, sample_rkey);
     assert_eq!(report.verified_samples[0].zone, ZoneId::Castle);
+}
+
+#[tokio::test]
+async fn restore_rejects_hmac_samples_from_another_key_vault_or_generation() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let (sample_rkey, _) = seeded_source(&fixture, &source).await;
+    let backup = MemoryAdapter::new(REPOSITORY).expect("backup");
+    let manifest = backup_vault(
+        &source,
+        &backup,
+        &transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect("backup");
+
+    let manifest_bytes = manifest.to_json_bytes().expect("manifest bytes");
+    let manifest_cid = atproto_dasl::compute_raw_cid(&manifest_bytes).to_string();
+    let key = [0x42u8; 32];
+    let binding = EvidenceKey::new(&key, "11111111-1111-1111-1111-111111111111", &manifest_cid);
+    let content = b"sample restore content";
+    let hmac = binding
+        .hmac(ZoneId::Castle, &sample_rkey, content)
+        .expect("hmac");
+    let samples = vec![(sample_rkey.clone(), hmac)];
+
+    let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+    let context = RestoreVerifyContext {
+        transfer: transfer(&fixture.pin),
+        castle: Some(CastleRestoreVerify {
+            trust_pin: &fixture.pin,
+            epoch_key: &fixture.epoch_key,
+            member_id: fixture.member_id,
+            puk: &fixture.puk,
+            samples: &samples,
+            evidence: Some(binding),
+        }),
+        keep: None,
+    };
+    restore_vault(&backup, &dest, &manifest, &context, &BackupLimits::DEFAULT)
+        .await
+        .expect("matching HMAC");
+
+    let mut altered = hmac;
+    altered[7] ^= 0x01;
+    let other_key = [0x43u8; 32];
+    let cases = [
+        (
+            "key",
+            EvidenceKey::new(
+                &other_key,
+                "11111111-1111-1111-1111-111111111111",
+                &manifest_cid,
+            ),
+            vec![(sample_rkey.clone(), hmac)],
+        ),
+        (
+            "vault",
+            EvidenceKey::new(&key, "22222222-2222-2222-2222-222222222222", &manifest_cid),
+            vec![(sample_rkey.clone(), hmac)],
+        ),
+        (
+            "generation",
+            EvidenceKey::new(&key, "11111111-1111-1111-1111-111111111111", "bafkreiwrong"),
+            vec![(sample_rkey.clone(), hmac)],
+        ),
+        ("sample", binding, vec![(sample_rkey.clone(), altered)]),
+    ];
+    for (label, wrong_binding, wrong_samples) in cases {
+        let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+        let context = RestoreVerifyContext {
+            transfer: transfer(&fixture.pin),
+            castle: Some(CastleRestoreVerify {
+                trust_pin: &fixture.pin,
+                epoch_key: &fixture.epoch_key,
+                member_id: fixture.member_id,
+                puk: &fixture.puk,
+                samples: &wrong_samples,
+                evidence: Some(wrong_binding),
+            }),
+            keep: None,
+        };
+        let error = restore_vault(&backup, &dest, &manifest, &context, &BackupLimits::DEFAULT)
+            .await
+            .expect_err(label);
+        assert!(
+            matches!(error, StorageError::SampleMismatch),
+            "{label}: {error:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -320,6 +412,7 @@ async fn restore_refuses_identity_mismatch_and_a_bad_sample() {
             member_id: fixture.member_id,
             puk: &fixture.puk,
             samples: &bad,
+            evidence: None,
         }),
         keep: None,
     };
@@ -521,6 +614,7 @@ async fn restore_drill_leaves_the_source_intact() {
             member_id: fixture.member_id,
             puk: &fixture.puk,
             samples: &samples,
+            evidence: None,
         }),
         keep: None,
     };
@@ -716,6 +810,7 @@ async fn restore_fences_the_destination_before_checking_emptiness() {
             member_id: fixture.member_id,
             puk: &fixture.puk,
             samples: &samples,
+            evidence: None,
         }),
         keep: None,
     };
@@ -1276,6 +1371,7 @@ async fn restore_rejects_a_populated_castle_zone_without_samples() {
             member_id: fixture.member_id,
             puk: &fixture.puk,
             samples: &empty,
+            evidence: None,
         }),
         keep: None,
     };

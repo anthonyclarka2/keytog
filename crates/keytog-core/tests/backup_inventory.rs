@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use keytog_core::backup::{
-    BackupBlobEntry, BackupError, BackupLimits, BackupManifest, BackupRecordEntry,
+    BackupBlobEntry, BackupError, BackupLimits, BackupManifest, BackupRecordEntry, EvidenceKey,
     MAX_BACKUP_BLOBS, MAX_BACKUP_MANIFEST_BYTES, MAX_BACKUP_PAGES, MAX_BACKUP_RECORD_BYTES,
     MAX_BACKUP_RECORDS, MAX_BACKUP_TOTAL_BYTES, SampleEvidence, VAULT_COLLECTIONS, VerifiedSample,
     canonical_path, missing_blobs, referenced_blob_refs, referenced_blobs, require_blob_inventory,
@@ -783,6 +783,80 @@ fn sample_evidence_matches_sha256_and_hides_the_digest() {
         VerifiedSample::new(ZoneId::Keep, RKEY, ""),
         Err(BackupError::InvalidObjectId)
     ));
+}
+
+#[test]
+fn hmac_sample_evidence_binds_key_vault_manifest_zone_and_rkey() {
+    let key = [0x42u8; 32];
+    let other_key = [0x43u8; 32];
+    let manifest = raw_cid(1);
+    let other_manifest = raw_cid(2);
+    let content: &[u8] = b"generation-bound sample";
+    let binding = EvidenceKey::new(&key, VAULT_ID, &manifest);
+    let expected = binding.hmac(ZoneId::Keep, RKEY, content).expect("hmac");
+
+    let evidence =
+        SampleEvidence::verify_hmac(ZoneId::Keep, RKEY, OBJECT_ID, content, &expected, &binding)
+            .expect("sample");
+    assert!(evidence.matched());
+    assert!(!format!("{binding:?}").contains(&hex::encode(key)));
+
+    let mut altered = expected;
+    altered[0] ^= 0x01;
+    let other_vault = EvidenceKey::new(&key, "22222222-2222-2222-2222-222222222222", &manifest);
+    let other_generation = EvidenceKey::new(&key, VAULT_ID, &other_manifest);
+    let wrong_key = EvidenceKey::new(&other_key, VAULT_ID, &manifest);
+    let cases = [
+        (
+            "zone",
+            EvidenceKey::new(&key, VAULT_ID, &manifest),
+            ZoneId::Castle,
+            RKEY,
+            content,
+            expected,
+        ),
+        (
+            "rkey",
+            EvidenceKey::new(&key, VAULT_ID, &manifest),
+            ZoneId::Keep,
+            OTHER_RKEY,
+            content,
+            expected,
+        ),
+        (
+            "content",
+            EvidenceKey::new(&key, VAULT_ID, &manifest),
+            ZoneId::Keep,
+            RKEY,
+            b"other content",
+            expected,
+        ),
+        ("vault", other_vault, ZoneId::Keep, RKEY, content, expected),
+        (
+            "manifest",
+            other_generation,
+            ZoneId::Keep,
+            RKEY,
+            content,
+            expected,
+        ),
+        ("key", wrong_key, ZoneId::Keep, RKEY, content, expected),
+        (
+            "hmac",
+            EvidenceKey::new(&key, VAULT_ID, &manifest),
+            ZoneId::Keep,
+            RKEY,
+            content,
+            altered,
+        ),
+    ];
+    for (label, binding, zone, rkey, content, expected) in cases {
+        let sample =
+            SampleEvidence::verify_hmac(zone, rkey, OBJECT_ID, content, &expected, &binding)
+                .expect("sample");
+        assert!(!sample.matched(), "{label} did not change the sample");
+        assert!(sample.into_verified_sample().is_none(), "{label}");
+    }
 }
 
 #[test]

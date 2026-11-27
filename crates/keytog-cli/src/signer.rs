@@ -129,6 +129,25 @@ impl SignerFile {
             .map_err(|_| CliError::config("invalid TAK seed"))
     }
 
+    /// Derives the backup evidence key from the TAK seed.
+    ///
+    /// HKDF-SHA-256 with the [`keytog_core::backup::EVIDENCE_DOMAIN`] info
+    /// string separates this key from every signing use of the TAK. The seed
+    /// itself never leaves [`Self::seed`], and the derived key is zeroizing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] for malformed seed material or a failed HKDF
+    /// expansion.
+    pub fn evidence_key(&self) -> Result<Zeroizing<[u8; 32]>, CliError> {
+        let seed = self.seed(self.tak_seed.as_str(), "takSeed")?;
+        let hkdf = hkdf::Hkdf::<sha2::Sha256>::new(None, &*seed);
+        let mut key = Zeroizing::new([0u8; 32]);
+        hkdf.expand(keytog_core::backup::EVIDENCE_DOMAIN, &mut *key)
+            .map_err(|_| CliError::internal("evidence key derivation failed"))?;
+        Ok(key)
+    }
+
     /// Returns the Publisher signing key.
     ///
     /// # Errors
@@ -233,6 +252,22 @@ mod tests {
         );
         assert!(read.tak().is_ok());
         assert!(read.device_wrap().is_ok());
+    }
+
+    #[test]
+    fn evidence_key_derivation_is_pinned_and_domain_separated() {
+        let mut signer = SignerFile::generate().expect("generate");
+        signer.tak_seed = Zeroizing::new(encode_base64(&[0x5A; 32]));
+        let key = signer.evidence_key().expect("evidence key");
+        // Regression pin for the HKDF-SHA-256 derivation with
+        // `keytog/evidence/v1`. Changing the KDF or domain must bump the
+        // evidence format.
+        assert_eq!(
+            data_encoding::HEXLOWER.encode(&*key),
+            "d7df5b58ba24bbad1968e044f71062006ca7a1750aba4d73d921c7c4c711c38a"
+        );
+        let other = SignerFile::generate().expect("generate");
+        assert_ne!(*key, *other.evidence_key().expect("other evidence key"));
     }
 
     #[test]
