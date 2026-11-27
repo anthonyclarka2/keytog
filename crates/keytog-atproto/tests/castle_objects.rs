@@ -5,14 +5,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use keytog_atproto::{
     CastleKeySource, CastleLoadLimits, CastleRepository, CastleUpdate, FileCastleHeadStore,
-    MemoryAdapter, StorageAdapter, StorageError,
+    HostileMutation, HostilePdsAdapter, MemoryAdapter, StorageAdapter, StorageError,
 };
 use keytog_core::castle::{
     CASTLE_BLOB_MIME, CastleDevice, CastleError, CastleHead, CastleId, CastleMember,
     CastlePayloadHeader, CastleRotationParams, Cenvelope, Citem, DeviceEnvelope, DeviceSigningKey,
-    DeviceWrapKey, Puk,
+    DeviceWrapKey, Grant, Puk,
 };
-use keytog_core::container::{ObjectContext, ObjectId, VaultId, ZoneId, seal_object};
+use keytog_core::container::{
+    ContainerError, ObjectContext, ObjectId, VaultId, ZoneId, seal_object,
+};
 use keytog_core::keys::{EpochKey, ObjectDek};
 use keytog_core::town::{TakSigningKey, TownTrustPin};
 use keytog_core::wire::BlobRef;
@@ -235,6 +237,260 @@ async fn whole_castle_object_round_trips_without_plaintext_metadata() {
 }
 
 #[tokio::test]
+async fn verify_item_dek_binds_the_payload_to_the_item_context() {
+    let fixture = fixture();
+    let open = initialized(&fixture).await;
+    let state = CastleRepository::load_state(
+        &open.adapter,
+        &fixture.pin,
+        &open.store,
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("state");
+    let head = fixture.head.verified(&fixture.pin).expect("head");
+    let object_id = CastleId::from_bytes([0x7d; 16]);
+    let dek = ObjectDek::from_bytes([0x1d; 32]);
+    let header = CastlePayloadHeader::from_unix(1_700_000_000, "file").expect("header");
+    let blobs = upload_chunks(
+        &open.adapter,
+        &seal_payload(
+            &header,
+            b"verified payload",
+            &dek,
+            &context(&fixture, object_id, 1),
+        ),
+    )
+    .await;
+    let item = Citem::seal(
+        &fixture.pin,
+        &head,
+        &fixture.signing,
+        object_id,
+        &fixture.epoch_key,
+        &dek,
+        blobs.clone(),
+    )
+    .expect("item");
+
+    CastleRepository::verify_item_dek(
+        &open.adapter,
+        &fixture.pin,
+        &state,
+        &item,
+        &dek,
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("matching DEK");
+
+    let wrong = ObjectDek::from_bytes([0x1e; 32]);
+    assert!(matches!(
+        CastleRepository::verify_item_dek(
+            &open.adapter,
+            &fixture.pin,
+            &state,
+            &item,
+            &wrong,
+            &CastleLoadLimits::default(),
+        )
+        .await,
+        Err(StorageError::Container(ContainerError::Authentication))
+    ));
+
+    let other_id = CastleId::from_bytes([0x7e; 16]);
+    let other_dek = ObjectDek::from_bytes([0x1f; 32]);
+    let other = Citem::seal(
+        &fixture.pin,
+        &head,
+        &fixture.signing,
+        other_id,
+        &fixture.epoch_key,
+        &other_dek,
+        upload_chunks(
+            &open.adapter,
+            &seal_payload(
+                &header,
+                b"other payload",
+                &other_dek,
+                &context(&fixture, other_id, 1),
+            ),
+        )
+        .await,
+    )
+    .expect("other item");
+    CastleRepository::verify_item_dek(
+        &open.adapter,
+        &fixture.pin,
+        &state,
+        &other,
+        &other_dek,
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("other matching DEK");
+    assert!(matches!(
+        CastleRepository::verify_item_dek(
+            &open.adapter,
+            &fixture.pin,
+            &state,
+            &item,
+            &other_dek,
+            &CastleLoadLimits::default(),
+        )
+        .await,
+        Err(StorageError::Container(ContainerError::Authentication))
+    ));
+
+    let wrong_object = Citem::seal(
+        &fixture.pin,
+        &head,
+        &fixture.signing,
+        other_id,
+        &fixture.epoch_key,
+        &dek,
+        blobs.clone(),
+    )
+    .expect("wrong object item");
+    assert!(matches!(
+        CastleRepository::verify_item_dek(
+            &open.adapter,
+            &fixture.pin,
+            &state,
+            &wrong_object,
+            &dek,
+            &CastleLoadLimits::default(),
+        )
+        .await,
+        Err(StorageError::Container(ContainerError::Authentication))
+    ));
+
+    let wrong_epoch_blobs = upload_chunks(
+        &open.adapter,
+        &seal_payload(
+            &header,
+            b"wrong epoch",
+            &dek,
+            &context(&fixture, object_id, 2),
+        ),
+    )
+    .await;
+    let wrong_epoch = Citem::seal(
+        &fixture.pin,
+        &head,
+        &fixture.signing,
+        object_id,
+        &fixture.epoch_key,
+        &dek,
+        wrong_epoch_blobs,
+    )
+    .expect("wrong epoch item");
+    assert!(matches!(
+        CastleRepository::verify_item_dek(
+            &open.adapter,
+            &fixture.pin,
+            &state,
+            &wrong_epoch,
+            &dek,
+            &CastleLoadLimits::default(),
+        )
+        .await,
+        Err(StorageError::Container(ContainerError::Authentication))
+    ));
+}
+
+#[tokio::test]
+async fn verify_item_dek_rejects_truncated_and_altered_blobs() {
+    let fixture = fixture();
+    let open = initialized(&fixture).await;
+    let state = CastleRepository::load_state(
+        &open.adapter,
+        &fixture.pin,
+        &open.store,
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("state");
+    let head = fixture.head.verified(&fixture.pin).expect("head");
+    let object_id = CastleId::from_bytes([0x7f; 16]);
+    let dek = ObjectDek::from_bytes([0x20; 32]);
+    let header = CastlePayloadHeader::from_unix(1_700_000_000, "file").expect("header");
+    let sealed = seal_payload(
+        &header,
+        &vec![0x42; 1_100_000],
+        &dek,
+        &context(&fixture, object_id, 1),
+    );
+    let blobs = upload_chunks(&open.adapter, &sealed).await;
+    assert!(blobs.len() > 1, "the fixture must span multiple blobs");
+    let full = Citem::seal(
+        &fixture.pin,
+        &head,
+        &fixture.signing,
+        object_id,
+        &fixture.epoch_key,
+        &dek,
+        blobs.clone(),
+    )
+    .expect("full item");
+    let truncated = Citem::seal(
+        &fixture.pin,
+        &head,
+        &fixture.signing,
+        object_id,
+        &fixture.epoch_key,
+        &dek,
+        blobs[..1].to_vec(),
+    )
+    .expect("truncated item");
+    assert!(matches!(
+        CastleRepository::verify_item_dek(
+            &open.adapter,
+            &fixture.pin,
+            &state,
+            &truncated,
+            &dek,
+            &CastleLoadLimits::default(),
+        )
+        .await,
+        Err(StorageError::Container(_))
+    ));
+
+    let empty = MemoryAdapter::new(REPOSITORY).expect("empty adapter");
+    assert!(matches!(
+        CastleRepository::verify_item_dek(
+            &empty,
+            &fixture.pin,
+            &state,
+            &full,
+            &dek,
+            &CastleLoadLimits::default(),
+        )
+        .await,
+        Err(StorageError::NotFound)
+    ));
+
+    let hostile = HostilePdsAdapter::new(
+        open.adapter,
+        HostileMutation::CorruptBlob {
+            cid: blobs[0].cid.clone(),
+        },
+    );
+    assert!(matches!(
+        CastleRepository::verify_item_dek(
+            &hostile,
+            &fixture.pin,
+            &state,
+            &full,
+            &dek,
+            &CastleLoadLimits::default(),
+        )
+        .await,
+        Err(StorageError::CidMismatch | StorageError::SizeMismatch)
+    ));
+}
+
+#[tokio::test]
 async fn append_item_requires_every_blob_before_writing() {
     let fixture = fixture();
     let open = initialized(&fixture).await;
@@ -384,6 +640,101 @@ async fn mousehole_object_requires_a_matching_grant() {
         .await,
         Err(StorageError::Castle(CastleError::PukMismatch))
     ));
+}
+
+#[tokio::test]
+async fn mousehole_read_tries_every_grant_until_the_payload_opens() {
+    let fixture = fixture();
+    let open = initialized(&fixture).await;
+    let state = CastleRepository::load_state(
+        &open.adapter,
+        &fixture.pin,
+        &open.store,
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("state");
+    let checked = state.require_checked().expect("checked");
+    let object_id = CastleId::from_bytes([0x7c; 16]);
+    let correct_dek = ObjectDek::from_bytes([0x0c; 32]);
+    let wrong_dek = ObjectDek::from_bytes([0x0d; 32]);
+    let sealed = seal_payload(
+        &CastlePayloadHeader::from_unix(1_700_000_000, "file").expect("header"),
+        b"second grant wins",
+        &correct_dek,
+        &context(&fixture, object_id, 1),
+    );
+    let item = Citem::seal_mousehole(
+        &fixture.pin,
+        &fixture.head.verified(&fixture.pin).expect("head"),
+        &fixture.signing,
+        object_id,
+        upload_chunks(&open.adapter, &sealed).await,
+    )
+    .expect("item");
+    CastleRepository::append_item(&open.adapter, &fixture.pin, &checked, &item)
+        .await
+        .expect("append item");
+
+    let correct = Grant::seal(
+        &fixture.pin,
+        &fixture.head.verified(&fixture.pin).expect("head"),
+        &fixture.signing,
+        &item,
+        fixture.principal.member_id(),
+        &correct_dek,
+    )
+    .expect("correct grant");
+    let wrong = (0..64)
+        .find_map(|_| {
+            let candidate = Grant::seal(
+                &fixture.pin,
+                &fixture.head.verified(&fixture.pin).expect("head"),
+                &fixture.signing,
+                &item,
+                fixture.principal.member_id(),
+                &wrong_dek,
+            )
+            .expect("wrong grant");
+            (candidate.rkey() < correct.rkey()).then_some(candidate)
+        })
+        .expect("find an earlier wrong grant");
+    CastleRepository::append_grant(&open.adapter, &fixture.pin, &checked, &item, &wrong)
+        .await
+        .expect("append wrong grant");
+    CastleRepository::append_grant(&open.adapter, &fixture.pin, &checked, &item, &correct)
+        .await
+        .expect("append correct grant");
+
+    let state = CastleRepository::load_state(
+        &open.adapter,
+        &fixture.pin,
+        &open.store,
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("state");
+    assert_eq!(state.grants().len(), 2);
+    assert_eq!(
+        state.grants()[0].rkey(),
+        wrong.rkey(),
+        "the wrong grant must be tried first"
+    );
+    let object = CastleRepository::load_object(
+        &open.adapter,
+        &fixture.pin,
+        &state,
+        &item.rkey().to_text(),
+        &CastleKeySource {
+            epoch_key: &fixture.epoch_key,
+            member_id: fixture.principal.member_id(),
+            puk: &fixture.puk,
+        },
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("load through the valid grant");
+    assert_eq!(object.content(), b"second grant wins");
 }
 
 #[tokio::test]

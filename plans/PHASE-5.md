@@ -615,7 +615,7 @@ The global `--authority-file` names the protected offline Town authority key. It
 | --- | --- |
 | Vault | `vault init` (creates pins, separate offline TAK authority file, Publisher/device keys, recovery shares, vault file), `doctor`, `status`, `vault checkpoint --zone town\|castle\|keep` (explicit anchor/head/index checkpoint; caller-chosen cadence) |
 | Town | `town publish --payload-file`, `town verify`, `town list` (cursor-capped) |
-| Castle | `castle write` (requires `--recipient <member_id>` for default mousehole or `--whole-castle`), `castle add-member`, `castle add-device`, `castle revoke-member`, `castle revoke-device`, `castle rotate`, `castle grant`, `castle verify`, `castle list`, `castle read`. `castle verify` enumerates every citem, verifies grants and blobs, decrypts authorized items, and structurally verifies recipient-only items for other members. `castle read` resolves each grant's historical PUK generation through the verified rotation chain before opening a mousehole item. |
+| Castle | `castle write` (requires `--recipient <member_id>` for default mousehole or `--whole-castle`), `castle add-member`, `castle add-device`, `castle revoke-member`, `castle revoke-device`, `castle rotate`, `castle grant`, `castle verify`, `castle list`, `castle read`. `castle verify` enumerates every citem, verifies grants and blobs, decrypts authorized items, and structurally verifies recipient-only items for other members. `castle grant` verifies the supplied DEK against the citem payload before sealing or publishing, including in dry-run. `castle read` resolves each grant's historical PUK generation through the verified rotation chain, then tries every matching grant until one payload authentication succeeds. |
 | Keep | `keep write` (via `KeepSessionExecutor` / `put_index`), `keep add-device`, `keep revoke-device`, `keep rotate`, `keep verify`, `keep list`, `keep read` (`--keyring-file` for signer-free recovery reads), `keep recover` (exact-`k` subset picker; `--keyring-out` exports a protected signer-free keyring), `keep rebuild-index`, `keep shred` (typed phrase). `keep verify` decrypts every object named by the index. |
 | Sync/backup | `backup create`, `backup verify`, `restore` (fresh dest only), `restore drill` (isolated source-loss simulation + restore + verifier + generation-bound HMAC sample compare), `space create`, `space policy`, `space members`, `space delete`, `sync` |
 
@@ -640,6 +640,16 @@ The item and grant publish in one revision-CAS batch, so a failure cannot leave
 a committed item without its grant. The optional `--dek-out` path is preflighted
 before any upload and written before the batch; if the batch then fails, the
 error names the written DEK file so the operator can remove or retain it.
+`castle grant` re-opens the target citem with the supplied DEK before sealing:
+every referenced blob is read and checked, and the chunk AAD binds the item's
+vault ID, creation epoch, and object ID. A wrong or foreign DEK, a missing,
+altered, or truncated blob, or a context mismatch fails before any grant is
+published, and dry-run performs the same validation. `castle read` sorts the
+caller's matching grants by rkey, unwraps each recipient DEK, and tries payload
+authentication in that order; it returns only an authenticated payload and
+reports the last authentication failure when every candidate fails. Candidate
+work stays bounded by `CastleLoadLimits.max_grants`; DEK and plaintext buffers
+are zeroizing, and errors carry no key or plaintext material.
 Recipient-only failure must abort without a broader wrap and preserve the
 applicable session cadence constraints.
 

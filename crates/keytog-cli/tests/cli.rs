@@ -1922,6 +1922,145 @@ fn recipient_only_write_and_grant_round_trip() {
 }
 
 #[test]
+fn castle_grant_verifies_the_dek_belongs_to_the_item() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let signer_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&signer).expect("signer")).expect("json");
+    let member = signer_json["castleMemberId"]
+        .as_str()
+        .expect("member")
+        .to_string();
+
+    let payload_a = dir.path().join("payload-a.json");
+    let payload_b = dir.path().join("payload-b.json");
+    write_private_payload(
+        &payload_a,
+        br#"{"$type":"dev.keytog.note","text":"item-a"}"#,
+    );
+    write_private_payload(
+        &payload_b,
+        br#"{"$type":"dev.keytog.note","text":"item-b"}"#,
+    );
+    let dek_a = dir.path().join("dek-a");
+    let dek_b = dir.path().join("dek-b");
+    let write_a = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--recipient",
+            &member,
+            "--payload-file",
+            payload_a.to_str().expect("path"),
+            "--dek-out",
+            dek_a.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&write_a), 0, "{}", stderr(&write_a));
+    let write_b = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--recipient",
+            &member,
+            "--payload-file",
+            payload_b.to_str().expect("path"),
+            "--dek-out",
+            dek_b.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&write_b), 0, "{}", stderr(&write_b));
+    let report_a: serde_json::Value = serde_json::from_str(&stdout(&write_a)).expect("write a");
+    let item_a = report_a["itemRkey"].as_str().expect("item a").to_string();
+    let original_grant_a = report_a["grantRkey"].as_str().expect("grant a").to_string();
+    let report_b: serde_json::Value = serde_json::from_str(&stdout(&write_b)).expect("write b");
+    let item_b = report_b["itemRkey"].as_str().expect("item b").to_string();
+    assert_ne!(item_a, item_b);
+
+    let grant_dir = dir.path().join("replica/records/dev.keytog.grant");
+    let grant_count = || fs::read_dir(&grant_dir).expect("grant dir").count();
+    let before = grant_count();
+
+    let wrong = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "grant",
+            "--recipient",
+            &member,
+            "--rkey",
+            &item_a,
+            "--dek-file",
+            dek_b.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&wrong), 4, "{}", stderr(&wrong));
+    assert_eq!(grant_count(), before, "wrong DEK published a grant");
+
+    let wrong_dry_run = run(
+        &vault,
+        &signer,
+        &[
+            "--dry-run",
+            "castle",
+            "grant",
+            "--recipient",
+            &member,
+            "--rkey",
+            &item_a,
+            "--dek-file",
+            dek_b.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&wrong_dry_run), 4, "{}", stderr(&wrong_dry_run));
+    assert_eq!(grant_count(), before, "dry run published a grant");
+
+    let correct = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "grant",
+            "--recipient",
+            &member,
+            "--rkey",
+            &item_a,
+            "--dek-file",
+            dek_a.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&correct), 0, "{}", stderr(&correct));
+    assert!(stdout(&correct).contains("grantRkey"));
+    assert_eq!(grant_count(), before + 1);
+
+    fs::remove_file(grant_dir.join(format!("{original_grant_a}.json")))
+        .expect("remove original grant");
+    let output = dir.path().join("item-a-out.json");
+    let read = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "read",
+            "--rkey",
+            &item_a,
+            "--output",
+            output.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&read), 0, "{}", stderr(&read));
+    assert_eq!(
+        fs::read(&output).expect("output"),
+        fs::read(&payload_a).expect("payload a")
+    );
+}
+
+#[test]
 fn private_reads_emit_only_the_public_rkey_and_preserve_content() {
     let dir = TestDir::new();
     let (vault, signer) = init(&dir);

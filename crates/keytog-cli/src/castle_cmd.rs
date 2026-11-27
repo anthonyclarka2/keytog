@@ -7,8 +7,9 @@ use keytog_atproto::{
     CastleSessionExecutor, CastleUpdate, SessionDelay, StorageAdapter, TokioSessionDelay,
 };
 use keytog_core::castle::{
-    CastleCadence, CastleDevice, CastleId, CastleMember, CastlePayloadHeader, CastleRotationParams,
-    Citem, DeviceRevocationParams, DeviceSigningKey, DeviceWrapKey, Grant, JitterPolicy,
+    CastleCadence, CastleDevice, CastleError, CastleId, CastleMember, CastlePayloadHeader,
+    CastleRotationParams, Citem, DeviceRevocationParams, DeviceSigningKey, DeviceWrapKey, Grant,
+    JitterPolicy,
 };
 use keytog_core::container::{
     ObjectContext, ObjectId, ZoneId, chunk_count_for_len, padded_chunk_count, seal_object,
@@ -577,6 +578,18 @@ async fn grant(
         serde_json::from_value(value).map_err(|_| CliError::verification("invalid citem"))?;
     object.verify(&session.town_pin, &head)?;
     let dek = read_object_dek(dek_file)?;
+    if object.wrapped_dek().is_some() {
+        return Err(CastleError::GrantMismatch.into());
+    }
+    CastleRepository::verify_item_dek(
+        &session.adapter,
+        &session.town_pin,
+        &state,
+        &object,
+        &dek,
+        &CastleLoadLimits::default(),
+    )
+    .await?;
     let recipient = CastleId::from_text(recipient_text)?;
     let grant = Grant::seal(
         &session.town_pin,

@@ -526,6 +526,18 @@ chunked authenticated containers).
   chain from the member's current PUK before opening the mousehole DEK. An
   authorized member therefore keeps reading historical recipient-only items
   across PUK rotation; a broken or branching chain fails closed.
+- Phase 5 Castle grant DEK association and read fallback (#69):
+  `CastleRepository::verify_item_dek` loads every citem blob, checks its size
+  and raw CID, and opens the payload with the item's vault ID, creation epoch,
+  and object ID before `castle grant` seals or publishes a grant; dry-run runs
+  the same check. `load_object` collects every grant DEK that unwraps for the
+  caller, orders candidates by grant rkey, and tries payload authentication
+  until one succeeds, so an earlier wrong-but-unwrappable grant cannot mask a
+  later valid one. Authentication, blob, and truncation failures remain typed
+  `StorageError` values; no plaintext or DEK material is logged. Residual:
+  grant and read verification decrypt the full payload, and candidate work is
+  bounded by `CastleLoadLimits.max_grants`; DEKs remain in memory only for the
+  operation and are zeroized on drop.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key
