@@ -9,7 +9,7 @@
 
 use async_trait::async_trait;
 use keytog_atproto::backup::{
-    KeepRestoreVerify, RestoreVerifyContext, backup_vault, restore_vault,
+    CastleRestoreVerify, KeepRestoreVerify, RestoreVerifyContext, backup_vault, restore_vault,
 };
 use keytog_atproto::chaos::{
     ChaosFault, ChaosPlan, ChaosStep, TestDeployment, run_chaos, simulate_deployment,
@@ -298,14 +298,39 @@ async fn delete_a_record_then_restore_from_r2() {
 
     let restored =
         MemoryAdapter::new(keytog_atproto::chaos::HARNESS_REPOSITORY).expect("restore destination");
+    let castle_rkey = deployment.castle_item_rkeys()[0].clone();
+    let (castle_key, castle_digest) = deployment
+        .castle_sample_from(deployment.adapter(), &castle_rkey)
+        .await
+        .expect("castle sample");
+    let castle_samples = [(castle_key, castle_digest)];
+    let evidence_index = deployment.keep_item_rkeys().len() - 1;
+    let evidence_rkey = deployment.keep_item_rkeys()[evidence_index].clone();
+    let evidence_digest: [u8; 32] = Sha256::digest(
+        deployment
+            .keep_content(evidence_index)
+            .expect("keep content"),
+    )
+    .into();
+    let keep_samples = [(evidence_rkey, evidence_digest)];
     let report = restore_vault(
         &backup,
         &restored,
         &manifest,
         &RestoreVerifyContext {
             transfer: deployment.transfer_context(),
-            castle: None,
-            keep: None,
+            castle: Some(CastleRestoreVerify {
+                trust_pin: deployment.castle_pin(),
+                epoch_key: deployment.castle_epoch_key(),
+                member_id: deployment.castle_member_id(),
+                puk: deployment.castle_puk(),
+                samples: &castle_samples,
+            }),
+            keep: Some(KeepRestoreVerify {
+                trust_pin: deployment.keep_pin(),
+                epoch_key: deployment.keep_epoch_key(),
+                samples: &keep_samples,
+            }),
         },
         &BackupLimits::default(),
     )
@@ -352,13 +377,25 @@ async fn account_loss_restores_from_r2_and_a_keep_sample_decrypts() {
     let content = deployment.keep_content(0).expect("keep content").to_vec();
     let digest: [u8; 32] = Sha256::digest(&content).into();
     let samples = vec![(keep_rkey.clone(), digest)];
+    let castle_rkey = deployment.castle_item_rkeys()[0].clone();
+    let (castle_key, castle_digest) = deployment
+        .castle_sample_from(deployment.adapter(), &castle_rkey)
+        .await
+        .expect("castle sample");
+    let castle_samples = [(castle_key, castle_digest)];
     let report = restore_vault(
         &backup,
         &restored,
         &manifest,
         &RestoreVerifyContext {
             transfer: deployment.transfer_context(),
-            castle: None,
+            castle: Some(CastleRestoreVerify {
+                trust_pin: deployment.castle_pin(),
+                epoch_key: deployment.castle_epoch_key(),
+                member_id: deployment.castle_member_id(),
+                puk: deployment.castle_puk(),
+                samples: &castle_samples,
+            }),
             keep: Some(KeepRestoreVerify {
                 trust_pin: deployment.keep_pin(),
                 epoch_key: deployment.keep_epoch_key(),
@@ -371,7 +408,7 @@ async fn account_loss_restores_from_r2_and_a_keep_sample_decrypts() {
     .expect("restore from R-2");
 
     assert_eq!(report.records_restored, manifest.records.len());
-    assert_eq!(report.verified_samples.len(), 1);
+    assert_eq!(report.verified_samples.len(), 2);
     let object = deployment
         .load_keep_object_from(&restored, &keep_rkey)
         .await

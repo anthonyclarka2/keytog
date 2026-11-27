@@ -448,6 +448,7 @@ where
     let source = PinnedSource::capture(source, &verify_ctx.transfer, limits).await?;
     source.check_manifest(manifest)?;
     let mut source = source.prepare(&verify_ctx.transfer).await?;
+    require_populated_zone_samples(manifest, verify_ctx)?;
     import_view(&mut source, &destination, limits).await?;
     let destination = capture_view(dest, &verify_ctx.transfer, limits).await?;
     if destination.manifest.records != manifest.records
@@ -976,6 +977,44 @@ pub(crate) async fn verify_keep<A: StorageAdapter>(
         KeepRepository::load_state(adapter, pin, &NullKeepHead, &NullKeepIndex, &limits).await?;
     KeepRepository::verify_items(adapter, pin, &state, &limits).await?;
     Ok(Some(state.head().head_seq()))
+}
+
+/// Requires independent sample evidence for every populated private zone.
+///
+/// A zone is populated when the manifest carries at least one `citem` or
+/// `kitem`. A zone with only its signed head and envelopes has no object
+/// content to decrypt, so it needs no sample.
+fn require_populated_zone_samples(
+    manifest: &BackupManifest,
+    verify_ctx: &RestoreVerifyContext<'_>,
+) -> Result<(), StorageError> {
+    let populated = |collection: &str| {
+        manifest
+            .records
+            .iter()
+            .any(|entry| entry.collection == collection)
+    };
+    if populated("dev.keytog.citem")
+        && verify_ctx
+            .castle
+            .as_ref()
+            .is_none_or(|castle| castle.samples.is_empty())
+    {
+        return Err(StorageError::Config(
+            "Castle restore requires an independent sample for a populated Castle zone",
+        ));
+    }
+    if populated("dev.keytog.kitem")
+        && verify_ctx
+            .keep
+            .as_ref()
+            .is_none_or(|keep| keep.samples.is_empty())
+    {
+        return Err(StorageError::Config(
+            "Keep restore requires an independent sample for a populated Keep zone",
+        ));
+    }
+    Ok(())
 }
 
 fn manifest_cid<'a>(manifest: &'a BackupManifest, collection: &str) -> Option<&'a str> {

@@ -2166,3 +2166,98 @@ fn town_checkpoint_verifies_history_and_reports_baseline() {
     assert_ne!(code(&broken), 0, "{}", stderr(&broken));
     assert_eq!(fs::read(&anchors).expect("anchors"), before);
 }
+
+#[test]
+fn backup_evidence_includes_a_sample_for_a_populated_keep_zone() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let payload = dir.path().join("payload.json");
+    write_private_payload(
+        &payload,
+        br#"{"$type":"dev.keytog.note","text":"evidence"}"#,
+    );
+    let keep = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&keep), 0, "{}", stderr(&keep));
+
+    let evidence = dir.path().join("evidence.json");
+    let created = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "create",
+            "--dest",
+            dir.path().join("backup").to_str().expect("path"),
+            "--manifest",
+            dir.path().join("manifest.json").to_str().expect("path"),
+            "--evidence",
+            evidence.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&created), 0, "{}", stderr(&created));
+    let evidence: serde_json::Value =
+        serde_json::from_slice(&fs::read(&evidence).expect("evidence")).expect("evidence json");
+    assert!(
+        !evidence["keep"]
+            .as_array()
+            .expect("keep samples")
+            .is_empty()
+    );
+}
+
+#[test]
+fn restore_requires_sample_evidence_for_a_populated_keep_zone() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let payload = dir.path().join("payload.json");
+    write_private_payload(&payload, br#"{"$type":"dev.keytog.note","text":"restore"}"#);
+    let keep = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&keep), 0, "{}", stderr(&keep));
+
+    let manifest = dir.path().join("manifest.json");
+    backup_create(&vault, &signer, &dir.path().join("backup"), &manifest);
+
+    let empty_evidence = dir.path().join("empty-evidence.json");
+    fs::write(&empty_evidence, br#"{"version":1,"castle":[],"keep":[]}"#).expect("evidence");
+    fs::set_permissions(&empty_evidence, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let dest = dir.path().join("restore");
+    let restored = run(
+        &vault,
+        &signer,
+        &[
+            "restore",
+            "--manifest",
+            manifest.to_str().expect("path"),
+            "--dest",
+            dest.to_str().expect("path"),
+            "--evidence",
+            empty_evidence.to_str().expect("path"),
+            "--confirm",
+            &format!("restore {}", manifest.display()),
+        ],
+    );
+    assert_eq!(code(&restored), 2, "{}", stderr(&restored));
+    assert!(
+        stderr(&restored).contains("Keep restore requires an independent sample"),
+        "{}",
+        stderr(&restored)
+    );
+}

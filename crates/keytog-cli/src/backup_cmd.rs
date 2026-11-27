@@ -380,16 +380,19 @@ fn read_evidence(path: &Path) -> Result<EvidenceFile, CliError> {
 async fn capture_evidence(session: &VaultSession, path: &Path) -> Result<(), CliError> {
     let mut castle = Vec::new();
     let mut keep = Vec::new();
-    if let Ok(state) = session.castle_state().await
-        && let Ok((puk, epoch_key)) = session.castle_keys(&state)
-    {
+    let rkeys = castle_rkeys(&session.adapter).await?;
+    if !rkeys.is_empty() {
+        let state = session.castle_state().await?;
+        let (puk, epoch_key) = session.castle_keys(&state)?;
         let key_source = keytog_atproto::CastleKeySource {
             epoch_key: &epoch_key,
             member_id: session.castle_member_id()?,
             puk: &puk,
         };
-        for rkey in castle_rkeys(&session.adapter).await? {
-            if let Ok(object) = CastleRepository::load_object(
+        let mut sampled = false;
+        let mut last_error = None;
+        for rkey in rkeys {
+            match CastleRepository::load_object(
                 &session.adapter,
                 &session.town_pin,
                 &state,
@@ -399,53 +402,59 @@ async fn capture_evidence(session: &VaultSession, path: &Path) -> Result<(), Cli
             )
             .await
             {
-                castle.push(EvidenceSample {
-                    rkey,
-                    sha256: crate::vault::encode_base64(
-                        atproto_dasl::compute_raw_cid(object.content())
-                            .hash()
-                            .digest(),
-                    ),
-                });
-                break;
+                Ok(object) => {
+                    castle.push(EvidenceSample {
+                        rkey,
+                        sha256: crate::vault::encode_base64(
+                            atproto_dasl::compute_raw_cid(object.content())
+                                .hash()
+                                .digest(),
+                        ),
+                    });
+                    sampled = true;
+                    break;
+                }
+                Err(error) => last_error = Some(error),
             }
         }
+        if !sampled {
+            return Err(last_error.map(CliError::from).unwrap_or_else(|| {
+                CliError::verification("no Castle object sample could be captured")
+            }));
+        }
     }
-    if let Ok(state) = session.keep_state().await
-        && state.require_checked().is_ok()
-        && let Ok(epoch_key) = session.keep_epoch_key(&state)
-    {
-        let key_source = keytog_atproto::KeepKeySource {
-            epoch_key: &epoch_key,
-        };
-        if let Ok(entries) = KeepRepository::list_objects(
+    let state = session.keep_state().await?;
+    let epoch_key = session.keep_epoch_key(&state)?;
+    let key_source = keytog_atproto::KeepKeySource {
+        epoch_key: &epoch_key,
+    };
+    let entries = KeepRepository::list_objects(
+        &session.adapter,
+        &session.keep_pin,
+        &state,
+        &key_source,
+        &KeepLoadLimits::default(),
+    )
+    .await?;
+    if let Some(entry) = entries.first() {
+        let rkey = entry.rkey().to_text();
+        let object = KeepRepository::load_object(
             &session.adapter,
             &session.keep_pin,
             &state,
+            &rkey,
             &key_source,
             &KeepLoadLimits::default(),
         )
-        .await
-            && let Some(entry) = entries.first()
-            && let Ok(object) = KeepRepository::load_object(
-                &session.adapter,
-                &session.keep_pin,
-                &state,
-                &entry.rkey().to_text(),
-                &key_source,
-                &KeepLoadLimits::default(),
-            )
-            .await
-        {
-            keep.push(EvidenceSample {
-                rkey: entry.rkey().to_text(),
-                sha256: crate::vault::encode_base64(
-                    atproto_dasl::compute_raw_cid(object.content())
-                        .hash()
-                        .digest(),
-                ),
-            });
-        }
+        .await?;
+        keep.push(EvidenceSample {
+            rkey,
+            sha256: crate::vault::encode_base64(
+                atproto_dasl::compute_raw_cid(object.content())
+                    .hash()
+                    .digest(),
+            ),
+        });
     }
     let evidence = EvidenceFile {
         version: 1,
