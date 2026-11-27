@@ -241,6 +241,17 @@ chunked authenticated containers).
   suppressed. A crash before journal removal therefore converges to the
   journal's pre-batch state, and a crash after removal finds the deletions
   already durable.
+- Phase 5 recovery-only Keep access (#71): `keep recover --keyring-out` opens a
+  signer-free recovery session that loads the vault pins, local replica, and
+  Keep head/index checkpoints and fully verifies the retained head chain,
+  index, envelopes, epoch links, and audit. Quorum shares plus the current
+  recovery envelope reconstruct every epoch; the result is written to an
+  owner-only, no-clobber keyring file bound to `vaultId`, `headSeq`, and
+  `headCid`. `keep read --keyring-file` validates the vault, exact verified
+  head, and contiguous `1..=head.epoch` coverage before decrypting with the
+  head-epoch key and signed links. Recovered keyrings are read-only: the flag
+  exists only on `keep read`, and mutating Keep commands reject it. No key
+  material is written to stdout or stderr.
 - Phase 5 backup evidence (#59): `backup create --evidence` writes evidence
   format v2 with `vaultId`, `manifestCid`, and per-sample HMAC-SHA-256 values
   instead of plaintext SHA-256 digests. The evidence key is

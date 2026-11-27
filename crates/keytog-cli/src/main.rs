@@ -12,6 +12,7 @@ mod commands;
 mod doctor;
 mod error;
 mod keep_cmd;
+mod keyring;
 mod session;
 mod signer;
 mod space_cmd;

@@ -16,16 +16,16 @@ use serde::Serialize;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::cli::{
-    KeepCommand, KeepDeviceArgs, KeepRecoverArgs, KeepResplitArgs, KeepRevokeArgs, KeepRotateArgs,
-    KeepShredArgs, KeepWriteArgs,
+    KeepCommand, KeepDeviceArgs, KeepReadArgs, KeepRecoverArgs, KeepResplitArgs, KeepRevokeArgs,
+    KeepRotateArgs, KeepShredArgs, KeepWriteArgs,
 };
 use crate::commands::{
     bounded_payload, consequence, print_json, read_private_payload_bytes, require_list_limit,
     require_typed_confirmation, unix_now, write_protected_output,
 };
 use crate::error::CliError;
-use crate::session::VaultSession;
-use crate::vault::{RECOVERY_SHARE_LIMIT, encode_base64};
+use crate::session::{RecoverySession, VaultSession};
+use crate::vault::{RECOVERY_SHARE_LIMIT, VaultConfig, encode_base64};
 
 const MIME_ATTEMPTS: u8 = 2;
 
@@ -397,6 +397,78 @@ async fn read(
 async fn recover(session: &VaultSession, args: &KeepRecoverArgs) -> Result<(), CliError> {
     let state = session.keep_state().await?;
     let verified = state.verified_head(&session.keep_pin)?;
+    let shares = selected_shares(&session.config, args)?;
+    let keyring = recover_keyring(&state, &session.keep_pin, &shares)?;
+    print_json(&serde_json::json!({
+        "epochsRecovered": keyring.len(),
+        "headSeq": verified.head_seq(),
+        "headCid": verified.record_cid()?.to_string(),
+        "rollbackChecked": state.require_checked().is_ok(),
+    }))
+}
+
+/// Recovers every Keep epoch without the signer and writes a protected
+/// keyring file.
+pub async fn recover_to_keyring(
+    session: &RecoverySession,
+    args: &KeepRecoverArgs,
+    dry_run: bool,
+) -> Result<(), CliError> {
+    let output = args
+        .keyring_out
+        .as_deref()
+        .ok_or_else(|| CliError::usage("--keyring-out is required"))?;
+    let state = session.keep_state().await?;
+    let verified = state.verified_head(&session.keep_pin)?;
+    let shares = selected_shares(&session.config, args)?;
+    let keyring = recover_keyring(&state, &session.keep_pin, &shares)?;
+    if !dry_run {
+        crate::keyring::write_keyring(output, &keyring, &session.config, &state)?;
+    }
+    print_json(&serde_json::json!({
+        "epochsRecovered": keyring.len(),
+        "headSeq": verified.head_seq(),
+        "headCid": verified.record_cid()?.to_string(),
+        "rollbackChecked": state.require_checked().is_ok(),
+        "keyringOut": output.display().to_string(),
+        "dryRun": dry_run,
+    }))
+}
+
+/// Reads one Keep object with a recovered keyring instead of the device
+/// signer. This path is read-only by construction.
+pub async fn read_with_keyring(
+    session: &RecoverySession,
+    args: &KeepReadArgs,
+) -> Result<(), CliError> {
+    let path = args
+        .keyring_file
+        .as_deref()
+        .ok_or_else(|| CliError::usage("--keyring-file is required"))?;
+    let state = session.keep_state().await?;
+    // The keyring's exact head binding substitutes for a local rollback
+    // checkpoint on a replacement machine: a rolled-back head cannot match the
+    // keyring CID. The full head chain, index, envelopes, and links still verify.
+    let keyring = crate::keyring::read_keyring(path, &session.config, &state)?;
+    let head = state.head().epoch();
+    let epoch_key = keyring.epoch(head).ok_or_else(|| {
+        CliError::config("Keep recovery keyring does not cover the current epoch")
+    })?;
+    let key_source = KeepKeySource { epoch_key };
+    let object = KeepRepository::load_object(
+        &session.adapter,
+        &session.keep_pin,
+        &state,
+        &args.rkey,
+        &key_source,
+        &keytog_atproto::KeepLoadLimits::default(),
+    )
+    .await?;
+    write_protected_output(&args.output, object.content())?;
+    print_json(&serde_json::json!({ "rkey": args.rkey }))
+}
+
+fn selected_shares(config: &VaultConfig, args: &KeepRecoverArgs) -> Result<Vec<Share>, CliError> {
     if args.share_ids.is_empty() {
         return Err(CliError::usage(
             "select exactly the threshold number of --share-id values",
@@ -416,30 +488,33 @@ async fn recover(session: &VaultSession, args: &KeepRecoverArgs) -> Result<(), C
             .ok_or_else(|| CliError::config(format!("share {id} is missing")))?;
         shares.push(share);
     }
-    if shares.len() != usize::from(session.config.recovery_threshold) {
+    if shares.len() != usize::from(config.recovery_threshold) {
         return Err(CliError::verification(
             "wrong number of shares for the recovery threshold",
         ));
     }
-    ensure_recovery_set(&shares, session.config.recovery_set_id.as_deref())?;
+    ensure_recovery_set(&shares, config.recovery_set_id.as_deref())?;
+    Ok(shares)
+}
+
+fn recover_keyring(
+    state: &keytog_atproto::KeepState,
+    keep_pin: &keytog_core::keep::KeepTrustPin,
+    shares: &[Share],
+) -> Result<keytog_core::keep::KeepKeyring, CliError> {
+    let verified = state.verified_head(keep_pin)?;
     let recovery_envelope = state
         .envelopes()
         .iter()
         .find(|envelope| envelope.is_recovery() && envelope.epoch() == verified.epoch())
         .ok_or_else(|| CliError::verification("no recovery envelope for the current epoch"))?;
-    let keyring = recover_all_epochs(
-        &shares,
-        &session.keep_pin,
+    Ok(recover_all_epochs(
+        shares,
+        keep_pin,
         recovery_envelope,
         state.epoch_links(),
         &verified,
-    )?;
-    print_json(&serde_json::json!({
-        "epochsRecovered": keyring.len(),
-        "headSeq": verified.head_seq(),
-        "headCid": verified.record_cid()?.to_string(),
-        "rollbackChecked": state.require_checked().is_ok(),
-    }))
+    )?)
 }
 
 async fn resplit(
