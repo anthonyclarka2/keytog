@@ -173,6 +173,9 @@ async fn write(
             .as_deref()
             .ok_or_else(|| CliError::usage("--recipient is required"))?;
         let recipient = CastleId::from_text(recipient)?;
+        if let Some(path) = &args.dek_out {
+            crate::vault::preflight_new_owner_only(path, "object DEK")?;
+        }
         let head = state.head().verified(&session.town_pin)?;
         let context = ObjectContext {
             vault_id: session.town_pin.vault_id(),
@@ -213,7 +216,6 @@ async fn write(
             .await;
         let item =
             Citem::seal_mousehole(&session.town_pin, &head, &session.device, object_id, blobs)?;
-        CastleRepository::append_item(&session.adapter, &session.town_pin, &checked, &item).await?;
         let grant = Grant::seal(
             &session.town_pin,
             &head,
@@ -222,18 +224,19 @@ async fn write(
             recipient,
             &dek,
         )?;
-        CastleRepository::append_grant(
+        if let Some(path) = &args.dek_out {
+            let bytes = Zeroizing::new(crate::vault::encode_base64(dek.expose_secret()));
+            crate::vault::write_new_owner_only(path, bytes.as_bytes(), "object DEK")?;
+        }
+        CastleRepository::append_item_with_grant(
             &session.adapter,
             &session.town_pin,
             &checked,
             &item,
             &grant,
         )
-        .await?;
-        if let Some(path) = &args.dek_out {
-            let bytes = Zeroizing::new(crate::vault::encode_base64(dek.expose_secret()));
-            crate::vault::write_new_owner_only(path, bytes.as_bytes(), "object DEK")?;
-        }
+        .await
+        .map_err(|error| recipient_commit_error(error, args.dek_out.as_deref()))?;
         print_json(&WriteReport {
             object_id: object_id.to_text(),
             item_rkey: Some(item.rkey().to_text()),
@@ -244,6 +247,24 @@ async fn write(
             dry_run,
         })
     }
+}
+
+fn recipient_commit_error(
+    error: keytog_atproto::StorageError,
+    dek_out: Option<&std::path::Path>,
+) -> CliError {
+    let cli = CliError::from(error);
+    if let Some(path) = dek_out {
+        let code = cli.code();
+        return CliError::new(
+            code,
+            format!(
+                "item and grant were not committed; the object DEK was written to {}: {cli}",
+                path.display()
+            ),
+        );
+    }
+    cli
 }
 
 async fn add_member(

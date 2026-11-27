@@ -310,6 +310,12 @@ chunked authenticated containers).
   operation re-reads and validates the effective policy, so a host-side policy
   change invalidates the next write; there is no indefinite authorization
   cache.
+- Phase 5 Castle recipient-only atomicity (#48): `CastleRepository::append_item_with_grant`
+  verifies the recipient grant and publishes the `citem` and `grant` in one
+  revision-CAS batch. The CLI preflights `--dek-out` before any upload, writes
+  the DEK before the batch, and reports the written DEK path if the batch
+  fails, so a commit failure cannot leave an item without a grant and a DEK
+  failure cannot leave a committed item.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key

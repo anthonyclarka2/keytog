@@ -2379,3 +2379,47 @@ fn vault_init_publishes_config_last() {
     assert!(shares.is_dir());
     assert!(replica.join("replica.json").is_file());
 }
+
+#[test]
+fn recipient_only_write_preflights_dek_output_before_committing() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let signer_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&signer).expect("signer")).expect("json");
+    let member = signer_json["castleMemberId"]
+        .as_str()
+        .expect("member")
+        .to_string();
+    let payload = dir.path().join("payload.json");
+    write_private_payload(
+        &payload,
+        br#"{"$type":"dev.keytog.note","text":"recipient"}"#,
+    );
+    let dek = dir.path().join("dek");
+    fs::write(&dek, b"existing").expect("existing dek");
+    fs::set_permissions(&dek, fs::Permissions::from_mode(0o600)).expect("chmod");
+
+    let write = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--recipient",
+            &member,
+            "--payload-file",
+            payload.to_str().expect("path"),
+            "--dek-out",
+            dek.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&write), 5, "{}", stderr(&write));
+    assert_eq!(fs::read(&dek).expect("dek"), b"existing");
+
+    let list = run(&vault, &signer, &["castle", "list"]);
+    let listed: serde_json::Value = serde_json::from_str(&stdout(&list)).expect("json");
+    assert!(
+        listed["items"].as_array().expect("items").is_empty(),
+        "a preflight failure must not commit the item"
+    );
+}

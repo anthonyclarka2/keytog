@@ -584,6 +584,28 @@ pub(crate) fn stage_owner_only(
     Err(CliError::internal(format!("cannot stage {label}")))
 }
 
+/// Preflights a new owner-only output without creating it.
+///
+/// # Errors
+///
+/// Returns [`CliError`] with exit code `config` when the parent is missing and
+/// `conflict` when the path already exists.
+pub fn preflight_new_owner_only(path: &Path, label: &str) -> Result<(), CliError> {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    if !parent.is_dir() {
+        return Err(CliError::config(format!(
+            "{label} parent directory is missing"
+        )));
+    }
+    if path.exists() {
+        return Err(CliError::conflict(format!("{label} already exists")));
+    }
+    Ok(())
+}
+
 /// Writes a new owner-only file atomically without clobbering an existing path.
 ///
 /// The bytes are staged owner-only (`0600`), written and `fsync`ed, then
