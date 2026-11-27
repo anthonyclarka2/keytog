@@ -3,9 +3,9 @@
 use std::path::PathBuf;
 
 use keytog_atproto::{
-    CASTLE_SPACE_TYPE, DpopKey, KEEP_SPACE_TYPE, PdsAuth, PdsTimeouts, ResponseLimits, SpaceConfig,
-    SpaceMember, SpacePdsAdapter, SpacePolicy, validate_collection, validate_repository_did,
-    validate_rkey,
+    CASTLE_SPACE_TYPE, DpopKey, KEEP_SPACE_TYPE, OAuthSessionStore, PdsAuth, PdsTimeouts,
+    ResponseLimits, SpaceConfig, SpaceMember, SpacePdsAdapter, SpacePolicy, StorageError,
+    validate_collection, validate_repository_did, validate_rkey,
 };
 use zeroize::Zeroizing;
 
@@ -23,6 +23,7 @@ pub struct OAuthInputs {
     pub dpop_key_file: Option<PathBuf>,
     pub token_endpoint: Option<String>,
     pub issuer: Option<String>,
+    pub session_store: Option<PathBuf>,
     pub client_id: Option<String>,
 }
 
@@ -362,8 +363,48 @@ async fn connect(
     space_ref: &str,
     oauth: &OAuthInputs,
 ) -> Result<SpacePdsAdapter, CliError> {
-    let access = read_token(oauth.access_token_file.as_deref(), "OAuth access token")?;
-    let refresh = read_token(oauth.refresh_token_file.as_deref(), "OAuth refresh token")?;
+    let session_store = oauth.session_store.clone().map(OAuthSessionStore::new);
+    let (auth, store) = match &session_store {
+        Some(store) => match store.load().await {
+            Ok(record) => {
+                record.validate_for(
+                    &session.config.repository_did,
+                    oauth.issuer.as_deref(),
+                    oauth.client_id.as_deref(),
+                    oauth.token_endpoint.as_deref(),
+                )?;
+                (record.into_auth(read_dpop(oauth)?), Some(store.clone()))
+            }
+            Err(StorageError::NotFound) => {
+                let file = read_file_auth(oauth)?;
+                let dpop = read_dpop(oauth)?;
+                (file.into_auth(dpop), Some(store.clone()))
+            }
+            Err(error) => return Err(error.into()),
+        },
+        None => {
+            let file = read_file_auth(oauth)?;
+            let dpop = read_dpop(oauth)?;
+            (file.into_auth(dpop), None)
+        }
+    };
+    let limits = ResponseLimits::new(8 * 1024 * 1024, 16 * 1024 * 1024, 512 * 1024 * 1024)?;
+    let lock_path = session.config.replica_path.join("space.lock");
+    let config = SpaceConfig::new(
+        &session.config.pds_url,
+        &session.config.repository_did,
+        space_ref,
+        auth,
+        lock_path,
+        limits,
+    )?
+    .with_vault_id(&session.config.vault_id)?
+    .with_timeouts(PdsTimeouts::default())
+    .with_session_store(store);
+    Ok(SpacePdsAdapter::connect(config).await?)
+}
+
+fn read_dpop(oauth: &OAuthInputs) -> Result<DpopKey, CliError> {
     let dpop_seed = read_token(oauth.dpop_key_file.as_deref(), "DPoP key")?;
     let decoded = Zeroizing::new(
         data_encoding::BASE64
@@ -375,7 +416,35 @@ async fn connect(
     }
     let mut seed = Zeroizing::new([0u8; 32]);
     seed.copy_from_slice(&decoded);
-    let dpop = DpopKey::from_seed(&seed)?;
+    Ok(DpopKey::from_seed(&seed)?)
+}
+
+struct FileAuth {
+    access: Zeroizing<String>,
+    refresh: Zeroizing<String>,
+    token_endpoint: String,
+    issuer: String,
+    client_id: String,
+}
+
+impl FileAuth {
+    fn into_auth(self, dpop: DpopKey) -> PdsAuth {
+        PdsAuth::OAuthDpop {
+            issuer: self.issuer,
+            client_id: self.client_id,
+            token_endpoint: self.token_endpoint,
+            dpop_key: dpop,
+            initial_access_token: self.access,
+            initial_refresh_token: self.refresh,
+            as_nonce: None,
+            pds_nonce: None,
+        }
+    }
+}
+
+fn read_file_auth(oauth: &OAuthInputs) -> Result<FileAuth, CliError> {
+    let access = read_token(oauth.access_token_file.as_deref(), "OAuth access token")?;
+    let refresh = read_token(oauth.refresh_token_file.as_deref(), "OAuth refresh token")?;
     let token_endpoint = oauth
         .token_endpoint
         .clone()
@@ -388,28 +457,13 @@ async fn connect(
         .client_id
         .clone()
         .ok_or_else(|| CliError::usage("--client-id is required for a Space command"))?;
-    let limits = ResponseLimits::new(8 * 1024 * 1024, 16 * 1024 * 1024, 512 * 1024 * 1024)?;
-    let lock_path = session.config.replica_path.join("space.lock");
-    let config = SpaceConfig::new(
-        &session.config.pds_url,
-        &session.config.repository_did,
-        space_ref,
-        PdsAuth::OAuthDpop {
-            issuer,
-            client_id,
-            token_endpoint,
-            dpop_key: dpop,
-            initial_access_token: access,
-            initial_refresh_token: refresh,
-            as_nonce: None,
-            pds_nonce: None,
-        },
-        lock_path,
-        limits,
-    )?
-    .with_vault_id(&session.config.vault_id)?
-    .with_timeouts(PdsTimeouts::default());
-    Ok(SpacePdsAdapter::connect(config).await?)
+    Ok(FileAuth {
+        access,
+        refresh,
+        token_endpoint,
+        issuer,
+        client_id,
+    })
 }
 
 fn read_token(path: Option<&std::path::Path>, label: &str) -> Result<Zeroizing<String>, CliError> {

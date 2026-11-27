@@ -75,6 +75,9 @@ pub struct Cli {
     /// OAuth authorization-server issuer URL pinned for this session.
     #[arg(long, global = true, value_name = "URL")]
     pub issuer: Option<String>,
+    /// Protected OAuth session store updated after token refresh.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub session_store: Option<PathBuf>,
     /// OAuth client identifier bound to the Space PDS origin.
     #[arg(long, global = true, value_name = "ID")]
     pub client_id: Option<String>,

@@ -61,7 +61,7 @@ use zeroize::Zeroizing;
 
 use crate::lock::FileLock;
 use crate::mime::GENERIC_MIME;
-use crate::oauth::{DpopKey, DpopSession, PdsAuth, unix_now};
+use crate::oauth::{DpopKey, DpopSession, OAuthSessionStore, PdsAuth, unix_now};
 use crate::pds::{PdsTimeouts, ResponseLimits, parse_xrpc_error, read_bounded};
 use crate::storage::{
     BlobRef, RecordPage, RecordRef, RecordWrite, StorageAdapter, StorageError, StoreRevision,
@@ -446,6 +446,7 @@ pub struct SpaceConfig {
     space_ref: String,
     vault_id: Option<String>,
     auth: PdsAuth,
+    session_store: Option<OAuthSessionStore>,
     local_lock_path: PathBuf,
     limits: ResponseLimits,
     timeouts: PdsTimeouts,
@@ -488,6 +489,7 @@ impl SpaceConfig {
             space_ref: parsed.as_string(),
             vault_id: None,
             auth,
+            session_store: None,
             local_lock_path,
             limits,
             timeouts: PdsTimeouts::default(),
@@ -514,6 +516,13 @@ impl SpaceConfig {
         self.timeouts = timeouts;
         self
     }
+
+    /// Sets the protected rotating OAuth session store.
+    #[must_use]
+    pub fn with_session_store(mut self, session_store: Option<OAuthSessionStore>) -> Self {
+        self.session_store = session_store;
+        self
+    }
 }
 
 impl fmt::Debug for SpaceConfig {
@@ -525,6 +534,10 @@ impl fmt::Debug for SpaceConfig {
             .field("space_ref", &self.space_ref)
             .field("vault_id", &self.vault_id)
             .field("auth", &"[redacted]")
+            .field(
+                "session_store",
+                &self.session_store.as_ref().map(OAuthSessionStore::path),
+            )
             .field("local_lock_path", &self.local_lock_path)
             .field("limits", &self.limits)
             .field("timeouts", &self.timeouts)
@@ -590,12 +603,13 @@ impl SpacePdsAdapter {
         }
         let parsed = SpaceRef::parse(&config.space_ref)?;
         let local_lock = FileLock::acquire(&config.local_lock_path)?;
-        let session = DpopSession::open(
+        let session = DpopSession::open_with_session_store(
             &config.pds_url,
             &config.expected_did,
             config.auth,
             config.limits,
             config.timeouts,
+            config.session_store,
         )
         .await?;
         let credential_client = reqwest::Client::builder()

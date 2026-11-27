@@ -395,6 +395,7 @@ pub enum SessionV2 {
     ActiveDpop {
         access_token: Zeroizing<String>,
         refresh_token: Zeroizing<String>,
+        client_id: String,
         issuer: String,
         token_endpoint: String,
         dpop_key: DpopKey,
@@ -410,12 +411,14 @@ pub enum SessionV2 {
 - Access tokens are treated as **opaque** (never parsed as JWTs, `atproto-website#606`). Requests request `space:<spaceType>?authority=...&manage=...` plus standalone `blob:application/octet-stream` (`blob:` is disallowed inside permission sets, `5a64fdd`).
 - `ActiveDpop` sends `Authorization: DPoP <access_token>` and `DPoP: <proof_jwt>` (`typ: "dpop+jwt"`, `alg: "ES256"`, public `jwk` with `kty`/`crv`/`x`/`y` only, random `jti`, `htm`, normalized `htu` stripped of query/fragment, `iat`, `ath = base64url_no_pad(SHA-256(access_token))`, and cached per-origin `nonce`).
 - **Mandatory `DPoP-Nonce` & `use_dpop_nonce` retry (`e09d0a89`):** Reject any DPoP response missing a `DPoP-Nonce` header (case-insensitive). On HTTP `4xx` with `DPoP-Nonce` and either a PDS `WWW-Authenticate` DPoP challenge or an AS JSON error whose code is `use_dpop_nonce`, update that origin's cached nonce (`as_nonce` or `pds_nonce`), mint a fresh DPoP proof, and retry **at most once** (including POST writes and token refresh) without incrementing `server_generation` or marking `Dead`.
-- **Token refresh (`SM-42`):** On a non-nonce `401` on idempotent reads, acquire `refresh_lock`, re-check that `token_endpoint` is same-origin with the pinned issuer, refresh once at `token_endpoint` (`grant_type=refresh_token`), verify `sub == expected_did` and an optional `iss == issuer`, increment `server_generation`, and retry. `400/401/403` refresh failure marks `Dead`; `429/5xx` stays `ActiveDpop`. No automatic downgrade from `OAuthDpop` to `AppPassword`/Bearer is permitted.
+- **Token refresh (`SM-42`):** On a non-nonce `401` on idempotent reads, acquire `refresh_lock` and, when a protected session store is configured, its cross-process `<store>.lock`. Reload the store while holding the lock; if another process already rotated the access token, adopt the stored tokens and retry without refreshing. Otherwise re-check that `token_endpoint` is same-origin with the pinned issuer, refresh once at `token_endpoint` (`grant_type=refresh_token` with `client_id`), verify `sub == expected_did` and an optional `iss == issuer`, persist the new access/refresh tokens and nonces, increment `server_generation`, and retry. `400/401/403` refresh failure marks `Dead`; `429/5xx` stays `ActiveDpop`. No automatic downgrade from `OAuthDpop` to `AppPassword`/Bearer is permitted.
+- **Rotating session store (`#84`):** `OAuthSessionStore` is owner-only (`0600`) JSON with version, DID, issuer, client ID, token endpoint, access/refresh tokens, and nonces. Tokens are zeroizing and never rendered by `Debug`. Save stages a temporary file, `fsync`s it, renames over the destination, and `fsync`s the parent. The CLI `--session-store` takes precedence over token files; a missing store falls back to them, while corrupt or issuer/client/endpoint/DID-mismatched stores fail closed. The store is written before the request that triggered the refresh returns.
 
 ### `SpacePdsAdapter` (`keytog-atproto::space`, `SM-28`, revised 2026-11-22 per OD-1–OD-5)
 
 ```rust
 pub struct SpaceConfig { /* pds_url, expected_did, space_ref, auth: PdsAuth::OAuthDpop,
+                            session_store: Option<OAuthSessionStore>,
                             local_lock_path: PathBuf, limits, timeouts */ }
 pub enum SpacePolicy {
     Personal, // com.atproto.personalspace.policy (Keep, dev.keytog.keepSpace)
@@ -723,6 +726,7 @@ verification consumes read-only storage and checkpoint views.
 
 - `PdsAuth::OAuthDpop` (`SessionV2::ActiveDpop`) completes `/oauth/par` (PKCE `S256`) + `/oauth/token` (`sub == expected_did`) + XRPC calls with `Authorization: DPoP` and ES256 `DPoP` proof (`ath`, query-stripped `htu`, `jti`, `iat`, `nonce`) against offline `wiremock` AS/PDS servers, requesting `space:` + standalone `blob:` scopes.
 - AS metadata binding: valid metadata is fetched before PAR; missing `issuer`, a mismatched metadata issuer, a cross-origin token/authorization/PAR endpoint, a configured token endpoint that differs from metadata, and a token response `iss` that differs from the pin all fail before refresh credentials are sent. `DpopSession::open` rejects the same metadata mismatches before constructing a session, and refresh re-checks the token endpoint origin.
+- Rotating session store: refresh includes `client_id`, persists rotated tokens/nonces through an owner-only atomic replace before the request returns, reloads the store for the next session, and two concurrent sessions sharing a store perform one refresh while the other adopts the update. Corrupt, foreign-mode, and identity-mismatched stores fail closed.
 - Rejects any DPoP response missing a `DPoP-Nonce` header (`e09d0a89`); retries structured `use_dpop_nonce` challenges at most once on HTTP `4xx` (reads, POST writes, and `/oauth/token` refresh); treats access tokens as opaque; `400/401/403` refresh failure marks `Dead`, `429/5xx` stays `ActiveDpop`; never downgrades to Bearer; `PdsAuth::AppPassword` continues to pass.
 
 **Implementation (Green):**

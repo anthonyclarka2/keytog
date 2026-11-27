@@ -55,6 +55,7 @@
 //! tokens, stripped of control characters, and bounded.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use data_encoding::BASE64URL_NOPAD;
@@ -63,12 +64,15 @@ use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, WWW_AUTHENTICATE};
 use reqwest::{Method, Url};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
+use crate::anchor_store::sync_directory;
+use crate::lock::FileLock;
 use crate::pds::{
     PdsTimeouts, ResponseLimits, parse_xrpc_error, read_bounded, redact, validate_base_url,
     validate_endpoint,
@@ -82,6 +86,10 @@ const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
 const BLOB_SCOPE: &str = "blob:application/octet-stream";
 const TOKEN_RESPONSE_LIMIT_BYTES: usize = 64 * 1024;
 const AS_METADATA_LIMIT_BYTES: usize = 64 * 1024;
+/// Maximum OAuth session-store size accepted from disk.
+const OAUTH_SESSION_STORE_LIMIT_BYTES: usize = 64 * 1024;
+/// Current OAuth session-store format version.
+pub const OAUTH_SESSION_STORE_VERSION: u32 = 1;
 
 /// A zeroizing P-256 signing key with its public ES256 JWK.
 ///
@@ -192,6 +200,412 @@ impl fmt::Display for DpopKey {
 }
 
 impl ZeroizeOnDrop for DpopKey {}
+
+/// A rotating OAuth session record persisted for reuse across CLI invocations.
+///
+/// Access and refresh tokens are kept in [`Zeroizing`] buffers and are never
+/// rendered by `Debug`. The record is a protected input/output; callers must
+/// create it `0600` and update it atomically.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OAuthSessionRecord {
+    version: u32,
+    issuer: String,
+    client_id: String,
+    token_endpoint: String,
+    did: String,
+    access_token: Zeroizing<String>,
+    refresh_token: Zeroizing<String>,
+    #[serde(default)]
+    as_nonce: Option<String>,
+    #[serde(default)]
+    pds_nonce: Option<String>,
+}
+
+impl OAuthSessionRecord {
+    /// Builds and validates an OAuth session record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] for invalid URLs or metadata fields and
+    /// [`StorageError::Auth`] for empty tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        issuer: impl Into<String>,
+        client_id: impl Into<String>,
+        token_endpoint: impl Into<String>,
+        did: impl Into<String>,
+        access_token: impl Into<String>,
+        refresh_token: impl Into<String>,
+        as_nonce: Option<String>,
+        pds_nonce: Option<String>,
+    ) -> Result<Self, StorageError> {
+        let record = Self {
+            version: OAUTH_SESSION_STORE_VERSION,
+            issuer: issuer.into(),
+            client_id: client_id.into(),
+            token_endpoint: token_endpoint.into(),
+            did: did.into(),
+            access_token: Zeroizing::new(access_token.into()),
+            refresh_token: Zeroizing::new(refresh_token.into()),
+            as_nonce,
+            pds_nonce,
+        };
+        record.validate()?;
+        Ok(record)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_session(
+        did: &str,
+        issuer: String,
+        client_id: String,
+        token_endpoint: String,
+        access_token: Zeroizing<String>,
+        refresh_token: Zeroizing<String>,
+        as_nonce: Option<String>,
+        pds_nonce: Option<String>,
+    ) -> Self {
+        Self {
+            version: OAUTH_SESSION_STORE_VERSION,
+            issuer,
+            client_id,
+            token_endpoint,
+            did: did.to_string(),
+            access_token,
+            refresh_token,
+            as_nonce,
+            pds_nonce,
+        }
+    }
+
+    fn validate(&self) -> Result<(), StorageError> {
+        if self.version != OAUTH_SESSION_STORE_VERSION {
+            return Err(StorageError::Config(
+                "unsupported OAuth session store version",
+            ));
+        }
+        validate_base_url(&self.issuer)?;
+        validate_repository_did(&self.did)?;
+        if self.client_id.is_empty() || self.client_id.len() > 1024 {
+            return Err(StorageError::Config("invalid OAuth session client ID"));
+        }
+        let issuer = Url::parse(&self.issuer)
+            .map_err(|_| StorageError::Config("invalid OAuth session issuer"))?;
+        let token_endpoint = Url::parse(&self.token_endpoint)
+            .map_err(|_| StorageError::Config("invalid OAuth session token endpoint"))?;
+        validate_endpoint(&token_endpoint, true)?;
+        if token_endpoint.origin() != issuer.origin() {
+            return Err(StorageError::Config(
+                "OAuth session token endpoint is not bound to its issuer",
+            ));
+        }
+        if self.access_token.is_empty() || self.refresh_token.is_empty() {
+            return Err(StorageError::Auth);
+        }
+        if self.as_nonce.as_deref() == Some("") || self.pds_nonce.as_deref() == Some("") {
+            return Err(StorageError::Config(
+                "OAuth session nonces must not be empty",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates the record against the caller's expected identity and optional
+    /// CLI overrides.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] when the store is malformed or any
+    /// supplied issuer, client ID, token endpoint, or DID differs from the
+    /// record, and [`StorageError::Auth`] for empty tokens.
+    pub fn validate_for(
+        &self,
+        expected_did: &str,
+        issuer: Option<&str>,
+        client_id: Option<&str>,
+        token_endpoint: Option<&str>,
+    ) -> Result<(), StorageError> {
+        self.validate()?;
+        if self.did != expected_did {
+            return Err(StorageError::Config("OAuth session store DID mismatch"));
+        }
+        if issuer.is_some_and(|issuer| !issuer_matches(issuer, &self.issuer)) {
+            return Err(StorageError::Config("OAuth session store issuer mismatch"));
+        }
+        if client_id.is_some_and(|client_id| client_id != self.client_id) {
+            return Err(StorageError::Config(
+                "OAuth session store client ID mismatch",
+            ));
+        }
+        if token_endpoint.is_some_and(|endpoint| endpoint != self.token_endpoint) {
+            return Err(StorageError::Config(
+                "OAuth session store token endpoint mismatch",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns the issuer pinned by the record.
+    #[must_use]
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
+    /// Returns the OAuth client ID.
+    #[must_use]
+    pub fn client_id(&self) -> &str {
+        &self.client_id
+    }
+
+    /// Returns the token endpoint.
+    #[must_use]
+    pub fn token_endpoint(&self) -> &str {
+        &self.token_endpoint
+    }
+
+    /// Returns the expected repository/account DID.
+    #[must_use]
+    pub fn expected_did(&self) -> &str {
+        &self.did
+    }
+
+    /// Returns the current access token.
+    #[must_use]
+    pub fn access_token(&self) -> &str {
+        &self.access_token
+    }
+
+    /// Returns the current refresh token.
+    #[must_use]
+    pub fn refresh_token(&self) -> &str {
+        &self.refresh_token
+    }
+
+    /// Returns the cached authorization-server nonce.
+    #[must_use]
+    pub fn as_nonce(&self) -> Option<&str> {
+        self.as_nonce.as_deref()
+    }
+
+    /// Returns the cached PDS nonce.
+    #[must_use]
+    pub fn pds_nonce(&self) -> Option<&str> {
+        self.pds_nonce.as_deref()
+    }
+
+    /// Converts the record into DPoP auth for a new session.
+    #[must_use]
+    pub fn into_auth(self, dpop_key: DpopKey) -> PdsAuth {
+        PdsAuth::OAuthDpop {
+            issuer: self.issuer,
+            client_id: self.client_id,
+            token_endpoint: self.token_endpoint,
+            dpop_key,
+            initial_access_token: self.access_token,
+            initial_refresh_token: self.refresh_token,
+            as_nonce: self.as_nonce,
+            pds_nonce: self.pds_nonce,
+        }
+    }
+}
+
+impl fmt::Debug for OAuthSessionRecord {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OAuthSessionRecord")
+            .field("version", &self.version)
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("token_endpoint", &self.token_endpoint)
+            .field("did", &self.did)
+            .field("access_token", &"[redacted]")
+            .field("refresh_token", &"[redacted]")
+            .field("as_nonce", &self.as_nonce)
+            .field("pds_nonce", &self.pds_nonce)
+            .finish()
+    }
+}
+
+/// An owner-only, atomically replaced OAuth session store.
+#[derive(Clone, Debug)]
+pub struct OAuthSessionStore {
+    path: PathBuf,
+}
+
+impl OAuthSessionStore {
+    /// Creates a store handle for `path`.
+    #[must_use]
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// Returns the store path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Loads and validates the stored session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::NotFound`] when the store does not exist,
+    /// [`StorageError::Config`] for an unsafe, malformed, or unsupported store,
+    /// [`StorageError::Auth`] for empty tokens, and I/O errors otherwise.
+    pub async fn load(&self) -> Result<OAuthSessionRecord, StorageError> {
+        let mut options = tokio::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = match options.open(&self.path).await {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StorageError::NotFound);
+            }
+            Err(_) => {
+                return Err(StorageError::Config("cannot open OAuth session store"));
+            }
+        };
+        let metadata = file
+            .metadata()
+            .await
+            .map_err(|_| StorageError::Config("cannot inspect OAuth session store"))?;
+        validate_session_store_metadata(&metadata)?;
+        let limit = u64::try_from(OAUTH_SESSION_STORE_LIMIT_BYTES.saturating_add(1))
+            .map_err(|_| StorageError::Config("invalid OAuth session store limit"))?;
+        let mut bytes = Zeroizing::new(Vec::new());
+        file.take(limit)
+            .read_to_end(bytes.as_mut())
+            .await
+            .map_err(StorageError::Io)?;
+        if bytes.len() > OAUTH_SESSION_STORE_LIMIT_BYTES {
+            return Err(StorageError::ResourceLimit);
+        }
+        let record: OAuthSessionRecord = serde_json::from_slice(bytes.as_slice())
+            .map_err(|_| StorageError::Config("malformed OAuth session store"))?;
+        record.validate()?;
+        Ok(record)
+    }
+
+    /// Atomically replaces the stored session.
+    ///
+    /// The file is created owner-only (`0600`) through a temporary file, fsynced,
+    /// and renamed over the destination. Callers that refresh across processes
+    /// must hold [`Self::lock`] across the refresh and this save.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] for an invalid record or destination,
+    /// [`StorageError::ResourceLimit`] for an oversized record, and I/O errors
+    /// otherwise.
+    pub async fn save(&self, record: &OAuthSessionRecord) -> Result<(), StorageError> {
+        record.validate()?;
+        let parent = store_parent(&self.path);
+        if !parent.is_dir() {
+            return Err(StorageError::Config(
+                "OAuth session store parent directory is missing",
+            ));
+        }
+        let bytes = Zeroizing::new(
+            serde_json::to_vec(record)
+                .map_err(|_| StorageError::Config("cannot encode OAuth session store"))?,
+        );
+        if bytes.len() > OAUTH_SESSION_STORE_LIMIT_BYTES {
+            return Err(StorageError::ResourceLimit);
+        }
+        for _ in 0..16u32 {
+            let mut suffix = [0u8; 16];
+            getrandom::fill(&mut suffix)
+                .map_err(|_| StorageError::Config("cannot generate session-store name"))?;
+            let temp = parent.join(format!(
+                ".keytog-oauth-session-{}.tmp",
+                data_encoding::HEXLOWER.encode(&suffix)
+            ));
+            let mut options = tokio::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut file = match options.open(&temp).await {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(StorageError::Io(error)),
+            };
+            let result = async {
+                file.write_all(bytes.as_slice())
+                    .await
+                    .map_err(StorageError::Io)?;
+                file.sync_all().await.map_err(StorageError::Io)?;
+                Ok::<(), StorageError>(())
+            }
+            .await;
+            drop(file);
+            if let Err(error) = result {
+                let _ = tokio::fs::remove_file(&temp).await;
+                return Err(error);
+            }
+            if let Err(error) = tokio::fs::rename(&temp, &self.path).await {
+                let _ = tokio::fs::remove_file(&temp).await;
+                return Err(StorageError::Io(error));
+            }
+            return sync_directory(&parent).await;
+        }
+        Err(StorageError::Config("cannot stage the OAuth session store"))
+    }
+
+    /// Takes the cross-process refresh/update lock for this store.
+    ///
+    /// The lock blocks up to five seconds and returns [`StorageError::Conflict`]
+    /// if another process keeps it longer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Conflict`] on timeout or an I/O/path error.
+    pub async fn lock(&self) -> Result<FileLock, StorageError> {
+        let mut lock_name = self.path.clone().into_os_string();
+        lock_name.push(".lock");
+        let lock_path = PathBuf::from(lock_name);
+        for _ in 0..100 {
+            match FileLock::acquire(&lock_path) {
+                Ok(lock) => return Ok(lock),
+                Err(StorageError::Conflict) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(StorageError::Conflict)
+    }
+}
+
+fn store_parent(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+fn validate_session_store_metadata(metadata: &std::fs::Metadata) -> Result<(), StorageError> {
+    if !metadata.is_file() {
+        return Err(StorageError::Config(
+            "OAuth session store is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
+            return Err(StorageError::Config(
+                "OAuth session store must be owner-only (0600)",
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// A validated authorization-server metadata document.
 struct AuthorizationServerMetadata {
@@ -384,6 +798,8 @@ pub enum SessionV2 {
         access_token: Zeroizing<String>,
         /// Refresh token.
         refresh_token: Zeroizing<String>,
+        /// OAuth client ID used for refresh requests.
+        client_id: String,
         /// Pinned authorization-server issuer URL.
         issuer: String,
         /// Absolute OAuth token endpoint bound to `issuer`.
@@ -417,6 +833,7 @@ impl fmt::Debug for SessionV2 {
             Self::ActiveDpop {
                 access_token: _,
                 refresh_token: _,
+                client_id,
                 issuer,
                 token_endpoint,
                 dpop_key,
@@ -427,6 +844,7 @@ impl fmt::Debug for SessionV2 {
                 .debug_struct("SessionV2::ActiveDpop")
                 .field("access_token", &"[redacted]")
                 .field("refresh_token", &"[redacted]")
+                .field("client_id", client_id)
                 .field("issuer", issuer)
                 .field("token_endpoint", token_endpoint)
                 .field("dpop_key", dpop_key)
@@ -462,6 +880,7 @@ pub struct DpopSession {
     expected_did: String,
     state: Mutex<SessionV2>,
     refresh_lock: Mutex<()>,
+    session_store: Option<OAuthSessionStore>,
     limits: ResponseLimits,
 }
 
@@ -474,6 +893,10 @@ impl fmt::Debug for DpopSession {
             .field("expected_did", &self.expected_did)
             .field("state", &"[redacted]")
             .field("refresh_lock", &"[tokio::sync::Mutex]")
+            .field(
+                "session_store",
+                &self.session_store.as_ref().map(OAuthSessionStore::path),
+            )
             .field("limits", &self.limits)
             .finish()
     }
@@ -501,6 +924,37 @@ impl DpopSession {
         response_limits: ResponseLimits,
         timeouts: PdsTimeouts,
     ) -> Result<Self, StorageError> {
+        Self::open_with_session_store(
+            base_url,
+            expected_did,
+            auth,
+            response_limits,
+            timeouts,
+            None,
+        )
+        .await
+    }
+
+    /// Creates a session with an optional protected rotating-credential store.
+    ///
+    /// When `session_store` is present, successful refreshes persist the new
+    /// access token, refresh token, nonces, and binding before the request that
+    /// triggered the refresh returns. Refreshes serialize through the store
+    /// lock and adopt a newer access token written by another process instead
+    /// of refreshing with a stale credential.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::open`] plus session-store conflicts,
+    /// malformed-store, or persistence errors.
+    pub async fn open_with_session_store(
+        base_url: &str,
+        expected_did: &str,
+        auth: PdsAuth,
+        response_limits: ResponseLimits,
+        timeouts: PdsTimeouts,
+        session_store: Option<OAuthSessionStore>,
+    ) -> Result<Self, StorageError> {
         validate_base_url(base_url)?;
         validate_repository_did(expected_did)?;
         response_limits.validate()?;
@@ -510,66 +964,68 @@ impl DpopSession {
             .timeout(timeouts.request())
             .build()
             .map_err(|_| StorageError::Http)?;
-        let (issuer, token_endpoint, dpop_key, access, refresh, as_nonce, pds_nonce) = match auth {
-            PdsAuth::AppPassword { .. } => {
-                return Err(StorageError::Config(
-                    "app-password auth does not create a DPoP session",
-                ));
-            }
-            PdsAuth::OAuthDpop {
-                issuer,
-                client_id,
-                token_endpoint,
-                dpop_key,
-                initial_access_token,
-                initial_refresh_token,
-                as_nonce,
-                pds_nonce,
-            } => {
-                if client_id.is_empty() || client_id.len() > 1024 {
-                    return Err(StorageError::Config("invalid OAuth client ID"));
-                }
-                validate_base_url(&issuer)?;
-                let issuer_url = Url::parse(&issuer)
-                    .map_err(|_| StorageError::Config("invalid authorization server issuer"))?;
-                let endpoint = Url::parse(&token_endpoint)
-                    .map_err(|_| StorageError::Config("invalid token endpoint"))?;
-                validate_endpoint(&endpoint, true)?;
-                if endpoint.origin() != issuer_url.origin() {
+        let (issuer, client_id, token_endpoint, dpop_key, access, refresh, as_nonce, pds_nonce) =
+            match auth {
+                PdsAuth::AppPassword { .. } => {
                     return Err(StorageError::Config(
-                        "token endpoint is not bound to the authorization server issuer",
+                        "app-password auth does not create a DPoP session",
                     ));
                 }
-                if initial_access_token.is_empty() || initial_refresh_token.is_empty() {
-                    return Err(StorageError::Auth);
-                }
-                if as_nonce.as_deref() == Some("") || pds_nonce.as_deref() == Some("") {
-                    return Err(StorageError::Config("DPoP nonces must not be empty"));
-                }
-                // Fetch once at session creation, before any refresh credential
-                // can be sent to the configured endpoint.
-                let metadata = discover_authorization_server(
-                    &client,
-                    &issuer,
-                    response_limits.max_json_bytes.min(AS_METADATA_LIMIT_BYTES),
-                )
-                .await?;
-                if metadata.token_endpoint != endpoint {
-                    return Err(StorageError::Config(
-                        "token endpoint does not match authorization server metadata",
-                    ));
-                }
-                (
+                PdsAuth::OAuthDpop {
                     issuer,
+                    client_id,
                     token_endpoint,
                     dpop_key,
                     initial_access_token,
                     initial_refresh_token,
                     as_nonce,
                     pds_nonce,
-                )
-            }
-        };
+                } => {
+                    if client_id.is_empty() || client_id.len() > 1024 {
+                        return Err(StorageError::Config("invalid OAuth client ID"));
+                    }
+                    validate_base_url(&issuer)?;
+                    let issuer_url = Url::parse(&issuer)
+                        .map_err(|_| StorageError::Config("invalid authorization server issuer"))?;
+                    let endpoint = Url::parse(&token_endpoint)
+                        .map_err(|_| StorageError::Config("invalid token endpoint"))?;
+                    validate_endpoint(&endpoint, true)?;
+                    if endpoint.origin() != issuer_url.origin() {
+                        return Err(StorageError::Config(
+                            "token endpoint is not bound to the authorization server issuer",
+                        ));
+                    }
+                    if initial_access_token.is_empty() || initial_refresh_token.is_empty() {
+                        return Err(StorageError::Auth);
+                    }
+                    if as_nonce.as_deref() == Some("") || pds_nonce.as_deref() == Some("") {
+                        return Err(StorageError::Config("DPoP nonces must not be empty"));
+                    }
+                    // Fetch once at session creation, before any refresh credential
+                    // can be sent to the configured endpoint.
+                    let metadata = discover_authorization_server(
+                        &client,
+                        &issuer,
+                        response_limits.max_json_bytes.min(AS_METADATA_LIMIT_BYTES),
+                    )
+                    .await?;
+                    if metadata.token_endpoint != endpoint {
+                        return Err(StorageError::Config(
+                            "token endpoint does not match authorization server metadata",
+                        ));
+                    }
+                    (
+                        issuer,
+                        client_id,
+                        token_endpoint,
+                        dpop_key,
+                        initial_access_token,
+                        initial_refresh_token,
+                        as_nonce,
+                        pds_nonce,
+                    )
+                }
+            };
         Ok(Self {
             client,
             base_url: base_url.trim_end_matches('/').to_string(),
@@ -577,6 +1033,7 @@ impl DpopSession {
             state: Mutex::new(SessionV2::ActiveDpop {
                 access_token: access,
                 refresh_token: refresh,
+                client_id,
                 issuer,
                 token_endpoint,
                 dpop_key,
@@ -585,6 +1042,7 @@ impl DpopSession {
                 server_generation: 0,
             }),
             refresh_lock: Mutex::new(()),
+            session_store,
             limits: response_limits,
         })
     }
@@ -857,6 +1315,43 @@ impl DpopSession {
 
     async fn refresh_if_needed(&self, used_access: &str) -> Result<(), StorageError> {
         let _guard = self.refresh_lock.lock().await;
+        let (issuer, client_id, token_endpoint) = {
+            let state = self.state.lock().await;
+            match &*state {
+                SessionV2::ActiveDpop {
+                    issuer,
+                    client_id,
+                    token_endpoint,
+                    ..
+                } => (issuer.clone(), client_id.clone(), token_endpoint.clone()),
+                _ => return Err(StorageError::Auth),
+            }
+        };
+        // Serialize refreshes across processes that share this store. After the
+        // lock is held, adopt a newer access token rather than refreshing with
+        // the stale credential this session loaded.
+        let _store_guard = match &self.session_store {
+            Some(store) => Some(store.lock().await?),
+            None => None,
+        };
+        if let Some(store) = &self.session_store {
+            match store.load().await {
+                Ok(record) => {
+                    record.validate_for(
+                        &self.expected_did,
+                        Some(&issuer),
+                        Some(&client_id),
+                        Some(&token_endpoint),
+                    )?;
+                    if record.access_token() != used_access {
+                        self.adopt_session_record(&record).await?;
+                        return Ok(());
+                    }
+                }
+                Err(StorageError::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
         let unchanged = {
             let state = self.state.lock().await;
             match &*state {
@@ -868,17 +1363,6 @@ impl DpopSession {
             return Ok(());
         }
 
-        let (issuer, token_endpoint) = {
-            let state = self.state.lock().await;
-            match &*state {
-                SessionV2::ActiveDpop {
-                    issuer,
-                    token_endpoint,
-                    ..
-                } => (issuer.clone(), token_endpoint.clone()),
-                _ => return Err(StorageError::Auth),
-            }
-        };
         let url = Url::parse(&token_endpoint)
             .map_err(|_| StorageError::Config("invalid token endpoint"))?;
         let issuer_url = Url::parse(&issuer)
@@ -891,10 +1375,11 @@ impl DpopSession {
         }
         let mut nonce_retried = false;
         loop {
-            let (refresh, proof) = {
+            let (refresh, client_id, proof) = {
                 let state = self.state.lock().await;
                 let SessionV2::ActiveDpop {
                     refresh_token,
+                    client_id,
                     dpop_key,
                     as_nonce,
                     ..
@@ -909,11 +1394,12 @@ impl DpopSession {
                     None,
                     as_nonce.as_deref(),
                 )?;
-                (refresh_token.clone(), proof)
+                (refresh_token.clone(), client_id.clone(), proof)
             };
             let form = Zeroizing::new(form_encode(&[
                 ("grant_type", "refresh_token"),
                 ("refresh_token", refresh.as_str()),
+                ("client_id", client_id.as_str()),
             ]));
             let response = self
                 .client
@@ -961,6 +1447,25 @@ impl DpopSession {
         }
     }
 
+    async fn adopt_session_record(&self, record: &OAuthSessionRecord) -> Result<(), StorageError> {
+        let mut state = self.state.lock().await;
+        let SessionV2::ActiveDpop {
+            access_token,
+            refresh_token,
+            as_nonce,
+            pds_nonce,
+            ..
+        } = &mut *state
+        else {
+            return Err(StorageError::Auth);
+        };
+        *access_token = Zeroizing::new(record.access_token().to_string());
+        *refresh_token = Zeroizing::new(record.refresh_token().to_string());
+        *as_nonce = record.as_nonce().map(str::to_string);
+        *pds_nonce = record.pds_nonce().map(str::to_string);
+        Ok(())
+    }
+
     async fn install_refresh(&self, body: &[u8]) -> Result<(), StorageError> {
         let tokens = match parse_token_response(body) {
             Ok(tokens) => tokens,
@@ -1000,6 +1505,11 @@ impl DpopSession {
         let SessionV2::ActiveDpop {
             access_token,
             refresh_token,
+            issuer,
+            client_id,
+            token_endpoint,
+            as_nonce,
+            pds_nonce,
             server_generation,
             ..
         } = &mut *state
@@ -1011,6 +1521,22 @@ impl DpopSession {
             *refresh_token = refresh;
         }
         *server_generation = server_generation.saturating_add(1);
+        let record = self.session_store.as_ref().map(|_| {
+            OAuthSessionRecord::from_session(
+                &self.expected_did,
+                issuer.clone(),
+                client_id.clone(),
+                token_endpoint.clone(),
+                access_token.clone(),
+                refresh_token.clone(),
+                as_nonce.clone(),
+                pds_nonce.clone(),
+            )
+        });
+        drop(state);
+        if let (Some(store), Some(record)) = (&self.session_store, record) {
+            store.save(&record).await?;
+        }
         Ok(())
     }
 }
