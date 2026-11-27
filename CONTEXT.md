@@ -212,6 +212,14 @@ chunked authenticated containers).
   prefix contract provide it. A Space destination fails closed on this path
   because its write endpoint has no atomic revision guard. S3 open/recovery
   fencing remains tracked by #107.
+- Phase 5 source snapshots (#55): backup, restore, sync, and read-only
+  backup checks pin the source revision before inventory and recheck it
+  through zone-verifier and blob reads. Transfers retain the captured records
+  and exact CID- and size-verified ciphertext in one unnamed temporary file
+  before destination staging. The existing locked `tempfile` crate provides
+  owner-only scratch storage with automatic handle cleanup and avoids holding
+  the full blob set in memory. Revision fencing assumes the adapter reports
+  changes accurately. Trusted zone completeness remains tracked by #56.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key
