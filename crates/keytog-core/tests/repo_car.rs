@@ -376,7 +376,7 @@ fn accepts_signed_repo_with_prev_null_and_duplicate_blocks() {
 }
 
 #[test]
-fn accepts_absent_prev() {
+fn rejects_absent_prev() {
     let graph = standard_graph();
     let car = car_from_blocks(
         None,
@@ -387,8 +387,25 @@ fn accepts_absent_prev() {
         Prev::Absent,
         None,
     );
-    let verified = verify(&car, &CarLimits::default()).expect("verified repository");
-    assert_eq!(verified.prev, None);
+    assert!(matches!(
+        verify(&car, &CarLimits::default()),
+        Err(CarError::MalformedCommit)
+    ));
+}
+
+#[test]
+fn rejects_non_tid_rev() {
+    let graph = standard_graph();
+    let (commit_cid, commit_bytes) =
+        build_commit(DID, 3, "not-a-tid", Prev::Null, graph.root, None);
+    let mut blocks = graph.blocks;
+    blocks.push((commit_cid, commit_bytes));
+    let car = write_car(commit_cid, &blocks);
+
+    assert!(matches!(
+        verify(&car, &CarLimits::default()),
+        Err(CarError::MalformedCommit)
+    ));
 }
 
 #[test]

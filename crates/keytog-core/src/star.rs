@@ -1875,7 +1875,7 @@ fn is_valid_space_ref(value: &str) -> bool {
 }
 
 /// Checks a TID: 13 base32-sortable characters.
-fn is_valid_tid(value: &str) -> bool {
+pub(crate) fn is_valid_tid(value: &str) -> bool {
     value.len() == 13
         && value
             .bytes()
