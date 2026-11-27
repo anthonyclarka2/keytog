@@ -205,6 +205,13 @@ chunked authenticated containers).
   `dev.keytog.*` namespace remains a hard-blocked placeholder: writes require
   `--allow-placeholder-namespace` at `vault init`, warn on every write, and
   release tags stay blocked while the constant is compiled in.
+- Phase 5 transfer publication (#51): backup, restore, and sync pin the
+  destination revision before preflight and use it for the guarded record
+  batch. Generic transfers require an atomic conditional batch. Memory,
+  local replicas, Public PDS via `swapCommit`, and S3 under its single-writer
+  prefix contract provide it. A Space destination fails closed on this path
+  because its write endpoint has no atomic revision guard. S3 open/recovery
+  fencing remains tracked by #107.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key

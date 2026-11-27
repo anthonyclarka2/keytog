@@ -636,6 +636,10 @@ impl<A: StorageAdapter> StorageAdapter for HostilePdsAdapter<A> {
         result
     }
 
+    fn supports_atomic_conditional_batch(&self) -> bool {
+        self.inner.supports_atomic_conditional_batch()
+    }
+
     async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
         self.inner.repo_revision().await
     }

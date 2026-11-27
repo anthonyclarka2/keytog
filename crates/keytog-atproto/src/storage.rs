@@ -330,14 +330,26 @@ pub trait StorageAdapter: Send + Sync {
 
     /// Returns an opaque revision for the current repository state.
     ///
-    /// Adapters that support optimistic batch commits return `Some`. The
-    /// default is `None`, which makes [`Self::apply_writes_at`] with an expected
-    /// revision fail closed.
+    /// Adapters with a revision API return `Some`. A revision alone does not
+    /// establish support for atomic conditional batches.
     async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
         Ok(None)
     }
 
-    /// Applies a batch only if the store is still at `expected`.
+    /// Whether [`Self::apply_writes_at`] checks the revision and applies the
+    /// records as one atomic operation.
+    ///
+    /// A separate revision check followed by an unconditional write does not
+    /// qualify. Implementations opting in must advance the revision on record
+    /// changes and leave it unchanged when staging content-addressed blobs.
+    fn supports_atomic_conditional_batch(&self) -> bool {
+        false
+    }
+
+    /// Applies a batch guarded by `expected`.
+    ///
+    /// The check and write are atomic when
+    /// [`Self::supports_atomic_conditional_batch`] returns true.
     ///
     /// Returns [`StorageError::Conflict`] when another writer advanced the
     /// store first. The default implementation rejects any non-`None`
@@ -543,6 +555,10 @@ impl StorageAdapter for MemoryAdapter {
             .get(cid)
             .cloned()
             .ok_or(StorageError::NotFound)
+    }
+
+    fn supports_atomic_conditional_batch(&self) -> bool {
+        true
     }
 
     async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {

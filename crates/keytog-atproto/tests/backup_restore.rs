@@ -1,11 +1,12 @@
 //! Backup, restore, and sync integration over in-memory replicas.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use keytog_atproto::{
-    CastleLoadLimits, CastleRepository, CastleRestoreVerify, FileCastleHeadStore, MemoryAdapter,
-    RestoreVerifyContext, StorageAdapter, TransferVerifyContext, backup_vault, restore_vault,
+    BlobRef, CastleLoadLimits, CastleRepository, CastleRestoreVerify, FileCastleHeadStore,
+    MemoryAdapter, RecordPage, RecordRef, RecordWrite, RestoreVerifyContext, StorageAdapter,
+    StorageError, StoreRevision, StoredRecord, TransferVerifyContext, backup_vault, restore_vault,
     sync_replica, verify_backup,
 };
 use keytog_core::backup::{BackupLimits, BackupManifest};
@@ -18,6 +19,8 @@ use keytog_core::keys::{EpochKey, ObjectDek};
 use keytog_core::town::{
     PublisherDelegation, PublisherSigningKey, TakSigningKey, TownHead, TownManifest, TownTrustPin,
 };
+
+use serde_json::{Value, json};
 
 const REPOSITORY: &str = "did:plc:abcdefghijklmnopqrstuvwx";
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -455,4 +458,252 @@ async fn restore_drill_leaves_the_source_intact() {
         .expect("present");
     assert_eq!(before.cid, after.cid);
     let _ = (&fixture.dir, &fixture.tak, fixture.device_id);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DestinationMode {
+    ChangeDuringRead,
+    ChangeAtPublication,
+    CheckThenWrite,
+}
+
+struct Destination<'a> {
+    inner: &'a MemoryAdapter,
+    mode: DestinationMode,
+    changed: AtomicBool,
+}
+
+impl<'a> Destination<'a> {
+    fn new(inner: &'a MemoryAdapter, mode: DestinationMode) -> Self {
+        Self {
+            inner,
+            mode,
+            changed: AtomicBool::new(false),
+        }
+    }
+
+    async fn change(&self) -> Result<(), StorageError> {
+        if !self.changed.swap(true, Ordering::SeqCst) {
+            self.inner
+                .create_record(
+                    "dev.keytog.entry",
+                    "concurrent",
+                    &json!({"$type":"dev.keytog.entry"}),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl StorageAdapter for Destination<'_> {
+    fn repository_did(&self) -> Option<&str> {
+        Some(self.inner.repository_did())
+    }
+
+    async fn get_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<Option<StoredRecord>, StorageError> {
+        let record = self.inner.get_record(collection, rkey).await?;
+        if self.mode == DestinationMode::ChangeDuringRead && collection == "dev.keytog.keepIndex" {
+            self.change().await?;
+        }
+        Ok(record)
+    }
+
+    async fn list_records(
+        &self,
+        collection: &str,
+        cursor: Option<&str>,
+        limit: u8,
+    ) -> Result<RecordPage, StorageError> {
+        let page = self.inner.list_records(collection, cursor, limit).await?;
+        if self.mode == DestinationMode::ChangeDuringRead && collection == "dev.keytog.keepIndex" {
+            self.change().await?;
+        }
+        Ok(page)
+    }
+
+    async fn create_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &Value,
+    ) -> Result<RecordRef, StorageError> {
+        self.inner.create_record(collection, rkey, value).await
+    }
+
+    async fn put_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &Value,
+        swap_cid: Option<&str>,
+    ) -> Result<RecordRef, StorageError> {
+        self.inner
+            .put_record(collection, rkey, value, swap_cid)
+            .await
+    }
+
+    async fn delete_record(&self, collection: &str, rkey: &str) -> Result<(), StorageError> {
+        self.inner.delete_record(collection, rkey).await
+    }
+
+    async fn upload_blob(&self, bytes: &[u8], content_type: &str) -> Result<BlobRef, StorageError> {
+        self.inner.upload_blob(bytes, content_type).await
+    }
+
+    async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError> {
+        self.inner.get_blob(cid).await
+    }
+
+    async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
+        self.inner.apply_writes(writes).await
+    }
+
+    fn supports_atomic_conditional_batch(&self) -> bool {
+        self.mode != DestinationMode::CheckThenWrite
+    }
+
+    async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
+        self.inner.repo_revision().await
+    }
+
+    async fn apply_writes_at(
+        &self,
+        expected: Option<&StoreRevision>,
+        writes: &[RecordWrite],
+    ) -> Result<(), StorageError> {
+        match self.mode {
+            DestinationMode::ChangeAtPublication => self.change().await?,
+            DestinationMode::CheckThenWrite => {
+                if self.repo_revision().await?.as_ref() != expected {
+                    return Err(StorageError::Conflict);
+                }
+                return self.apply_writes(writes).await;
+            }
+            DestinationMode::ChangeDuringRead => {}
+        }
+        self.inner.apply_writes_at(expected, writes).await
+    }
+}
+
+#[tokio::test]
+async fn backup_fences_the_destination_before_checking_emptiness() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    seeded_source(&fixture, &source).await;
+    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest = Destination::new(&inner, DestinationMode::ChangeDuringRead);
+
+    let result = backup_vault(
+        &source,
+        &dest,
+        &transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await;
+
+    assert!(matches!(result, Err(StorageError::Conflict)), "{result:?}");
+    assert_concurrent_record_only(&inner).await;
+}
+
+#[tokio::test]
+async fn restore_fences_the_destination_before_checking_emptiness() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    seeded_source(&fixture, &source).await;
+    let context = RestoreVerifyContext {
+        transfer: transfer(&fixture.pin),
+        castle: None,
+        keep: None,
+    };
+    let manifest = keytog_atproto::plan_backup(&source, &context.transfer, &BackupLimits::DEFAULT)
+        .await
+        .expect("source manifest");
+    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest = Destination::new(&inner, DestinationMode::ChangeDuringRead);
+
+    let result = restore_vault(&source, &dest, &manifest, &context, &BackupLimits::DEFAULT).await;
+
+    assert!(matches!(result, Err(StorageError::Conflict)), "{result:?}");
+    assert_concurrent_record_only(&inner).await;
+}
+
+#[tokio::test]
+async fn sync_fences_destination_reads_through_publication() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    seeded_source(&fixture, &source).await;
+    for mode in [
+        DestinationMode::ChangeDuringRead,
+        DestinationMode::ChangeAtPublication,
+    ] {
+        let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+        let dest = Destination::new(&inner, mode);
+
+        let result = sync_replica(
+            &source,
+            &dest,
+            &transfer(&fixture.pin),
+            &BackupLimits::DEFAULT,
+        )
+        .await;
+
+        assert!(matches!(result, Err(StorageError::Conflict)), "{result:?}");
+        assert_concurrent_record_only(&inner).await;
+    }
+}
+
+#[tokio::test]
+async fn transfers_reject_check_then_write_before_staging_blobs() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    seeded_source(&fixture, &source).await;
+    let context = RestoreVerifyContext {
+        transfer: transfer(&fixture.pin),
+        castle: None,
+        keep: None,
+    };
+    let manifest = keytog_atproto::plan_backup(&source, &context.transfer, &BackupLimits::DEFAULT)
+        .await
+        .expect("source manifest");
+    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest = Destination::new(&inner, DestinationMode::CheckThenWrite);
+
+    let limits = &BackupLimits::DEFAULT;
+    let backup = backup_vault(&source, &dest, &context.transfer, limits).await;
+    assert!(matches!(backup, Err(StorageError::Config(_))), "{backup:?}");
+    let restore = restore_vault(&source, &dest, &manifest, &context, limits).await;
+    assert!(
+        matches!(restore, Err(StorageError::Config(_))),
+        "{restore:?}"
+    );
+    let sync = sync_replica(&source, &dest, &context.transfer, limits).await;
+    assert!(matches!(sync, Err(StorageError::Config(_))), "{sync:?}");
+
+    for blob in &manifest.blobs {
+        assert!(matches!(
+            inner.get_blob(&blob.blob_cid).await,
+            Err(StorageError::NotFound)
+        ));
+    }
+}
+
+async fn assert_concurrent_record_only(dest: &MemoryAdapter) {
+    assert!(
+        dest.get_record("dev.keytog.entry", "concurrent")
+            .await
+            .expect("read concurrent record")
+            .is_some()
+    );
+    assert!(
+        dest.get_record("dev.keytog.castleHead", "self")
+            .await
+            .expect("read Castle head")
+            .is_none()
+    );
 }
