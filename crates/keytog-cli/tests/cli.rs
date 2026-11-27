@@ -768,6 +768,7 @@ fn backup_create_reports_records_and_blobs_with_a_truthful_consequence() {
     assert_eq!(code(&keep), 0, "{}", stderr(&keep));
 
     let manifest = dir.path().join("manifest.json");
+    let backup = dir.path().join("backup");
     let created = run(
         &vault,
         &signer,
@@ -775,7 +776,7 @@ fn backup_create_reports_records_and_blobs_with_a_truthful_consequence() {
             "backup",
             "create",
             "--dest",
-            dir.path().join("backup").to_str().expect("path"),
+            backup.to_str().expect("path"),
             "--manifest",
             manifest.to_str().expect("path"),
         ],
@@ -809,6 +810,8 @@ fn backup_create_reports_records_and_blobs_with_a_truthful_consequence() {
         &[
             "backup",
             "verify",
+            "--replica",
+            backup.to_str().expect("path"),
             "--manifest",
             manifest.to_str().expect("path"),
         ],
@@ -818,6 +821,83 @@ fn backup_create_reports_records_and_blobs_with_a_truthful_consequence() {
         serde_json::from_str::<serde_json::Value>(&stdout(&verified)).expect("verify")["verified"],
         true
     );
+}
+
+#[test]
+fn backup_verify_checks_the_named_replica_not_the_live_vault() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let backup = dir.path().join("backup");
+    let manifest = dir.path().join("manifest.json");
+    backup_create(&vault, &signer, &backup, &manifest);
+
+    // A live write after the backup must not make the intact backup fail.
+    let payload = dir.path().join("payload.json");
+    write_private_payload(&payload, br#"{"$type":"dev.keytog.note","text":"later"}"#);
+    let later = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&later), 0, "{}", stderr(&later));
+
+    let verified = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "verify",
+            "--replica",
+            backup.to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&verified), 0, "{}", stderr(&verified));
+
+    // A healthy live vault must not hide a damaged backup.
+    let inventory: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).expect("manifest")).expect("manifest");
+    let cid = inventory["blobs"][0]["blobCid"].as_str().expect("blob cid");
+    fs::remove_file(backup.join("blobs").join(cid)).expect("remove backed-up blob");
+    let tampered = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "verify",
+            "--replica",
+            backup.to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&tampered), 7, "{}", stderr(&tampered));
+    let live = run(&vault, &signer, &["keep", "verify"]);
+    assert_eq!(code(&live), 0, "{}", stderr(&live));
+}
+
+#[test]
+fn backup_verify_requires_an_explicit_replica() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let output = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "verify",
+            "--manifest",
+            dir.path().join("manifest.json").to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&output), 1, "{}", stderr(&output));
+    assert!(stderr(&output).contains("--replica"), "{}", stderr(&output));
 }
 
 #[test]

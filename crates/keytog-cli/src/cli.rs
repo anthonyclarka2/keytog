@@ -640,6 +640,9 @@ pub struct BackupCreateArgs {
 /// Arguments for `backup verify`.
 #[derive(Debug, Args)]
 pub struct BackupVerifyArgs {
+    /// Backup replica root to verify independently of the live vault.
+    #[arg(long)]
+    pub replica: PathBuf,
     /// Backup manifest to verify.
     #[arg(long)]
     pub manifest: PathBuf,

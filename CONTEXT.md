@@ -266,6 +266,11 @@ chunked authenticated containers).
   descriptor checks; public payloads keep their regular-file contract. FIFOs
   and devices are rejected without blocking. The ownership comparison uses the
   safe `rustix::process::geteuid` because `unsafe_code = "forbid"`.
+- Phase 5 backup verification (#61): `backup verify` requires an explicit
+  `--replica` and verifies that named local generation through
+  `LocalReplicaAdapter::open_read_only`. The live vault adapter is never used,
+  so a healthy live vault cannot hide a damaged backup and later live writes
+  do not fail an intact generation.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key
