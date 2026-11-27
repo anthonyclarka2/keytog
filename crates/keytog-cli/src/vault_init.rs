@@ -327,7 +327,11 @@ pub(crate) struct StorageSelection {
     pub confidentiality_caveat: bool,
 }
 
-/// Applies the SM-36 selection rules to one compatibility verdict.
+/// Applies the SM-36 placement-metadata selection rules to one compatibility
+/// verdict.
+///
+/// The selected placement is recorded in the vault for `doctor`/`status` and
+/// future Space planning; zone data still uses the local replica.
 ///
 /// Explicit `--storage public` bypasses the Space matrix. Explicit
 /// `--storage space` requires `Supported` and a usable Space DID. Omitted
@@ -392,7 +396,7 @@ fn require_space_did(space_did: Option<&str>) -> Result<(), CliError> {
     } else {
         // A missing required flag is `usage` (exit 1) in the frozen table.
         Err(CliError::usage(
-            "Space storage requires a usable --space-did; refusing to claim Space placement",
+            "Space placement metadata requires a usable --space-did; refusing to claim Space placement",
         ))
     }
 }

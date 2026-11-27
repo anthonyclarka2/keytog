@@ -46,7 +46,8 @@ No new cryptographic primitive. One new dependency family: `clap` (CLI only).
 
 - S3/object-store R-2 backend (a second `PublicPdsAdapter` or `SpacePdsAdapter` is R-2 in Phase 5; `S3ReplicaAdapter` is Phase 6).
 - Background backup scheduler. Cadence stays caller-controlled.
-- Rekor/RFC 3161/witness repos, OAuth/DPoP (app-password Bearer only in Phase 5; OAuth/DPoP is Phase 6).
+- Rekor/RFC 3161/witness repos.
+- PDS-backed zone-data sessions and public PDS app-password CLI authentication. Zone data operations use the local replica in this release; Space management uses OAuth/DPoP. The library retains `PublicPdsAdapter` and `PdsAuth::AppPassword` for tests and future wiring.
 - `pk_recovery` rotation/re-split (Phase 6), second vault per repository, `createSignedCommit`/`importRepo` migration promises (document as blocked; never claim client-signed migration on a hosted PDS).
 - Production `dev.keytog.*` replacement. Pre-alpha vaults use `"namespace": "dev.keytog"` with a prominent warning; `--production` (or a non-`dev.keytog` namespace while the placeholder is compiled in) fails closed with exit code `2` (`config`).
 
@@ -671,7 +672,9 @@ A second process (or second instance in the same process) opening an already-loc
 
 ## CLI command surface (full CRUD)
 
-All commands accept `--vault <path>` (required when stdin is not a TTY; interactive TTY defaults to `./keytog.vault.json` only after printing the resolved absolute path), `--dry-run`, and `--yes`. Secrets come only from `--app-password-file`, `--share-dir`, `--signer-file`, `--authority-file`, `--key-file`, or stdin. `--zone town|castle|keep` is required on cross-zone commands (`vault checkpoint`) and accepted on all `town`/`castle`/`keep` subcommands (where a mismatch between the subcommand and `--zone` fails immediately with `usage` exit `1`). There is no implicit default zone and no generic `remove`/`delete` verb (`G9`/`I9`).
+All commands accept `--vault <path>` (required when stdin is not a TTY; interactive TTY defaults to `./keytog.vault.json` only after printing the resolved absolute path), `--dry-run`, and `--yes`. Secrets come only from `--share-dir`, `--signer-file`, `--authority-file`, `--key-file`, the protected OAuth/DPoP inputs (`--oauth-access-token-file`, `--oauth-refresh-token-file`, `--dpop-key-file`, `--session-store`), or stdin. `--zone town|castle|keep` is required on cross-zone commands (`vault checkpoint`) and accepted on all `town`/`castle`/`keep` subcommands (where a mismatch between the subcommand and `--zone` fails immediately with `usage` exit `1`). There is no implicit default zone and no generic `remove`/`delete` verb (`G9`/`I9`).
+
+**Placement and auth contract (#96).** Zone data operations — Town, Castle, Keep, backup/restore/sync, and checkpoints — read and write the local `replicaPath` recorded in the vault config. `vault init --storage public|space` records the intended ATProto placement as metadata for `doctor`/`status` and Space planning; it does not select a PDS-backed zone-data backend. Space management (`space create|policy|members|delete`) is the only PDS-backed CLI path: it requires the OAuth/DPoP protected inputs plus an explicit `--space-authority` and uses a local `space.lock` under the replica path for singleton fencing. The CLI does not accept `--app-password-file`; `PublicPdsAdapter` and `PdsAuth::AppPassword` remain library/test seams until a live zone-data session is wired. Missing or unsupported placement/auth combinations fail with `config`/`usage` before any store is opened. Residual: `storage: "space"` may describe intended placement while zone data still lives in the local replica, and Space management itself does not move zone records into the Space.
 
 The global `--authority-file` names the protected offline Town authority key. It defaults to `<signer-file>.authority.json` and is read only on demand by TAK-authored operations. `vault init --authority-out <path>` overrides where the authority file is written; when omitted, the same sibling default is used. Routine Town publication, Keep/Castle object operations, verification, sync, and backups without `--evidence` neither load nor require the authority file. A version-1 signer with a legacy `takSeed` is a one-line-warning fallback only when the authority file is absent; version-2 signers never fall back. Missing, unsafe, malformed, or TAK-DID-mismatched authority files are `config` (exit `2`).
 
@@ -760,6 +763,7 @@ verification consumes read-only storage and checkpoint views.
 **Test (Red):**
 
 - `clap` parse: every command rejects an unknown flag (`usage` exit `1`); secret flags (`--password`, `--app-password`, `--share`, `--k-root`) are rejected on parse; conflicting `--zone` (e.g. `town publish --zone keep`) fails with exit `1`; help text lists exit codes and consequences.
+- `--app-password-file` is rejected as an unknown argument (`usage` exit `1`); global help documents local-replica zone data, OAuth/DPoP Space management, and no app-password CLI auth; `vault init --storage` is pinned as placement metadata only, with zone data still landing in `replicaPath`.
 - stdout carries only machine data; diagnostics go to stderr (captured separately in tests).
 - Non-TTY stdin never prompts: a destructive command without the required typed phrase, even with `--yes`, or without `--vault` fails `usage` (exit `1`) instead of hanging.
 - `--dry-run` on a preflight failure exits non-zero; on success exits `0` without writing.

@@ -758,6 +758,106 @@ fn unknown_and_secret_flags_exit_usage() {
 }
 
 #[test]
+fn app_password_file_flag_is_rejected_as_unknown() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let app_password = dir.path().join("app-password");
+    write_private_payload(&app_password, b"unused-app-password");
+    let output = keytog()
+        .arg("--app-password-file")
+        .arg(&app_password)
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&signer)
+        .arg("status")
+        .output()
+        .expect("run");
+    assert_eq!(code(&output), 1, "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("unexpected argument")
+            && stderr(&output).contains("--app-password-file"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn help_documents_local_zone_data_and_oauth_space_management() {
+    let output = keytog().arg("--help").output().expect("run help");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let help = stdout(&output);
+    assert!(
+        !help.contains("--app-password-file"),
+        "help still advertises the unwired app-password flag"
+    );
+    assert!(
+        !help.contains("Protected app-password file"),
+        "help still advertises an app-password credential file"
+    );
+    assert!(
+        help.contains("app-password auth is not supported"),
+        "help must state that app-password auth is unsupported: {help}"
+    );
+    assert!(
+        help.contains("Zone data operations read and write the local replica"),
+        "help must document local zone data placement: {help}"
+    );
+    assert!(
+        help.contains("Space management uses the OAuth/DPoP"),
+        "help must document the Space OAuth inputs: {help}"
+    );
+    assert!(
+        help.contains("--space-authority"),
+        "help must document the Space authority: {help}"
+    );
+}
+
+#[test]
+fn storage_choice_is_metadata_while_zone_data_stays_local() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&vault).expect("vault")).expect("vault json");
+    assert_eq!(config["storage"], "public");
+
+    let payload = dir.path().join("metadata-placement-payload.json");
+    write_private_payload(
+        &payload,
+        br#"{"$type":"dev.keytog.note","text":"local zone data"}"#,
+    );
+    let write = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&write), 0, "{}", stderr(&write));
+    let report: serde_json::Value = serde_json::from_slice(&write.stdout).expect("write report");
+    let rkey = report["itemRkey"].as_str().expect("item rkey");
+    assert!(
+        dir.path()
+            .join("replica/records/dev.keytog.kitem")
+            .join(format!("{rkey}.json"))
+            .is_file(),
+        "zone data did not land in the configured local replica"
+    );
+    assert!(
+        !dir.path().join("replica/space.lock").exists(),
+        "local zone data unexpectedly opened a Space adapter"
+    );
+
+    let status = run(&vault, &signer, &["status"]);
+    assert_eq!(code(&status), 0, "{}", stderr(&status));
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).expect("status json");
+    assert_eq!(status["storage"], "public");
+}
+
+#[test]
 fn missing_vault_is_config() {
     let dir = TestDir::new();
     let output = keytog()
