@@ -27,6 +27,7 @@ use keytog_core::town::{
 use serde::Serialize;
 use zeroize::Zeroizing;
 
+use crate::authority::AuthorityFile;
 use crate::cli::{StorageArg, VaultInitArgs};
 use crate::error::CliError;
 use crate::signer::SignerFile;
@@ -48,6 +49,7 @@ const DELEGATION_SECONDS: u64 = 10 * 365 * 24 * 60 * 60;
 pub async fn init(
     vault_path: &Path,
     signer_path: &Path,
+    authority_path: &Path,
     args: &VaultInitArgs,
     production: bool,
     allow_placeholder_namespace: bool,
@@ -73,6 +75,19 @@ pub async fn init(
     }
     if signer_path.exists() {
         return Err(CliError::conflict("signer file already exists"));
+    }
+    if authority_path == signer_path {
+        return Err(CliError::config(
+            "authority and signer files must be different paths",
+        ));
+    }
+    if authority_path == vault_path {
+        return Err(CliError::config(
+            "authority and vault files must be different paths",
+        ));
+    }
+    if authority_path.exists() {
+        return Err(CliError::conflict("authority file already exists"));
     }
     ensure_empty_or_missing(&args.share_dir)?;
 
@@ -101,7 +116,8 @@ pub async fn init(
     let vault_id_text = vault_id_to_string(vault_id);
 
     let signer = SignerFile::generate()?;
-    let tak = signer.tak()?;
+    let authority = AuthorityFile::generate()?;
+    let tak = authority.tak()?;
     let publisher = signer.publisher()?;
     let signing = signer.device_signing()?;
     let wrapping = signer.device_wrap()?;
@@ -164,10 +180,16 @@ pub async fn init(
     let keep_verified = genesis.head().verified(&keep_pin)?;
 
     // Publish recoverable secret material before any replica record exists.
-    // A later adapter or config failure then leaves usable device keys and
-    // recovery shares rather than records without keys.
+    // A later adapter or config failure then leaves usable device keys,
+    // recovery shares, and the offline authority rather than records without
+    // keys.
     signer.write_new(signer_path)?;
+    authority.write_new(authority_path)?;
     write_shares(&args.share_dir, genesis.shares(), &args.holders)?;
+    eprintln!(
+        "keytog: warning: keep {} offline; it holds the Town authority key and is required only for TAK-authored transitions",
+        authority_path.display()
+    );
 
     let replica_path = args.replica_path.clone();
     let adapter =
@@ -269,6 +291,7 @@ pub async fn init(
             vault_id: &config.vault_id,
             repository_did: &config.repository_did,
             signer_file: &signer_path.display().to_string(),
+            authority_file: &authority_path.display().to_string(),
             share_dir: &args.share_dir.display().to_string(),
             storage: config.storage.as_str(),
             storage_fallback_reason: config.storage_fallback_reason.as_deref(),
@@ -285,6 +308,7 @@ struct InitReport<'a> {
     vault_id: &'a str,
     repository_did: &'a str,
     signer_file: &'a str,
+    authority_file: &'a str,
     share_dir: &'a str,
     storage: &'static str,
     storage_fallback_reason: Option<&'a str>,

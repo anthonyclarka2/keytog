@@ -53,15 +53,11 @@ pub async fn checkpoint(
                     "Town state changed while the checkpoint was verifying",
                 ));
             }
-            let anchor = TownAnchor::new(
-                &manifest,
-                &head,
-                &session.town_pin,
-                unix_now(),
-                &session.tak,
-            )?;
             let head_cid = head.record_cid()?.to_string();
             if !dry_run {
+                let tak = session.tak()?;
+                let anchor =
+                    TownAnchor::new(&manifest, &head, &session.town_pin, unix_now(), &tak)?;
                 session.anchors.append(&anchor).await?;
             }
             print_json(&CheckpointReport {

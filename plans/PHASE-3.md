@@ -33,7 +33,7 @@ No Keep code, server component, or new cryptographic primitive is introduced.
 
 | Choice | Decision |
 | --- | --- |
-| Castle authority | The pinned offline **TAK** signs the Castle head, PUK rotations, and every head transition that changes membership, devices, PUK generation, or current epoch. Principal devices sign `cenvelope` and `castleEpochLink`; member devices sign their own envelopes and object writes. No CAK and no Town manifest change. Routine Castle object writes do not need the TAK. |
+| Castle authority | The pinned offline **TAK** signs the Castle head, PUK rotations, and every head transition that changes membership, devices, PUK generation, or current epoch. Principal devices sign `cenvelope` and `castleEpochLink`; member devices sign their own envelopes and object writes. No CAK and no Town manifest change. Routine Castle object writes do not need the TAK. In the CLI, the TAK seed is stored in a separate owner-only authority file, not in the online signer; Castle transitions read it on demand. |
 | Head history | The head retains **bounded member and device history** with `addedAtSeq` / `removedAtSeq`, so old envelopes remain sender-verifiable after removal. History is capped by `CastleLoadLimits`. |
 | PUK rotation | A **TAK-authorized `pukRotation` chain** ships in Phase 3. Old epoch objects remain readable after a PUK rotation; new epochs use the new PUK. |
 | Epoch history | Each `castleEpochLink` wraps `K_castle_{e-1}` under `K_castle_e`. A current member key opens every earlier epoch; a new member can read pre-join whole-Castle objects. |
@@ -382,6 +382,25 @@ The PUK is an XWing decryption key in Phase 3. It has no separate P-256 signing
 role because PUK rotation is TAK-authorized and device additions are signed by
 the member's existing device. A future member-self-service rotation can add a
 PUK signing key without changing the current record shapes.
+
+### CLI offline-authority boundary (#73)
+
+The CLI keeps the TAK out of the online signer. `SignerFile` version 2 holds
+only the Publisher and principal-device seeds plus the Castle/Keep identifiers.
+The TAK seed lives in a separate owner-only `AuthorityFile` with format
+`{ version, takSeed }`, zeroizing seed material, redacted `Debug`, and the same
+16 KiB read cap as signer material. `vault init` writes both files before any
+replica record and reports the authority path; the default is
+`<signer-file>.authority.json` and `--authority-out` overrides it. Sessions
+store only the path (`--authority-file` overrides the default) and read the file
+on demand for TAK-authored Castle transitions, `vault checkpoint --zone town`,
+and backup evidence derivation. Routine reads, writes, Town publication, sync,
+and backups without evidence do not need it. A version-1 signer with a legacy
+`takSeed` is accepted only when the authority file is absent and emits a
+one-line migration warning; a version-2 signer never falls back. Missing,
+unsafe, malformed, or TAK-DID-mismatched authority files fail `config`. The
+authority file is unencrypted at rest and the default sibling location is not
+offline until the operator moves it.
 
 ## Core flows
 

@@ -70,6 +70,12 @@ bounty.
 - Town authenticity is client-side: a pinned repository DID, vault ID, and TAK
   P-256 `did:key`; TAK-signed manifests and Publisher delegations; Publisher
   signatures over entries and `TownHead`; and an optional local anchor.
+- The CLI stores the TAK seed in a separate owner-only authority file, not in
+  the online signer. Sessions load it on demand only for TAK-authored
+  transitions, Town checkpoints, and backup evidence. The authority file is
+  unencrypted at rest, and the default sibling location must be moved offline
+  by the operator. Version-1 signer files may still colocate a legacy seed until
+  migrated; that fallback emits a warning.
 - Without a local anchor, verification proves signatures and chain integrity,
   not rollback resistance.
 - The local anchor log detects rollback relative to the last local checkpoint.

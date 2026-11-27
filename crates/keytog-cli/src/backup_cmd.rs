@@ -408,7 +408,7 @@ async fn run_restore<A: StorageAdapter>(
         Some(state) => Some(session.keep_epoch_key(state)?),
         None => None,
     };
-    let evidence_key = session.signer.evidence_key()?;
+    let evidence_key = session.evidence_key()?;
     let evidence_binding = EvidenceKey::new(
         &evidence_key,
         &session.config.vault_id,
@@ -665,7 +665,7 @@ fn parse_evidence(
 async fn build_evidence(session: &VaultSession, manifest_cid: &str) -> Result<Vec<u8>, CliError> {
     let mut castle = Vec::new();
     let mut keep = Vec::new();
-    let evidence_key = session.signer.evidence_key()?;
+    let evidence_key = session.evidence_key()?;
     let binding = EvidenceKey::new(&evidence_key, &session.config.vault_id, manifest_cid);
     let rkeys = castle_rkeys(&session.adapter).await?;
     if !rkeys.is_empty() {

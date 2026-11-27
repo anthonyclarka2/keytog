@@ -172,7 +172,7 @@ chunked authenticated containers).
   destination CID, run zone verifiers with disposable checkpoint state, and
   compare independent sample digests; sync refuses conflicting rewrites and
   terminal Keep shapes. `keytog-cli` exposes the full command tree, frozen
-  exit codes `0`–`9`, owner-only vault/signer/share files, `vault init`,
+  exit codes `0`–`9`, owner-only vault/signer/authority/share files, `vault init`,
   checkpoints, Town/Castle/Keep CRUD (principal-device scope), backup, restore,
   restore drill, and sync. OAuth 2.1 + DPoP (`SessionV2`) and
   `SpacePdsAdapter` provide the 2026-11-12 Space lifecycle, members, record,
@@ -336,7 +336,8 @@ chunked authenticated containers).
   format v2 with `vaultId`, `manifestCid`, and per-sample HMAC-SHA-256 values
   instead of plaintext SHA-256 digests. The evidence key is
   HKDF-SHA-256(TAK seed, info `keytog/evidence/v1`) from the vetted `hkdf`
-  crate (already in the tree through `hpke`) and is held in `Zeroizing`. Each
+  crate (already in the tree through `hpke`); the seed is read from the offline
+  authority file on demand and the derived key is held in `Zeroizing`. Each
   HMAC binds the domain, vault ID, manifest CID, zone, rkey, and
   SHA-256(content), so a sample cannot be replayed across generations or
   vaults. Restore validates HMACs in constant time; v1 evidence is rejected.
@@ -383,16 +384,17 @@ chunked authenticated containers).
   secret, accepts a missing optional response `keyid`, and fails
   `InvalidSpaceMac` when a present `keyid` differs. Core adds keyed wrappers
   without changing the existing STAR, LtHash, header, or MAC bindings.
-- Phase 5 secret buffer hygiene (#67): signer seed fields are
-  `Zeroizing<String>` (serde-enabled); generation arrays and serialized signer
-  or share JSON are zeroized on drop; base64 decode/encode buffers for signer
-  seeds, Castle object DEKs, DPoP seeds, and recovery shares are zeroizing.
-  Signer `Debug` remains redacted.
+- Phase 5 secret buffer hygiene (#67): signer and authority seed fields are
+  `Zeroizing<String>` (serde-enabled); generation arrays and serialized signer,
+  authority, or share JSON are zeroized on drop; base64 decode/encode buffers
+  for signer/authority seeds, Castle object DEKs, DPoP seeds, and recovery
+  shares are zeroizing. Signer and authority `Debug` remain redacted.
 - Phase 5 protected reads (#78): owner-only reads open with
   `O_NOFOLLOW | O_NONBLOCK`, then validate the descriptor as a regular file
   owned by the effective user with no group/world mode bits before any read.
   Reads are capped by `Read::take(limit + 1)` and return `resource-limit` when
-  oversize. Caps are 64 KiB for the vault, 16 KiB for the signer, 4 KiB for
+  oversize. Caps are 64 KiB for the vault, 16 KiB for the signer and authority
+  file, 4 KiB for
   secret text and recovery shares, and 64 MiB for backup manifests and 1 MiB
   for sample evidence. Explicitly named private Castle/Keep payloads use the same
   descriptor checks; public payloads keep their regular-file contract. FIFOs
@@ -458,11 +460,31 @@ chunked authenticated containers).
   after source preflight but before any destination write. Evidence capture now
   fails closed when a populated zone's keys or objects cannot be sampled
   instead of silently omitting that zone.
-- Phase 5 vault init ordering (#66): the signer file and recovery shares are
-  durably published before any Town/Castle/Keep replica record is committed,
-  and the vault config is written last. A later adapter, record, or config
-  failure leaves no active config but preserves usable device keys and recovery
-  shares instead of stranding records without keys.
+- Phase 5 vault init ordering (#66): the signer file, offline Town authority
+  file, and recovery shares are durably published before any Town/Castle/Keep
+  replica record is committed, and the vault config is written last. A later
+  adapter, record, or config failure leaves no active config but preserves
+  usable device keys, the offline authority, and recovery shares instead of
+  stranding records without keys.
+- Phase 6 offline authority split (#73): `SignerFile` is version 2 and stores
+  only the Publisher and principal-device seeds plus Castle/Keep identifiers.
+  The Town Authentication Key lives in a separate owner-only `AuthorityFile`
+  with format `{version, takSeed}`, zeroizing seed material, redacted `Debug`,
+  and a 16 KiB read cap. `vault init` generates the TAK in that file, writes
+  both files before any replica record, reports the authority path as
+  `authorityFile`, and warns that the file belongs offline; the default is
+  `<signer-file>.authority.json`, with `--authority-out` overriding the output
+  path. Sessions store only the authority path (global `--authority-file`
+  overrides the default) and read the file on demand for TAK-authored Castle
+  transitions, `vault checkpoint --zone town`, and backup evidence. Routine
+  Town publication, Keep/Castle reads/writes/verification, backup without
+  evidence, sync, Space, doctor, and status do not read the authority file.
+  `SignerFile::read` accepts version 1 and 2; a version-1 legacy `takSeed` is a
+  fallback only when the authority file is absent and prints a one-line
+  migration warning, while version 2 never falls back. A missing, unsafe,
+  malformed, or TAK-DID-mismatched authority file is `config`. Residual risks:
+  legacy v1 files still colocate the seed until migrated, the authority file is
+  unencrypted at rest, and the default sibling path must be moved offline.
 - Phase 5 Space policy readback (#82): `createSpace` is treated as a
   reference-only acknowledgement; creation then reads `getSpace` and validates
   the applied private profile before returning success. Every mutating Space
@@ -598,7 +620,7 @@ chunked authenticated containers).
 | Phase 4 Keep storage interfaces | `KeepIndexStore::append`/`latest` take `&VerifiedKeepHead<'_>`; `KeepHeadStore` also exposes `chain`; `KeepLoadLimits.max_head_chain` bounds replay; `StoredKeepHead::{from_successor, from_verified}` are the checked trust-transfer constructors; `KeepState` stores the validated chain and lends verified views; `KeepRepository::replace_item` is the authenticated no-op rewrite; `KeepKeyring::insert_epoch` takes `&EpochKey`; Keep Lexicons live under `lexicons/dev/keytog/` with `any` per-object keys and `literal:self` singletons. Every append-only JSONL checkpoint (Keep head/index, Castle head, Town anchor) uses one `append_log` implementation: owner-only create, `O_NOFOLLOW`, capped read, torn-tail truncation as raw bytes before UTF-8, repair-before-append, and `fsync`. The fixed-attempt MIME gate is one implementation with an injectable `UploadPacer` (the session supplies jitter) that also returns the observed upload count. | Gate 2 and Gate 4 require every complete index checkpoint line to be signature-checked against a verified head and a valid non-principal tip to be replayed rather than reverified statically, so the head must be part of the trait call. `from_verified` carries an already-replayed proof instead of re-deriving trust from public fields. The Lexicon declarations make the `any`/`self` key contract auditable and testable without publishing them. |
 | Phase 5 file integrity and security | [Phase 5](plans/PHASE-5.md) requires a pinned, authorized source view, durable backup generations, isolated restore with the original DID, independent recovery and checkpoint inputs, and destination CAS publication. Restore drills leave the source intact. CLI preflight uses read-only views and private outputs commit without clobbering. Shred is gated on terminal replication fencing and can only report its actual scope. Space auth and signed export compatibility must pass Q2 for each supported profile. | A matching CID alone establishes byte integrity. Local checkpoints are the freshness baseline. Successful recovery also needs usable keys and the evidence that authorized writers and historical epochs. |
 | Phase 5 CAR/STAR verification, OAuth/DPoP, Spaces, backup/restore, locks, and CLI | `verify_repo_car` in `keytog-core::car` takes an explicit `&RepoVerifyingKey` (parsed from `#atproto` `did:key` / Multikey; `0x1200` P-256 verified low-S, `0xe7` K-256 returns `CarError::UnsupportedRepoKeyCurve` while `k256 0.13` is blocked by `RUSTSEC-2026-0387`), requires a TID-formatted v3 `rev` and explicit nullable `prev`, then verifies the commit signature over the unsigned `Ipld::Map` while preserving `"prev": null`, and walks the MST in-order with cycle detection, pruned-tree invariants (`atproto#5975`), canonical prefix encoding, height `>= 0`, and strict global ascending key order. `keytog-core::star` (`5.A4b`, `SM-47`, OD-4) verifies DASL STAR archives (`0x2A 0x6C 0x01 0x00`, `0x01`/`0x00` control bytes), BLAKE3-XOF LtHash digests (adding `blake3` and `hmac`), HPKE Secret Export (`DHKEM(P-256, HKDF-SHA256)`, `info="atproto-mac"`) against `#atproto_kem`, and RFC 9421 HTTP Message Signatures (`ecdsa-p256-sha256` accepting high-S/low-S, and `hmac-sha256`). `PdsAuth::OAuthDpop` (`SessionV2::ActiveDpop`, `SM-33`, `5.B2b`, OD-1) moves into Phase 5 ahead of `SpacePdsAdapter` with `space:` + standalone `blob:` scopes, per-origin `as_nonce`/`pds_nonce` caches, single `use_dpop_nonce` retry on HTTP `4xx` from a structured DPoP resource challenge or OAuth authorization-server JSON error, mandatory `DPoP-Nonce` header validation (`e09d0a89`), opaque access tokens, and no automatic downgrade to Bearer. `SpacePdsAdapter` (`5.B3`, `SM-28`) maps Keep to `com.atproto.personalspace.policy` (`dev.keytog.keepSpace`) and Castle to `com.atproto.memberspace.policy` (`publicRead/publicWrite/publishPolicy/publishMembers = false`, `dev.keytog.castleSpace`, OD-3), stages blobs via `com.atproto.repo.uploadBlob`, uses exact 2026-11-12 `com.atproto.space.*` and `com.atproto.memberspace.*` Lexicons (including `authorizeSpaceSync` + RFC 9421 presentation, single-repo scope in Phase 5 per OD-5), enforces `createRecord` `RecordAlreadyExists` for per-object records and local `FileLock` (`SM-25`) + pre-write `getLatestCommit` + post-write CID verify for Space singletons (OD-2, since Space writes omit `swapCommit`/`swapRecord`), and verifies `getRepo` STAR exports via `keytog-core::star`. `backup_vault`, `restore_vault`, and `sync_replica` live in `keytog-atproto`, check `StorageAdapter::{repository_did, vault_id}` (`G4`), upload and verify all referenced blobs to `dest` **before** writing records (Rule B1), and write non-singleton records before singleton heads/manifests/indexes. `restore_vault` takes `RestoreVerifyContext` to run Town/Castle/Keep verifiers and decrypt sample objects per populated private zone; `BackupManifest` stores only CIDs and sizes. Interprocess locks (`SM-25`) use safe `std::fs::File::try_lock()` (`unsafe_code = "forbid"`) on `<root>/.keytog-lock` and a canonical resource's `<path>.lock`; symlinked names share one identity and symlink/hard-link resource aliases are rejected. | Pure `keytog-core` has no network I/O, so verifying keys (`#atproto`, `#atproto_kem`) must be passed in. `com.atproto.space.*` requires `ACCESS_FULL` and rejects app passwords, so OAuth 2.1 + DPoP must precede `SpacePdsAdapter` (OD-1). Space repos use STAR + LtHash + HPKE-MAC rather than CAR/MST (OD-4); `blake3` and `hmac` are vetted crates avoiding hand-rolled primitives. Space writes omit `swapCommit`/`swapRecord`, requiring explicit local lock + verify semantics for singletons (OD-2). Uploading blobs before records on `dest` is required by ATProto PDS `verifyBlob` (`Rule B1`). |
-| Phase 5 implementation shape | `keytog-cli` owns a protected signer file (standard-base64 32-byte TAK, Publisher, device signing, and device wrap seeds plus the Castle/Keep principal IDs) and a protected recovery-share directory; neither is in the vault JSON. `vault init` stages keys/shares, initializes Town/Castle/Keep records in one local replica, and publishes the vault file last. Backup and restore require an empty destination, so each run creates one generation; rotation of a previous generation and resumable operation identity remain open. Restore reports `rollbackChecked` by comparing the restored signed head and index CIDs to the CIDs the manifest inventoried, not to an external witness. `sync_replica` accepts same-rkey citem/kitem rewrites only when the source zone head is newer and refuses a destination with `keepHead` but no `keepIndex`. `keep shred` stays disabled until terminal replication fencing is defined. | One explicit command and file boundary keeps secrets out of argv and the vault JSON. Empty-destination generations avoid overwriting a prior backup before a replacement is complete without inventing an unverified atomic-rename protocol. Manifest-pinned head comparison is the only freshness evidence a fresh destination can reproduce; it is labelled local. Refusing rewrites without a proven continuity path prevents silent divergence. |
+| Phase 5 implementation shape | `keytog-cli` owns a protected signer file (standard-base64 Publisher, device signing, and device wrap seeds plus the Castle/Keep principal IDs), a separate protected offline Town authority file (TAK seed), and a protected recovery-share directory; none is in the vault JSON. Sessions load the authority file on demand, so routine operations do not need it. `vault init` stages keys/authority/shares, initializes Town/Castle/Keep records in one local replica, and publishes the vault file last. Backup and restore require an empty destination, so each run creates one generation; rotation of a previous generation and resumable operation identity remain open. Restore reports `rollbackChecked` by comparing the restored signed head and index CIDs to the CIDs the manifest inventoried, not to an external witness. `sync_replica` accepts same-rkey citem/kitem rewrites only when the source zone head is newer and refuses a destination with `keepHead` but no `keepIndex`. `keep shred` stays disabled until terminal replication fencing is defined. | One explicit command and file boundary keeps secrets out of argv and the vault JSON. Separating the offline TAK from online seeds keeps routine operations working without the authority key. Empty-destination generations avoid overwriting a prior backup before a replacement is complete without inventing an unverified atomic-rename protocol. Manifest-pinned head comparison is the only freshness evidence a fresh destination can reproduce; it is labelled local. Refusing rewrites without a proven continuity path prevents silent divergence. |
 | Phase 5 trusted zone inventory (#56) | `PinnedSource::verify` matches zone heads to pins in both directions: a head without its pin is `Config`, and a pin without its head is `NotFound`. Once any pin is supplied, dependent records from a headless zone are `NotFound`; a transfer with no pins and no zone heads is an unverified structural copy. Castle preflight loads the state, verifies every `citem` with `CastleRepository::list_items`, and verifies every `grant` against a matching item (`NotFound` when absent). Keep preflight loads the state and verifies every `kitem` through `KeepRepository::verify_items`. `verify_castle` and `verify_keep` still return `Ok(None)` for a genuinely absent head so sync can probe an empty destination, but a present head with a missing required record is an error. | Record shape alone cannot distinguish an omitted zone from an absent one. Requiring pins for present heads and heads for supplied pins prevents a partial source from being published as a verified generation, and auditing items/grants closes the gap between head authentication and object authentication. Source revision pinning remains the freshness baseline. |
 | Phase 5 protected reads (#78) | Protected files are opened with `O_NOFOLLOW \| O_NONBLOCK` on Unix and validated by descriptor metadata after open: regular file, effective-user owner, and no group/world mode bits. Owner comparison uses `rustix::process::geteuid` rather than `unsafe` `libc::geteuid`. Reads are bounded by `Read::take(limit + 1)` so a growing file cannot exhaust memory; oversize input is exit `6` (`resource-limit`) and an unsafe file is exit `2` (`config`). Format caps: 64 KiB vault, 16 KiB signer, 4 KiB secret text and recovery share, 64 MiB backup manifest, 1 MiB sample evidence. Private Castle/Keep payload files use the same descriptor gate; public Town payloads keep the regular-file-only contract. | Opening before type validation can block forever on a FIFO; checking `symlink_metadata` before `File::open` is a TOCTOU race; `read_to_end` can exhaust memory. Descriptor validation closes all three while preserving the frozen exit-code table and the public payload contract. |
 | Phase 5 protected output publication (#65) | Every protected output is staged in a new owner-only temporary file in the destination directory, fully written and `fsync`ed, then published with `hard_link`. `hard_link` refuses an existing final name, so a pre-existing output returns `conflict` and keeps its original bytes. A `StagedFile` guard removes the temporary file on drop or any failed publish. Bare relative final names resolve an empty parent to the current directory for both the hard link and the parent `fsync`. `StagedVault` still stages through this writer and publishes vault replacements with its explicit rename path. | Creating the final path before writing exposes partial bytes and blocks a safe no-clobber retry. Hard-link publication makes the final name appear only after the complete file is durable, while retaining the no-replace guarantee. Normalizing the empty parent fixes bare output names without process-wide `chdir`. |
