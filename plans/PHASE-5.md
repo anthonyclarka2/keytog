@@ -129,6 +129,15 @@ checks; public Town payloads keep the regular-file-only contract. The owner
 check uses the safe `rustix::process::geteuid` because the workspace forbids
 `unsafe`.
 
+**Protected-file publication (#65).** Every protected output stages its bytes
+in a new owner-only temporary file in the destination directory, writes and
+`fsync`s the complete file, then publishes with `hard_link`. An existing final
+name is never replaced: it returns exit `5` (`conflict`) with its original
+bytes untouched. A `StagedFile` guard removes the temporary file on drop or any
+failed publish. Bare relative output names resolve an empty parent to the
+current directory. `StagedVault` continues to use the staged writer for its
+temporary generation and its explicit rename for vault replacement.
+
 ### Backup / restore / sync engine (`keytog-core::backup` + `keytog-atproto::{backup,sync}`)
 
 ```rust

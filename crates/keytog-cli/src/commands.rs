@@ -289,14 +289,14 @@ pub fn require_list_limit(limit: usize) -> Result<(), CliError> {
 
 /// Writes private output to a new owner-only file without clobbering.
 ///
+/// A bare relative file name is resolved against the current directory.
+///
 /// # Errors
 ///
 /// Returns [`CliError`] with exit code `conflict` when the path exists,
-/// `verification` when the parent is not a directory, and `internal` for I/O.
+/// `config` when the parent is not a directory, and `internal` for I/O.
 pub fn write_protected_output(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| CliError::config("output path has no parent"))?;
+    let parent = crate::vault::parent_directory(path);
     if !parent.is_dir() {
         return Err(CliError::config("output parent directory is missing"));
     }

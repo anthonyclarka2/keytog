@@ -193,6 +193,17 @@ fn write_private_payload(path: &Path, bytes: &[u8]) {
         .expect("owner-only private payload");
 }
 
+fn staged_leftovers(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .expect("read directory")
+        .filter_map(|entry| {
+            let name = entry.expect("entry").file_name();
+            let name = name.to_string_lossy().into_owned();
+            name.starts_with(".keytog-staged-").then_some(name)
+        })
+        .collect()
+}
+
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut files = BTreeMap::new();
     walk(root, &mut files);
@@ -632,6 +643,72 @@ fn private_payloads_require_owner_only_files() {
         ],
     );
     assert_eq!(code(&output), 0, "{}", stderr(&output));
+}
+
+#[test]
+fn bare_relative_protected_outputs_work_and_conflicts_preserve_bytes() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let payload = dir.path().join("payload.json");
+    let payload_bytes = br#"{"$type":"dev.keytog.note","text":"bare-output"}"#;
+    write_private_payload(&payload, payload_bytes);
+    let write = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--whole-castle",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&write), 0, "{}", stderr(&write));
+    let report: serde_json::Value =
+        serde_json::from_str(&stdout(&write)).expect("Castle write report");
+    let rkey = report["itemRkey"].as_str().expect("item rkey");
+
+    let bare = dir.path().join("bare-output.json");
+    let mut read = keytog();
+    read.current_dir(dir.path())
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&signer)
+        .args([
+            "castle",
+            "read",
+            "--rkey",
+            rkey,
+            "--output",
+            "bare-output.json",
+        ]);
+    let output = read.output().expect("run bare output");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    assert_eq!(fs::read(&bare).expect("bare output"), payload_bytes);
+    assert!(staged_leftovers(dir.path()).is_empty());
+
+    let existing = dir.path().join("existing-output.json");
+    fs::write(&existing, b"original").expect("existing output");
+    let mut conflict = keytog();
+    conflict
+        .current_dir(dir.path())
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&signer)
+        .args([
+            "castle",
+            "read",
+            "--rkey",
+            rkey,
+            "--output",
+            "existing-output.json",
+        ]);
+    let output = conflict.output().expect("run conflicting output");
+    assert_eq!(code(&output), 5, "{}", stderr(&output));
+    assert_eq!(fs::read(&existing).expect("existing output"), b"original");
+    assert!(staged_leftovers(dir.path()).is_empty());
 }
 
 #[test]
