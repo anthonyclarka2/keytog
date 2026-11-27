@@ -299,6 +299,11 @@ chunked authenticated containers).
   after source preflight but before any destination write. Evidence capture now
   fails closed when a populated zone's keys or objects cannot be sampled
   instead of silently omitting that zone.
+- Phase 5 vault init ordering (#66): the signer file and recovery shares are
+  durably published before any Town/Castle/Keep replica record is committed,
+  and the vault config is written last. A later adapter, record, or config
+  failure leaves no active config but preserves usable device keys and recovery
+  shares instead of stranding records without keys.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key

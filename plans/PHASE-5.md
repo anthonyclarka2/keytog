@@ -556,9 +556,10 @@ partial final files on failure. Never emit decrypted private content, shares,
 private keys, or sample fingerprints via normal stdout, stderr, or JSON reports.
 Keep signer seeds, Castle object DEKs, DPoP seeds, and recovery-share
 serialization in zeroizing buffers across generation, decoding, and error exits.
-`vault init` durably stages keys and shares before publishing config; interruption
-must leave a recoverable set or no active config. Dry runs, reads and failed
-verification must leave production freshness state unchanged.
+`vault init` publishes the signer file and recovery shares before any replica
+record is committed, then writes the vault config last; interruption must leave
+a recoverable key set or no active config, never records without keys. Dry runs,
+reads and failed verification must leave production freshness state unchanged.
 
 For `castle write --recipient`, use authenticated recipient-only sealing and
 publish the corresponding grant. Test with two current members: the recipient

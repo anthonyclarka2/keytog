@@ -1,9 +1,11 @@
 //! `vault init` ceremony: pins, keys, shares, genesis records, and config.
 //!
-//! Keys and shares are durably staged before the vault config is published.
-//! An interrupted init leaves no active config; a retry refuses an existing
-//! signer file or non-empty share directory instead of silently replacing
-//! material.
+//! The signer file and recovery shares are durably published before any
+//! replica record is committed, and the vault config is published last. An
+//! interrupted init therefore leaves no active config; a failure after secret
+//! publication leaves usable key material rather than records without keys. A
+//! retry refuses an existing signer file or non-empty share directory instead
+//! of silently replacing material.
 
 use std::path::Path;
 
@@ -161,6 +163,12 @@ pub async fn init(
     let keep_pin = genesis.pin().clone();
     let keep_verified = genesis.head().verified(&keep_pin)?;
 
+    // Publish recoverable secret material before any replica record exists.
+    // A later adapter or config failure then leaves usable device keys and
+    // recovery shares rather than records without keys.
+    signer.write_new(signer_path)?;
+    write_shares(&args.share_dir, genesis.shares(), &args.holders)?;
+
     let replica_path = args.replica_path.clone();
     let adapter =
         LocalReplicaAdapter::open(&replica_path, &args.repository_did, &vault_id_text).await?;
@@ -224,9 +232,6 @@ pub async fn init(
         &index,
     )
     .await?;
-
-    signer.write_new(signer_path)?;
-    write_shares(&args.share_dir, genesis.shares(), &args.holders)?;
 
     let config = VaultConfig {
         version: VAULT_VERSION,

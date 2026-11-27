@@ -2261,3 +2261,121 @@ fn restore_requires_sample_evidence_for_a_populated_keep_zone() {
         stderr(&restored)
     );
 }
+
+#[test]
+fn vault_init_publishes_secrets_before_replica_records() {
+    let dir = TestDir::new();
+    let vault = dir.path().join("vault.json");
+    let signer = dir.path().join("signer.json");
+    let shares = dir.path().join("shares");
+    let blocker = dir.path().join("replica-file");
+    fs::write(&blocker, b"not a directory").expect("replica blocker");
+
+    let output = keytog()
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&signer)
+        .args([
+            "vault",
+            "init",
+            "--repository-did",
+            "did:plc:abcdefghijklmnopqrstuvwx",
+            "--pds-url",
+            "https://example.invalid",
+            "--replica-path",
+        ])
+        .arg(&blocker)
+        .arg("--share-dir")
+        .arg(&shares)
+        .args([
+            "--holder",
+            "a",
+            "--holder",
+            "b",
+            "--holder",
+            "c",
+            "--holder",
+            "d",
+            "--holder",
+            "e",
+            "--allow-placeholder-namespace",
+            "--storage",
+            "public",
+        ])
+        .output()
+        .expect("run init");
+
+    assert_ne!(code(&output), 0, "{}", stderr(&output));
+    assert!(
+        !vault.exists(),
+        "an interrupted init must publish no config"
+    );
+    assert!(
+        signer.is_file(),
+        "signer must be durable before replica records"
+    );
+    let signer_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&signer).expect("signer")).expect("signer json");
+    assert!(
+        signer_json["takSeed"]
+            .as_str()
+            .is_some_and(|seed| !seed.is_empty())
+    );
+    let share_count = fs::read_dir(&shares)
+        .expect("shares")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .count();
+    assert_eq!(share_count, 5);
+}
+
+#[test]
+fn vault_init_publishes_config_last() {
+    let dir = TestDir::new();
+    let vault = dir.path().join("missing").join("vault.json");
+    let signer = dir.path().join("signer.json");
+    let shares = dir.path().join("shares");
+    let replica = dir.path().join("replica");
+
+    let output = keytog()
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&signer)
+        .args([
+            "vault",
+            "init",
+            "--repository-did",
+            "did:plc:abcdefghijklmnopqrstuvwx",
+            "--pds-url",
+            "https://example.invalid",
+            "--replica-path",
+        ])
+        .arg(&replica)
+        .arg("--share-dir")
+        .arg(&shares)
+        .args([
+            "--holder",
+            "a",
+            "--holder",
+            "b",
+            "--holder",
+            "c",
+            "--holder",
+            "d",
+            "--holder",
+            "e",
+            "--allow-placeholder-namespace",
+            "--storage",
+            "public",
+        ])
+        .output()
+        .expect("run init");
+
+    assert_eq!(code(&output), 2, "{}", stderr(&output));
+    assert!(!vault.exists());
+    assert!(signer.is_file());
+    assert!(shares.is_dir());
+    assert!(replica.join("replica.json").is_file());
+}
