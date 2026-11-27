@@ -38,7 +38,7 @@ where
     let destination = DestinationFence::pin(dest).await?;
     reject_terminal_keep(dest).await?;
 
-    let source = PinnedSource::capture(source, verify_ctx, limits).await?;
+    let source = PinnedSource::capture(source, verify_ctx, limits, &[]).await?;
     let mut source = source.prepare(verify_ctx).await?;
     let policy = ReplacePolicy {
         castle_newer: match source.heads.castle {
@@ -48,7 +48,7 @@ where
             None => false,
         },
         keep_newer: match source.heads.keep {
-            Some(sequence) => verify_keep(dest, verify_ctx)
+            Some(sequence) => verify_keep(dest, verify_ctx, &[])
                 .await?
                 .is_none_or(|current| sequence > current),
             None => false,

@@ -19,6 +19,7 @@ use sha2::Sha256;
 
 use crate::container::ZoneId;
 use crate::datamodel;
+use crate::keep::KeepHead;
 use crate::town::vault_id_from_string;
 use crate::wire::{BlobRef, WireError};
 
@@ -43,6 +44,9 @@ pub const VAULT_COLLECTIONS: [&str; 15] = [
 
 /// Hard cap on records accepted from one manifest.
 pub const MAX_BACKUP_RECORDS: usize = 1_000_000;
+
+/// Hard cap on retained signed Keep heads carried in one manifest.
+pub const MAX_BACKUP_KEEP_HEADS: usize = 4096;
 
 /// Hard cap on blobs accepted from one manifest.
 pub const MAX_BACKUP_BLOBS: usize = 1_000_000;
@@ -334,11 +338,25 @@ impl BackupBlobEntry {
     }
 }
 
+/// One signed Keep head carried as backup evidence and its record CID.
+///
+/// The chain is not a trust root. Every entry is replayed against the caller's
+/// [`crate::keep::KeepTrustPin`] and the pinned principal device before use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BackupKeepHead {
+    /// The complete signed head record.
+    pub head: KeepHead,
+    /// The record CID of [`Self::head`].
+    pub cid: String,
+}
+
 /// A version 1 backup manifest.
 ///
-/// Serialized keys are exactly `version`, `vaultId`, `repositoryDid`,
-/// `namespace`, `records`, and `blobs`. Records carry `collection`, `rkey`, and
-/// `recordCid`; blobs carry `blobCid` and `size`.
+/// Serialized keys are `version`, `vaultId`, `repositoryDid`, `namespace`,
+/// `records`, `blobs`, and an optional `keepHeadChain`. Records carry
+/// `collection`, `rkey`, and `recordCid`; blobs carry `blobCid` and `size`.
+/// Manifests written before the chain existed deserialize with an empty chain.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BackupManifest {
@@ -354,6 +372,13 @@ pub struct BackupManifest {
     pub records: Vec<BackupRecordEntry>,
     /// Blob inventory in blob-CID order.
     pub blobs: Vec<BackupBlobEntry>,
+    /// Contiguous signed Keep head history ending at the manifest `keepHead`.
+    ///
+    /// Empty for legacy manifests and principal-signed heads. A non-empty chain
+    /// is bounded by [`MAX_BACKUP_KEEP_HEADS`] and replayed from its first
+    /// (principal-signed) entry to the carried tip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keep_head_chain: Vec<BackupKeepHead>,
 }
 
 impl BackupManifest {
@@ -410,9 +435,29 @@ impl BackupManifest {
             namespace: namespace.into(),
             records,
             blobs,
+            keep_head_chain: Vec::new(),
         };
         manifest.validate_with(limits)?;
         Ok(manifest)
+    }
+
+    /// Attaches a signed Keep head chain and validates its structure and tip.
+    ///
+    /// This does not verify signatures or the trust pin; callers must replay
+    /// the chain against a [`crate::keep::KeepTrustPin`] before use.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackupError::InvalidKeepHeadChain`] for an oversized,
+    /// non-contiguous, wrong-vault, or wrong-tip chain, or a missing `keepHead`
+    /// record.
+    pub fn with_keep_head_chain(
+        mut self,
+        keep_head_chain: Vec<BackupKeepHead>,
+    ) -> Result<Self, BackupError> {
+        self.keep_head_chain = keep_head_chain;
+        self.validate_keep_head_chain()?;
+        Ok(self)
     }
 
     /// Validates the manifest with the default limits.
@@ -444,6 +489,7 @@ impl BackupManifest {
         validate_repository_did(&self.repository_did)?;
         validate_namespace(&self.namespace)?;
         limits.check_counts(self.records.len(), self.blobs.len())?;
+        self.validate_keep_head_chain()?;
 
         let mut paths: BTreeMap<(&str, &str), &str> = BTreeMap::new();
         for record in &self.records {
@@ -482,6 +528,66 @@ impl BackupManifest {
                 .ok_or(BackupError::TotalOverflow)?;
         }
         limits.check_total_bytes(total)
+    }
+
+    /// Validates the carried signed Keep head chain structurally.
+    fn validate_keep_head_chain(&self) -> Result<(), BackupError> {
+        if self.keep_head_chain.len() > MAX_BACKUP_KEEP_HEADS {
+            return Err(BackupError::InvalidKeepHeadChain {
+                reason: "head chain exceeds the retained-head cap",
+            });
+        }
+        let Some(tip) = self.keep_head_chain.last() else {
+            return Ok(());
+        };
+        let expected_tip = self
+            .records
+            .iter()
+            .find(|record| record.collection == "dev.keytog.keepHead" && record.rkey == "self")
+            .map(|record| record.record_cid.as_str())
+            .ok_or(BackupError::InvalidKeepHeadChain {
+                reason: "manifest carries a Keep chain without a keepHead record",
+            })?;
+        let mut previous: Option<&BackupKeepHead> = None;
+        for entry in &self.keep_head_chain {
+            if entry.head.vault_id() != self.vault_id {
+                return Err(BackupError::InvalidKeepHeadChain {
+                    reason: "head chain belongs to another vault",
+                });
+            }
+            let cid = entry
+                .head
+                .record_cid()
+                .map_err(|_| BackupError::InvalidKeepHeadChain {
+                    reason: "head CID cannot be computed",
+                })?
+                .to_string();
+            if cid != entry.cid {
+                return Err(BackupError::InvalidKeepHeadChain {
+                    reason: "head CID does not match its record",
+                });
+            }
+            if let Some(previous) = previous {
+                let expected = previous.head.head_seq().saturating_add(1);
+                if entry.head.head_seq() != expected {
+                    return Err(BackupError::InvalidKeepHeadChain {
+                        reason: "head chain has a sequence gap or duplicate",
+                    });
+                }
+                if entry.head.prev() != Some(previous.cid.as_str()) {
+                    return Err(BackupError::InvalidKeepHeadChain {
+                        reason: "head chain prev link does not match the previous CID",
+                    });
+                }
+            }
+            previous = Some(entry);
+        }
+        if tip.cid != expected_tip {
+            return Err(BackupError::InvalidKeepHeadChain {
+                reason: "head chain tip does not match the manifest keepHead CID",
+            });
+        }
+        Ok(())
     }
 
     /// Serializes the manifest to its canonical JSON bytes.
@@ -1214,6 +1320,12 @@ pub enum BackupError {
     /// The sample digest could not be computed.
     #[error("sample digest computation failed")]
     SampleDigest,
+    /// The carried signed Keep head chain is malformed.
+    #[error("invalid Keep head chain: {reason}")]
+    InvalidKeepHeadChain {
+        /// Why the chain was rejected.
+        reason: &'static str,
+    },
     /// JSON serialization failed.
     #[error("backup inventory encoding failed")]
     Encoding,

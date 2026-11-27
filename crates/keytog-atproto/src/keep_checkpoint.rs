@@ -154,6 +154,31 @@ impl StoredKeepHead {
         Ok(Self { head, cid })
     }
 
+    /// Wraps a head from a chain that was already replayed against the pin.
+    ///
+    /// This is a trust transfer, not a fresh verification: the caller must
+    /// have replayed the complete chain before constructing entries. It still
+    /// enforces the record CID and vault binding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KeepError::InvalidCid`] when `cid` does not match, or
+    /// [`KeepError::VaultMismatch`] for another vault.
+    pub(crate) fn from_replayed(
+        head: KeepHead,
+        cid: impl Into<String>,
+        trust_pin: &KeepTrustPin,
+    ) -> Result<Self, KeepError> {
+        let cid = cid.into();
+        if cid != head.record_cid()?.to_string() {
+            return Err(KeepError::InvalidCid);
+        }
+        if head.vault_id() != trust_pin.vault_id_text() {
+            return Err(KeepError::VaultMismatch);
+        }
+        Ok(Self { head, cid })
+    }
+
     /// Returns the head as a checkpoint view.
     #[must_use]
     pub fn checkpoint(&self) -> KeepHeadCheckpoint {
