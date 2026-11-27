@@ -14,7 +14,7 @@ use keytog_core::backup::{
     BackupBlobEntry, BackupLimits, BackupManifest, BackupRecordEntry, RestoreReport,
     SampleEvidence, referenced_blob_refs, require_blob_inventory, verify_record_entry_with,
 };
-use keytog_core::castle::{CastleId, Puk};
+use keytog_core::castle::{CastleId, Citem, Puk};
 use keytog_core::container::ZoneId;
 use keytog_core::datamodel;
 use keytog_core::keep::KeepTrustPin;
@@ -32,6 +32,25 @@ use crate::keep_repo::{KeepKeySource, KeepLoadLimits, KeepRepository};
 use crate::storage::{RecordWrite, StorageAdapter, StorageError, StoreRevision, parse_at_uri};
 use crate::town_repo::{TownLoadLimits, TownRepository};
 
+const TOWN_HEAD_COLLECTION: &str = "dev.keytog.townHead";
+const CASTLE_HEAD_COLLECTION: &str = "dev.keytog.castleHead";
+const KEEP_HEAD_COLLECTION: &str = "dev.keytog.keepHead";
+const TOWN_DEPENDENT_COLLECTIONS: [&str; 2] = ["dev.keytog.manifest", "dev.keytog.entry"];
+const CASTLE_DEPENDENT_COLLECTIONS: [&str; 6] = [
+    "dev.keytog.cenvelope",
+    "dev.keytog.deviceEnvelope",
+    "dev.keytog.pukRotation",
+    "dev.keytog.castleEpochLink",
+    "dev.keytog.citem",
+    "dev.keytog.grant",
+];
+const KEEP_DEPENDENT_COLLECTIONS: [&str; 4] = [
+    "dev.keytog.kenvelope",
+    "dev.keytog.keepEpochLink",
+    "dev.keytog.kitem",
+    "dev.keytog.keepIndex",
+];
+
 /// Trusted identity and pins for a transfer.
 pub struct TransferVerifyContext<'a> {
     /// Expected vault identifier.
@@ -40,11 +59,14 @@ pub struct TransferVerifyContext<'a> {
     pub repository_did: &'a str,
     /// Expected record namespace.
     pub namespace: &'a str,
-    /// Town trust pin, when the source carries a Town.
+    /// Town trust pin. Required when the source carries a Town zone; when
+    /// present, the source must carry a Town zone.
     pub town_pin: Option<&'a TownTrustPin>,
-    /// Castle trust pin, when the source carries a Castle.
+    /// Castle trust pin. Required when the source carries a Castle zone; when
+    /// present, the source must carry a Castle zone.
     pub castle_pin: Option<&'a TownTrustPin>,
-    /// Keep trust pin, when the source carries a Keep.
+    /// Keep trust pin. Required when the source carries a Keep zone; when
+    /// present, the source must carry a Keep zone.
     pub keep_pin: Option<&'a KeepTrustPin>,
 }
 
@@ -134,11 +156,60 @@ impl<'a, A: StorageAdapter> PinnedSource<'a, A> {
         Ok(())
     }
 
+    /// Requires each zone to be either absent from both the caller's pins and
+    /// the source, or present in both with its dependencies intact.
+    ///
+    /// A zone head without its pin cannot be verified, and a pin without its
+    /// head would silently back up an incomplete zone. Once any zone is pinned,
+    /// the transfer is a trusted-zone transfer: private records from an
+    /// unpinned zone are treated as an incomplete zone rather than unverified
+    /// extras. A transfer with no pins and no zone heads is an unverified
+    /// structural copy and cannot claim zone trust.
+    fn require_zone_inventory(
+        &self,
+        verify_ctx: &TransferVerifyContext<'_>,
+    ) -> Result<(), StorageError> {
+        let any_pin = verify_ctx.town_pin.is_some()
+            || verify_ctx.castle_pin.is_some()
+            || verify_ctx.keep_pin.is_some();
+        let records = &self.view.records;
+        for (collection, rkey, _) in records {
+            if is_singleton(collection) && rkey != "self" {
+                return Err(StorageError::InvalidRecord);
+            }
+        }
+        require_zone(
+            TOWN_HEAD_COLLECTION,
+            "Town pin is required when the source contains a Town zone",
+            &TOWN_DEPENDENT_COLLECTIONS,
+            verify_ctx.town_pin.is_some(),
+            any_pin,
+            records,
+        )?;
+        require_zone(
+            CASTLE_HEAD_COLLECTION,
+            "Castle pin is required when the source contains a Castle zone",
+            &CASTLE_DEPENDENT_COLLECTIONS,
+            verify_ctx.castle_pin.is_some(),
+            any_pin,
+            records,
+        )?;
+        require_zone(
+            KEEP_HEAD_COLLECTION,
+            "Keep pin is required when the source contains a Keep zone",
+            &KEEP_DEPENDENT_COLLECTIONS,
+            verify_ctx.keep_pin.is_some(),
+            any_pin,
+            records,
+        )
+    }
+
     async fn verify(
         &self,
         verify_ctx: &TransferVerifyContext<'_>,
         mut spool: Option<&mut File>,
     ) -> Result<ZoneHeadSequences, StorageError> {
+        self.require_zone_inventory(verify_ctx)?;
         verify_town(self.adapter, verify_ctx).await?;
         let castle = verify_castle(self.adapter, verify_ctx).await?;
         let keep = verify_keep(self.adapter, verify_ctx).await?;
@@ -186,6 +257,37 @@ async fn require_current_revision<A: StorageAdapter>(
 ) -> Result<(), StorageError> {
     if adapter.repo_revision().await?.as_ref() != Some(expected) {
         return Err(StorageError::Conflict);
+    }
+    Ok(())
+}
+
+/// Checks one zone's pinned head and dependent-record inventory.
+fn require_zone(
+    head_collection: &str,
+    pin_error: &'static str,
+    dependent_collections: &[&str],
+    pinned: bool,
+    any_pin: bool,
+    records: &[(String, String, Value)],
+) -> Result<(), StorageError> {
+    let head_present = records
+        .iter()
+        .any(|(collection, rkey, _)| collection == head_collection && rkey == "self");
+    if head_present {
+        if !pinned {
+            return Err(StorageError::Config(pin_error));
+        }
+        return Ok(());
+    }
+    if pinned {
+        return Err(StorageError::NotFound);
+    }
+    if any_pin
+        && records
+            .iter()
+            .any(|(collection, _, _)| dependent_collections.contains(&collection.as_str()))
+    {
+        return Err(StorageError::NotFound);
     }
     Ok(())
 }
@@ -789,18 +891,21 @@ async fn verify_town<A: StorageAdapter>(
     let Some(pin) = verify_ctx.town_pin else {
         return Ok(None);
     };
-    let summary = match TownRepository::load(
+    if adapter
+        .get_record(TOWN_HEAD_COLLECTION, "self")
+        .await?
+        .is_none()
+    {
+        // Destination probe: an absent Town is not an error.
+        return Ok(None);
+    }
+    let summary = TownRepository::load(
         adapter,
         &NullAnchor,
         pin,
         &TownLoadLimits::new(100, 1_000_000, 256 * 1024 * 1024, 64, 200_000)?,
     )
-    .await
-    {
-        Ok(summary) => summary,
-        Err(StorageError::NotFound) => return Ok(None),
-        Err(error) => return Err(error),
-    };
+    .await?;
     Ok(Some(summary.rollback_checked))
 }
 
@@ -811,18 +916,43 @@ pub(crate) async fn verify_castle<A: StorageAdapter>(
     let Some(pin) = verify_ctx.castle_pin else {
         return Ok(None);
     };
-    let state = match CastleRepository::load_state(
-        adapter,
-        pin,
-        &NullCastleHead,
-        &CastleLoadLimits::default(),
-    )
-    .await
+    if adapter
+        .get_record(CASTLE_HEAD_COLLECTION, "self")
+        .await?
+        .is_none()
     {
-        Ok(state) => state,
-        Err(StorageError::NotFound) => return Ok(None),
-        Err(error) => return Err(error),
-    };
+        // Destination probe: an absent Castle is not an error.
+        return Ok(None);
+    }
+    let limits = CastleLoadLimits::default();
+    let state = CastleRepository::load_state(adapter, pin, &NullCastleHead, &limits).await?;
+    let head = state.head().verified(pin)?;
+    let items = CastleRepository::list_items(adapter, pin, &state, &limits).await?;
+    // Loading the state authenticates the head and every head-bound record but
+    // does not link grants to citems. Verify every grant against a matching
+    // item so a withheld item cannot hide a grant from preflight. A grant names
+    // its object and epoch, not the citem rkey, so one item per (object, epoch)
+    // is enough to check it.
+    let mut items_by_object: BTreeMap<CastleId, Vec<&Citem>> = BTreeMap::new();
+    for stored in &items {
+        items_by_object
+            .entry(stored.item().object_id())
+            .or_default()
+            .push(stored.item());
+    }
+    for grant in state.grants() {
+        let Some(candidates) = items_by_object.get(&grant.object_id()) else {
+            return Err(StorageError::NotFound);
+        };
+        let item = candidates
+            .iter()
+            .find(|item| item.epoch() == grant.epoch())
+            .copied()
+            .unwrap_or(candidates[0]);
+        grant
+            .verify(pin, &head, item)
+            .map_err(StorageError::Castle)?;
+    }
     Ok(Some(state.head().head_seq()))
 }
 
@@ -833,19 +963,18 @@ pub(crate) async fn verify_keep<A: StorageAdapter>(
     let Some(pin) = verify_ctx.keep_pin else {
         return Ok(None);
     };
-    let state = match KeepRepository::load_state(
-        adapter,
-        pin,
-        &NullKeepHead,
-        &NullKeepIndex,
-        &KeepLoadLimits::default(),
-    )
-    .await
+    if adapter
+        .get_record(KEEP_HEAD_COLLECTION, "self")
+        .await?
+        .is_none()
     {
-        Ok(state) => state,
-        Err(StorageError::NotFound) => return Ok(None),
-        Err(error) => return Err(error),
-    };
+        // Destination probe: an absent Keep is not an error.
+        return Ok(None);
+    }
+    let limits = KeepLoadLimits::default();
+    let state =
+        KeepRepository::load_state(adapter, pin, &NullKeepHead, &NullKeepIndex, &limits).await?;
+    KeepRepository::verify_items(adapter, pin, &state, &limits).await?;
     Ok(Some(state.head().head_seq()))
 }
 

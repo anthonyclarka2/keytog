@@ -813,3 +813,345 @@ async fn assert_destination_untouched(dest: &MemoryAdapter, manifest: &BackupMan
         ));
     }
 }
+
+#[tokio::test]
+async fn backup_rejects_private_records_without_the_enrolled_pin() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    seeded_source(&fixture, &source).await;
+    let mut context = transfer(&fixture.pin);
+    let limits = &BackupLimits::DEFAULT;
+    let manifest = keytog_atproto::plan_backup(&source, &context, limits)
+        .await
+        .expect("valid inventory");
+    context.castle_pin = None;
+    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+
+    let result = backup_vault(&source, &dest, &context, limits).await;
+
+    assert!(matches!(result, Err(StorageError::Config(_))), "{result:?}");
+    assert_destination_untouched(&dest, &manifest).await;
+}
+
+#[tokio::test]
+async fn backup_rejects_a_keep_inventory_missing_its_index() {
+    let deployment = keytog_atproto::TestDeployment::build(56, Default::default())
+        .await
+        .expect("deployment");
+    let source = deployment.adapter();
+    let context = deployment.transfer_context();
+    let limits = &BackupLimits::DEFAULT;
+    let manifest = keytog_atproto::plan_backup(source, &context, limits)
+        .await
+        .expect("valid inventory");
+    source
+        .delete_record("dev.keytog.keepIndex", "self")
+        .await
+        .expect("remove index");
+    let dest = MemoryAdapter::new(context.repository_did).expect("destination");
+
+    let result = backup_vault(source, &dest, &context, limits).await;
+
+    assert!(matches!(result, Err(StorageError::NotFound)), "{result:?}");
+    assert_destination_untouched(&dest, &manifest).await;
+}
+
+#[tokio::test]
+async fn backup_rejects_enrolled_zones_omitted_from_the_source() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let context = transfer(&fixture.pin);
+    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+
+    let result = backup_vault(&source, &dest, &context, &BackupLimits::DEFAULT).await;
+
+    assert!(matches!(result, Err(StorageError::NotFound)), "{result:?}");
+}
+
+#[tokio::test]
+async fn sync_rejects_a_castle_item_with_missing_signatures() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let (rkey, _) = seeded_source(&fixture, &source).await;
+    let context = transfer(&fixture.pin);
+    let limits = &BackupLimits::DEFAULT;
+    let manifest = keytog_atproto::plan_backup(&source, &context, limits)
+        .await
+        .expect("valid inventory");
+    let mut record = source
+        .get_record("dev.keytog.citem", &rkey)
+        .await
+        .expect("item read")
+        .expect("item");
+    record.value["signatures"] = json!([]);
+    source
+        .put_record("dev.keytog.citem", &rkey, &record.value, Some(&record.cid))
+        .await
+        .expect("write unsigned item");
+    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+
+    let result = sync_replica(&source, &dest, &context, limits).await;
+
+    assert!(matches!(result, Err(StorageError::Castle(_))), "{result:?}");
+    assert_destination_untouched(&dest, &manifest).await;
+}
+
+#[tokio::test]
+async fn sync_rejects_a_keep_item_with_missing_signatures() {
+    let deployment = keytog_atproto::TestDeployment::build(52, Default::default())
+        .await
+        .expect("deployment");
+    let source = deployment.adapter();
+    let context = deployment.transfer_context();
+    let limits = &BackupLimits::DEFAULT;
+    let manifest = keytog_atproto::plan_backup(source, &context, limits)
+        .await
+        .expect("valid inventory");
+    let rkey = &deployment.keep_item_rkeys()[0];
+    let mut record = source
+        .get_record("dev.keytog.kitem", rkey)
+        .await
+        .expect("item read")
+        .expect("item");
+    record.value["signatures"] = json!([]);
+    source
+        .put_record("dev.keytog.kitem", rkey, &record.value, Some(&record.cid))
+        .await
+        .expect("write unsigned item");
+    let dest = MemoryAdapter::new(context.repository_did).expect("destination");
+
+    let result = sync_replica(source, &dest, &context, limits).await;
+
+    assert!(matches!(result, Err(StorageError::Keep(_))), "{result:?}");
+    assert_destination_untouched(&dest, &manifest).await;
+}
+
+#[tokio::test]
+async fn backup_rejects_a_signed_castle_grant_without_its_item() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let (rkey, _) = seeded_source(&fixture, &source).await;
+    let context = transfer(&fixture.pin);
+    let limits = &BackupLimits::DEFAULT;
+    let manifest = keytog_atproto::plan_backup(&source, &context, limits)
+        .await
+        .expect("valid inventory");
+    let record = source
+        .get_record("dev.keytog.citem", &rkey)
+        .await
+        .expect("item read")
+        .expect("item");
+    let existing: Citem = serde_json::from_value(record.value).expect("decode item");
+    let head = fixture.head.verified(&fixture.pin).expect("verified head");
+    let omitted = Citem::seal_mousehole(
+        &fixture.pin,
+        &head,
+        &fixture.device,
+        CastleId::from_bytes([59u8; 16]),
+        existing.blobs().to_vec(),
+    )
+    .expect("mousehole item");
+    let grant = keytog_core::castle::Grant::seal(
+        &fixture.pin,
+        &head,
+        &fixture.device,
+        &omitted,
+        fixture.member_id,
+        &ObjectDek::from_bytes([7u8; 32]),
+    )
+    .expect("signed grant");
+    let grant_key = grant.rkey().to_text();
+    source
+        .create_record(
+            "dev.keytog.grant",
+            &grant_key,
+            &serde_json::to_value(grant).expect("grant value"),
+        )
+        .await
+        .expect("write grant without its item");
+    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+
+    let result = backup_vault(&source, &dest, &context, limits).await;
+
+    assert!(matches!(result, Err(StorageError::NotFound)), "{result:?}");
+    assert_destination_untouched(&dest, &manifest).await;
+    assert!(
+        dest.get_record("dev.keytog.grant", &grant_key)
+            .await
+            .expect("check grant")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn backup_rejects_a_town_head_without_its_manifest() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    seeded_source(&fixture, &source).await;
+    let context = transfer(&fixture.pin);
+    let limits = &BackupLimits::DEFAULT;
+    let manifest = keytog_atproto::plan_backup(&source, &context, limits)
+        .await
+        .expect("valid inventory");
+    source
+        .delete_record("dev.keytog.manifest", "self")
+        .await
+        .expect("remove manifest");
+    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+
+    let result = backup_vault(&source, &dest, &context, limits).await;
+
+    assert!(matches!(result, Err(StorageError::NotFound)), "{result:?}");
+    assert_destination_untouched(&dest, &manifest).await;
+}
+
+#[tokio::test]
+async fn backup_rejects_castle_records_without_a_zone_head() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    seeded_source(&fixture, &source).await;
+    let mut context = transfer(&fixture.pin);
+    let limits = &BackupLimits::DEFAULT;
+    let manifest = keytog_atproto::plan_backup(&source, &context, limits)
+        .await
+        .expect("valid inventory");
+    // With the Town pin still enrolled, a headless Castle record set is an
+    // incomplete trusted transfer even when the Castle pin is omitted.
+    context.castle_pin = None;
+    source
+        .delete_record("dev.keytog.castleHead", "self")
+        .await
+        .expect("remove Castle head");
+    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+
+    let result = backup_vault(&source, &dest, &context, limits).await;
+
+    assert!(matches!(result, Err(StorageError::NotFound)), "{result:?}");
+    assert_destination_untouched(&dest, &manifest).await;
+}
+
+#[tokio::test]
+async fn backup_rejects_keep_records_without_a_zone_head() {
+    let deployment = keytog_atproto::TestDeployment::build(57, Default::default())
+        .await
+        .expect("deployment");
+    let source = deployment.adapter();
+    let mut context = deployment.transfer_context();
+    let limits = &BackupLimits::DEFAULT;
+    let manifest = keytog_atproto::plan_backup(source, &context, limits)
+        .await
+        .expect("valid inventory");
+    context.keep_pin = None;
+    source
+        .delete_record("dev.keytog.keepHead", "self")
+        .await
+        .expect("remove Keep head");
+    let dest = MemoryAdapter::new(context.repository_did).expect("destination");
+
+    let result = backup_vault(source, &dest, &context, limits).await;
+
+    assert!(matches!(result, Err(StorageError::NotFound)), "{result:?}");
+    assert_destination_untouched(&dest, &manifest).await;
+}
+
+#[tokio::test]
+async fn backup_rejects_a_singleton_record_at_a_non_self_key() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    seeded_source(&fixture, &source).await;
+    let context = transfer(&fixture.pin);
+    let limits = &BackupLimits::DEFAULT;
+    let manifest = keytog_atproto::plan_backup(&source, &context, limits)
+        .await
+        .expect("valid inventory");
+    let head = source
+        .get_record("dev.keytog.castleHead", "self")
+        .await
+        .expect("head read")
+        .expect("head");
+    source
+        .create_record(
+            "dev.keytog.castleHead",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            &head.value,
+        )
+        .await
+        .expect("duplicate head at a random key");
+    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+
+    let result = backup_vault(&source, &dest, &context, limits).await;
+
+    assert!(
+        matches!(result, Err(StorageError::InvalidRecord)),
+        "{result:?}"
+    );
+    assert_destination_untouched(&dest, &manifest).await;
+}
+
+#[tokio::test]
+async fn backup_rejects_a_castle_grant_with_missing_signatures() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let (existing_rkey, _) = seeded_source(&fixture, &source).await;
+    let context = transfer(&fixture.pin);
+    let limits = &BackupLimits::DEFAULT;
+    let manifest = keytog_atproto::plan_backup(&source, &context, limits)
+        .await
+        .expect("valid inventory");
+    let record = source
+        .get_record("dev.keytog.citem", &existing_rkey)
+        .await
+        .expect("item read")
+        .expect("item");
+    let existing: Citem = serde_json::from_value(record.value).expect("decode item");
+    let head = fixture.head.verified(&fixture.pin).expect("verified head");
+    let item = Citem::seal_mousehole(
+        &fixture.pin,
+        &head,
+        &fixture.device,
+        CastleId::from_bytes([60u8; 16]),
+        existing.blobs().to_vec(),
+    )
+    .expect("mousehole item");
+    let item_key = item.rkey().to_text();
+    source
+        .create_record(
+            "dev.keytog.citem",
+            &item_key,
+            &serde_json::to_value(&item).expect("item value"),
+        )
+        .await
+        .expect("write mousehole item");
+    let grant = keytog_core::castle::Grant::seal(
+        &fixture.pin,
+        &head,
+        &fixture.device,
+        &item,
+        fixture.member_id,
+        &ObjectDek::from_bytes([7u8; 32]),
+    )
+    .expect("signed grant");
+    let grant_key = grant.rkey().to_text();
+    let grant_value = serde_json::to_value(&grant).expect("grant value");
+    let grant_ref = source
+        .create_record("dev.keytog.grant", &grant_key, &grant_value)
+        .await
+        .expect("write grant");
+    let mut unsigned = grant_value;
+    unsigned["signatures"] = json!([]);
+    source
+        .put_record(
+            "dev.keytog.grant",
+            &grant_key,
+            &unsigned,
+            Some(&grant_ref.cid),
+        )
+        .await
+        .expect("write unsigned grant");
+    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+
+    let result = backup_vault(&source, &dest, &context, limits).await;
+
+    assert!(matches!(result, Err(StorageError::Castle(_))), "{result:?}");
+    assert_destination_untouched(&dest, &manifest).await;
+}

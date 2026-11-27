@@ -1083,6 +1083,28 @@ impl KeepRepository {
         })
     }
 
+    /// Verifies every live `kitem` against the state's verified head.
+    ///
+    /// `load_state` authenticates the head, envelopes, epoch links, and index
+    /// but does not read object records. Transfers use this to close that gap
+    /// before copying a Keep.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::ResourceLimit`] past `limits.max_objects`, a Keep
+    /// verification error for an invalid item, or an adapter error.
+    pub(crate) async fn verify_items<A: StorageAdapter>(
+        adapter: &A,
+        trust_pin: &KeepTrustPin,
+        state: &KeepState,
+        limits: &KeepLoadLimits,
+    ) -> Result<usize, StorageError> {
+        limits.validate()?;
+        let verified = state.verified_head(trust_pin)?;
+        let items = list_verified_items(adapter, trust_pin, &verified, limits).await?;
+        Ok(items.len())
+    }
+
     /// Returns every object identifier named by a live `kitem` record.
     ///
     /// This is the record-side half of the duplicate-object gate: it sees an

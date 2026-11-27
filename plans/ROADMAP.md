@@ -80,6 +80,13 @@ Backup, restore, and sync bracket inventory, zone verification, and blob
 reads with one source revision. Publication uses the retained records and
 verified ciphertext from that capture (#55).
 
+Trusted zone completeness is enforced before staging (#56): every source zone
+head requires its matching pin, every supplied pin requires its head, and a
+trusted transfer (any pin supplied) rejects dependent records without a head.
+Castle preflight verifies every `citem` and links every `grant` to a matching
+item; Keep preflight verifies every `kitem`. A pinless, headless transfer is
+an unverified structural copy and cannot claim zone trust.
+
 ## Account access prototype
 
 Use the [three-column sketch](../docs/prototypes/containment/account-levels.svg)
