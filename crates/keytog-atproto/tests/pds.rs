@@ -839,36 +839,77 @@ async fn apply_writes_at_maps_swap_failures_to_conflict() {
     assert!(matches!(result, Err(StorageError::Conflict)));
 }
 
+const REPO_KEY_DID: &str = "did:plc:abcdefghijklmnopqrstuvwx";
+const REPO_KEY_MULTIBASE: &str = "zDnaerDaTF5BXEavCrfRZEk316dpbLsfPDZ3WJ5hRTPFU2169";
+
+fn repo_key_method(id: &str) -> serde_json::Value {
+    json!({
+        "id": id,
+        "controller": REPO_KEY_DID,
+        "type": "Multikey",
+        "publicKeyMultibase": REPO_KEY_MULTIBASE
+    })
+}
+
 #[test]
-fn extract_atproto_repo_key_accepts_p256_and_rejects_unsupported_curves() {
-    let multibase = "zDnaerDaTF5BXEavCrfRZEk316dpbLsfPDZ3WJ5hRTPFU2169";
-    let document = serde_json::json!({
-        "verificationMethod": [{
-            "id": "did:plc:abcdefghijklmnopqrstuvwx#atproto",
-            "type": "Multikey",
-            "publicKeyMultibase": multibase
-        }]
-    });
-    let key = keytog_atproto::extract_atproto_repo_key(&document).expect("key");
-    assert!(matches!(key, keytog_core::car::RepoVerifyingKey::P256(_)));
+fn extract_atproto_repo_key_accepts_relative_and_qualified_ids() {
+    for id in ["#atproto", "did:plc:abcdefghijklmnopqrstuvwx#atproto"] {
+        let document = json!({"id": REPO_KEY_DID, "verificationMethod": [repo_key_method(id)]});
+        let key = keytog_atproto::extract_atproto_repo_key(&document, REPO_KEY_DID).expect("key");
+        assert!(matches!(key, keytog_core::car::RepoVerifyingKey::P256(_)));
+    }
+}
 
-    let missing = serde_json::json!({"verificationMethod": []});
-    assert!(keytog_atproto::extract_atproto_repo_key(&missing).is_err());
+#[test]
+fn extract_atproto_repo_key_rejects_missing_duplicate_or_non_multikey_entries() {
+    let mut legacy = repo_key_method("#atproto");
+    legacy["type"] = json!("EcdsaSecp256r1VerificationKey2019");
+    for methods in [
+        json!([]),
+        json!([
+            repo_key_method("#atproto"),
+            repo_key_method("did:plc:abcdefghijklmnopqrstuvwx#atproto")
+        ]),
+        json!([legacy]),
+    ] {
+        let document = json!({"id": REPO_KEY_DID, "verificationMethod": methods});
+        assert!(keytog_atproto::extract_atproto_repo_key(&document, REPO_KEY_DID).is_err());
+    }
+}
 
-    let duplicate = serde_json::json!({
-        "verificationMethod": [
-            {"id": "#atproto", "type": "Multikey", "publicKeyMultibase": multibase},
-            {"id": "#atproto", "type": "Multikey", "publicKeyMultibase": multibase}
-        ]
-    });
-    assert!(keytog_atproto::extract_atproto_repo_key(&duplicate).is_err());
+#[test]
+fn extract_atproto_repo_key_rejects_unbound_verification_methods() {
+    let mut missing_controller = repo_key_method("#atproto");
+    missing_controller
+        .as_object_mut()
+        .unwrap()
+        .remove("controller");
+    let mut invalid_controller = repo_key_method("#atproto");
+    invalid_controller["controller"] = json!(123);
+    let mut different_controller = repo_key_method("#atproto");
+    different_controller["controller"] = json!("did:web:other.example.com");
 
-    let not_multikey = serde_json::json!({
-        "verificationMethod": [{
-            "id": "#atproto",
-            "type": "EcdsaSecp256r1VerificationKey2019",
-            "publicKeyMultibase": multibase
-        }]
-    });
-    assert!(keytog_atproto::extract_atproto_repo_key(&not_multikey).is_err());
+    for method in [
+        missing_controller,
+        invalid_controller,
+        different_controller,
+        repo_key_method("did:web:other.example.com#atproto"),
+        repo_key_method("https://other.example.com/#atproto"),
+    ] {
+        let document = json!({"id": REPO_KEY_DID, "verificationMethod": [method]});
+        assert!(
+            keytog_atproto::extract_atproto_repo_key(&document, REPO_KEY_DID).is_err(),
+            "{document}"
+        );
+    }
+}
+
+#[test]
+fn extract_atproto_repo_key_rejects_unbound_documents() {
+    let mut document = json!({"verificationMethod": [repo_key_method("#atproto")]});
+    assert!(keytog_atproto::extract_atproto_repo_key(&document, REPO_KEY_DID).is_err());
+    document["id"] = json!(123);
+    assert!(keytog_atproto::extract_atproto_repo_key(&document, REPO_KEY_DID).is_err());
+    document["id"] = json!("did:web:other.example.com");
+    assert!(keytog_atproto::extract_atproto_repo_key(&document, REPO_KEY_DID).is_err());
 }

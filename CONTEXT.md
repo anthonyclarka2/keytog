@@ -177,7 +177,10 @@ chunked authenticated containers).
   restore drill, and sync. OAuth 2.1 + DPoP (`SessionV2`) and
   `SpacePdsAdapter` provide the 2026-11-12 Space lifecycle, members, record,
   blob, credential, and raw-export surfaces; `export_repo_verified` feeds raw
-  STAR bytes and MAC headers to `keytog-core::star`. See `plans/PHASE-5.md` for
+  STAR bytes and MAC headers to `keytog-core::star`. Public PDS CAR key
+  extraction requires an independently resolved repository DID and matches it
+  against the DID document ID, the qualified method ID when present, and the
+  method controller. See `plans/PHASE-5.md` for
   the remaining hardening and live-profile work.
 - Phase 6 implemented (2026-11-26) from the `e8c6834` execution base. Six
   track branches merged in order: `opencode-phase-6-harness` (6.A1–6.A2),

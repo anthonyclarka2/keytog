@@ -1113,16 +1113,24 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
 
 /// Extracts the `#atproto` repository signing key from a DID document.
 ///
-/// The document must come from independently resolved DID state. An absent,
+/// Pass the independently resolved repository DID as `expected_did`. Both the
+/// document ID and the verification method controller must match it. An absent,
 /// duplicated, non-`Multikey`, or unsupported-curve entry fails closed.
 ///
 /// # Errors
 ///
-/// Returns [`StorageError::Config`] for a missing or malformed entry and
+/// Returns [`StorageError::Config`] for a missing, malformed, or unbound entry and
 /// [`StorageError::CommitVerification`] for an unsupported curve.
 pub fn extract_atproto_repo_key(
     did_document: &serde_json::Value,
+    expected_did: &str,
 ) -> Result<keytog_core::car::RepoVerifyingKey, StorageError> {
+    if did_document.get("id").and_then(serde_json::Value::as_str) != Some(expected_did) {
+        return Err(StorageError::Config(
+            "DID document ID does not match repository DID",
+        ));
+    }
+    let qualified_id = format!("{expected_did}#atproto");
     let methods = did_document
         .get("verificationMethod")
         .and_then(serde_json::Value::as_array)
@@ -1135,11 +1143,16 @@ pub fn extract_atproto_repo_key(
             .get("id")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
-        if !id.ends_with("#atproto") {
+        if id != "#atproto" && id != qualified_id {
             continue;
         }
         if found.is_some() {
             return Err(StorageError::Config("duplicate #atproto key"));
+        }
+        if method.get("controller").and_then(serde_json::Value::as_str) != Some(expected_did) {
+            return Err(StorageError::Config(
+                "#atproto key controller does not match repository DID",
+            ));
         }
         if method.get("type").and_then(serde_json::Value::as_str) != Some("Multikey") {
             return Err(StorageError::Config("#atproto key is not a Multikey"));
