@@ -1,7 +1,9 @@
 //! Castle command handlers.
 
+use std::collections::BTreeMap;
+
 use keytog_atproto::{
-    CastleExistingObject, CastleKeySource, CastleRealObject, CastleRepository,
+    CastleExistingObject, CastleKeySource, CastleLoadLimits, CastleRealObject, CastleRepository,
     CastleSessionExecutor, CastleUpdate, SessionDelay, StorageAdapter, TokioSessionDelay,
 };
 use keytog_core::castle::{
@@ -599,6 +601,82 @@ async fn grant(
 
 async fn verify(session: &VaultSession) -> Result<(), CliError> {
     let state = session.castle_state().await?;
+    let limits = CastleLoadLimits::default();
+    let head = state.head().verified(&session.town_pin)?;
+    let items =
+        CastleRepository::list_items(&session.adapter, &session.town_pin, &state, &limits).await?;
+    let grants = state.grants();
+    let mut by_object: BTreeMap<CastleId, Vec<&Citem>> = BTreeMap::new();
+    for stored in &items {
+        by_object
+            .entry(stored.item().object_id())
+            .or_default()
+            .push(stored.item());
+    }
+    for grant in grants {
+        let candidates = by_object
+            .get(&grant.object_id())
+            .ok_or_else(|| CliError::verification("Castle grant references a missing item"))?;
+        let item = candidates
+            .iter()
+            .find(|item| item.epoch() == grant.epoch())
+            .copied()
+            .ok_or_else(|| CliError::verification("Castle grant references a missing item"))?;
+        if item.wrapped_dek().is_some() {
+            return Err(CliError::verification(
+                "Castle grant targets a whole-Castle item",
+            ));
+        }
+        grant.verify(&session.town_pin, &head, item)?;
+    }
+
+    let member_id = session.castle_member_id()?;
+    let (puk, epoch_key) = session.castle_keys(&state)?;
+    let key_source = CastleKeySource {
+        epoch_key: &epoch_key,
+        member_id,
+        puk: &puk,
+    };
+    let mut objects_opened = 0usize;
+    for stored in &items {
+        let item = stored.item();
+        let item_grants: Vec<&Grant> = grants
+            .iter()
+            .filter(|grant| grant.object_id() == item.object_id() && grant.epoch() == item.epoch())
+            .collect();
+        if item.wrapped_dek().is_none() && item_grants.is_empty() {
+            return Err(CliError::verification("Castle mousehole item has no grant"));
+        }
+        let authorized = item.wrapped_dek().is_some()
+            || item_grants
+                .iter()
+                .any(|grant| grant.member_id() == member_id);
+        if authorized {
+            CastleRepository::load_object(
+                &session.adapter,
+                &session.town_pin,
+                &state,
+                &stored.item().rkey().to_text(),
+                &key_source,
+                &limits,
+            )
+            .await?;
+            objects_opened = objects_opened.saturating_add(1);
+        } else {
+            for blob in item.blobs() {
+                let bytes = session.adapter.get_blob(&blob.cid).await?;
+                let size = u64::try_from(bytes.len())
+                    .map_err(|_| CliError::verification("Castle blob size is invalid"))?;
+                if size != blob.size
+                    || atproto_dasl::compute_raw_cid(&bytes).to_string() != blob.cid
+                {
+                    return Err(CliError::verification(
+                        "Castle blob bytes do not match the citem",
+                    ));
+                }
+            }
+        }
+    }
     print_json(&serde_json::json!({
         "headSeq": state.head().head_seq(),
         "headCid": state.head_cid(),
@@ -607,7 +685,10 @@ async fn verify(session: &VaultSession) -> Result<(), CliError> {
         "cenvelopes": state.cenvelopes().len(),
         "deviceEnvelopes": state.device_envelopes().len(),
         "epochLinks": state.epoch_links().len(),
-        "grants": state.grants().len(),
+        "items": items.len(),
+        "objectsVerified": items.len(),
+        "objectsOpened": objects_opened,
+        "grants": grants.len(),
         "localCheckpointWarning": "Local checkpoint. Not an external witness.",
     }))
 }

@@ -295,7 +295,9 @@ pub enum CastleCommand {
     /// Publish a grant for a recipient-only item.
     #[command(after_help = EXIT_HELP)]
     Grant(CastleGrantArgs),
-    /// Verify the head, envelopes, epoch links, and object authorization.
+    /// Verify the head, envelopes, epoch links, items, blobs, grants, and
+    /// authorization. Authorized items are decrypted; items for other recipients
+    /// are verified structurally.
     Verify(CastleVerifyArgs),
     /// List items with a bounded cursor walk.
     List(CastleListArgs),
