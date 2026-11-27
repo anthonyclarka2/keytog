@@ -391,14 +391,7 @@ async fn read(
     )
     .await?;
     write_protected_output(output, object.content())?;
-    print_json(&serde_json::json!({
-        "rkey": rkey,
-        "objectId": object.item().object_id().to_text(),
-        "kind": object.header().kind,
-        "name": object.header().name,
-        "mediaType": object.header().media_type,
-        "bytes": object.content().len(),
-    }))
+    print_json(&serde_json::json!({ "rkey": rkey }))
 }
 
 async fn recover(session: &VaultSession, args: &KeepRecoverArgs) -> Result<(), CliError> {

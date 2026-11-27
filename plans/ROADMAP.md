@@ -45,6 +45,13 @@ Every phase writes failing tests first at one of two seams before writing implem
    - **Catches:** Blob upload-then-record ordering (Rule B1), MIME/size verification mismatches (`InvalidMimeType` / `InvalidSize`), missing-blob backups, CAR/STAR verification failures, and hostile-PDS record deletion/truncation/replay.
    - **Misses:** Interactive terminal formatting (tested via CLI integration tests).
 
+## Private upload/read metadata
+
+Protected Castle and Keep reads emit only their caller-supplied public `rkey`
+in the stdout JSON result. Decrypted content remains raw bytes at the
+protected `--output` path; decrypted metadata and exact plaintext size are not
+printed or persisted separately.
+
 ## Phases
 
 | Phase | Plan File | Summary | Completion Criterion |
