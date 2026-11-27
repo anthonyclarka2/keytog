@@ -679,7 +679,7 @@ verification consumes read-only storage and checkpoint views.
 
 **Test (Red):**
 
-- `PublicPdsAdapter::export_repo_verified` returns `VerifiedRepoCar` for genuine P-256-signed CAR bytes, verifies `#atproto` key extraction from a DID document JSON fixture, and fails closed for every hostile mutation (flipped byte, forged/high-S commit, swapped MST root, non-pruned MST, non-canonical prefix, out-of-order MST key, truncated CAR, or `UnsupportedRepoKeyCurve`).
+- `PublicPdsAdapter::export_repo_verified` returns `VerifiedRepoCar` for genuine P-256-signed CAR bytes, uses `extract_atproto_repo_key(did_document, expected_did)` to bind the independently resolved repository DID to the DID document ID and verification method controller, accepts relative and matching fully-qualified method IDs, and fails closed for every hostile mutation (flipped byte, forged/high-S commit, swapped MST root, non-pruned MST, non-canonical prefix, out-of-order MST key, truncated CAR, or `UnsupportedRepoKeyCurve`).
 - `SpacePdsAdapter::export_repo_verified` returns `VerifiedSpaceStar` for genuine `atproto-space-repo` STAR bytes with valid Commit MAC and LtHash digest, verifies `#atproto_kem` extraction from a DID document JSON fixture, and fails closed on bad STAR framing, MAC mismatch, out-of-order keys, or LtHash mismatch.
 - Plain `export_repo` docs state that its raw bytes are unverified.
 
