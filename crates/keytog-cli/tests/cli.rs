@@ -913,6 +913,91 @@ fn recipient_only_write_and_grant_round_trip() {
 }
 
 #[test]
+fn private_reads_emit_only_the_public_rkey_and_preserve_content() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let payload = dir.path().join("private-name-sentinel.json");
+    let payload_bytes = br#"{"$type":"dev.keytog.note","text":"private-content-sentinel"}"#;
+    fs::write(&payload, payload_bytes).expect("payload");
+
+    let castle_write = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--whole-castle",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&castle_write), 0, "{}", stderr(&castle_write));
+    let castle_write_report: serde_json::Value =
+        serde_json::from_str(&stdout(&castle_write)).expect("Castle write report");
+    let castle_rkey = castle_write_report["itemRkey"]
+        .as_str()
+        .expect("Castle rkey");
+    let castle_output = dir.path().join("castle-output.json");
+    let castle_read = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "read",
+            "--rkey",
+            castle_rkey,
+            "--output",
+            castle_output.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&castle_read), 0, "{}", stderr(&castle_read));
+    assert_eq!(
+        fs::read(&castle_output).expect("Castle output"),
+        payload_bytes
+    );
+    let castle_result: serde_json::Value =
+        serde_json::from_str(&stdout(&castle_read)).expect("Castle read result");
+    assert_eq!(castle_result, serde_json::json!({ "rkey": castle_rkey }));
+    assert!(!stdout(&castle_read).contains("private-name-sentinel"));
+    assert!(!stdout(&castle_read).contains("private-content-sentinel"));
+
+    let keep_write = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&keep_write), 0, "{}", stderr(&keep_write));
+    let keep_write_report: serde_json::Value =
+        serde_json::from_str(&stdout(&keep_write)).expect("Keep write report");
+    let keep_rkey = keep_write_report["itemRkey"].as_str().expect("Keep rkey");
+    let keep_output = dir.path().join("keep-output.json");
+    let keep_read = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "read",
+            "--rkey",
+            keep_rkey,
+            "--output",
+            keep_output.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&keep_read), 0, "{}", stderr(&keep_read));
+    assert_eq!(fs::read(&keep_output).expect("Keep output"), payload_bytes);
+    let keep_result: serde_json::Value =
+        serde_json::from_str(&stdout(&keep_read)).expect("Keep read result");
+    assert_eq!(keep_result, serde_json::json!({ "rkey": keep_rkey }));
+    assert!(!stdout(&keep_read).contains("private-name-sentinel"));
+    assert!(!stdout(&keep_read).contains("private-content-sentinel"));
+}
+
+#[test]
 fn space_commands_require_protected_oauth_inputs() {
     let dir = TestDir::new();
     let (vault, signer) = init(&dir);
