@@ -7,10 +7,11 @@
 //! repopulates absent records.
 
 use keytog_core::backup::{BackupLimits, SyncReport};
+use keytog_core::datamodel;
 
 use crate::backup::{
-    DestinationFence, PinnedSource, ReplacePolicy, TransferVerifyContext, plan_backup,
-    transfer_missing, verify_castle, verify_keep,
+    DestinationFence, PinnedSource, ReplacePolicy, TransferOutcome, TransferVerifyContext,
+    check_blob_bytes, plan_backup, transfer_missing, verify_castle, verify_keep,
 };
 use crate::storage::{StorageAdapter, StorageError};
 
@@ -54,12 +55,46 @@ where
             None => false,
         },
     };
-    let (records_synced, blobs_synced) =
-        transfer_missing(&mut source, &destination, limits, &policy).await?;
+    let outcome = transfer_missing(&mut source, &destination, limits, &policy).await?;
+    read_back_sync(dest, &outcome, verify_ctx).await?;
     Ok(SyncReport {
-        records_synced,
-        blobs_synced,
+        records_synced: outcome.records_synced,
+        blobs_synced: outcome.blobs_synced,
     })
+}
+
+/// Reads every affected record and associated blob back from the destination.
+async fn read_back_sync<B: StorageAdapter>(
+    dest: &B,
+    outcome: &TransferOutcome,
+    verify_ctx: &TransferVerifyContext<'_>,
+) -> Result<(), StorageError> {
+    if outcome.records.is_empty() && outcome.blobs.is_empty() {
+        return Ok(());
+    }
+    let fence = DestinationFence::pin_readback(dest).await?;
+    for record in &outcome.records {
+        let stored = dest
+            .get_record(&record.collection, &record.rkey)
+            .await?
+            .ok_or(StorageError::NotFound)?;
+        let expected_uri = format!(
+            "at://{}/{}/{}",
+            verify_ctx.repository_did, record.collection, record.rkey
+        );
+        if stored.uri != expected_uri
+            || stored.cid != record.cid
+            || datamodel::record_cid(&stored.value)?.to_string() != record.cid
+            || stored.value != record.value
+        {
+            return Err(StorageError::CidMismatch);
+        }
+    }
+    for (cid, size) in &outcome.blobs {
+        let bytes = dest.get_blob(cid).await?;
+        check_blob_bytes(&bytes, cid, *size)?;
+    }
+    fence.check().await
 }
 
 /// Compares two replicas symmetrically without writing to either.

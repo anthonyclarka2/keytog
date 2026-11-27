@@ -12,8 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use async_trait::async_trait;
 use keytog_core::backup::{
     BackupBlobEntry, BackupKeepHead, BackupLimits, BackupManifest, BackupRecordEntry, EvidenceKey,
-    RestoreReport, SampleEvidence, referenced_blob_refs, require_blob_inventory,
-    verify_record_entry_with,
+    RestoreReport, SampleEvidence, referenced_blob_refs, verify_record_entry_with,
 };
 use keytog_core::castle::{CastleId, Citem, Puk};
 use keytog_core::container::ZoneId;
@@ -306,7 +305,7 @@ fn require_zone(
     Ok(())
 }
 
-fn check_blob_bytes(bytes: &[u8], cid: &str, size: u64) -> Result<(), StorageError> {
+pub(crate) fn check_blob_bytes(bytes: &[u8], cid: &str, size: u64) -> Result<(), StorageError> {
     if u64::try_from(bytes.len()).ok() != Some(size)
         || atproto_dasl::compute_raw_cid(bytes).to_string() != cid
     {
@@ -345,6 +344,15 @@ impl<'a, A: StorageAdapter> DestinationFence<'a, A> {
                 "destination does not support atomic conditional batches",
             ));
         }
+        Self::pin_readback(adapter).await
+    }
+
+    /// Pins the current revision for a read-only verification pass.
+    ///
+    /// Readback does not mutate the destination, so it does not require atomic
+    /// batch support. A destination that cannot report a revision still fails
+    /// closed.
+    pub(crate) async fn pin_readback(adapter: &'a A) -> Result<Self, StorageError> {
         let revision = adapter
             .repo_revision()
             .await?
@@ -352,7 +360,7 @@ impl<'a, A: StorageAdapter> DestinationFence<'a, A> {
         Ok(Self { adapter, revision })
     }
 
-    async fn check(&self) -> Result<(), StorageError> {
+    pub(crate) async fn check(&self) -> Result<(), StorageError> {
         require_current_revision(self.adapter, &self.revision).await
     }
 
@@ -556,13 +564,9 @@ async fn verify_restored_destination<B: StorageAdapter>(
     limits: &BackupLimits,
     keep_chain: &[StoredKeepHead],
 ) -> Result<RestoreReport, StorageError> {
+    let verification_fence = DestinationFence::pin_readback(dest).await?;
     require_populated_zone_samples(manifest, verify_ctx)?;
-    let destination = capture_view(dest, &verify_ctx.transfer, limits).await?;
-    if destination.manifest.records != manifest.records
-        || destination.manifest.blobs != manifest.blobs
-    {
-        return Err(StorageError::CidMismatch);
-    }
+    read_back_manifest(dest, manifest, &verify_ctx.transfer, limits).await?;
 
     let _ = verify_town(dest, &verify_ctx.transfer).await?;
     let _ = verify_castle(dest, &verify_ctx.transfer).await?;
@@ -718,6 +722,7 @@ async fn verify_restored_destination<B: StorageAdapter>(
         }
     }
 
+    verification_fence.check().await?;
     Ok(RestoreReport {
         records_restored: manifest.records.len(),
         blobs_restored: manifest.blobs.len(),
@@ -872,12 +877,28 @@ pub(crate) struct ReplacePolicy {
     pub keep_newer: bool,
 }
 
+/// One record written by sync that must be read back byte-for-byte.
+pub(crate) struct TransferRecordCheck {
+    pub collection: String,
+    pub rkey: String,
+    pub cid: String,
+    pub value: Value,
+}
+
+/// Exact records and associated blobs affected by one sync pass.
+pub(crate) struct TransferOutcome {
+    pub records_synced: usize,
+    pub blobs_synced: usize,
+    pub records: Vec<TransferRecordCheck>,
+    pub blobs: BTreeMap<String, u64>,
+}
+
 pub(crate) async fn transfer_missing<B: StorageAdapter>(
     source: &mut PreparedSource,
     destination: &DestinationFence<'_, B>,
     limits: &BackupLimits,
     policy: &ReplacePolicy,
-) -> Result<(usize, usize), StorageError> {
+) -> Result<TransferOutcome, StorageError> {
     let dest = destination.adapter;
     let view = &source.view;
     let existing = capture_manifest_only(dest, view, limits).await?;
@@ -893,6 +914,7 @@ pub(crate) async fn transfer_missing<B: StorageAdapter>(
         .collect();
     let mut writes = Vec::new();
     let mut records_synced = 0usize;
+    let mut readback_records = Vec::new();
     for (collection, rkey, value) in &view.records {
         let cid = datamodel::record_cid(value)?.to_string();
         match existing.get(&(collection.as_str(), rkey.as_str())) {
@@ -911,12 +933,24 @@ pub(crate) async fn transfer_missing<B: StorageAdapter>(
                     rkey: rkey.clone(),
                     value: value.clone(),
                 });
+                readback_records.push(TransferRecordCheck {
+                    collection: collection.clone(),
+                    rkey: rkey.clone(),
+                    cid: cid.clone(),
+                    value: value.clone(),
+                });
                 records_synced += 1;
             }
             Some(_) if is_zone_item(collection, policy) => {
                 writes.push(RecordWrite::Put {
                     collection: collection.clone(),
                     rkey: rkey.clone(),
+                    value: value.clone(),
+                });
+                readback_records.push(TransferRecordCheck {
+                    collection: collection.clone(),
+                    rkey: rkey.clone(),
+                    cid: cid.clone(),
                     value: value.clone(),
                 });
                 records_synced += 1;
@@ -930,12 +964,19 @@ pub(crate) async fn transfer_missing<B: StorageAdapter>(
                     rkey: rkey.clone(),
                     value: value.clone(),
                 });
+                readback_records.push(TransferRecordCheck {
+                    collection: collection.clone(),
+                    rkey: rkey.clone(),
+                    cid: cid.clone(),
+                    value: value.clone(),
+                });
                 records_synced += 1;
             }
         }
     }
     destination.check().await?;
     let mut blobs_synced = 0usize;
+    let mut readback_blobs = BTreeMap::new();
     for (cid, size) in &view.blobs {
         let bytes = read_spooled_blob(&mut source.spool, cid, *size).await?;
         match dest.get_blob(cid).await {
@@ -954,8 +995,21 @@ pub(crate) async fn transfer_missing<B: StorageAdapter>(
                     return Err(StorageError::CidMismatch);
                 }
                 blobs_synced += 1;
+                readback_blobs.insert(cid.clone(), *size);
             }
             Err(error) => return Err(error),
+        }
+    }
+    // Read back every blob referenced by an affected record, including blobs
+    // that already existed and were reused, not only newly uploaded ones.
+    for record in &readback_records {
+        for reference in referenced_blob_refs(&record.collection, &record.value)? {
+            match readback_blobs.insert(reference.blob_cid.clone(), reference.size) {
+                Some(previous) if previous != reference.size => {
+                    return Err(StorageError::CidMismatch);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -964,7 +1018,12 @@ pub(crate) async fn transfer_missing<B: StorageAdapter>(
     } else {
         destination.publish(&writes).await?;
     }
-    Ok((records_synced, blobs_synced))
+    Ok(TransferOutcome {
+        records_synced,
+        blobs_synced,
+        records: readback_records,
+        blobs: readback_blobs,
+    })
 }
 
 async fn capture_manifest_only<A: StorageAdapter>(
@@ -993,6 +1052,30 @@ async fn capture_manifest_only<A: StorageAdapter>(
     )?)
 }
 
+/// Reads one destination view back under a pinned revision and verifies the
+/// exact manifest inventory, including every referenced blob's bytes.
+///
+/// Blobs are read one at a time, so memory stays bounded by one blob. The
+/// destination revision is re-checked after every read to catch a concurrent
+/// writer.
+pub(crate) async fn read_back_manifest<B: StorageAdapter>(
+    dest: &B,
+    manifest: &BackupManifest,
+    verify_ctx: &TransferVerifyContext<'_>,
+    limits: &BackupLimits,
+) -> Result<(), StorageError> {
+    let fence = DestinationFence::pin_readback(dest).await?;
+    let view = capture_view(dest, verify_ctx, limits).await?;
+    if view.manifest.records != manifest.records || view.manifest.blobs != manifest.blobs {
+        return Err(StorageError::CidMismatch);
+    }
+    for blob in &manifest.blobs {
+        let bytes = dest.get_blob(&blob.blob_cid).await?;
+        check_blob_bytes(&bytes, &blob.blob_cid, blob.size)?;
+    }
+    fence.check().await
+}
+
 async fn verify_destination<B: StorageAdapter>(
     dest: &B,
     manifest: &BackupManifest,
@@ -1000,24 +1083,12 @@ async fn verify_destination<B: StorageAdapter>(
     limits: &BackupLimits,
     keep_chain: &[StoredKeepHead],
 ) -> Result<(), StorageError> {
-    let view = capture_view(dest, verify_ctx, limits).await?;
-    if view.manifest.records != manifest.records || view.manifest.blobs != manifest.blobs {
-        return Err(StorageError::CidMismatch);
-    }
-    for (collection, _rkey, value) in &view.records {
-        let reference = referenced_blob_refs(collection, value)?;
-        require_blob_inventory(&reference, &manifest.blobs)?;
-        for blob in reference {
-            let bytes = dest.get_blob(&blob.blob_cid).await?;
-            if atproto_dasl::compute_raw_cid(&bytes).to_string() != blob.blob_cid {
-                return Err(StorageError::CidMismatch);
-            }
-        }
-    }
+    let verification_fence = DestinationFence::pin_readback(dest).await?;
+    read_back_manifest(dest, manifest, verify_ctx, limits).await?;
     let _ = verify_town(dest, verify_ctx).await?;
     let _ = verify_castle(dest, verify_ctx).await?;
     let _ = verify_keep(dest, verify_ctx, keep_chain).await?;
-    Ok(())
+    verification_fence.check().await
 }
 
 async fn verify_town<A: StorageAdapter>(

@@ -9,7 +9,7 @@ use keytog_atproto::{
     KeepRepository, KeepRestoreVerify, KeepUpdate, MemoryAdapter, RecordPage, RecordRef,
     RecordWrite, RestoreVerifyContext, StorageAdapter, StorageError, StoreRevision, StoredRecord,
     TransferVerifyContext, backup_vault, backup_vault_with_chain, replicas_match, restore_vault,
-    sync_replica, validate_keep_head_chain, verify_backup,
+    sync_replica, validate_keep_head_chain, verify_backup, verify_restored_vault,
 };
 use keytog_core::backup::{BackupKeepHead, BackupLimits, BackupManifest, EvidenceKey};
 use keytog_core::castle::{
@@ -204,6 +204,282 @@ async fn seeded_source(fixture: &Fixture, adapter: &MemoryAdapter) -> (String, [
         .digest()
         .to_vec();
     (item.rkey().to_text(), digest.try_into().expect("digest"))
+}
+
+async fn append_second_castle_item(fixture: &Fixture, adapter: &MemoryAdapter) -> (String, String) {
+    let object_id = CastleId::from_bytes([9u8; 16]);
+    let content = b"non-sampled restore blob";
+    let mut header = CastlePayloadHeader::from_unix(1_800_000_001, "file").expect("header");
+    header.name = Some("second.txt".into());
+    let plaintext = header.encode_with_content(content).expect("plaintext");
+    let dek = ObjectDek::from_bytes([11u8; 32]);
+    let context = ObjectContext {
+        vault_id: vault_id(),
+        zone_id: ZoneId::Castle,
+        epoch: 1,
+        object_id: ObjectId::new(*object_id.as_bytes()),
+    };
+    let sealed = seal_object(&plaintext, &dek, &context).expect("seal");
+    let mut blobs = Vec::new();
+    for chunk in sealed.chunks() {
+        blobs.push(
+            adapter
+                .upload_blob(chunk, keytog_atproto::GENERIC_MIME)
+                .await
+                .expect("upload"),
+        );
+    }
+    let state = CastleRepository::load_state(
+        adapter,
+        &fixture.pin,
+        &fixture.store,
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("state");
+    let checked = state.require_checked().expect("checked");
+    let verified = state.head().verified(&fixture.pin).expect("verified");
+    let item = Citem::seal(
+        &fixture.pin,
+        &verified,
+        &fixture.device,
+        object_id,
+        &fixture.epoch_key,
+        &dek,
+        blobs.clone(),
+    )
+    .expect("citem");
+    CastleRepository::append_item(adapter, &fixture.pin, &checked, &item)
+        .await
+        .expect("append");
+    (
+        item.rkey().to_text(),
+        blobs.first().expect("blob").cid.clone(),
+    )
+}
+
+/// Wraps a destination and optionally returns altered bytes for one blob
+/// after writes are published. It can also fault in a concurrent record write
+/// to move the destination revision during readback.
+struct BlobInterference<'a> {
+    inner: &'a MemoryAdapter,
+    target_cid: String,
+    armed: AtomicBool,
+    alter: bool,
+    change_revision: bool,
+    changed: AtomicBool,
+}
+
+impl<'a> BlobInterference<'a> {
+    fn new(inner: &'a MemoryAdapter, target_cid: String) -> Self {
+        Self {
+            inner,
+            target_cid,
+            armed: AtomicBool::new(false),
+            alter: true,
+            change_revision: false,
+            changed: AtomicBool::new(false),
+        }
+    }
+
+    fn armed(inner: &'a MemoryAdapter, target_cid: String) -> Self {
+        let mut interference = Self::new(inner, target_cid);
+        interference.armed = AtomicBool::new(true);
+        interference
+    }
+
+    fn racing(inner: &'a MemoryAdapter, target_cid: String) -> Self {
+        let mut interference = Self::new(inner, target_cid);
+        interference.alter = false;
+        interference.change_revision = true;
+        interference
+    }
+}
+
+#[async_trait::async_trait]
+impl StorageAdapter for BlobInterference<'_> {
+    fn repository_did(&self) -> Option<&str> {
+        Some(self.inner.repository_did())
+    }
+
+    async fn get_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<Option<StoredRecord>, StorageError> {
+        self.inner.get_record(collection, rkey).await
+    }
+
+    async fn list_records(
+        &self,
+        collection: &str,
+        cursor: Option<&str>,
+        limit: u8,
+    ) -> Result<RecordPage, StorageError> {
+        self.inner.list_records(collection, cursor, limit).await
+    }
+
+    async fn create_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &Value,
+    ) -> Result<RecordRef, StorageError> {
+        self.inner.create_record(collection, rkey, value).await
+    }
+
+    async fn put_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &Value,
+        swap_cid: Option<&str>,
+    ) -> Result<RecordRef, StorageError> {
+        self.inner
+            .put_record(collection, rkey, value, swap_cid)
+            .await
+    }
+
+    async fn delete_record(&self, collection: &str, rkey: &str) -> Result<(), StorageError> {
+        self.inner.delete_record(collection, rkey).await
+    }
+
+    async fn upload_blob(&self, bytes: &[u8], content_type: &str) -> Result<BlobRef, StorageError> {
+        self.inner.upload_blob(bytes, content_type).await
+    }
+
+    async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError> {
+        let mut bytes = self.inner.get_blob(cid).await?;
+        if self.armed.load(Ordering::SeqCst)
+            && (self.target_cid.is_empty() || cid == self.target_cid)
+        {
+            if self.change_revision && !self.changed.swap(true, Ordering::SeqCst) {
+                self.inner
+                    .create_record(
+                        "test.keytog.concurrent",
+                        "readback",
+                        &json!({"$type": "test.keytog.concurrent"}),
+                    )
+                    .await?;
+            }
+            if self.alter {
+                bytes[0] ^= 0x01;
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn supports_atomic_conditional_batch(&self) -> bool {
+        self.inner.supports_atomic_conditional_batch()
+    }
+
+    async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
+        self.inner.repo_revision().await
+    }
+
+    async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
+        self.inner.apply_writes(writes).await
+    }
+
+    async fn apply_writes_at(
+        &self,
+        expected: Option<&StoreRevision>,
+        writes: &[RecordWrite],
+    ) -> Result<(), StorageError> {
+        self.inner.apply_writes_at(expected, writes).await?;
+        self.armed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Wraps a sync destination and replaces one committed record after the write
+/// acknowledgement so the acknowledged CID and stored value disagree.
+struct RecordLieAdapter<'a> {
+    inner: &'a MemoryAdapter,
+    collection: &'static str,
+    rkey: &'static str,
+    replacement: Value,
+}
+
+#[async_trait::async_trait]
+impl StorageAdapter for RecordLieAdapter<'_> {
+    fn repository_did(&self) -> Option<&str> {
+        Some(self.inner.repository_did())
+    }
+
+    async fn get_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<Option<StoredRecord>, StorageError> {
+        self.inner.get_record(collection, rkey).await
+    }
+
+    async fn list_records(
+        &self,
+        collection: &str,
+        cursor: Option<&str>,
+        limit: u8,
+    ) -> Result<RecordPage, StorageError> {
+        self.inner.list_records(collection, cursor, limit).await
+    }
+
+    async fn create_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &Value,
+    ) -> Result<RecordRef, StorageError> {
+        self.inner.create_record(collection, rkey, value).await
+    }
+
+    async fn put_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &Value,
+        swap_cid: Option<&str>,
+    ) -> Result<RecordRef, StorageError> {
+        self.inner
+            .put_record(collection, rkey, value, swap_cid)
+            .await
+    }
+
+    async fn delete_record(&self, collection: &str, rkey: &str) -> Result<(), StorageError> {
+        self.inner.delete_record(collection, rkey).await
+    }
+
+    async fn upload_blob(&self, bytes: &[u8], content_type: &str) -> Result<BlobRef, StorageError> {
+        self.inner.upload_blob(bytes, content_type).await
+    }
+
+    async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError> {
+        self.inner.get_blob(cid).await
+    }
+
+    fn supports_atomic_conditional_batch(&self) -> bool {
+        self.inner.supports_atomic_conditional_batch()
+    }
+
+    async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
+        self.inner.repo_revision().await
+    }
+
+    async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
+        self.inner.apply_writes(writes).await
+    }
+
+    async fn apply_writes_at(
+        &self,
+        expected: Option<&StoreRevision>,
+        writes: &[RecordWrite],
+    ) -> Result<(), StorageError> {
+        self.inner.apply_writes_at(expected, writes).await?;
+        self.inner
+            .put_record(self.collection, self.rkey, &self.replacement, None)
+            .await?;
+        Ok(())
+    }
 }
 
 fn transfer(pin: &TownTrustPin) -> TransferVerifyContext<'_> {
@@ -434,6 +710,188 @@ async fn restore_refuses_identity_mismatch_and_a_bad_sample() {
         error,
         keytog_atproto::StorageError::SampleMismatch
     ));
+}
+
+#[tokio::test]
+async fn restore_reads_back_every_blob_including_non_sampled_objects() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let (sample_rkey, digest) = seeded_source(&fixture, &source).await;
+    let (_second_rkey, target_cid) = append_second_castle_item(&fixture, &source).await;
+    let manifest =
+        keytog_atproto::plan_backup(&source, &transfer(&fixture.pin), &BackupLimits::DEFAULT)
+            .await
+            .expect("manifest");
+    let samples = [(sample_rkey.clone(), digest)];
+    let context = RestoreVerifyContext {
+        transfer: transfer(&fixture.pin),
+        castle: Some(CastleRestoreVerify {
+            trust_pin: &fixture.pin,
+            epoch_key: &fixture.epoch_key,
+            member_id: fixture.member_id,
+            puk: &fixture.puk,
+            samples: &samples,
+            evidence: None,
+        }),
+        keep: None,
+    };
+
+    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest = BlobInterference::new(&inner, target_cid);
+    let error = restore_vault(&source, &dest, &manifest, &context, &BackupLimits::DEFAULT)
+        .await
+        .expect_err("tampered non-sampled blob");
+    assert!(matches!(error, StorageError::CidMismatch), "{error:?}");
+
+    let intact = MemoryAdapter::new(REPOSITORY).expect("intact destination");
+    restore_vault(
+        &source,
+        &intact,
+        &manifest,
+        &context,
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect("intact restore");
+}
+
+#[tokio::test]
+async fn verify_restored_vault_reads_back_every_blob() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let (sample_rkey, digest) = seeded_source(&fixture, &source).await;
+    let (_second_rkey, target_cid) = append_second_castle_item(&fixture, &source).await;
+    let manifest =
+        keytog_atproto::plan_backup(&source, &transfer(&fixture.pin), &BackupLimits::DEFAULT)
+            .await
+            .expect("manifest");
+    let samples = [(sample_rkey.clone(), digest)];
+    let context = RestoreVerifyContext {
+        transfer: transfer(&fixture.pin),
+        castle: Some(CastleRestoreVerify {
+            trust_pin: &fixture.pin,
+            epoch_key: &fixture.epoch_key,
+            member_id: fixture.member_id,
+            puk: &fixture.puk,
+            samples: &samples,
+            evidence: None,
+        }),
+        keep: None,
+    };
+
+    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    restore_vault(&source, &inner, &manifest, &context, &BackupLimits::DEFAULT)
+        .await
+        .expect("restore");
+    verify_restored_vault(&inner, &manifest, &context, &BackupLimits::DEFAULT)
+        .await
+        .expect("intact verify");
+
+    let tampered = BlobInterference::armed(&inner, target_cid);
+    let error = verify_restored_vault(&tampered, &manifest, &context, &BackupLimits::DEFAULT)
+        .await
+        .expect_err("tampered blob");
+    assert!(matches!(error, StorageError::CidMismatch), "{error:?}");
+}
+
+#[tokio::test]
+async fn sync_reads_back_every_affected_record_and_blob() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    seeded_source(&fixture, &source).await;
+    let manifest =
+        keytog_atproto::plan_backup(&source, &transfer(&fixture.pin), &BackupLimits::DEFAULT)
+            .await
+            .expect("manifest");
+
+    let lie_inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let liar = RecordLieAdapter {
+        inner: &lie_inner,
+        collection: "dev.keytog.castleHead",
+        rkey: "self",
+        replacement: json!({"$type": "dev.keytog.castleHead"}),
+    };
+    let error = sync_replica(
+        &source,
+        &liar,
+        &transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect_err("lying record adapter");
+    assert!(matches!(error, StorageError::CidMismatch), "{error:?}");
+
+    let reused_inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let target = manifest.blobs.first().expect("blob").blob_cid.clone();
+    reused_inner
+        .upload_blob(
+            &source.get_blob(&target).await.expect("source blob"),
+            keytog_atproto::GENERIC_MIME,
+        )
+        .await
+        .expect("reuse blob");
+    let reused = BlobInterference::new(&reused_inner, target);
+    let error = sync_replica(
+        &source,
+        &reused,
+        &transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect_err("reused blob tamper");
+    assert!(matches!(error, StorageError::CidMismatch), "{error:?}");
+}
+
+#[tokio::test]
+async fn readback_revision_changes_fail_with_conflict() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let (sample_rkey, digest) = seeded_source(&fixture, &source).await;
+    let _ = append_second_castle_item(&fixture, &source).await;
+    let manifest =
+        keytog_atproto::plan_backup(&source, &transfer(&fixture.pin), &BackupLimits::DEFAULT)
+            .await
+            .expect("manifest");
+    let samples = [(sample_rkey.clone(), digest)];
+    let context = RestoreVerifyContext {
+        transfer: transfer(&fixture.pin),
+        castle: Some(CastleRestoreVerify {
+            trust_pin: &fixture.pin,
+            epoch_key: &fixture.epoch_key,
+            member_id: fixture.member_id,
+            puk: &fixture.puk,
+            samples: &samples,
+            evidence: None,
+        }),
+        keep: None,
+    };
+
+    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let racing = BlobInterference::racing(&inner, String::new());
+    let error = restore_vault(
+        &source,
+        &racing,
+        &manifest,
+        &context,
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect_err("revision changed during restore readback");
+    assert!(matches!(error, StorageError::Conflict), "{error:?}");
+
+    let sync_inner = MemoryAdapter::new(REPOSITORY).expect("sync destination");
+    let sync_source = MemoryAdapter::new(REPOSITORY).expect("sync source");
+    seeded_source(&fixture, &sync_source).await;
+    let racing = BlobInterference::racing(&sync_inner, String::new());
+    let error = sync_replica(
+        &sync_source,
+        &racing,
+        &transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect_err("revision changed during sync readback");
+    assert!(matches!(error, StorageError::Conflict), "{error:?}");
 }
 
 #[tokio::test]

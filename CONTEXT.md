@@ -241,6 +241,17 @@ chunked authenticated containers).
   suppressed. A crash before journal removal therefore converges to the
   journal's pre-batch state, and a crash after removal finds the deletions
   already durable.
+- Phase 5 transfer readback (#64): restore, backup destination verification,
+  and `verify_restored_vault` pin a fresh destination revision, require the
+  exact manifest record/blob inventory, read every referenced blob one at a
+  time while checking its size and recomputed raw CID, then re-check the
+  revision after all zone/sample reads. Sync tracks the exact records it wrote
+  plus every blob associated with those records (including reused blobs) and
+  reads them back under a fresh revision before reporting counts. Residual
+  limits: readback doubles destination blob reads on restore, a change outside
+  the pinned window is not observable unless the adapter's revision moves, and
+  a destination that consistently returns altered bytes with a matching
+  revision is indistinguishable from an honest one.
 - Phase 5 generation staging (#58): `backup create` and `restore` build the
   generation in an owner-only random sibling `.keytog-staging-<nonce>` carrying
   an owner-only `.keytog-staging.json` marker with the operation, vault ID,

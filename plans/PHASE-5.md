@@ -313,8 +313,12 @@ pub async fn replicas_match<A: StorageAdapter, B: StorageAdapter>(
    and reconcile using the verified operation identity, destination revision
    and exact operation inventory. Resume safely or use a newly provisioned
    isolated target. Preserve unrelated data and keep partial data inactive.
-6. **Verify before claiming success.** Verify staged data before activation
-   wherever isolation permits. Verify the exact post-commit inventory and
+6. **Verify before claiming success.** Read every restored or synced record and
+   every associated blob back from the destination under a pinned revision.
+   Require the exact manifest inventory, check each blob's size and recomputed
+   raw CID one at a time, and re-check the revision after all reads. Sync must
+   also read back blobs that already existed and were reused. Verify staged data
+   before activation wherever isolation permits. Verify the exact post-commit inventory and
    CIDs at a stable destination revision and run zone verifiers with
    read-only checkpoint views. Do not advance production checkpoints
    during staging, verification, failure or drill. A restore drill must match
@@ -389,9 +393,11 @@ trusted common base or explicit per-record continuity evidence for
 replacements; a higher Keep index sequence alone is insufficient.
 Reject divergence, older state, unsupported revisions or atomicity, and
 known terminal Keep destinations. Do not infer deletion from absence or
-automatically repopulate a partial or shredded live Keep. Verified sync
-reports only what was checked; historical backup recovery is a separate
-explicit operation.
+automatically repopulate a partial or shredded live Keep. After publication,
+read back every written record and every blob associated with those records
+(including reused blobs), verify record CIDs, blob sizes/raw CIDs, and the
+destination revision before reporting counts. Verified sync reports only what
+was checked; historical backup recovery is a separate explicit operation.
 
 **Pre-implementation design gates.** Record the supported snapshot,
 publication, recovery and lifecycle semantics per adapter before implementing
