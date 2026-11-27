@@ -120,11 +120,17 @@ refuses to remove it. If a protected backup of the current signer exists, add a
 replacement device first, then revoke the lost device.
 
 ```sh
-# Generate the replacement seed files outside the CLI and keep them protected.
+# On the replacement device, generate a signer and public Keep enrollment
+# request bound to the current verified head.
+keytog --vault "$VAULT" --signer-file "$NEW_SIGNER" \
+  vault enroll --zone keep --device "$NEW_KEEP_DEVICE_ID" \
+  --head-cid "$KEEP_HEAD_CID" --head-seq "$KEEP_HEAD_SEQ" \
+  --request-out "$NEW_KEEP_ENROLLMENT"
+
+# On an active device, enroll the replacement from the public request.
 keytog --vault "$VAULT" --signer-file "$SIGNER" \
   keep add-device --device "$NEW_KEEP_DEVICE_ID" \
-  --device-signing-key-file "$NEW_DEVICE_SIGNING_SEED" \
-  --device-wrap-key-file "$NEW_DEVICE_WRAP_SEED" --zone keep
+  --enrollment-file "$NEW_KEEP_ENROLLMENT" --zone keep
 
 keytog --vault "$VAULT" --signer-file "$SIGNER" \
   keep revoke-device --device "$KEEP_DEVICE_ID" --zone keep \

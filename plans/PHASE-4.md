@@ -74,7 +74,7 @@ note below).
 
 | Choice | Decision |
 | --- | --- |
-| Keep head authority | Principal devices sign `keepHead`, `kenvelope`, `keepEpochLink`, `kitem`, and `keepIndex`. No TAK. `KeepTrustPin` pins `vault_id`, `pk_recovery`, `repository_did`, and the enrolled `principal_device_did_key` (`DevicePublicKey`), from enrollment or caller configuration, never from the PDS. Genesis (`headSeq = 1`) must be signed by the pinned `principal_device_did_key`. Every successor head (`headSeq + 1`) must be signed by a device that was already active in the previous verified head at `headSeq`, so a newly added device cannot sign the head that enrolls itself and a revoked device cannot sign after removal. On an uncheckpointed load (`NoCheckpoint`) or across a sequence gap (`Gap`) at `headSeq > 1`, the head must be signed by the pinned `principal_device_did_key` (still active with `addedAtSeq == 1`) until a contiguous checkpoint chain establishes successor device authority. `pk_recovery` is immutable after genesis. |
+| Keep head authority | Principal devices sign `keepHead`, `kenvelope`, `keepEpochLink`, `kitem`, and `keepIndex`. No TAK. `KeepTrustPin` pins `vault_id`, `pk_recovery`, `repository_did`, and the enrolled `principal_device_did_key` (`DevicePublicKey`), from enrollment or caller configuration, never from the PDS. Genesis (`headSeq = 1`) must be signed by the pinned `principal_device_did_key`. Every successor head (`headSeq + 1`) must be signed by a device that was already active in the previous verified head at `headSeq`, so a newly added device cannot sign the head that enrolls itself and a revoked device cannot sign after removal. On an uncheckpointed load (`NoCheckpoint`) or across a sequence gap (`Gap`) at `headSeq > 1`, the head must be signed by the pinned `principal_device_did_key` (still active with `addedAtSeq == 1`) until a contiguous checkpoint chain establishes successor device authority. `pk_recovery` is immutable after genesis. In the CLI, a non-principal signer is authorized by the current verified head: its `keepDeviceId` entry must be active, its signing key must match the signer, and a current-epoch device envelope must exist. |
 | Recovery | Default 3-of-5 (`DEFAULT_THRESHOLD=3`, `DEFAULT_SHARE_COUNT=5`, max 10). `combine` requires exactly `k` shares; more than `k` is `WrongShareCount`. `Share` exposes `set_id()`, `threshold()`, and `count()` getters alongside `id()` for ceremony and `doctor` inspection. Fewer-than-`k` shares alone leak 0 bits; with the public `pk_recovery`, recovery security is computational (~128-bit PQ against XWing inversion), not information-theoretic (D8). |
 | Keep index & cadence | A singleton sealed `tck-frame/v1` object (`KIP1`), encrypted under a fresh random `ObjectDek` wrapped under `K_keep_e`. Not a header scan and not HKDF-derived. Its 16-byte `ObjectContext.object_id` is `b"keepidx1" \|\| index_seq.to_be_bytes()`. Every Keep session ends with 1 trailing `keepIndex` CAS write at `indexSeq + 1` under a fresh DEK (incorporating new `kitem`s if any were written, or re-sealing the existing entry list as a no-op if not). `KeepRepository` provides `append_item`, `delete_item`, `put_index`, `live_object_ids`, and `rebuild_index` (the crash-recovery path when a write stops between `kitem` and `keepIndex`). `MAX_KEEP_INDEX_ENTRIES` (13 443) is the exact capacity of a 1 MiB `KIP1` payload, and `KeepLoadLimits.max_objects` may not be configured below it. |
 | Crypto-shredding | Whole-Keep terminal library operation: `KeepShredPlan` (requiring `confirmed = true`) plus `KeepRepository::shred` (requiring `&CheckedKeepState<'_>` and `&mut KeepKeyring`) deletes all `kenvelope` records, all `keepEpochLink` records, and `keepIndex` for the vault under a head-pinned store-revision CAS, then re-reads every deleted rkey and the index singleton before zeroizing: an adapter that reports success but keeps a record yields `KeepError::DeleteNotApplied` with the keyring intact. The plan and the execution batch share `MAX_KEEP_SHRED_WRITES` (`2 * MAX_KEEP_SHRED_RECORDS + 1`), so a legitimate maximum inventory is not refused at the terminal operation. CLI typed confirmation is Phase 5. Shredding is irreversible by design. |
@@ -151,6 +151,45 @@ No new Cargo dependency and no new cryptographic primitive.
   repository DID, `vaultId`, `pk_recovery`, and enrolled
   `principal_device_did_key` from trusted enrollment input, never from Keep
   records.
+
+### Public device enrollment (#76)
+
+A new Keep or Castle device generates a v2 signer with `vault enroll` and signs
+a public `DeviceEnrollment` v1 bundle: vault ID, zone, Castle member (Castle
+only), device ID, P-256 signing `did:key`, XWing wrap public key, and the
+current signed head CID/sequence. The signature is low-S P-256 over a fixed
+`keytog/device-enrollment/v1` domain followed by canonical DRISL. The enrolling
+`keep add-device` verifies the bundle against its current verified head before
+building the `KeepDevice` entry and sealing the current epoch key to the bundle
+wrap key; no private key of the new device reaches the enrolling process.
+`VaultSession::open` accepts a non-principal signer and `keep_epoch_key`
+authorizes it from the verified head: the device entry must be active, its
+signing key must equal the signer, and a current-epoch device envelope must
+exist. A second device can therefore write/read Keep, be the signer for Keep
+revocation, and continue after revoking the original device.
+
+The enrollment bundle is public, not a secret. Its self-signature proves
+possession of the new signing key, not the device's human identity; the
+enrolling operator must confirm the device ID and public keys out of band. The
+head CID/sequence binding rejects a bundle after the head advances, but a
+captured bundle remains replayable while that head is current and the device is
+not yet enrolled. A fresh enrollment-generated signer carries a new Publisher
+seed and does not inherit the original Town Publisher delegation.
+
+New-member enrollment uses `vault enroll --new-member` on the new device. It
+generates the member PUK locally and adds `newMember` to the public request:
+PUK public key, PUK ID, generation `1`, current Castle epoch, expected successor
+head sequence, and a device-signed `deviceEnvelope` self-wrap. The self-wrap
+uses `DeviceEnvelope::seal_new_member` with explicit vault/member/device/PUK
+and successor-sequence binding; the enrolling `castle add-member` verifies it
+against the actual successor head (member/device active, matching PUK and
+epoch/sequence, sender equal to the new device, signature valid) before
+publishing the head, cenvelope, and carried self-wrap. The initial device
+therefore never shares its signing or wrap seed with the enrolling device.
+
+Residual risks are out-of-band device identity confirmation, replay while the
+claimed head/epoch remains current, forward-only revocation, and dependence on
+the enrolling device supplying the current head CID/sequence/epoch.
 
 ## Keep wire shapes
 

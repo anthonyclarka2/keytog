@@ -26,7 +26,8 @@ pub use audit::{
 };
 pub use cadence::{CastleCadence, JitterPolicy, MAX_JITTER_MS, SessionPlan};
 pub use envelope::{
-    CastleEpochLink, Cenvelope, DeviceEnvelope, PukRotation, resolve_epoch, resolve_puk,
+    CastleEpochLink, Cenvelope, DeviceEnvelope, NewMemberDeviceWrap, PukRotation, resolve_epoch,
+    resolve_puk,
 };
 pub use error::{CastleAuditError, CastleError};
 pub use head::{

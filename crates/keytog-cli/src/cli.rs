@@ -180,9 +180,41 @@ pub enum VaultCommand {
     /// Create pins, key files, recovery shares, and the vault file.
     #[command(after_help = EXIT_HELP)]
     Init(VaultInitArgs),
+    /// Generate a new device signer and a public enrollment request.
+    #[command(after_help = EXIT_HELP)]
+    Enroll(VaultEnrollArgs),
     /// Write an explicit Town anchor, Castle head, or Keep head/index checkpoint.
     #[command(after_help = EXIT_HELP)]
     Checkpoint(VaultCheckpointArgs),
+}
+
+/// Arguments for `vault enroll`.
+#[derive(Debug, Args)]
+pub struct VaultEnrollArgs {
+    /// Target zone. Must be `castle` or `keep`.
+    #[arg(long, value_enum)]
+    pub zone: ZoneArg,
+    /// Generate a new Castle member and its first-device self-wrap.
+    #[arg(long)]
+    pub new_member: bool,
+    /// Castle member identifier. Required for Castle; rejected for Keep.
+    #[arg(long)]
+    pub member: Option<String>,
+    /// New device identifier.
+    #[arg(long)]
+    pub device: String,
+    /// Current signed head CID from the enrolling device.
+    #[arg(long)]
+    pub head_cid: String,
+    /// Current signed head sequence from the enrolling device.
+    #[arg(long)]
+    pub head_seq: u64,
+    /// Current Castle epoch. Required with `--new-member`.
+    #[arg(long)]
+    pub head_epoch: Option<u64>,
+    /// Protected public enrollment-request output path.
+    #[arg(long)]
+    pub request_out: PathBuf,
 }
 
 /// Arguments for `vault init`.
@@ -343,12 +375,9 @@ pub struct CastleMemberArgs {
     /// Initial device identifier for the new member.
     #[arg(long)]
     pub device: String,
-    /// Protected device signing seed file (standard base64, 32 bytes).
+    /// Protected public enrollment request from the new member's first device.
     #[arg(long)]
-    pub device_signing_key_file: PathBuf,
-    /// Protected device XWing wrap seed file (standard base64, 32 bytes).
-    #[arg(long)]
-    pub device_wrap_key_file: PathBuf,
+    pub enrollment_file: PathBuf,
     /// Explicit zone selector; must be `castle`.
     #[arg(long, value_enum)]
     pub zone: Option<ZoneArg>,
@@ -363,12 +392,9 @@ pub struct CastleDeviceArgs {
     /// New device identifier.
     #[arg(long)]
     pub device: String,
-    /// Protected device signing seed file (standard base64, 32 bytes).
+    /// Protected public enrollment request from the new device.
     #[arg(long)]
-    pub device_signing_key_file: PathBuf,
-    /// Protected device XWing wrap seed file (standard base64, 32 bytes).
-    #[arg(long)]
-    pub device_wrap_key_file: PathBuf,
+    pub enrollment_file: PathBuf,
     /// Explicit zone selector; must be `castle`.
     #[arg(long, value_enum)]
     pub zone: Option<ZoneArg>,
@@ -506,12 +532,9 @@ pub struct KeepDeviceArgs {
     /// Device identifier.
     #[arg(long)]
     pub device: String,
-    /// Protected device signing seed file (standard base64, 32 bytes).
+    /// Protected public enrollment request from the new device.
     #[arg(long)]
-    pub device_signing_key_file: PathBuf,
-    /// Protected device XWing wrap seed file (standard base64, 32 bytes).
-    #[arg(long)]
-    pub device_wrap_key_file: PathBuf,
+    pub enrollment_file: PathBuf,
     /// Explicit zone selector; must be `keep`.
     #[arg(long, value_enum)]
     pub zone: Option<ZoneArg>,

@@ -11,6 +11,7 @@ mod checkpoint;
 mod cli;
 mod commands;
 mod doctor;
+mod enroll;
 mod error;
 mod generation;
 mod keep_cmd;

@@ -146,10 +146,18 @@ bounty.
   a computational attacker.
 - The current CLI has no clean-device Keep recovery path. `keep recover`
   verifies a share subset and reports recovered epochs, but it needs the
-  existing vault and a signer matching `principal_device_did_key`. A fresh
-  signer cannot open the session, and no command enrolls a new device from
-  shares alone. Keep a protected offline copy of the signer material and test
-  the recovery plan.
+  existing vault. A fresh signer can open a session but is not authorized by
+  any zone until a signed head names it, and no command enrolls a new device
+  from shares alone. Keep a protected offline copy of the signer material and
+  test the recovery plan.
+- Device enrollment uses a public, self-signed bundle bound to the current zone
+  head. The self-signature proves possession of the new device signing key, not
+  that the key belongs to the intended person or physical device; confirm the
+  device ID and public keys out of band. A captured bundle remains replayable
+  while its head is current and the device is not yet enrolled. New-member
+  requests carry a device-generated PUK public key and a device-signed self-wrap
+  bound to the successor head sequence and current epoch; the enrolling device
+  verifies that self-wrap against the actual successor before publishing it.
 - The CLI operates on the local replica for Town, Castle, and Keep. The PDS and
   Space adapters exist in `keytog-atproto`, but the zone commands do not upload
   to them in Phase 5. A local write is not a remote publication.

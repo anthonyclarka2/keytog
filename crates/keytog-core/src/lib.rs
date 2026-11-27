@@ -10,6 +10,7 @@ pub mod car;
 pub mod castle;
 pub mod container;
 pub mod datamodel;
+pub mod enrollment;
 mod entropy;
 pub mod keep;
 pub mod keys;

@@ -19,7 +19,7 @@ disagree with this page, the decision wins.
 | Who can write? | An active device in the signed `keepHead`. The genesis head is signed by the pinned principal device. Every later head transition is signed by a device that was already active in the previous head. `pk_recovery` can unwrap but cannot sign; a share holder cannot write. The PDS cannot create a valid Keep record. |
 | What does the PDS or Space host see? | Ciphertext for blobs and payloads, plus plaintext Keep metadata: device IDs and public keys, head sequence, epoch, `pkRecovery`, envelope recipients, object IDs, blob counts, and commit timing. It does not see filenames, media types, object names, or logical timestamps; those are inside `KBP1`/`KIP1` ciphertext. |
 | Which keys and pins are required? | `KeepTrustPin` (repository DID, `vaultId`, `pk_recovery`, pinned principal device `did:key`), a local head checkpoint and index checkpoint for rollback checking, a device signing key and XWing wrap key, the current `K_keep_e`, and a per-object DEK. Recovery needs the share set and exactly `k` shares. |
-| What happens on device loss? | The lost device keeps the old epoch keys and everything it already decrypted. `keep revoke-device` rotates the Keep epoch and excludes it from future epochs and future index versions. If it was the last active device, the recovery shares are needed; the current CLI has no clean-device enrollment command. |
+| What happens on device loss? | The lost device keeps the old epoch keys and everything it already decrypted. `keep revoke-device` rotates the Keep epoch and excludes it from future epochs and future index versions. If it was the last active device, the recovery shares are needed; the current CLI has no enrollment from recovery shares alone. |
 | What is deliberately leaked? | The principal device set and public keys, head and epoch progress, `pkRecovery` and its superseded history, envelope recipients, object IDs, blob counts, and the commit `rev` and firehose time of every write. |
 
 ## What Keep is
@@ -314,11 +314,10 @@ upload to them in Phase 5.
 keytog --vault "$VAULT" --signer-file "$SIGNER" \
   keep write --payload-file "$PAYLOAD" --zone keep
 
-# Add an authorized device using protected seed files.
+# Add an authorized device from its public, self-signed enrollment request.
 keytog --vault "$VAULT" --signer-file "$SIGNER" \
   keep add-device --device "$DEVICE_ID" \
-  --device-signing-key-file "$PROTECTED_SIGNING_SEED" \
-  --device-wrap-key-file "$PROTECTED_WRAP_SEED" --zone keep
+  --enrollment-file "$ENROLLMENT_REQUEST" --zone keep
 
 # Revoke a device and rotate the Keep epoch.
 keytog --vault "$VAULT" --signer-file "$SIGNER" \

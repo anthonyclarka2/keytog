@@ -74,6 +74,14 @@ pub async fn run(
                 )
                 .await
             }
+            crate::cli::VaultCommand::Enroll(args) => {
+                if dry_run {
+                    return Err(CliError::usage("vault enroll has no dry-run"));
+                }
+                let config = require_config(config)?;
+                let signer_path = signer_file.unwrap_or_else(|| default_signer_path(&vault));
+                crate::enroll::create(&config, &signer_path, &args)
+            }
             crate::cli::VaultCommand::Checkpoint(args) => {
                 let session = open_session(
                     config,

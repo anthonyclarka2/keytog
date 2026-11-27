@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use keytog_core::enrollment::{DeviceEnrollment, EnrollmentRequest, EnrollmentZone};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -131,6 +132,56 @@ fn authority_path(signer: &Path) -> PathBuf {
         .expect("signer file name")
         .to_string_lossy();
     signer.with_file_name(format!("{name}.authority.json"))
+}
+
+fn head_binding(vault: &Path, signer: &Path, zone: &str) -> (String, u64) {
+    let output = run(vault, signer, &[zone, "verify"]);
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("head report");
+    (
+        report["headCid"].as_str().expect("head cid").to_string(),
+        report["headSeq"].as_u64().expect("head seq"),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct EnrollmentSpec<'a> {
+    name: &'a str,
+    zone: EnrollmentZone,
+    member: Option<&'a str>,
+    device: &'a str,
+    head_cid: &'a str,
+    head_seq: u64,
+    signing_seed: u8,
+    wrap_seed: u8,
+}
+
+fn write_enrollment_request(dir: &TestDir, vault: &Path, spec: EnrollmentSpec<'_>) -> PathBuf {
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(vault).expect("vault")).expect("vault json");
+    let vault_id = config["vaultId"].as_str().expect("vault id");
+    let signing = keytog_core::castle::DeviceSigningKey::from_seed(&[spec.signing_seed; 32])
+        .expect("signing key");
+    let wrap = keytog_core::castle::DeviceWrapKey::from_seed(&[spec.wrap_seed; 32]).public_key();
+    let enrollment = DeviceEnrollment::sign(
+        EnrollmentRequest {
+            vault_id,
+            zone: spec.zone,
+            member_id: spec.member,
+            device_id: spec.device,
+            wrap_key: &wrap,
+            head_cid: spec.head_cid,
+            head_seq: spec.head_seq,
+        },
+        &signing,
+    )
+    .expect("enrollment");
+    let path = dir.path().join(spec.name);
+    write_private_json(
+        &path,
+        &serde_json::to_value(enrollment).expect("enrollment json"),
+    );
+    path
 }
 
 fn stderr(output: &Output) -> String {
@@ -1448,16 +1499,27 @@ fn sync_noop_rejects_a_differing_record_cid_without_writing() {
 fn castle_add_other_member(dir: &TestDir, vault: &Path, signer: &Path) -> String {
     let member = keytog_core::castle::CastleId::from_bytes([7u8; 16]).to_text();
     let device = keytog_core::castle::CastleId::from_bytes([8u8; 16]).to_text();
-    let signing = dir.path().join("other-member-signing.txt");
-    let wrapping = dir.path().join("other-member-wrap.txt");
-    write_private_payload(
-        &signing,
-        data_encoding::BASE64.encode(&[7u8; 32]).as_bytes(),
-    );
-    write_private_payload(
-        &wrapping,
-        data_encoding::BASE64.encode(&[8u8; 32]).as_bytes(),
-    );
+    let verify = run(vault, signer, &["castle", "verify"]);
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+    let head: serde_json::Value = serde_json::from_slice(&verify.stdout).expect("head report");
+    let head_cid = head["headCid"].as_str().expect("head cid");
+    let head_seq = head["headSeq"].as_u64().expect("head seq").to_string();
+    let epoch = head["epoch"].as_u64().expect("epoch").to_string();
+    let second_signer = dir.path().join("other-member-signer.json");
+    let request = dir.path().join("other-member-enrollment.json");
+    let output = keytog()
+        .arg("--vault")
+        .arg(vault)
+        .arg("--signer-file")
+        .arg(&second_signer)
+        .args(["vault", "enroll", "--zone", "castle", "--new-member"])
+        .args(["--member", &member, "--device", &device])
+        .args(["--head-cid", head_cid, "--head-seq", &head_seq])
+        .args(["--head-epoch", &epoch, "--request-out"])
+        .arg(&request)
+        .output()
+        .expect("new member enroll");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
     let output = run(
         vault,
         signer,
@@ -1468,10 +1530,8 @@ fn castle_add_other_member(dir: &TestDir, vault: &Path, signer: &Path) -> String
             &member,
             "--device",
             &device,
-            "--device-signing-key-file",
-            signing.to_str().expect("path"),
-            "--device-wrap-key-file",
-            wrapping.to_str().expect("path"),
+            "--enrollment-file",
+            request.to_str().expect("path"),
         ],
     );
     assert_eq!(code(&output), 0, "{}", stderr(&output));
@@ -4164,34 +4224,503 @@ fn recipient_only_write_preflights_dek_output_before_committing() {
 }
 
 #[test]
-fn recipient_only_item_survives_member_puk_rotation() {
+fn vault_enroll_generates_a_public_device_request() {
     let dir = TestDir::new();
     let (vault, signer) = init(&dir);
     let signer_json: serde_json::Value =
-        serde_json::from_slice(&fs::read(&signer).expect("signer")).expect("json");
+        serde_json::from_slice(&fs::read(&signer).expect("signer")).expect("signer json");
     let member = signer_json["castleMemberId"]
         .as_str()
-        .expect("member")
+        .expect("castle member")
         .to_string();
-
-    let signing_seed = dir.path().join("device-signing.seed");
-    let wrap_seed = dir.path().join("device-wrap.seed");
-    fs::write(
-        &signing_seed,
-        b"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=\n",
-    )
-    .expect("signing seed");
-    fs::write(
-        &wrap_seed,
-        b"CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo=\n",
-    )
-    .expect("wrap seed");
-    fs::set_permissions(&signing_seed, fs::Permissions::from_mode(0o600)).expect("chmod");
-    fs::set_permissions(&wrap_seed, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let verify = run(&vault, &signer, &["castle", "verify"]);
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+    let head: serde_json::Value = serde_json::from_slice(&verify.stdout).expect("head report");
+    let head_cid = head["headCid"].as_str().expect("head cid").to_string();
+    let head_seq = head["headSeq"].as_u64().expect("head seq").to_string();
     let device = keytog_core::castle::CastleId::generate()
         .expect("device id")
         .to_text();
+    let second_signer = dir.path().join("second-signer.json");
+    let request = dir.path().join("castle-enroll.json");
+
+    let output = keytog()
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&second_signer)
+        .args(["vault", "enroll", "--zone", "castle", "--member", &member])
+        .args(["--device", &device, "--head-cid", &head_cid])
+        .args(["--head-seq", &head_seq, "--request-out"])
+        .arg(&request)
+        .output()
+        .expect("run enroll");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+
+    let new_signer: serde_json::Value =
+        serde_json::from_slice(&fs::read(&second_signer).expect("second signer"))
+            .expect("second signer json");
+    assert_eq!(new_signer["version"], 2);
+    assert!(new_signer.get("takSeed").is_none());
+    let mode = fs::metadata(&second_signer)
+        .expect("signer metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+    let request_value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&request).expect("request")).expect("request json");
+    assert_eq!(request_value["version"], 1);
+    assert_eq!(request_value["zone"], "castle");
+    assert_eq!(request_value["memberId"], member);
+    assert_eq!(request_value["deviceId"], device);
+    assert_eq!(request_value["headCid"], head_cid);
+    assert_eq!(
+        request_value["headSeq"],
+        head_seq.parse::<u64>().expect("seq")
+    );
+    let signing_key = request_value["signingKey"].as_str().expect("signing key");
+    let seed = data_encoding::BASE64
+        .decode(
+            new_signer["deviceSigningSeed"]
+                .as_str()
+                .expect("device signing seed")
+                .as_bytes(),
+        )
+        .expect("seed base64");
+    let seed: [u8; 32] = seed.try_into().expect("seed length");
+    let expected_key = keytog_core::castle::DeviceSigningKey::from_seed(&seed)
+        .expect("device signing key")
+        .did_key();
+    assert_eq!(signing_key, expected_key);
+    assert!(request_value["signature"].is_object());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("report");
+    assert_eq!(report["deviceId"], device);
+    assert_eq!(
+        report["requestFile"],
+        request.to_str().expect("request path")
+    );
+    let combined = format!("{}{}", stdout(&output), stderr(&output));
+    for secret_field in [
+        "deviceSigningSeed",
+        "deviceWrapSeed",
+        "publisherSeed",
+        "takSeed",
+    ] {
+        assert!(
+            !combined.contains(secret_field),
+            "report leaked {secret_field}"
+        );
+    }
+}
+
+#[test]
+fn second_device_enrolls_operates_and_revokes_the_original() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let signer_value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&signer).expect("signer")).expect("signer json");
+    let member = signer_value["castleMemberId"]
+        .as_str()
+        .expect("castle member")
+        .to_string();
+    let original_castle = signer_value["castleDeviceId"]
+        .as_str()
+        .expect("castle device")
+        .to_string();
+    let original_keep = signer_value["keepDeviceId"]
+        .as_str()
+        .expect("keep device")
+        .to_string();
+    let (castle_cid, castle_seq) = head_binding(&vault, &signer, "castle");
+    let (keep_cid, keep_seq) = head_binding(&vault, &signer, "keep");
+
+    let second_signer = dir.path().join("second-signer.json");
+    let castle_device = keytog_core::castle::CastleId::generate()
+        .expect("castle device")
+        .to_text();
+    let castle_request = dir.path().join("castle-enroll.json");
+    let output = keytog()
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&second_signer)
+        .args(["vault", "enroll", "--zone", "castle", "--member", &member])
+        .args(["--device", &castle_device, "--head-cid", &castle_cid])
+        .args(["--head-seq", &castle_seq.to_string(), "--request-out"])
+        .arg(&castle_request)
+        .output()
+        .expect("castle enroll");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let enroll_report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("enroll report");
+    let keep_device = enroll_report["keepDeviceId"]
+        .as_str()
+        .expect("keep device")
+        .to_string();
+
+    let keep_request = dir.path().join("keep-enroll.json");
+    let output = keytog()
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&second_signer)
+        .args(["vault", "enroll", "--zone", "keep"])
+        .args(["--device", &keep_device, "--head-cid", &keep_cid])
+        .args(["--head-seq", &keep_seq.to_string(), "--request-out"])
+        .arg(&keep_request)
+        .output()
+        .expect("keep enroll");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+
     let added = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "add-device",
+            "--member",
+            &member,
+            "--device",
+            &castle_device,
+            "--enrollment-file",
+            castle_request.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&added), 0, "{}", stderr(&added));
+    let added = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "add-device",
+            "--device",
+            &keep_device,
+            "--enrollment-file",
+            keep_request.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&added), 0, "{}", stderr(&added));
+
+    let payload = dir.path().join("second-device-payload.json");
+    write_private_payload(
+        &payload,
+        br#"{"$type":"dev.keytog.note","text":"second-device"}"#,
+    );
+    let castle_write = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--whole-castle",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&castle_write), 0, "{}", stderr(&castle_write));
+    let castle_report: serde_json::Value =
+        serde_json::from_slice(&castle_write.stdout).expect("castle report");
+    let castle_rkey = castle_report["itemRkey"].as_str().expect("castle rkey");
+
+    let keep_write = run(
+        &vault,
+        &second_signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&keep_write), 0, "{}", stderr(&keep_write));
+    let keep_report: serde_json::Value =
+        serde_json::from_slice(&keep_write.stdout).expect("keep report");
+    let keep_rkey = keep_report["itemRkey"].as_str().expect("keep rkey");
+    let keep_output = dir.path().join("second-device-keep.json");
+    let keep_read = run(
+        &vault,
+        &second_signer,
+        &[
+            "keep",
+            "read",
+            "--rkey",
+            keep_rkey,
+            "--output",
+            keep_output.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&keep_read), 0, "{}", stderr(&keep_read));
+    assert_eq!(
+        fs::read(&keep_output).expect("keep output"),
+        fs::read(&payload).expect("payload")
+    );
+
+    let castle_output = dir.path().join("second-device-castle.json");
+    let castle_read = run(
+        &vault,
+        &second_signer,
+        &[
+            "castle",
+            "read",
+            "--rkey",
+            castle_rkey,
+            "--output",
+            castle_output.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&castle_read), 0, "{}", stderr(&castle_read));
+    assert_eq!(
+        fs::read(&castle_output).expect("castle output"),
+        fs::read(&payload).expect("payload")
+    );
+
+    let revoked = run(
+        &vault,
+        &second_signer,
+        &[
+            "keep",
+            "revoke-device",
+            "--device",
+            &original_keep,
+            "--confirm",
+            &format!("revoke keep device {original_keep}"),
+        ],
+    );
+    assert_eq!(code(&revoked), 0, "{}", stderr(&revoked));
+
+    let keep_after = run(
+        &vault,
+        &second_signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&keep_after), 0, "{}", stderr(&keep_after));
+
+    let authority = authority_path(&signer);
+    let revoked = run_with_authority(
+        &vault,
+        &second_signer,
+        &authority,
+        &[
+            "castle",
+            "revoke-device",
+            "--member",
+            &member,
+            "--device",
+            &original_castle,
+            "--confirm",
+            &format!("revoke castle device {original_castle}"),
+        ],
+    );
+    assert_eq!(code(&revoked), 0, "{}", stderr(&revoked));
+
+    let castle_after = run(
+        &vault,
+        &second_signer,
+        &[
+            "castle",
+            "write",
+            "--whole-castle",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&castle_after), 0, "{}", stderr(&castle_after));
+
+    let original_keep = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_ne!(
+        code(&original_keep),
+        0,
+        "the original Keep device must be revoked"
+    );
+    let original_castle = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--whole-castle",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_ne!(
+        code(&original_castle),
+        0,
+        "the original Castle device must be revoked"
+    );
+}
+
+#[test]
+fn unauthorized_signer_fails_zone_mutations_but_unsigned_reads_work() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let signer_value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&signer).expect("signer")).expect("signer json");
+    let member = signer_value["castleMemberId"]
+        .as_str()
+        .expect("castle member")
+        .to_string();
+    let (castle_cid, castle_seq) = head_binding(&vault, &signer, "castle");
+    let random_signer = dir.path().join("random-signer.json");
+    let request = dir.path().join("random-enroll.json");
+    let random_device = keytog_core::castle::CastleId::generate()
+        .expect("device")
+        .to_text();
+    let output = keytog()
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&random_signer)
+        .args(["vault", "enroll", "--zone", "castle", "--member", &member])
+        .args(["--device", &random_device, "--head-cid", &castle_cid])
+        .args(["--head-seq", &castle_seq.to_string(), "--request-out"])
+        .arg(&request)
+        .output()
+        .expect("enroll");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+
+    let payload = dir.path().join("unauthorized-payload.json");
+    write_private_payload(
+        &payload,
+        br#"{"$type":"dev.keytog.note","text":"unauthorized"}"#,
+    );
+    let keep_write = run(
+        &vault,
+        &random_signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_ne!(code(&keep_write), 0, "{}", stderr(&keep_write));
+    let castle_write = run(
+        &vault,
+        &random_signer,
+        &[
+            "castle",
+            "write",
+            "--whole-castle",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_ne!(code(&castle_write), 0, "{}", stderr(&castle_write));
+
+    let list = run(&vault, &random_signer, &["castle", "list"]);
+    assert_eq!(code(&list), 0, "{}", stderr(&list));
+}
+
+#[test]
+fn enrollment_bundle_tampering_fails_before_castle_mutation() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let signer_value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&signer).expect("signer")).expect("signer json");
+    let member = signer_value["castleMemberId"]
+        .as_str()
+        .expect("castle member")
+        .to_string();
+    let (head_cid, head_seq) = head_binding(&vault, &signer, "castle");
+    let device = keytog_core::castle::CastleId::generate()
+        .expect("device")
+        .to_text();
+    let request = write_enrollment_request(
+        &dir,
+        &vault,
+        EnrollmentSpec {
+            name: "tamper-enrollment.json",
+            zone: EnrollmentZone::Castle,
+            member: Some(&member),
+            device: &device,
+            head_cid: &head_cid,
+            head_seq,
+            signing_seed: 21,
+            wrap_seed: 22,
+        },
+    );
+    let valid: serde_json::Value =
+        serde_json::from_slice(&fs::read(&request).expect("request")).expect("request json");
+
+    for (field, mutated) in [
+        (
+            "headCid",
+            json!("bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        ),
+        ("headSeq", json!(head_seq + 1)),
+        (
+            "memberId",
+            json!(keytog_core::castle::CastleId::from_bytes([9u8; 16]).to_text()),
+        ),
+        (
+            "deviceId",
+            json!(keytog_core::castle::CastleId::from_bytes([10u8; 16]).to_text()),
+        ),
+    ] {
+        let mut bundle = valid.clone();
+        bundle[field] = mutated;
+        write_private_json(&request, &bundle);
+        let output = run(
+            &vault,
+            &signer,
+            &[
+                "castle",
+                "add-device",
+                "--member",
+                &member,
+                "--device",
+                &device,
+                "--enrollment-file",
+                request.to_str().expect("path"),
+            ],
+        );
+        assert_ne!(code(&output), 0, "{field} mutation was accepted");
+        let verify = run(&vault, &signer, &["castle", "verify"]);
+        assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+        let report: serde_json::Value =
+            serde_json::from_slice(&verify.stdout).expect("verify report");
+        assert_eq!(
+            report["headCid"], head_cid,
+            "mutation {field} changed the head"
+        );
+    }
+
+    write_private_json(&request, &valid);
+    fs::set_permissions(&request, fs::Permissions::from_mode(0o644)).expect("chmod request");
+    let insecure = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "add-device",
+            "--member",
+            &member,
+            "--device",
+            &device,
+            "--enrollment-file",
+            request.to_str().expect("path"),
+        ],
+    );
+    assert_ne!(code(&insecure), 0, "a group-readable request was accepted");
+    fs::set_permissions(&request, fs::Permissions::from_mode(0o600)).expect("chmod request");
+
+    let output = run(
         &vault,
         &signer,
         &[
@@ -4202,9 +4731,312 @@ fn recipient_only_item_survives_member_puk_rotation() {
             "--device",
             &device,
             "--device-signing-key-file",
-            signing_seed.to_str().expect("path"),
-            "--device-wrap-key-file",
-            wrap_seed.to_str().expect("path"),
+            request.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&output), 1, "private seed flags must be rejected");
+}
+
+#[test]
+fn new_member_enrollment_tampering_and_replay_fail_before_mutation() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let verify = run(&vault, &signer, &["castle", "verify"]);
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+    let head: serde_json::Value = serde_json::from_slice(&verify.stdout).expect("head report");
+    let head_cid = head["headCid"].as_str().expect("head cid").to_string();
+    let head_seq = head["headSeq"].as_u64().expect("head seq");
+    let epoch = head["epoch"].as_u64().expect("epoch");
+    let member = keytog_core::castle::CastleId::generate()
+        .expect("member")
+        .to_text();
+    let device = keytog_core::castle::CastleId::generate()
+        .expect("device")
+        .to_text();
+    let new_signer = dir.path().join("tamper-new-member-signer.json");
+    let request = dir.path().join("tamper-new-member-enroll.json");
+    let output = keytog()
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&new_signer)
+        .args(["vault", "enroll", "--zone", "castle", "--new-member"])
+        .args(["--member", &member, "--device", &device])
+        .args(["--head-cid", &head_cid, "--head-seq", &head_seq.to_string()])
+        .args(["--head-epoch", &epoch.to_string(), "--request-out"])
+        .arg(&request)
+        .output()
+        .expect("enroll");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let valid: serde_json::Value =
+        serde_json::from_slice(&fs::read(&request).expect("request")).expect("request json");
+    let wrong_puk = data_encoding::BASE64.encode(
+        &keytog_core::castle::DeviceWrapKey::from_seed(&[21u8; 32])
+            .public_key()
+            .to_bytes(),
+    );
+    let wrong_device = keytog_core::castle::CastleId::from_bytes([22u8; 16]).to_text();
+    let mut cases = Vec::new();
+    let mut changed = valid.clone();
+    changed["newMember"]["pukKey"] = json!({"$bytes": wrong_puk});
+    cases.push(("pukKey", changed));
+    let mut changed = valid.clone();
+    changed["newMember"]["pukId"] =
+        json!(keytog_core::castle::CastleId::from_bytes([23u8; 16]).to_text());
+    cases.push(("pukId", changed));
+    let mut changed = valid.clone();
+    changed["newMember"]["pukGeneration"] = json!(2);
+    cases.push(("pukGeneration", changed));
+    let mut changed = valid.clone();
+    changed["newMember"]["epoch"] = json!(epoch + 1);
+    cases.push(("epoch", changed));
+    let mut changed = valid.clone();
+    changed["newMember"]["successorHeadSeq"] = json!(head_seq + 2);
+    cases.push(("successorHeadSeq", changed));
+    let mut changed = valid.clone();
+    changed["newMember"]["selfWrap"]["senderDeviceId"] = json!(wrong_device);
+    cases.push(("senderDeviceId", changed));
+    let mut changed = valid.clone();
+    changed["newMember"]["selfWrap"]["signatures"][0]["signature"] =
+        json!({"$bytes": data_encoding::BASE64.encode(&[0u8; 64])});
+    cases.push(("selfWrap signature", changed));
+    let mut changed = valid.clone();
+    changed["signature"] = json!({"$bytes": data_encoding::BASE64.encode(&[0u8; 64])});
+    cases.push(("request signature", changed));
+    let mut changed = valid.clone();
+    changed["memberId"] = json!(keytog_core::castle::CastleId::from_bytes([24u8; 16]).to_text());
+    cases.push(("memberId", changed));
+    let mut changed = valid.clone();
+    changed["deviceId"] = json!(keytog_core::castle::CastleId::from_bytes([25u8; 16]).to_text());
+    cases.push(("deviceId", changed));
+
+    for (label, bundle) in cases {
+        write_private_json(&request, &bundle);
+        let output = run(
+            &vault,
+            &signer,
+            &[
+                "castle",
+                "add-member",
+                "--member",
+                &member,
+                "--device",
+                &device,
+                "--enrollment-file",
+                request.to_str().expect("path"),
+            ],
+        );
+        assert_ne!(code(&output), 0, "tampered {label} was accepted");
+        let verify = run(&vault, &signer, &["castle", "verify"]);
+        assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+        let report: serde_json::Value =
+            serde_json::from_slice(&verify.stdout).expect("verify report");
+        assert_eq!(report["headCid"], head_cid, "{label} changed the head");
+    }
+
+    write_private_json(&request, &valid);
+    let rotate = run(
+        &vault,
+        &signer,
+        &["castle", "rotate", "--confirm", "rotate castle epoch"],
+    );
+    assert_eq!(code(&rotate), 0, "{}", stderr(&rotate));
+    let rotated = run(&vault, &signer, &["castle", "verify"]);
+    assert_eq!(code(&rotated), 0, "{}", stderr(&rotated));
+    let rotated_head: serde_json::Value =
+        serde_json::from_slice(&rotated.stdout).expect("rotated report");
+    let rotated_cid = rotated_head["headCid"]
+        .as_str()
+        .expect("rotated cid")
+        .to_string();
+    let replay = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "add-member",
+            "--member",
+            &member,
+            "--device",
+            &device,
+            "--enrollment-file",
+            request.to_str().expect("path"),
+        ],
+    );
+    assert_ne!(code(&replay), 0, "a stale request was replayed");
+    let after = run(&vault, &signer, &["castle", "verify"]);
+    assert_eq!(code(&after), 0, "{}", stderr(&after));
+    let after_report: serde_json::Value =
+        serde_json::from_slice(&after.stdout).expect("after report");
+    assert_eq!(after_report["headCid"], rotated_cid);
+
+    let seed_flag = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "add-member",
+            "--member",
+            &member,
+            "--device",
+            &device,
+            "--device-signing-key-file",
+            request.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&seed_flag), 1, "private seed flags must be rejected");
+}
+
+#[test]
+fn new_member_enrollment_self_wraps_and_opens_castle_items() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let verify = run(&vault, &signer, &["castle", "verify"]);
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+    let head: serde_json::Value = serde_json::from_slice(&verify.stdout).expect("head report");
+    let head_cid = head["headCid"].as_str().expect("head cid").to_string();
+    let head_seq = head["headSeq"].as_u64().expect("head seq");
+    let epoch = head["epoch"].as_u64().expect("epoch");
+    let member = keytog_core::castle::CastleId::generate()
+        .expect("member")
+        .to_text();
+    let device = keytog_core::castle::CastleId::generate()
+        .expect("device")
+        .to_text();
+    let new_signer = dir.path().join("new-member-signer.json");
+    let request = dir.path().join("new-member-enroll.json");
+    let output = keytog()
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&new_signer)
+        .args([
+            "vault",
+            "enroll",
+            "--zone",
+            "castle",
+            "--new-member",
+            "--member",
+            &member,
+            "--device",
+            &device,
+            "--head-cid",
+            &head_cid,
+            "--head-seq",
+            &head_seq.to_string(),
+            "--head-epoch",
+            &epoch.to_string(),
+            "--request-out",
+        ])
+        .arg(&request)
+        .output()
+        .expect("new member enroll");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let request_value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&request).expect("request")).expect("request json");
+    assert_eq!(request_value["newMember"]["pukGeneration"], 1);
+    assert_eq!(request_value["newMember"]["epoch"], epoch);
+    assert_eq!(request_value["newMember"]["successorHeadSeq"], head_seq + 1);
+    assert!(request_value["newMember"]["pukKey"].is_object());
+    assert!(request_value["newMember"]["selfWrap"].is_object());
+
+    let added = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "add-member",
+            "--member",
+            &member,
+            "--device",
+            &device,
+            "--enrollment-file",
+            request.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&added), 0, "{}", stderr(&added));
+
+    let payload = dir.path().join("new-member-payload.json");
+    write_private_payload(
+        &payload,
+        br#"{"$type":"dev.keytog.note","text":"new-member"}"#,
+    );
+    let write = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--recipient",
+            &member,
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&write), 0, "{}", stderr(&write));
+    let report: serde_json::Value = serde_json::from_slice(&write.stdout).expect("write report");
+    let rkey = report["itemRkey"].as_str().expect("rkey");
+    let output_path = dir.path().join("new-member-output.json");
+    let read = run(
+        &vault,
+        &new_signer,
+        &[
+            "castle",
+            "read",
+            "--rkey",
+            rkey,
+            "--output",
+            output_path.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&read), 0, "{}", stderr(&read));
+    assert_eq!(
+        fs::read(&output_path).expect("output"),
+        fs::read(&payload).expect("payload")
+    );
+}
+
+#[test]
+fn recipient_only_item_survives_member_puk_rotation() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let signer_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&signer).expect("signer")).expect("json");
+    let member = signer_json["castleMemberId"]
+        .as_str()
+        .expect("member")
+        .to_string();
+
+    let device = keytog_core::castle::CastleId::generate()
+        .expect("device id")
+        .to_text();
+    let (head_cid, head_seq) = head_binding(&vault, &signer, "castle");
+    let request = write_enrollment_request(
+        &dir,
+        &vault,
+        EnrollmentSpec {
+            name: "castle-add-device.enrollment.json",
+            zone: EnrollmentZone::Castle,
+            member: Some(&member),
+            device: &device,
+            head_cid: &head_cid,
+            head_seq,
+            signing_seed: 9,
+            wrap_seed: 10,
+        },
+    );
+    let added = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "add-device",
+            "--member",
+            &member,
+            "--device",
+            &device,
+            "--enrollment-file",
+            request.to_str().expect("path"),
         ],
     );
     assert_eq!(code(&added), 0, "{}", stderr(&added));
