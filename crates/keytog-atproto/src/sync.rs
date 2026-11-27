@@ -2,16 +2,20 @@
 //!
 //! `sync_replica` copies missing blobs and records from a trusted source view
 //! into a compatible destination behind one destination revision CAS. It never
-//! deletes destination-only records, rejects diverging replacements without
-//! signed continuity evidence, refuses a terminal post-shred Keep, and never
-//! repopulates absent records.
+//! deletes destination-only records, rejects diverging replacements unless the
+//! source zone head is the destination head's direct verified successor (or
+//! the heads are identical and the item reseal does not roll back its sender),
+//! refuses a terminal post-shred Keep, and never repopulates absent records.
 
 use keytog_core::backup::{BackupLimits, SyncReport};
+use keytog_core::castle::CastleHead;
 use keytog_core::datamodel;
+use keytog_core::keep::KeepHead;
 
 use crate::backup::{
     DestinationFence, PinnedSource, ReplacePolicy, TransferOutcome, TransferVerifyContext,
-    check_blob_bytes, plan_backup, transfer_missing, verify_castle, verify_keep,
+    ZoneContinuity, ZoneHead, ZonePolicy, check_blob_bytes, plan_backup, transfer_missing,
+    verify_castle, verify_keep,
 };
 use crate::storage::{StorageAdapter, StorageError};
 
@@ -41,19 +45,38 @@ where
 
     let source = PinnedSource::capture(source, verify_ctx, limits, &[]).await?;
     let mut source = source.prepare(verify_ctx).await?;
+    let castle_policy = match source.heads.castle.as_ref() {
+        Some(source_head) => {
+            let dest_head = verify_castle(dest, verify_ctx).await?;
+            zone_policy(
+                Some(source_head),
+                dest_head.as_ref(),
+                |source: &CastleHead, dest: &CastleHead| source.check_successor(dest).is_ok(),
+            )
+        }
+        None => ZonePolicy::absent(),
+    };
+    let keep_policy = match source.heads.keep.as_ref() {
+        Some(source_head) => {
+            let dest_head = verify_keep(dest, verify_ctx, &[]).await?;
+            let pin = verify_ctx.keep_pin.ok_or(StorageError::Config(
+                "Keep pin is required for Keep continuity",
+            ))?;
+            zone_policy(
+                Some(source_head),
+                dest_head.as_ref(),
+                |source: &KeepHead, dest: &KeepHead| {
+                    dest.verified(pin)
+                        .ok()
+                        .is_some_and(|previous| source.verified_successor(pin, &previous).is_ok())
+                },
+            )
+        }
+        None => ZonePolicy::absent(),
+    };
     let policy = ReplacePolicy {
-        castle_newer: match source.heads.castle {
-            Some(sequence) => verify_castle(dest, verify_ctx)
-                .await?
-                .is_none_or(|current| sequence > current),
-            None => false,
-        },
-        keep_newer: match source.heads.keep {
-            Some(sequence) => verify_keep(dest, verify_ctx, &[])
-                .await?
-                .is_none_or(|current| sequence > current),
-            None => false,
-        },
+        castle: castle_policy,
+        keep: keep_policy,
     };
     let outcome = transfer_missing(&mut source, &destination, limits, &policy).await?;
     read_back_sync(dest, &outcome, verify_ctx).await?;
@@ -61,6 +84,28 @@ where
         records_synced: outcome.records_synced,
         blobs_synced: outcome.blobs_synced,
     })
+}
+
+fn zone_policy<H>(
+    source: Option<&ZoneHead<H>>,
+    dest: Option<&ZoneHead<H>>,
+    is_successor: impl Fn(&H, &H) -> bool,
+) -> ZonePolicy {
+    let source_head_cid = source.map(|head| head.cid.clone());
+    let dest_head_cid = dest.map(|head| head.cid.clone());
+    let continuity = match (source, dest) {
+        (Some(source), Some(dest)) if source.cid == dest.cid => ZoneContinuity::Identical,
+        (Some(source), Some(dest)) if is_successor(&source.head, &dest.head) => {
+            ZoneContinuity::Successor
+        }
+        (Some(_), Some(_)) => ZoneContinuity::Independent,
+        _ => ZoneContinuity::Absent,
+    };
+    ZonePolicy {
+        source_head_cid,
+        dest_head_cid,
+        continuity,
+    }
 }
 
 /// Reads every affected record and associated blob back from the destination.

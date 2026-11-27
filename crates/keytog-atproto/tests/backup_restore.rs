@@ -5,17 +5,17 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use keytog_atproto::{
-    BlobRef, CastleLoadLimits, CastleRepository, CastleRestoreVerify, FileCastleHeadStore,
-    FileKeepHeadStore, FileKeepIndexStore, KeepHeadStore, KeepKeySource, KeepLoadLimits,
-    KeepRepository, KeepRestoreVerify, KeepUpdate, MemoryAdapter, RecordPage, RecordRef,
-    RecordWrite, RestoreVerifyContext, StorageAdapter, StorageError, StoreRevision, StoredRecord,
-    TransferVerifyContext, backup_vault, backup_vault_with_chain, replicas_match, restore_vault,
-    sync_replica, validate_keep_head_chain, verify_backup, verify_restored_vault,
+    BlobRef, CastleLoadLimits, CastleRepository, CastleRestoreVerify, CastleUpdate,
+    FileCastleHeadStore, FileKeepHeadStore, FileKeepIndexStore, KeepHeadStore, KeepKeySource,
+    KeepLoadLimits, KeepRepository, KeepRestoreVerify, KeepUpdate, MemoryAdapter, RecordPage,
+    RecordRef, RecordWrite, RestoreVerifyContext, StorageAdapter, StorageError, StoreRevision,
+    StoredRecord, TransferVerifyContext, backup_vault, backup_vault_with_chain, replicas_match,
+    restore_vault, sync_replica, validate_keep_head_chain, verify_backup, verify_restored_vault,
 };
 use keytog_core::backup::{BackupKeepHead, BackupLimits, BackupManifest, EvidenceKey};
 use keytog_core::castle::{
-    CastleDevice, CastleHead, CastleId, CastleMember, CastlePayloadHeader, Cenvelope, Citem,
-    DeviceEnvelope, DeviceSigningKey, DeviceWrapKey, Puk,
+    CastleDevice, CastleHead, CastleId, CastleMember, CastlePayloadHeader, CastleRotationParams,
+    Cenvelope, Citem, DeviceEnvelope, DeviceSigningKey, DeviceWrapKey, Puk,
 };
 use keytog_core::container::{ObjectContext, ObjectId, VaultId, ZoneId, seal_object};
 use keytog_core::datamodel::drisl_bytes;
@@ -121,10 +121,18 @@ async fn fixture() -> Fixture {
 }
 
 async fn seeded_source(fixture: &Fixture, adapter: &MemoryAdapter) -> (String, [u8; 32]) {
+    seeded_source_with_store(fixture, adapter, &fixture.store).await
+}
+
+async fn seeded_source_with_store(
+    fixture: &Fixture,
+    adapter: &MemoryAdapter,
+    store: &FileCastleHeadStore,
+) -> (String, [u8; 32]) {
     CastleRepository::initialize(
         adapter,
         &fixture.pin,
-        &fixture.store,
+        store,
         &fixture.head,
         std::slice::from_ref(&fixture.cenvelope),
         std::slice::from_ref(&fixture.device_envelope),
@@ -178,14 +186,10 @@ async fn seeded_source(fixture: &Fixture, adapter: &MemoryAdapter) -> (String, [
                 .expect("upload"),
         );
     }
-    let state = CastleRepository::load_state(
-        adapter,
-        &fixture.pin,
-        &fixture.store,
-        &CastleLoadLimits::default(),
-    )
-    .await
-    .expect("state");
+    let state =
+        CastleRepository::load_state(adapter, &fixture.pin, store, &CastleLoadLimits::default())
+            .await
+            .expect("state");
     let checked = state.require_checked().expect("checked");
     let verified = state.head().verified(&fixture.pin).expect("verified");
     let item = Citem::seal(
@@ -206,6 +210,510 @@ async fn seeded_source(fixture: &Fixture, adapter: &MemoryAdapter) -> (String, [
         .digest()
         .to_vec();
     (item.rkey().to_text(), digest.try_into().expect("digest"))
+}
+
+async fn seed_two_castle_replicas(
+    fixture: &Fixture,
+) -> (
+    MemoryAdapter,
+    FileCastleHeadStore,
+    MemoryAdapter,
+    FileCastleHeadStore,
+    String,
+) {
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+    let source_store = FileCastleHeadStore::open(
+        &fixture.dir.0.join("source-castle-heads.jsonl"),
+        &fixture.pin,
+    )
+    .await
+    .expect("source head store");
+    let dest_store =
+        FileCastleHeadStore::open(&fixture.dir.0.join("dest-castle-heads.jsonl"), &fixture.pin)
+            .await
+            .expect("dest head store");
+    let (source_rkey, _) = seeded_source_with_store(fixture, &source, &source_store).await;
+    seeded_source_with_store(fixture, &dest, &dest_store).await;
+
+    let record = source
+        .get_record("dev.keytog.citem", &source_rkey)
+        .await
+        .expect("source item")
+        .expect("source item present");
+    let item: Citem = serde_json::from_value(record.value.clone()).expect("source citem");
+    for blob in item.blobs() {
+        let bytes = source.get_blob(&blob.cid).await.expect("source blob");
+        dest.upload_blob(&bytes, keytog_atproto::GENERIC_MIME)
+            .await
+            .expect("dest blob");
+    }
+    let destination_items = dest
+        .list_records("dev.keytog.citem", None, 100)
+        .await
+        .expect("destination items")
+        .records;
+    for existing in destination_items {
+        let rkey = existing.uri.rsplit('/').next().expect("destination rkey");
+        dest.delete_record("dev.keytog.citem", rkey)
+            .await
+            .expect("delete destination item");
+    }
+    dest.create_record("dev.keytog.citem", &source_rkey, &record.value)
+        .await
+        .expect("copy source item");
+    (source, source_store, dest, dest_store, source_rkey)
+}
+
+async fn reseal_seeded_castle_item(
+    fixture: &Fixture,
+    adapter: &MemoryAdapter,
+    store: &FileCastleHeadStore,
+    rkey: &str,
+) -> Citem {
+    let record = adapter
+        .get_record("dev.keytog.citem", rkey)
+        .await
+        .expect("item")
+        .expect("item present");
+    let item: Citem = serde_json::from_value(record.value).expect("citem");
+    let state =
+        CastleRepository::load_state(adapter, &fixture.pin, store, &CastleLoadLimits::default())
+            .await
+            .expect("state");
+    let head = state.head().verified(&fixture.pin).expect("head");
+    let dek = ObjectDek::from_bytes([8u8; 32]);
+    let context = ObjectContext {
+        vault_id: vault_id(),
+        zone_id: ZoneId::Castle,
+        epoch: item.epoch(),
+        object_id: ObjectId::new(*item.object_id().as_bytes()),
+    };
+    let plaintext = CastlePayloadHeader::from_unix(1_800_000_100, "file")
+        .expect("header")
+        .encode_with_content(b"resenaled content")
+        .expect("payload");
+    let sealed = seal_object(&plaintext, &dek, &context).expect("seal");
+    let mut blobs = Vec::new();
+    for chunk in sealed.chunks() {
+        blobs.push(
+            adapter
+                .upload_blob(chunk, keytog_atproto::GENERIC_MIME)
+                .await
+                .expect("upload"),
+        );
+    }
+    let resealed = item
+        .reseal(
+            &fixture.pin,
+            &head,
+            &fixture.device,
+            &fixture.epoch_key,
+            &dek,
+            blobs,
+        )
+        .expect("reseal");
+    adapter
+        .put_record(
+            "dev.keytog.citem",
+            rkey,
+            &serde_json::to_value(&resealed).expect("json"),
+            Some(&record.cid),
+        )
+        .await
+        .expect("write resealed item");
+    resealed
+}
+
+async fn add_castle_device(
+    fixture: &Fixture,
+    adapter: &MemoryAdapter,
+    store: &FileCastleHeadStore,
+    device_seed: u8,
+) {
+    let state =
+        CastleRepository::load_state(adapter, &fixture.pin, store, &CastleLoadLimits::default())
+            .await
+            .expect("state");
+    let checked = state.require_checked().expect("checked");
+    let old_head = state.head().verified(&fixture.pin).expect("head");
+    let next_seq = old_head.head_seq() + 1;
+    let signing = DeviceSigningKey::from_seed(&[device_seed; 32]).expect("device signing");
+    let wrap = DeviceWrapKey::from_seed(&[device_seed.wrapping_add(1); 32]);
+    let device = CastleDevice::new(
+        CastleId::from_bytes([device_seed; 16]),
+        fixture.member_id,
+        &signing.public_key(),
+        &wrap.public_key(),
+        next_seq,
+    );
+    let next = old_head
+        .add_device(&fixture.pin, &fixture.tak, device)
+        .expect("add device");
+    let next_verified = next.verified(&fixture.pin).expect("next head");
+    let envelope = DeviceEnvelope::seal(
+        &fixture.pin,
+        &next_verified,
+        &fixture.device,
+        CastleId::from_bytes([device_seed; 16]),
+        &fixture.puk,
+    )
+    .expect("device envelope");
+    CastleRepository::update_head(
+        adapter,
+        &fixture.pin,
+        store,
+        &checked,
+        CastleUpdate {
+            head: &next,
+            cenvelopes: &[],
+            device_envelopes: std::slice::from_ref(&envelope),
+            rotations: &[],
+            epoch_links: &[],
+        },
+    )
+    .await
+    .expect("add device head");
+}
+
+async fn rotate_castle_head(
+    fixture: &Fixture,
+    adapter: &MemoryAdapter,
+    store: &FileCastleHeadStore,
+    current: &EpochKey,
+    next_epoch: u64,
+    next_seed: u8,
+) -> EpochKey {
+    let state =
+        CastleRepository::load_state(adapter, &fixture.pin, store, &CastleLoadLimits::default())
+            .await
+            .expect("state");
+    let checked = state.require_checked().expect("checked");
+    let old_head = state.head().verified(&fixture.pin).expect("head");
+    let next = EpochKey::from_bytes(next_epoch, [next_seed; 32]);
+    let plan = old_head
+        .rotate_epoch(CastleRotationParams {
+            trust_pin: &fixture.pin,
+            tak: &fixture.tak,
+            principal_signer: &fixture.device,
+            current_epoch_key: current,
+            next_epoch_key: &next,
+        })
+        .expect("rotation");
+    CastleRepository::update_head(
+        adapter,
+        &fixture.pin,
+        store,
+        &checked,
+        CastleUpdate {
+            head: plan.head(),
+            cenvelopes: plan.cenvelopes(),
+            device_envelopes: &[],
+            rotations: &[],
+            epoch_links: std::slice::from_ref(plan.epoch_link()),
+        },
+    )
+    .await
+    .expect("update head");
+    next
+}
+
+struct KeepSyncZone {
+    source: MemoryAdapter,
+    dest: MemoryAdapter,
+    pin: KeepTrustPin,
+    epoch_key: EpochKey,
+    signing: DeviceSigningKey,
+    head_store: FileKeepHeadStore,
+    index_store: FileKeepIndexStore,
+    dest_head_store: FileKeepHeadStore,
+    dest_index_store: FileKeepIndexStore,
+    item_rkey: String,
+    _dir: TestDir,
+}
+
+async fn seed_two_keep_replicas() -> KeepSyncZone {
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+    let signing = keep_signing(3);
+    let genesis = KeepGenesis::generate(
+        REPOSITORY,
+        VaultId::new([0x11; 16]),
+        &signing,
+        vec![keep_device(3, 3, 103, 1)],
+    )
+    .expect("genesis");
+    let pin = genesis.pin().clone();
+    let epoch_key = EpochKey::from_bytes(
+        genesis.epoch_key().epoch(),
+        *genesis.epoch_key().expose_secret(),
+    );
+    let dir = TestDir::new();
+    let head_store = FileKeepHeadStore::open(&dir.0.join("heads.jsonl"), &pin)
+        .await
+        .expect("head store");
+    let index_store = FileKeepIndexStore::open(&dir.0.join("index.jsonl"), &pin)
+        .await
+        .expect("index store");
+    let dest_head_store = FileKeepHeadStore::open(&dir.0.join("dest-heads.jsonl"), &pin)
+        .await
+        .expect("destination head store");
+    let dest_index_store = FileKeepIndexStore::open(&dir.0.join("dest-index.jsonl"), &pin)
+        .await
+        .expect("destination index store");
+    let verified = genesis.head().verified(&pin).expect("head");
+    let index_dek = ObjectDek::from_bytes([9u8; 32]);
+    let index_plaintext = KeepIndexPayloadV1::encode(Vec::new()).expect("index");
+    let index_blobs = upload_sealed_keep(
+        &source,
+        &index_plaintext,
+        &index_dek,
+        KeepIndex::object_id(1),
+        &epoch_key,
+    )
+    .await;
+    let index = KeepIndex::seal(
+        &pin,
+        &verified,
+        &signing,
+        1,
+        &epoch_key,
+        &index_dek,
+        index_blobs,
+    )
+    .expect("seal index");
+    let mut envelopes = genesis.device_envelopes().to_vec();
+    envelopes.push(genesis.recovery_envelope().clone());
+    KeepRepository::initialize(
+        &source,
+        &pin,
+        &head_store,
+        &index_store,
+        genesis.head(),
+        &envelopes,
+        &index,
+    )
+    .await
+    .expect("initialize");
+
+    let dek = ObjectDek::from_bytes([8u8; 32]);
+    let object_id = KeepId::from_bytes([7u8; 16]);
+    let mut header = KeepPayloadHeader::from_unix(1_800_000_000, "file").expect("header");
+    header.name = Some("keep.txt".to_string());
+    let plaintext = header
+        .encode_with_content(b"same-head keep reseal")
+        .expect("payload");
+    let blobs = upload_sealed_keep(
+        &source,
+        &plaintext,
+        &dek,
+        ObjectId::new(*object_id.as_bytes()),
+        &epoch_key,
+    )
+    .await;
+    let item = Kitem::seal(
+        &pin, &verified, &signing, object_id, &epoch_key, &dek, blobs,
+    )
+    .expect("kitem");
+    let item_rkey = item.rkey().to_text();
+    let state = KeepRepository::load_state(
+        &source,
+        &pin,
+        &head_store,
+        &index_store,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("state");
+    let checked = state.require_checked().expect("checked");
+    KeepRepository::append_item(&source, &pin, &checked, &item, &Default::default())
+        .await
+        .expect("append item");
+
+    for blob in index.blobs() {
+        let bytes = source.get_blob(&blob.cid).await.expect("index blob");
+        dest.upload_blob(&bytes, keytog_atproto::GENERIC_MIME)
+            .await
+            .expect("copy index blob");
+    }
+    KeepRepository::initialize(
+        &dest,
+        &pin,
+        &dest_head_store,
+        &dest_index_store,
+        genesis.head(),
+        &envelopes,
+        &index,
+    )
+    .await
+    .expect("initialize destination");
+    for blob in item.blobs() {
+        let bytes = source.get_blob(&blob.cid).await.expect("item blob");
+        dest.upload_blob(&bytes, keytog_atproto::GENERIC_MIME)
+            .await
+            .expect("copy item blob");
+    }
+    dest.create_record(
+        "dev.keytog.kitem",
+        &item_rkey,
+        &serde_json::to_value(&item).expect("kitem json"),
+    )
+    .await
+    .expect("copy item");
+
+    KeepSyncZone {
+        source,
+        dest,
+        pin,
+        epoch_key,
+        signing,
+        head_store,
+        index_store,
+        dest_head_store,
+        dest_index_store,
+        item_rkey,
+        _dir: dir,
+    }
+}
+
+async fn upload_sealed_keep(
+    adapter: &MemoryAdapter,
+    plaintext: &[u8],
+    dek: &ObjectDek,
+    object_id: keytog_core::container::ObjectId,
+    epoch_key: &EpochKey,
+) -> Vec<BlobRef> {
+    let context = ObjectContext {
+        vault_id: VaultId::new([0x11; 16]),
+        zone_id: ZoneId::Keep,
+        epoch: epoch_key.epoch(),
+        object_id,
+    };
+    let sealed = seal_object(plaintext, dek, &context).expect("seal keep object");
+    let mut blobs = Vec::new();
+    for chunk in sealed.chunks() {
+        blobs.push(
+            adapter
+                .upload_blob(chunk, keytog_atproto::GENERIC_MIME)
+                .await
+                .expect("upload keep object"),
+        );
+    }
+    blobs
+}
+
+async fn add_keep_device(zone: &KeepSyncZone, seed: u8) {
+    add_keep_device_to(
+        &zone.source,
+        &zone.pin,
+        &zone.head_store,
+        &zone.index_store,
+        &zone.signing,
+        &zone.epoch_key,
+        seed,
+    )
+    .await;
+}
+
+async fn add_keep_device_to(
+    adapter: &MemoryAdapter,
+    pin: &KeepTrustPin,
+    head_store: &FileKeepHeadStore,
+    index_store: &FileKeepIndexStore,
+    signing: &DeviceSigningKey,
+    epoch_key: &EpochKey,
+    seed: u8,
+) {
+    let state = KeepRepository::load_state(
+        adapter,
+        pin,
+        head_store,
+        index_store,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("state");
+    let checked = state.require_checked().expect("checked");
+    let verified = state.verified_head(pin).expect("verified head");
+    let previous = verified.head().record_cid().expect("head cid");
+    let device = KeepDevice::new(
+        KeepId::from_bytes([seed; 16]),
+        &keep_signing(seed).public_key(),
+        &keep_wrap(seed.wrapping_add(1)).public_key(),
+        verified.head_seq() + 1,
+    );
+    let plan = verified
+        .add_device(pin, signing, &previous, epoch_key, device)
+        .expect("add device");
+    KeepRepository::update_head(
+        adapter,
+        pin,
+        head_store,
+        &checked,
+        KeepUpdate {
+            head: plan.head(),
+            envelopes: std::slice::from_ref(plan.envelope()),
+            epoch_links: &[],
+        },
+    )
+    .await
+    .expect("update head");
+}
+
+async fn reseal_keep_item(zone: &KeepSyncZone) -> Kitem {
+    let record = zone
+        .source
+        .get_record("dev.keytog.kitem", &zone.item_rkey)
+        .await
+        .expect("kitem")
+        .expect("kitem present");
+    let item: Kitem = serde_json::from_value(record.value).expect("kitem json");
+    let state = KeepRepository::load_state(
+        &zone.source,
+        &zone.pin,
+        &zone.head_store,
+        &zone.index_store,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("keep state");
+    let head = state.verified_head(&zone.pin).expect("keep head");
+    let dek = item
+        .open_verified(&zone.pin, &head, &zone.epoch_key)
+        .expect("item dek");
+    let mut header = KeepPayloadHeader::from_unix(1_800_000_100, "file").expect("header");
+    header.name = Some("keep-resenaled.txt".to_string());
+    let plaintext = header
+        .encode_with_content(b"same-head keep reseal after rewrite")
+        .expect("payload");
+    let blobs = upload_sealed_keep(
+        &zone.source,
+        &plaintext,
+        &dek,
+        ObjectId::new(*item.object_id().as_bytes()),
+        &zone.epoch_key,
+    )
+    .await;
+    let resealed = item
+        .reseal(
+            &zone.pin,
+            &head,
+            &zone.signing,
+            &zone.epoch_key,
+            &dek,
+            blobs,
+        )
+        .expect("reseal kitem");
+    zone.source
+        .put_record(
+            "dev.keytog.kitem",
+            &zone.item_rkey,
+            &serde_json::to_value(&resealed).expect("json"),
+            Some(&record.cid),
+        )
+        .await
+        .expect("write resealed kitem");
+    resealed
 }
 
 async fn append_second_castle_item(fixture: &Fixture, adapter: &MemoryAdapter) -> (String, String) {
@@ -1328,6 +1836,270 @@ async fn sync_copies_missing_records_and_rejects_divergent_rewrites() {
         .await
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn sync_allows_a_same_head_castle_reseal() {
+    let fixture = fixture().await;
+    let (source, source_store, dest, _, item_rkey) = seed_two_castle_replicas(&fixture).await;
+    let resealed = reseal_seeded_castle_item(&fixture, &source, &source_store, &item_rkey).await;
+
+    sync_replica(
+        &source,
+        &dest,
+        &transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect("same-head reseal");
+    let copied = dest
+        .get_record("dev.keytog.citem", &item_rkey)
+        .await
+        .expect("destination item")
+        .expect("destination item present");
+    assert_eq!(
+        copied.value,
+        serde_json::to_value(&resealed).expect("resealed json")
+    );
+}
+
+#[tokio::test]
+async fn sync_allows_a_same_head_keep_reseal() {
+    let zone = seed_two_keep_replicas().await;
+    let resealed = reseal_keep_item(&zone).await;
+
+    sync_replica(
+        &zone.source,
+        &zone.dest,
+        &keep_transfer(&zone.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect("same-head Keep reseal");
+    let copied = zone
+        .dest
+        .get_record("dev.keytog.kitem", &zone.item_rkey)
+        .await
+        .expect("destination kitem")
+        .expect("destination kitem present");
+    assert_eq!(
+        copied.value,
+        serde_json::to_value(&resealed).expect("resealed json")
+    );
+}
+
+#[tokio::test]
+async fn sync_allows_a_direct_castle_head_successor_replacement() {
+    let fixture = fixture().await;
+    let (source, source_store, dest, dest_store, item_rkey) =
+        seed_two_castle_replicas(&fixture).await;
+    rotate_castle_head(
+        &fixture,
+        &source,
+        &source_store,
+        &fixture.epoch_key,
+        2,
+        0x31,
+    )
+    .await;
+    let resealed = reseal_seeded_castle_item(&fixture, &source, &source_store, &item_rkey).await;
+
+    sync_replica(
+        &source,
+        &dest,
+        &transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect("direct successor");
+    let destination_head = CastleRepository::load_state(
+        &dest,
+        &fixture.pin,
+        &dest_store,
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("destination state");
+    assert_eq!(destination_head.head().head_seq(), 2);
+    let copied = dest
+        .get_record("dev.keytog.citem", &item_rkey)
+        .await
+        .expect("destination item")
+        .expect("destination item present");
+    assert_eq!(
+        copied.value,
+        serde_json::to_value(&resealed).expect("resealed json")
+    );
+}
+
+#[tokio::test]
+async fn sync_allows_a_direct_keep_head_successor_replacement() {
+    let zone = seed_two_keep_replicas().await;
+    add_keep_device(&zone, 5).await;
+    let resealed = reseal_keep_item(&zone).await;
+
+    sync_replica(
+        &zone.source,
+        &zone.dest,
+        &keep_transfer(&zone.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect("direct Keep successor");
+    let copied = zone
+        .dest
+        .get_record("dev.keytog.kitem", &zone.item_rkey)
+        .await
+        .expect("destination kitem")
+        .expect("destination kitem present");
+    assert_eq!(
+        copied.value,
+        serde_json::to_value(&resealed).expect("resealed json")
+    );
+}
+
+#[tokio::test]
+async fn sync_rejects_an_independent_higher_keep_head_replacement() {
+    let zone = seed_two_keep_replicas().await;
+    add_keep_device(&zone, 5).await;
+    add_keep_device_to(
+        &zone.dest,
+        &zone.pin,
+        &zone.dest_head_store,
+        &zone.dest_index_store,
+        &zone.signing,
+        &zone.epoch_key,
+        6,
+    )
+    .await;
+    add_keep_device(&zone, 7).await;
+    reseal_keep_item(&zone).await;
+
+    let error = sync_replica(
+        &zone.source,
+        &zone.dest,
+        &keep_transfer(&zone.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect_err("independent Keep branch");
+    assert!(matches!(error, StorageError::Conflict), "{error:?}");
+}
+
+#[tokio::test]
+async fn sync_rejects_an_independent_higher_castle_head_replacement() {
+    let fixture = fixture().await;
+    let (source, source_store, dest, dest_store, item_rkey) =
+        seed_two_castle_replicas(&fixture).await;
+    add_castle_device(&fixture, &source, &source_store, 0x41).await;
+    rotate_castle_head(
+        &fixture,
+        &source,
+        &source_store,
+        &fixture.epoch_key,
+        2,
+        0x33,
+    )
+    .await;
+    rotate_castle_head(&fixture, &dest, &dest_store, &fixture.epoch_key, 2, 0x32).await;
+    reseal_seeded_castle_item(&fixture, &source, &source_store, &item_rkey).await;
+    let before = dest
+        .get_record("dev.keytog.castleHead", "self")
+        .await
+        .expect("destination head")
+        .expect("destination head present");
+
+    let error = sync_replica(
+        &source,
+        &dest,
+        &transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect_err("independent branch");
+    assert!(matches!(error, StorageError::Conflict), "{error:?}");
+    let after = dest
+        .get_record("dev.keytog.castleHead", "self")
+        .await
+        .expect("destination head")
+        .expect("destination head present");
+    assert_eq!(after.cid, before.cid);
+}
+
+#[tokio::test]
+async fn sync_rejects_an_equivocal_castle_head_at_the_same_sequence() {
+    let fixture = fixture().await;
+    let (source, source_store, dest, dest_store, _) = seed_two_castle_replicas(&fixture).await;
+    add_castle_device(&fixture, &source, &source_store, 0x41).await;
+    rotate_castle_head(&fixture, &dest, &dest_store, &fixture.epoch_key, 2, 0x32).await;
+
+    let error = sync_replica(
+        &source,
+        &dest,
+        &transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect_err("equivocal head");
+    assert!(matches!(error, StorageError::Conflict), "{error:?}");
+}
+
+#[tokio::test]
+async fn sync_rejects_a_gapped_castle_head_replacement() {
+    let fixture = fixture().await;
+    let (source, source_store, dest, _, item_rkey) = seed_two_castle_replicas(&fixture).await;
+    let source_key2 = rotate_castle_head(
+        &fixture,
+        &source,
+        &source_store,
+        &fixture.epoch_key,
+        2,
+        0x31,
+    )
+    .await;
+    rotate_castle_head(&fixture, &source, &source_store, &source_key2, 3, 0x33).await;
+    reseal_seeded_castle_item(&fixture, &source, &source_store, &item_rkey).await;
+
+    let error = sync_replica(
+        &source,
+        &dest,
+        &transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect_err("gapped branch");
+    assert!(matches!(error, StorageError::Conflict), "{error:?}");
+}
+
+#[tokio::test]
+async fn sync_rejects_a_sender_sequence_rollback_on_a_direct_successor() {
+    let fixture = fixture().await;
+    let (source, source_store, dest, dest_store, item_rkey) =
+        seed_two_castle_replicas(&fixture).await;
+    let source_key2 = rotate_castle_head(
+        &fixture,
+        &source,
+        &source_store,
+        &fixture.epoch_key,
+        2,
+        0x31,
+    )
+    .await;
+    rotate_castle_head(&fixture, &dest, &dest_store, &fixture.epoch_key, 2, 0x31).await;
+    rotate_castle_head(&fixture, &source, &source_store, &source_key2, 3, 0x33).await;
+    // The destination item is resealed at seq 2; the source still carries the
+    // original seq-1 copy. A direct successor head must not apply that rollback.
+    reseal_seeded_castle_item(&fixture, &dest, &dest_store, &item_rkey).await;
+
+    let error = sync_replica(
+        &source,
+        &dest,
+        &transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect_err("sender sequence rollback");
+    assert!(matches!(error, StorageError::Conflict), "{error:?}");
 }
 
 #[tokio::test]

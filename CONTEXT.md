@@ -230,6 +230,17 @@ chunked authenticated containers).
   lease fields remains readable. Residual risk: S3 has no cross-object
   transaction, so a non-cooperating process can still race a check-then-write
   window; live-provider behavior remains gated by #103.
+- Phase 5 sync replacement continuity (#54): `sync_replica` loads and verifies
+  both Castle and Keep heads and binds each `ReplacePolicy` zone to the source
+  and destination head CIDs. Zone-head advancement requires the source head to
+  be the direct verified successor of the destination head; identical heads
+  allow only same-object/epoch item reseals with a nondecreasing sender
+  sequence. Equivocal same-sequence heads, sequence gaps, and independent
+  branches return conflict for replacements, while missing records remain
+  additive. Head CID checks bind the mutable zone-head singleton writes to the
+  continuity decision. The current transfer context carries one Keep recovery
+  pin and no head chain, so a Keep re-split that changes the recovery key is
+  treated as independent and cannot authorize replacements.
 - Phase 5 source snapshots (#55): backup, restore, sync, and read-only
   backup checks pin the source revision before inventory and recheck it
   through zone-verifier and blob reads. Transfers retain the captured records
