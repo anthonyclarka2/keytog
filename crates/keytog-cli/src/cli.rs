@@ -16,6 +16,8 @@ Placement and auth:
   --client-id, --session-store) and --space-authority.
   Public PDS app-password auth is not supported by this CLI until a PDS-backed
   zone-data session is wired.
+  Isolated lab endpoints use --ca-file with a protected owner-only PEM CA
+  bundle; built-in roots remain trusted and hostname/expiry checks stay on.
 
 Exit codes:
   0  success (operation completed and verified)
@@ -73,6 +75,10 @@ pub struct Cli {
     /// `<signer-file>.authority.json` beside the signer file.
     #[arg(long, global = true, value_name = "PATH")]
     pub authority_file: Option<PathBuf>,
+    /// Protected owner-only PEM CA bundle for isolated PDS, OAuth, or Space
+    /// endpoints. Adds trust anchors; hostname and expiry checks stay enabled.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub ca_file: Option<PathBuf>,
     /// Protected OAuth access-token file (opaque token, never argv).
     #[arg(long, global = true, value_name = "PATH")]
     pub oauth_access_token_file: Option<PathBuf>,

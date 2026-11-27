@@ -25,6 +25,7 @@ pub mod s3;
 pub mod space;
 pub mod storage;
 pub mod sync;
+pub mod tls;
 pub mod town_repo;
 
 pub use anchor_store::{AnchorPublisher, FileAnchorPublisher};
@@ -99,4 +100,5 @@ pub use storage::{
     validate_vault_id,
 };
 pub use sync::{replicas_match, sync_replica};
+pub use tls::{CA_FILE_LIMIT, CaTrust};
 pub use town_repo::{TownLoadLimits, TownRepository};

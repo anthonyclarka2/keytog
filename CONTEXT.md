@@ -386,6 +386,21 @@ chunked authenticated containers).
   library/test seams for a future zone-data backend. Residual: a vault may
   record `storage: "space"` while zone data still lives locally, and Space
   management does not move zone records into the Space.
+- Phase 5 private lab CA trust (#109): `CaTrust` loads one or more PEM CA
+  certificates from a protected owner-only file (regular, non-symlink,
+  effective-user owned, no group/world bits, 1 MiB cap) and adds them to
+  reqwest's root store without replacing the built-in WebPKI roots. The same
+  trust object is applied to `PublicPdsAdapter`/`PdsConfig`, OAuth metadata,
+  PAR/token and DPoP session clients, and `SpacePdsAdapter` owner/authority/
+  credential clients through `with_ca_trust` builders. The global `--ca-file`
+  loads and validates the bundle before command dispatch. Hostname, expiry, and
+  chain validation stay enabled; there is no `danger_accept_invalid_certs`,
+  process-global trust override, or revocation check. Real-TLS tests use
+  in-memory `rcgen` certificates and a local `tokio-rustls` server; these are
+  test-only dependencies (`rcgen`, `rustls-pemfile`, `tokio-rustls`), not
+  production dependencies. Residual: adding a private CA broadens trust for
+  every endpoint dialed by that client; the lab must use a CA-signed host
+  certificate and should keep the CA file separate from the vault and signer.
 - Phase 5 read-only dry runs (#47): dry-run dispatch opens the local replica,
   anchor log, Castle head, Keep head, and Keep index through read-only
   constructors. Those constructors never create, repair, chmod, lock, or append;

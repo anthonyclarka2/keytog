@@ -23,6 +23,7 @@ use crate::storage::{
     StoredRecord, parse_raw_cid, validate_collection, validate_limit, validate_path,
     validate_repository_did, validate_vault_id,
 };
+use crate::tls::CaTrust;
 
 const CREATE_SESSION: &str = "com.atproto.server.createSession";
 const REFRESH_SESSION: &str = "com.atproto.server.refreshSession";
@@ -142,6 +143,7 @@ pub struct PdsConfig {
     response_limits: ResponseLimits,
     timeouts: PdsTimeouts,
     validate_writes: bool,
+    ca: Option<CaTrust>,
 }
 
 impl PdsConfig {
@@ -173,6 +175,7 @@ impl PdsConfig {
             response_limits,
             timeouts: PdsTimeouts::default(),
             validate_writes,
+            ca: None,
         })
     }
 
@@ -180,6 +183,13 @@ impl PdsConfig {
     #[must_use]
     pub fn with_timeouts(mut self, timeouts: PdsTimeouts) -> Self {
         self.timeouts = timeouts;
+        self
+    }
+
+    /// Adds private CA trust anchors while keeping the built-in roots.
+    #[must_use]
+    pub fn with_ca_trust(mut self, ca: CaTrust) -> Self {
+        self.ca = Some(ca);
         self
     }
 }
@@ -195,6 +205,7 @@ impl fmt::Debug for PdsConfig {
             .field("response_limits", &self.response_limits)
             .field("timeouts", &self.timeouts)
             .field("validate_writes", &self.validate_writes)
+            .field("ca", &self.ca)
             .finish()
     }
 }
@@ -282,20 +293,47 @@ impl PublicPdsAdapter {
         response_limits: ResponseLimits,
         validate_writes: bool,
     ) -> Result<Self, StorageError> {
+        Self::login_with_auth_and_ca(
+            base_url,
+            expected_did,
+            auth,
+            response_limits,
+            validate_writes,
+            None,
+        )
+        .await
+    }
+
+    /// Logs in with explicit private-CA trust for an isolated endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::login_with_auth`].
+    pub async fn login_with_auth_and_ca(
+        base_url: &str,
+        expected_did: &str,
+        auth: crate::oauth::PdsAuth,
+        response_limits: ResponseLimits,
+        validate_writes: bool,
+        ca: Option<&CaTrust>,
+    ) -> Result<Self, StorageError> {
         match auth {
             crate::oauth::PdsAuth::AppPassword {
                 identifier,
                 app_password,
             } => {
-                Self::login(PdsConfig::new(
+                let mut config = PdsConfig::new(
                     base_url,
                     &identifier,
                     app_password.as_str(),
                     expected_did,
                     response_limits,
                     validate_writes,
-                )?)
-                .await
+                )?;
+                if let Some(ca) = ca {
+                    config = config.with_ca_trust(ca.clone());
+                }
+                Self::login(config).await
             }
             crate::oauth::PdsAuth::OAuthDpop { .. } => Err(StorageError::Config(
                 "OAuth DPoP sessions must use DpopSession",
@@ -312,12 +350,14 @@ impl PublicPdsAdapter {
     /// DID, [`StorageError::Xrpc`] for a rejected login, or
     /// [`StorageError::ResourceLimit`] for an oversized response.
     pub async fn login(config: PdsConfig) -> Result<Self, StorageError> {
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(config.timeouts.connect())
-            .timeout(config.timeouts.request())
-            .build()
-            .map_err(|_| StorageError::Http)?;
+            .timeout(config.timeouts.request());
+        if let Some(ca) = &config.ca {
+            builder = ca.apply(builder);
+        }
+        let client = builder.build().map_err(|_| StorageError::Http)?;
 
         let adapter = Self {
             client,

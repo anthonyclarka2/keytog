@@ -68,6 +68,7 @@ use crate::storage::{
     StorageError, StoreRevision, StoredRecord, parse_raw_cid, validate_collection, validate_limit,
     validate_mime_type, validate_path, validate_repository_did, validate_rkey,
 };
+use crate::tls::CaTrust;
 use keytog_core::star::{
     KemVerifyingKey, MacProfile, StarError, StarLimits, VerifiedSpaceStar, derive_space_mac_secret,
     format_space_mac_request, verify_space_repo_star_with_key_id,
@@ -455,6 +456,7 @@ pub struct SpaceConfig {
     local_lock_path: PathBuf,
     limits: ResponseLimits,
     timeouts: PdsTimeouts,
+    ca: Option<CaTrust>,
 }
 
 impl SpaceConfig {
@@ -505,6 +507,7 @@ impl SpaceConfig {
             local_lock_path,
             limits,
             timeouts: PdsTimeouts::default(),
+            ca: None,
         })
     }
 
@@ -526,6 +529,13 @@ impl SpaceConfig {
     #[must_use]
     pub fn with_timeouts(mut self, timeouts: PdsTimeouts) -> Self {
         self.timeouts = timeouts;
+        self
+    }
+
+    /// Adds private CA trust anchors while keeping the built-in roots.
+    #[must_use]
+    pub fn with_ca_trust(mut self, ca: CaTrust) -> Self {
+        self.ca = Some(ca);
         self
     }
 
@@ -554,6 +564,7 @@ impl fmt::Debug for SpaceConfig {
             .field("local_lock_path", &self.local_lock_path)
             .field("limits", &self.limits)
             .field("timeouts", &self.timeouts)
+            .field("ca", &self.ca)
             .finish()
     }
 }
@@ -704,21 +715,24 @@ impl SpacePdsAdapter {
         }
         let parsed = SpaceRef::parse(&config.space_ref)?;
         let local_lock = FileLock::acquire(&config.local_lock_path)?;
-        let session = DpopSession::open_with_session_store(
+        let session = DpopSession::open_with_session_store_and_trust(
             &config.pds_url,
             &config.expected_did,
             config.auth,
             config.limits,
             config.timeouts,
             config.session_store,
+            config.ca.as_ref(),
         )
         .await?;
-        let credential_client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(config.timeouts.connect())
-            .timeout(config.timeouts.request())
-            .build()
-            .map_err(|_| StorageError::Http)?;
+            .timeout(config.timeouts.request());
+        if let Some(ca) = &config.ca {
+            builder = ca.apply(builder);
+        }
+        let credential_client = builder.build().map_err(|_| StorageError::Http)?;
         Ok(Self {
             pds_url: config.pds_url,
             space_authority_url: config.space_authority_url,

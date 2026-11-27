@@ -814,6 +814,36 @@ fn help_documents_local_zone_data_and_oauth_space_management() {
 }
 
 #[test]
+fn ca_file_is_advertised_and_validated_before_commands() {
+    let output = keytog().arg("--help").output().expect("run help");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let help = stdout(&output);
+    assert!(help.contains("--ca-file"), "{help}");
+    assert!(help.contains("Adds trust anchors"), "{help}");
+
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let ca = dir.path().join("malformed-ca.pem");
+    write_private_payload(&ca, b"not a certificate");
+    let output = keytog()
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&signer)
+        .arg("--ca-file")
+        .arg(&ca)
+        .arg("status")
+        .output()
+        .expect("run");
+    assert_eq!(code(&output), 2, "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("malformed CA certificate file"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
 fn storage_choice_is_metadata_while_zone_data_stays_local() {
     let dir = TestDir::new();
     let (vault, signer) = init(&dir);
