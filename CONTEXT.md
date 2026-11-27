@@ -234,6 +234,14 @@ chunked authenticated containers).
   every `kitem`. Headless destinations still probe as `Ok(None)` so sync can
   populate an empty replica. The gates live in
   `crates/keytog-atproto/tests/backup_restore.rs`.
+- Phase 5 Space target binding (#81): every Space command with an explicit
+  `--space-ref` requires the exact `at://{spaceDid}/space/{spaceType}/{skey}`
+  shape, the selected zone's Space type, and the vault's Space authority
+  (`spaceDid`, or the repository DID when unset). `space create` validates the
+  reference, type, key, and initial members before creating anything; a
+  personalspace rejects a member list, and a memberspace reports the created
+  reference plus the delete command if initial member publication fails after
+  creation.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key

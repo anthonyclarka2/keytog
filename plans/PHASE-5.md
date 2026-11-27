@@ -528,7 +528,11 @@ restore even with `--yes`. For noninteractive use, require the phrase as an
 explicit nonsecret argument and fail usage when it is absent or wrong. Bind
 confirmation to the displayed vault, destination and operation before mutation.
 `space delete` is destructive and follows the same typed confirmation rule
-after the Q2 gate verifies its real scope.
+after the Q2 gate verifies its real scope. Every Space command binds an explicit
+`--space-ref` to the selected zone's Space type and the vault's Space authority
+before any network call. `space create` validates the reference, zone, type,
+key, and initial members before creating the Space; if member publication fails
+after creation, the error names the created reference and the delete command.
 
 Consequence copy is required on every mutating command (USER-MISTAKES §2):
 - `"Readable by anyone on the network"` (Town)
