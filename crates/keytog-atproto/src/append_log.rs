@@ -27,6 +27,24 @@ pub(crate) async fn ensure_parent(path: &Path) -> Result<(), StorageError> {
     crate::anchor_store::ensure_directory(parent(path)).await
 }
 
+/// Validates an existing append-only log without creating, repairing, or
+/// changing its permissions.
+///
+/// A missing file is accepted as an empty log.
+pub(crate) async fn validate_existing_file(path: &Path) -> Result<(), StorageError> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                Err(StorageError::InvalidPath)
+            } else {
+                Ok(())
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Creates or validates an owner-only log file, refusing a symlink.
 pub(crate) async fn open_or_create(path: &Path) -> Result<(), StorageError> {
     let parent = parent(path);

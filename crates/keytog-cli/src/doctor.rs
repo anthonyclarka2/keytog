@@ -420,7 +420,7 @@ async fn compute_health(
     let mut keep = ZoneHealth::absent();
     let mut adapter = None;
     if config.replica_path.is_dir() {
-        match LocalReplicaAdapter::open(
+        match LocalReplicaAdapter::open_read_only(
             &config.replica_path,
             &config.repository_did,
             &config.vault_id,
@@ -437,7 +437,7 @@ async fn compute_health(
         }
     }
     if let Some(adapter) = &adapter {
-        match FileAnchorPublisher::open(&config.anchor_path).await {
+        match FileAnchorPublisher::open_read_only(&config.anchor_path).await {
             Err(error) => town = ZoneHealth::failed(error),
             Ok(anchors) => {
                 let limits =
@@ -456,7 +456,7 @@ async fn compute_health(
                 }
             }
         }
-        match FileCastleHeadStore::open(&config.castle_checkpoint_path, town_pin).await {
+        match FileCastleHeadStore::open_read_only(&config.castle_checkpoint_path, town_pin).await {
             Err(error) => castle = ZoneHealth::failed(error),
             Ok(store) => {
                 castle = match CastleRepository::load_state(
@@ -472,10 +472,10 @@ async fn compute_health(
                 };
             }
         }
-        match FileKeepHeadStore::open(&config.keep_checkpoint_path, keep_pin).await {
+        match FileKeepHeadStore::open_read_only(&config.keep_checkpoint_path, keep_pin).await {
             Err(error) => keep = ZoneHealth::failed(error),
             Ok(head_store) => {
-                match FileKeepIndexStore::open(&config.keep_index_path, keep_pin).await {
+                match FileKeepIndexStore::open_read_only(&config.keep_index_path, keep_pin).await {
                     Err(error) => keep = ZoneHealth::failed(error),
                     Ok(index_store) => {
                         keep = match KeepRepository::load_state(

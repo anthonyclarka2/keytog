@@ -150,6 +150,25 @@ async fn create(
                     })?;
             }
         }
+        let mut manifest_bytes = manifest.to_json_bytes()?;
+        manifest_bytes.push(b'\n');
+        let manifest_cid = atproto_dasl::compute_raw_cid(&manifest_bytes).to_string();
+        let evidence_bytes = match &args.evidence {
+            Some(_) => Some(build_evidence(session, &manifest_cid).await?),
+            None => None,
+        };
+        if let Some(bytes) = &evidence_bytes {
+            let _ = parse_evidence(bytes, &session.config.vault_id, &manifest_cid)?;
+        }
+        preflight_metadata(
+            &args.manifest,
+            &manifest_bytes,
+            "backup manifest",
+            crate::vault::BACKUP_MANIFEST_LIMIT,
+        )?;
+        if let (Some(path), Some(bytes)) = (&args.evidence, &evidence_bytes) {
+            preflight_metadata(path, bytes, "sample evidence", EVIDENCE_LIMIT)?;
+        }
         return print_json(&BackupReport {
             records: manifest.records.len(),
             blobs: manifest.blobs.len(),
@@ -328,12 +347,21 @@ pub async fn restore(
             )?;
             consequence("Restore writes only to a fresh destination and never alters the source.");
             if let Some(source) = source {
-                let source = LocalReplicaAdapter::open(
-                    &source,
-                    &session.config.repository_did,
-                    &session.config.vault_id,
-                )
-                .await?;
+                let source = if dry_run {
+                    LocalReplicaAdapter::open_read_only(
+                        &source,
+                        &session.config.repository_did,
+                        &session.config.vault_id,
+                    )
+                    .await?
+                } else {
+                    LocalReplicaAdapter::open(
+                        &source,
+                        &session.config.repository_did,
+                        &session.config.vault_id,
+                    )
+                    .await?
+                };
                 run_restore(
                     session,
                     &source,
@@ -371,12 +399,21 @@ async fn drill(
     )?;
     let manifest = read_manifest(&args.manifest)?;
     let evidence = read_evidence(&args.evidence, &session.config.vault_id, &manifest.cid)?;
-    let source = LocalReplicaAdapter::open(
-        &args.source,
-        &session.config.repository_did,
-        &session.config.vault_id,
-    )
-    .await?;
+    let source = if dry_run {
+        LocalReplicaAdapter::open_read_only(
+            &args.source,
+            &session.config.repository_did,
+            &session.config.vault_id,
+        )
+        .await?
+    } else {
+        LocalReplicaAdapter::open(
+            &args.source,
+            &session.config.repository_did,
+            &session.config.vault_id,
+        )
+        .await?
+    };
     run_restore(
         session,
         &source,
@@ -412,21 +449,6 @@ async fn run_restore<A: StorageAdapter>(
     } else {
         check_keep_chain_prefix(session, &keep_chain).await?
     };
-    if dry_run {
-        let view =
-            plan_backup_with_chain(source, &transfer, &BackupLimits::DEFAULT, &keep_chain).await?;
-        if view.records != manifest.records || view.blobs != manifest.blobs {
-            return Err(CliError::verification(
-                "source does not match the backup manifest",
-            ));
-        }
-        ensure_empty_destination(dest_path)?;
-        return print_json(&serde_json::json!({
-            "dryRun": true,
-            "records": manifest.records.len(),
-            "blobs": manifest.blobs.len(),
-        }));
-    }
     let castle_samples = evidence_hmacs(&evidence.castle)?;
     let keep_samples = evidence_hmacs(&evidence.keep)?;
     let castle_state = if castle_samples.is_empty() {
@@ -478,6 +500,28 @@ async fn run_restore<A: StorageAdapter>(
         castle: castle_context,
         keep: keep_context,
     };
+    if dry_run {
+        let view = plan_backup_with_chain(
+            source,
+            &context.transfer,
+            &BackupLimits::DEFAULT,
+            &keep_chain,
+        )
+        .await?;
+        if view.records != manifest.records || view.blobs != manifest.blobs {
+            return Err(CliError::verification(
+                "source does not match the backup manifest",
+            ));
+        }
+        verify_restored_vault(source, manifest, &context, &BackupLimits::DEFAULT).await?;
+        ensure_empty_destination(dest_path)?;
+        return print_json(&serde_json::json!({
+            "dryRun": true,
+            "records": manifest.records.len(),
+            "blobs": manifest.blobs.len(),
+            "samples": castle_samples.len() + keep_samples.len(),
+        }));
+    }
     let _lock = GenerationLock::acquire(dest_path)?;
     let report = match destination_state(dest_path)? {
         DestinationState::Absent => {
@@ -551,7 +595,7 @@ async fn load_castle_state<A: StorageAdapter>(
     pin: &keytog_core::town::TownTrustPin,
 ) -> Result<keytog_atproto::CastleState, CliError> {
     let temp = OwnedTempDir::create("restore-castle-sample", pin.vault_id_text())?;
-    let store = FileCastleHeadStore::open(&temp.file("castle-head"), pin).await?;
+    let store = FileCastleHeadStore::open_read_only(&temp.file("castle-head"), pin).await?;
     let state =
         CastleRepository::load_state(adapter, pin, &store, &CastleLoadLimits::default()).await?;
     drop(store);
@@ -564,8 +608,8 @@ async fn load_keep_state<A: StorageAdapter>(
     pin: &keytog_core::keep::KeepTrustPin,
 ) -> Result<keytog_atproto::KeepState, CliError> {
     let temp = OwnedTempDir::create("restore-keep-sample", pin.vault_id_text())?;
-    let head_store = FileKeepHeadStore::open(&temp.file("keep-head"), pin).await?;
-    let index_store = FileKeepIndexStore::open(&temp.file("keep-index"), pin).await?;
+    let head_store = FileKeepHeadStore::open_read_only(&temp.file("keep-head"), pin).await?;
+    let index_store = FileKeepIndexStore::open_read_only(&temp.file("keep-index"), pin).await?;
     let state = KeepRepository::load_state(
         adapter,
         pin,
@@ -851,6 +895,35 @@ fn destination_state(path: &Path) -> Result<DestinationState, CliError> {
 
 /// Stages protected metadata beside its target, accepting an already-published
 /// identical copy so a retry can finish a partial metadata publication.
+fn preflight_metadata(
+    path: &Path,
+    bytes: &[u8],
+    label: &str,
+    limit: usize,
+) -> Result<(), CliError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(CliError::conflict(format!("{label} is not a regular file")));
+            }
+            let existing = crate::vault::read_owner_only_bounded(path, label, limit)?;
+            if existing.as_slice() == bytes {
+                Ok(())
+            } else {
+                Err(CliError::conflict(format!(
+                    "{label} already exists with different contents"
+                )))
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            crate::vault::preflight_new_owner_only(path, label)
+        }
+        Err(error) => Err(CliError::internal(format!(
+            "cannot inspect {label}: {error}"
+        ))),
+    }
+}
+
 fn stage_metadata(
     path: &Path,
     bytes: &[u8],

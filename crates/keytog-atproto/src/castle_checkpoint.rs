@@ -99,8 +99,9 @@ pub struct FileCastleHeadStore {
     lock: Mutex<()>,
     // Held for the lifetime of the store; dropping it releases the lock.
     #[allow(dead_code)]
-    file_lock: FileLock,
+    file_lock: Option<FileLock>,
     trust_pin: TownTrustPin,
+    read_only: bool,
 }
 
 impl FileCastleHeadStore {
@@ -125,8 +126,32 @@ impl FileCastleHeadStore {
         Ok(Self {
             path: path.to_path_buf(),
             lock: Mutex::new(()),
-            file_lock,
+            file_lock: Some(file_lock),
             trust_pin: trust_pin.clone(),
+            read_only: false,
+        })
+    }
+
+    /// Opens an existing checkpoint without creating, repairing, or locking it.
+    ///
+    /// A missing checkpoint reads as empty. Appends validate the head but do
+    /// not advance the checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidPath`] when the path is a symlink or not
+    /// a regular file, and the usual I/O errors otherwise.
+    pub async fn open_read_only(
+        path: &Path,
+        trust_pin: &TownTrustPin,
+    ) -> Result<Self, StorageError> {
+        append_log::validate_existing_file(path).await?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            lock: Mutex::new(()),
+            file_lock: None,
+            trust_pin: trust_pin.clone(),
+            read_only: true,
         })
     }
 
@@ -207,6 +232,11 @@ impl CastleHeadStore for FileCastleHeadStore {
         let _guard = self.lock.lock().await;
         head.validate()?;
         head.head.verify(&self.trust_pin)?;
+        if self.read_only {
+            // A read-only load may observe a newer verified head. Do not
+            // advance the local checkpoint, but keep the verified state usable.
+            return Ok(());
+        }
         self.repair_partial_line().await?;
         if let Some(previous) = self.latest(head.head.vault_id()).await? {
             check_successor(&previous, head)?;
@@ -331,6 +361,38 @@ mod tests {
                 vec![castle.next_device.clone()],
             )
             .expect("successor")
+    }
+
+    #[tokio::test]
+    async fn read_only_open_reads_empty_without_creating_or_locking() {
+        let dir = TestDir::new();
+        let path = dir.0.join("castle-heads.jsonl");
+        let castle = castle();
+        let store = FileCastleHeadStore::open_read_only(&path, &castle.pin)
+            .await
+            .expect("read-only open");
+        assert!(
+            store
+                .latest(vault_text(&castle))
+                .await
+                .expect("latest")
+                .is_none()
+        );
+        let head = stored(&castle, castle.head.clone());
+        store
+            .append(&head)
+            .await
+            .expect("read-only append is ignored");
+        assert!(!path.exists(), "read-only open created the checkpoint");
+        assert!(
+            !path
+                .with_file_name(format!(
+                    "{}.lock",
+                    path.file_name().expect("file name").to_string_lossy()
+                ))
+                .exists(),
+            "read-only open created the lock"
+        );
     }
 
     #[tokio::test]

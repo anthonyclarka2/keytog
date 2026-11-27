@@ -320,6 +320,23 @@ chunked authenticated containers).
   the pinned window is not observable unless the adapter's revision moves, and
   a destination that consistently returns altered bytes with a matching
   revision is indistinguishable from an honest one.
+- Phase 5 read-only dry runs (#47): dry-run dispatch opens the local replica,
+  anchor log, Castle head, Keep head, and Keep index through read-only
+  constructors. Those constructors never create, repair, chmod, lock, or append;
+  a missing log reads as empty and a symlink or non-file fails. A read-only load
+  may observe a newer verified head without advancing the checkpoint.
+  Castle/Keep reads verify the object and destination but write no plaintext or
+  output and report `dryRun: true`; keyring and `--dek-out` destinations are
+  preflighted only. `backup create --dry-run` checks the destination, manifest,
+  and evidence targets; restore/drill dry runs verify the source inventory,
+  Keep chain, evidence binding, decrypted samples, and empty destination; `sync
+  --dry-run` compares both replicas read-only and reports planned counts and
+  conflicts. `doctor` and `status` also read through the read-only views. Space
+  member and policy validation runs before the dry-run return, and a dry run
+  does not write the OAuth session store. Residual: Space dry runs still make
+  read-only PDS requests and may rotate OAuth tokens server-side, and read-only
+  loads do not fence concurrent local writers, so they observe a point-in-time
+  view.
 - Phase 5 generation staging (#58): `backup create` and `restore` build the
   generation in an owner-only random sibling `.keytog-staging-<nonce>` carrying
   an owner-only `.keytog-staging.json` marker with the operation, vault ID,

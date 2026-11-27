@@ -92,7 +92,7 @@ pub async fn run(
         }
         CastleCommand::Verify(_) => verify(session).await,
         CastleCommand::List(args) => list(session, args.limit).await,
-        CastleCommand::Read(args) => read(session, &args.rkey, &args.output).await,
+        CastleCommand::Read(args) => read(session, &args.rkey, &args.output, dry_run).await,
     }
 }
 
@@ -811,6 +811,7 @@ async fn read(
     session: &VaultSession,
     rkey: &str,
     output: &std::path::Path,
+    dry_run: bool,
 ) -> Result<(), CliError> {
     let state = session.castle_state().await?;
     let (puk, epoch_key) = session.castle_keys(&state)?;
@@ -828,6 +829,10 @@ async fn read(
         &keytog_atproto::CastleLoadLimits::default(),
     )
     .await?;
+    if dry_run {
+        crate::commands::preflight_protected_output(output)?;
+        return print_json(&serde_json::json!({ "rkey": rkey, "dryRun": true }));
+    }
     write_protected_output(output, object.content())?;
     print_json(&serde_json::json!({ "rkey": rkey }))
 }

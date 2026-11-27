@@ -1244,10 +1244,10 @@ fn lock_contention_is_conflict() {
         .open(&lock_path)
         .expect("lock file");
     lock.try_lock().expect("acquire lock");
-    let output = run(&vault, &signer, &["town", "verify"]);
+    let output = run(&vault, &signer, &["vault", "checkpoint", "--zone", "town"]);
     assert_eq!(code(&output), 5, "{}", stderr(&output));
     drop(lock);
-    let output = run(&vault, &signer, &["town", "verify"]);
+    let output = run(&vault, &signer, &["vault", "checkpoint", "--zone", "town"]);
     assert_eq!(code(&output), 0, "{}", stderr(&output));
 }
 
@@ -1562,6 +1562,388 @@ fn backup_retry_republishes_missing_metadata_without_rewriting_records() {
         ],
     );
     assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+}
+
+#[test]
+fn dry_run_mutations_leave_the_vault_byte_identical() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let payload = dir.path().join("dry-mutation-payload.json");
+    write_private_payload(
+        &payload,
+        br#"{"$type":"dev.keytog.note","text":"dry mutation"}"#,
+    );
+    let before = snapshot(dir.path());
+    for args in [
+        &[
+            "--dry-run",
+            "town",
+            "publish",
+            "--zone",
+            "town",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ][..],
+        &[
+            "--dry-run",
+            "castle",
+            "write",
+            "--whole-castle",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ][..],
+        &[
+            "--dry-run",
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ][..],
+        &["--dry-run", "vault", "checkpoint", "--zone", "town"][..],
+        &["--dry-run", "vault", "checkpoint", "--zone", "castle"][..],
+        &["--dry-run", "vault", "checkpoint", "--zone", "keep"][..],
+        &[
+            "--dry-run",
+            "castle",
+            "rotate",
+            "--confirm",
+            "rotate castle epoch",
+        ][..],
+        &[
+            "--dry-run",
+            "keep",
+            "rotate",
+            "--confirm",
+            "rotate keep epoch",
+        ][..],
+    ] {
+        let output = run(&vault, &signer, args);
+        assert_eq!(code(&output), 0, "{:?}: {}", args, stderr(&output));
+    }
+    assert_eq!(snapshot(dir.path()), before);
+    assert!(staging_entries(dir.path()).is_empty());
+}
+
+#[test]
+fn dry_run_device_add_and_revoke_leave_the_vault_byte_identical() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let signer_value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&signer).expect("signer")).expect("signer json");
+    let member = signer_value["castleMemberId"]
+        .as_str()
+        .expect("castle member")
+        .to_string();
+    let (castle_cid, castle_seq) = head_binding(&vault, &signer, "castle");
+    let (keep_cid, keep_seq) = head_binding(&vault, &signer, "keep");
+    let castle_device = keytog_core::castle::CastleId::generate()
+        .expect("castle device")
+        .to_text();
+    let keep_device = keytog_core::keep::KeepId::generate()
+        .expect("keep device")
+        .to_text();
+    let castle_request = write_enrollment_request(
+        &dir,
+        &vault,
+        EnrollmentSpec {
+            name: "dry-castle-add.json",
+            zone: keytog_core::enrollment::EnrollmentZone::Castle,
+            member: Some(&member),
+            device: &castle_device,
+            head_cid: &castle_cid,
+            head_seq: castle_seq,
+            signing_seed: 41,
+            wrap_seed: 42,
+        },
+    );
+    let keep_request = write_enrollment_request(
+        &dir,
+        &vault,
+        EnrollmentSpec {
+            name: "dry-keep-add.json",
+            zone: keytog_core::enrollment::EnrollmentZone::Keep,
+            member: None,
+            device: &keep_device,
+            head_cid: &keep_cid,
+            head_seq: keep_seq,
+            signing_seed: 43,
+            wrap_seed: 44,
+        },
+    );
+
+    let before = snapshot(dir.path());
+    for args in [
+        &[
+            "--dry-run",
+            "castle",
+            "add-device",
+            "--member",
+            &member,
+            "--device",
+            &castle_device,
+            "--enrollment-file",
+            castle_request.to_str().expect("path"),
+        ][..],
+        &[
+            "--dry-run",
+            "keep",
+            "add-device",
+            "--device",
+            &keep_device,
+            "--enrollment-file",
+            keep_request.to_str().expect("path"),
+        ][..],
+    ] {
+        let output = run(&vault, &signer, args);
+        assert_eq!(code(&output), 0, "{:?}: {}", args, stderr(&output));
+    }
+    assert_eq!(snapshot(dir.path()), before);
+
+    for args in [
+        &[
+            "castle",
+            "add-device",
+            "--member",
+            &member,
+            "--device",
+            &castle_device,
+            "--enrollment-file",
+            castle_request.to_str().expect("path"),
+        ][..],
+        &[
+            "keep",
+            "add-device",
+            "--device",
+            &keep_device,
+            "--enrollment-file",
+            keep_request.to_str().expect("path"),
+        ][..],
+    ] {
+        let output = run(&vault, &signer, args);
+        assert_eq!(code(&output), 0, "{:?}: {}", args, stderr(&output));
+    }
+    let before = snapshot(dir.path());
+    for args in [
+        &[
+            "--dry-run",
+            "castle",
+            "revoke-device",
+            "--member",
+            &member,
+            "--device",
+            &castle_device,
+            "--confirm",
+            &format!("revoke castle device {castle_device}"),
+        ][..],
+        &[
+            "--dry-run",
+            "keep",
+            "revoke-device",
+            "--device",
+            &keep_device,
+            "--confirm",
+            &format!("revoke keep device {keep_device}"),
+        ][..],
+    ] {
+        let output = run(&vault, &signer, args);
+        assert_eq!(code(&output), 0, "{:?}: {}", args, stderr(&output));
+    }
+    assert_eq!(snapshot(dir.path()), before);
+}
+
+#[test]
+fn dry_run_reads_validate_without_writing_output_or_plaintext() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let sentinel = "dry-run-private-sentinel";
+    let payload = dir.path().join("dry-read-payload.json");
+    write_private_payload(
+        &payload,
+        format!(r#"{{"$type":"dev.keytog.note","text":"{sentinel}"}}"#).as_bytes(),
+    );
+    let castle = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--whole-castle",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&castle), 0, "{}", stderr(&castle));
+    let castle_report: serde_json::Value =
+        serde_json::from_slice(&castle.stdout).expect("castle report");
+    let castle_rkey = castle_report["itemRkey"].as_str().expect("castle rkey");
+    let keep = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&keep), 0, "{}", stderr(&keep));
+    let keep_report: serde_json::Value = serde_json::from_slice(&keep.stdout).expect("keep report");
+    let keep_rkey = keep_report["itemRkey"].as_str().expect("keep rkey");
+    let castle_output = dir.path().join("dry-castle-output.json");
+    let keep_output = dir.path().join("dry-keep-output.json");
+    let before = snapshot(dir.path());
+
+    for args in [
+        &[
+            "--dry-run",
+            "castle",
+            "read",
+            "--rkey",
+            castle_rkey,
+            "--output",
+            castle_output.to_str().expect("path"),
+        ][..],
+        &[
+            "--dry-run",
+            "keep",
+            "read",
+            "--rkey",
+            keep_rkey,
+            "--output",
+            keep_output.to_str().expect("path"),
+        ][..],
+    ] {
+        let output = run(&vault, &signer, args);
+        assert_eq!(code(&output), 0, "{:?}: {}", args, stderr(&output));
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("read report");
+        assert_eq!(report["dryRun"], true);
+        let combined = format!("{}{}", stdout(&output), stderr(&output));
+        assert!(!combined.contains(sentinel), "dry-run printed plaintext");
+    }
+    assert!(!castle_output.exists());
+    assert!(!keep_output.exists());
+    assert_eq!(snapshot(dir.path()), before);
+
+    fs::write(&castle_output, b"existing").expect("existing output");
+    fs::set_permissions(&castle_output, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let conflict = run(
+        &vault,
+        &signer,
+        &[
+            "--dry-run",
+            "castle",
+            "read",
+            "--rkey",
+            castle_rkey,
+            "--output",
+            castle_output.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&conflict), 5, "{}", stderr(&conflict));
+    assert_eq!(fs::read(&castle_output).expect("output"), b"existing");
+}
+
+#[test]
+fn transfer_dry_runs_preflight_conflicts_without_writing() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let manifest = dir.path().join("conflicting.manifest.json");
+    write_private_payload(&manifest, b"different manifest");
+    let dest = dir.path().join("dry-conflict-backup");
+    let before = snapshot(dir.path());
+    let output = run(
+        &vault,
+        &signer,
+        &[
+            "--dry-run",
+            "backup",
+            "create",
+            "--dest",
+            dest.to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&output), 5, "{}", stderr(&output));
+    assert_eq!(snapshot(dir.path()), before);
+    assert!(!dest.exists());
+
+    let source = dir.path().join("replica");
+    let dest = dir.path().join("dry-sync-dest");
+    backup_create(
+        &vault,
+        &signer,
+        &dest,
+        &dir.path().join("sync.manifest.json"),
+    );
+    let source_before = snapshot(&source);
+    let dest_before = snapshot(&dest);
+    let output = run(
+        &vault,
+        &signer,
+        &[
+            "--dry-run",
+            "sync",
+            "--source",
+            source.to_str().expect("path"),
+            "--dest",
+            dest.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("sync report");
+    assert_eq!(report["dryRun"], true);
+    assert_eq!(report["plannedRecords"], 0);
+    assert_eq!(report["plannedBlobs"], 0);
+    assert_eq!(report["match"], true);
+    assert_eq!(snapshot(&source), source_before);
+    assert_eq!(snapshot(&dest), dest_before);
+
+    let empty_dest = dir.path().join("dry-sync-empty");
+    fs::create_dir(&empty_dest).expect("empty destination");
+    let empty_before = snapshot(&empty_dest);
+    let output = run(
+        &vault,
+        &signer,
+        &[
+            "--dry-run",
+            "sync",
+            "--source",
+            source.to_str().expect("path"),
+            "--dest",
+            empty_dest.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("sync report");
+    assert_eq!(report["dryRun"], true);
+    assert!(report["plannedRecords"].as_u64().expect("count") > 0);
+    assert_eq!(report["destinationRecords"], 0);
+    assert_eq!(report["match"], serde_json::Value::Null);
+    assert_eq!(
+        snapshot(&empty_dest),
+        empty_before,
+        "destination must not change"
+    );
+    assert_eq!(snapshot(&source), source_before, "source must not change");
+
+    let missing = dir.path().join("dry-sync-missing");
+    let output = run(
+        &vault,
+        &signer,
+        &[
+            "--dry-run",
+            "sync",
+            "--source",
+            source.to_str().expect("path"),
+            "--dest",
+            missing.to_str().expect("path"),
+            "--noop",
+        ],
+    );
+    assert_eq!(code(&output), 7, "{}", stderr(&output));
+    assert!(!missing.exists());
 }
 
 #[test]
@@ -2906,6 +3288,35 @@ fn recovery_keyring_reads_history_without_the_signer() {
             fs::read(payload).expect("payload")
         );
     }
+
+    let dry_output = dir.path().join("dry-keyring-read.bin");
+    let (rkey, payload) = &fixture.payloads[0];
+    let dry_read = run(
+        &fixture.vault,
+        &fixture.missing_signer,
+        &[
+            "keep",
+            "read",
+            "--dry-run",
+            "--rkey",
+            rkey,
+            "--output",
+            dry_output.to_str().expect("path"),
+            "--keyring-file",
+            keyring.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&dry_read), 0, "{}", stderr(&dry_read));
+    let report: serde_json::Value =
+        serde_json::from_slice(&dry_read.stdout).expect("dry read report");
+    assert_eq!(report["dryRun"], true);
+    assert!(!dry_output.exists(), "dry run wrote decrypted output");
+    let plaintext = String::from_utf8_lossy(&fs::read(payload).expect("payload")).to_string();
+    let combined = format!("{}{}", stdout(&dry_read), stderr(&dry_read));
+    assert!(
+        !combined.contains(plaintext.trim()),
+        "dry run printed plaintext"
+    );
 
     let mutation = run(
         &fixture.vault,
@@ -5729,6 +6140,12 @@ async fn space_oauth_session_store_rotates_across_two_invocations() {
         .expect(2)
         .mount(&server)
         .await;
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.space.updateSpace"))
+        .respond_with(ResponseTemplate::new(200).insert_header("DPoP-Nonce", "pds-3"))
+        .expect(2)
+        .mount(&server)
+        .await;
 
     let dir = TestDir::new();
     let (vault, signer, mut init) = init_command(&dir, &issuer);
@@ -5769,7 +6186,6 @@ async fn space_oauth_session_store_rotates_across_two_invocations() {
             .arg(&issuer)
             .arg("--session-store")
             .arg(&store)
-            .arg("--dry-run")
             .args([
                 "space",
                 "policy",
@@ -5814,6 +6230,129 @@ async fn space_oauth_session_store_rotates_across_two_invocations() {
     assert!(first.contains("client_id=cli-client"));
     assert!(second.contains("refresh_token=new-refresh-token"));
     assert!(second.contains("client_id=cli-client"));
+}
+
+#[tokio::test]
+async fn space_dry_run_does_not_write_the_session_store() {
+    let server = MockServer::start().await;
+    let issuer = server.uri();
+    let token_endpoint = format!("{issuer}/oauth/token");
+    let space_ref = "at://did:plc:abcdefghijklmnopqrstuvwx/space/dev.keytog.castleSpace/self";
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-authorization-server"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "issuer": issuer,
+            "token_endpoint": token_endpoint,
+            "authorization_endpoint": format!("{issuer}/oauth/authorize"),
+            "pushed_authorization_request_endpoint": format!("{issuer}/oauth/par"),
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.space.getSpace"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "DPoP old-access-token",
+        ))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .insert_header("DPoP-Nonce", "pds-1")
+                .set_body_json(json!({"error": "AuthMissing"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.space.getSpace"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "DPoP new-access-token",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("DPoP-Nonce", "pds-1")
+                .set_body_json(json!({
+                    "space": space_ref,
+                    "policy": {
+                        "$type": "com.atproto.memberspace.policy",
+                        "publicRead": false,
+                        "publicWrite": false,
+                        "publishPolicy": false,
+                        "publishMembers": false,
+                    },
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("DPoP-Nonce", "as-2")
+                .set_body_json(json!({
+                    "access_token": "new-access-token",
+                    "refresh_token": "new-refresh-token",
+                    "token_type": "DPoP",
+                    "sub": "did:plc:abcdefghijklmnopqrstuvwx",
+                    "iss": issuer,
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = TestDir::new();
+    let (vault, signer, mut init) = init_command(&dir, &issuer);
+    let init = init
+        .args(["--allow-placeholder-namespace", "--storage", "public"])
+        .output()
+        .expect("run init");
+    assert_eq!(code(&init), 0, "{}", stderr(&init));
+    let access = dir.path().join("dry-space-access");
+    let refresh = dir.path().join("dry-space-refresh");
+    let dpop = dir.path().join("dry-space-dpop");
+    let store = dir.path().join("dry-space-session.json");
+    write_private_payload(&access, b"old-access-token");
+    write_private_payload(&refresh, b"old-refresh-token");
+    let seed = data_encoding::BASE64.encode(&[7u8; 32]);
+    write_private_payload(&dpop, seed.as_bytes());
+
+    let output = keytog()
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&signer)
+        .arg("--oauth-access-token-file")
+        .arg(&access)
+        .arg("--oauth-refresh-token-file")
+        .arg(&refresh)
+        .arg("--dpop-key-file")
+        .arg(&dpop)
+        .arg("--issuer")
+        .arg(&issuer)
+        .arg("--token-endpoint")
+        .arg(&token_endpoint)
+        .arg("--client-id")
+        .arg("cli-client")
+        .arg("--space-authority")
+        .arg(&issuer)
+        .arg("--session-store")
+        .arg(&store)
+        .arg("--dry-run")
+        .args([
+            "space",
+            "policy",
+            "--zone",
+            "castle",
+            "--space-ref",
+            space_ref,
+        ])
+        .current_dir(dir.path())
+        .output()
+        .expect("run space policy");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    assert!(!store.exists(), "dry-run wrote the OAuth session store");
 }
 
 #[test]
