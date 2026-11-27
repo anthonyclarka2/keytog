@@ -256,6 +256,18 @@ chunked authenticated containers).
   suppressed. A crash before journal removal therefore converges to the
   journal's pre-batch state, and a crash after removal finds the deletions
   already durable.
+- Phase 5 transfer budgets and inventory (#63): `capture_view` tracks the
+  encoded bytes of every retained record value and the distinct blob sizes,
+  checking the cumulative total against `BackupLimits::max_total_bytes` before
+  retaining each record and again after the manifest is encoded. Over-budget
+  inventories fail with `ResourceLimit`. Sync builds one destination inventory
+  index with a single list pass per collection instead of fetching every source
+  record path, and readback uses distinct CID maps so each blob is read at most
+  once per pass. CLI manifest/evidence reads use bounded descriptor reads
+  (`take(limit + 1)`) before parsing. Residual: the source view remains
+  in-memory up to the configured total cap (default 1 TiB, adapter limits may
+  be lower); sync write/readback copies can hold a small constant multiple of
+  the affected values; decode/verification scratch is not counted.
 - Phase 5 private-zone verify coverage (#75): `keep verify` decrypts every
   object named by the encrypted index and fails on a missing `kitem`, missing
   or altered blob, authentication failure, or indexed object-ID mismatch.

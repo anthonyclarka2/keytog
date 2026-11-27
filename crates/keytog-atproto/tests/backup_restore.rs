@@ -1,5 +1,6 @@
 //! Backup, restore, and sync integration over in-memory replicas.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -892,6 +893,261 @@ async fn readback_revision_changes_fail_with_conflict() {
     .await
     .expect_err("revision changed during sync readback");
     assert!(matches!(error, StorageError::Conflict), "{error:?}");
+}
+
+/// Counts list, get-record, and get-blob calls to prove inventory paths are
+/// indexed once and each blob is read at most once per readback pass.
+struct CountingAdapter<'a> {
+    inner: &'a MemoryAdapter,
+    lists: std::sync::Mutex<BTreeMap<String, usize>>,
+    gets: std::sync::Mutex<BTreeMap<(String, String), usize>>,
+    blobs: std::sync::Mutex<BTreeMap<String, usize>>,
+}
+
+impl<'a> CountingAdapter<'a> {
+    fn new(inner: &'a MemoryAdapter) -> Self {
+        Self {
+            inner,
+            lists: std::sync::Mutex::new(BTreeMap::new()),
+            gets: std::sync::Mutex::new(BTreeMap::new()),
+            blobs: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl StorageAdapter for CountingAdapter<'_> {
+    fn repository_did(&self) -> Option<&str> {
+        Some(self.inner.repository_did())
+    }
+
+    async fn get_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<Option<StoredRecord>, StorageError> {
+        *self
+            .gets
+            .lock()
+            .expect("gets")
+            .entry((collection.to_string(), rkey.to_string()))
+            .or_default() += 1;
+        self.inner.get_record(collection, rkey).await
+    }
+
+    async fn list_records(
+        &self,
+        collection: &str,
+        cursor: Option<&str>,
+        limit: u8,
+    ) -> Result<RecordPage, StorageError> {
+        *self
+            .lists
+            .lock()
+            .expect("lists")
+            .entry(collection.to_string())
+            .or_default() += 1;
+        self.inner.list_records(collection, cursor, limit).await
+    }
+
+    async fn create_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &Value,
+    ) -> Result<RecordRef, StorageError> {
+        self.inner.create_record(collection, rkey, value).await
+    }
+
+    async fn put_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &Value,
+        swap_cid: Option<&str>,
+    ) -> Result<RecordRef, StorageError> {
+        self.inner
+            .put_record(collection, rkey, value, swap_cid)
+            .await
+    }
+
+    async fn delete_record(&self, collection: &str, rkey: &str) -> Result<(), StorageError> {
+        self.inner.delete_record(collection, rkey).await
+    }
+
+    async fn upload_blob(&self, bytes: &[u8], content_type: &str) -> Result<BlobRef, StorageError> {
+        self.inner.upload_blob(bytes, content_type).await
+    }
+
+    async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError> {
+        *self
+            .blobs
+            .lock()
+            .expect("blobs")
+            .entry(cid.to_string())
+            .or_default() += 1;
+        self.inner.get_blob(cid).await
+    }
+
+    fn supports_atomic_conditional_batch(&self) -> bool {
+        self.inner.supports_atomic_conditional_batch()
+    }
+
+    async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
+        self.inner.repo_revision().await
+    }
+
+    async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
+        self.inner.apply_writes(writes).await
+    }
+
+    async fn apply_writes_at(
+        &self,
+        expected: Option<&StoreRevision>,
+        writes: &[RecordWrite],
+    ) -> Result<(), StorageError> {
+        self.inner.apply_writes_at(expected, writes).await
+    }
+}
+
+#[tokio::test]
+async fn sync_indexes_inventory_once_and_reads_each_blob_once_per_readback() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let (castle_rkey, _) = seeded_source(&fixture, &source).await;
+    let manifest =
+        keytog_atproto::plan_backup(&source, &transfer(&fixture.pin), &BackupLimits::DEFAULT)
+            .await
+            .expect("manifest");
+
+    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let counting = CountingAdapter::new(&inner);
+    sync_replica(
+        &source,
+        &counting,
+        &transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect("sync");
+    assert_eq!(
+        counting
+            .gets
+            .lock()
+            .expect("gets")
+            .get(&("dev.keytog.citem".to_string(), castle_rkey)),
+        Some(&1),
+        "sync should fetch each citem only for readback, not for index lookup"
+    );
+    assert_eq!(
+        counting
+            .lists
+            .lock()
+            .expect("lists")
+            .get("dev.keytog.entry"),
+        Some(&1),
+        "the entry collection should be listed once by the destination index"
+    );
+
+    let readback = CountingAdapter::new(&inner);
+    verify_backup(
+        &readback,
+        &manifest,
+        &transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect("verify backup");
+    let blobs = readback.blobs.lock().expect("blobs");
+    for blob in &manifest.blobs {
+        assert_eq!(
+            blobs.get(&blob.blob_cid),
+            Some(&1),
+            "blob {} was read more than once in one readback pass",
+            blob.blob_cid
+        );
+    }
+}
+
+fn no_pin_transfer() -> TransferVerifyContext<'static> {
+    TransferVerifyContext {
+        vault_id: "11111111-1111-1111-1111-111111111111",
+        repository_did: REPOSITORY,
+        namespace: "dev.keytog",
+        town_pin: None,
+        castle_pin: None,
+        keep_pin: None,
+    }
+}
+
+async fn add_budget_records(adapter: &MemoryAdapter) {
+    let padding = "x".repeat(700);
+    for seq in 1..=3u64 {
+        adapter
+            .create_record(
+                "dev.keytog.entry",
+                &format!("{seq:012}"),
+                &json!({"$type": "dev.keytog.entry", "padding": padding, "seq": seq}),
+            )
+            .await
+            .expect("budget record");
+    }
+}
+
+fn tight_record_budget() -> BackupLimits {
+    BackupLimits {
+        max_records: 10,
+        max_blobs: 10,
+        max_record_bytes: 1024,
+        max_manifest_bytes: 2000,
+        max_total_bytes: 2000,
+        max_pages: 100,
+    }
+}
+
+#[tokio::test]
+async fn capture_enforces_cumulative_record_bytes_before_destination_writes() {
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    add_budget_records(&source).await;
+    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let error = backup_vault(&source, &dest, &no_pin_transfer(), &tight_record_budget())
+        .await
+        .expect_err("cumulative record budget");
+    assert!(matches!(error, StorageError::ResourceLimit), "{error:?}");
+    for collection in keytog_core::backup::VAULT_COLLECTIONS {
+        assert!(
+            dest.list_records(collection, None, 10)
+                .await
+                .expect("list")
+                .records
+                .is_empty(),
+            "destination was touched"
+        );
+    }
+}
+
+#[tokio::test]
+async fn restored_verification_enforces_cumulative_record_bytes() {
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    add_budget_records(&source).await;
+    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+    add_budget_records(&dest).await;
+    let generous = BackupLimits {
+        max_total_bytes: 1 << 30,
+        ..BackupLimits::DEFAULT
+    };
+    let manifest = keytog_atproto::plan_backup(&source, &no_pin_transfer(), &generous)
+        .await
+        .expect("manifest");
+    let context = RestoreVerifyContext {
+        transfer: no_pin_transfer(),
+        castle: None,
+        keep: None,
+    };
+    let error = verify_restored_vault(&dest, &manifest, &context, &tight_record_budget())
+        .await
+        .expect_err("readback record budget");
+    assert!(matches!(error, StorageError::ResourceLimit), "{error:?}");
 }
 
 #[tokio::test]

@@ -4684,3 +4684,71 @@ fn restore_does_not_delete_another_operations_predictable_checkpoint() {
     let _ = fs::remove_file(&old);
     let _ = fs::remove_file(&old_lock);
 }
+
+#[test]
+fn transfer_input_files_are_bounded_before_parsing() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let payload = dir.path().join("payload.json");
+    write_private_payload(&payload, br#"{"$type":"dev.keytog.note","text":"bounded"}"#);
+    let keep = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&keep), 0, "{}", stderr(&keep));
+    let backup = dir.path().join("backup");
+    let manifest = dir.path().join("manifest.json");
+    let evidence = dir.path().join("evidence.json");
+    backup_create_with_evidence(&vault, &signer, &backup, &manifest, &evidence);
+
+    let oversized = fs::File::create(&evidence).expect("evidence");
+    oversized.set_len(1024 * 1024 + 1).expect("sparse evidence");
+    fs::set_permissions(&evidence, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let output = run(
+        &vault,
+        &signer,
+        &[
+            "restore",
+            "drill",
+            "--manifest",
+            manifest.to_str().expect("path"),
+            "--source",
+            backup.to_str().expect("path"),
+            "--dest",
+            dir.path()
+                .join("oversized-evidence")
+                .to_str()
+                .expect("path"),
+            "--evidence",
+            evidence.to_str().expect("path"),
+            "--confirm",
+            &format!("drill {}", manifest.display()),
+        ],
+    );
+    assert_eq!(code(&output), 6, "{}", stderr(&output));
+
+    let oversized = fs::File::create(&manifest).expect("manifest");
+    oversized
+        .set_len(64 * 1024 * 1024 + 1)
+        .expect("sparse manifest");
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let output = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "verify",
+            "--manifest",
+            manifest.to_str().expect("path"),
+            "--replica",
+            backup.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&output), 6, "{}", stderr(&output));
+}

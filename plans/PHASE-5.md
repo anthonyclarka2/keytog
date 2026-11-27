@@ -288,8 +288,11 @@ pub async fn replicas_match<A: StorageAdapter, B: StorageAdapter>(
    errors; a pinless, headless transfer is an unverified structural copy.
    Castle preflight verifies every `citem` and links every `grant` to a
    `citem`; Keep preflight verifies every `kitem`. Apply cumulative byte, page,
-   record, blob and work limits, including input decoding and retries. Abort on
-   any gap.
+   record, blob and work limits, including input decoding and retries. Count
+   retained record-value bytes, manifest bytes, and distinct blob sizes against
+   `maxTotalBytes` before retaining a record and after encoding the manifest.
+   Build inventory indexes with one list pass per collection and read each
+   distinct blob at most once per readback pass. Abort on any gap.
 4. **Stage verified blobs.** Check declared size, generic MIME and raw CID
    against the retained snapshot, then upload before referencing records
    (Rule B1). Use bounded processing and test the backend's upload retention

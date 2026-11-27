@@ -78,7 +78,10 @@ pub struct BackupLimits {
     pub max_record_bytes: u64,
     /// Maximum encoded size of the manifest in bytes.
     pub max_manifest_bytes: u64,
-    /// Maximum sum of the manifest and blob sizes in bytes.
+    /// Maximum sum of encoded record values, manifest, and blob sizes in bytes.
+    ///
+    /// Record values are bounded separately by [`Self::max_record_bytes`];
+    /// this cap bounds the whole retained transfer view.
     pub max_total_bytes: u64,
     /// Maximum number of source pages read in one transfer.
     pub max_pages: usize,
