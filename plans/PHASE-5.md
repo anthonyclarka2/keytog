@@ -662,6 +662,11 @@ verification consumes read-only storage and checkpoint views.
 
 - `crates/keytog-atproto/src/space.rs` (`SpaceConfig`, `SpacePolicy`, `SpaceInfo`, `SpaceMember`, `SpaceCredential`, `SpacePdsAdapter`).
 
+Space record gets and lists check each value against its reported DRISL CID.
+Creates and puts compute the expected record CID before writing and check the
+acknowledgement against it. Singleton and swap-guarded puts also compare their
+verified readback against the expected CID.
+
 ### Slice 5.B4 — Backup, restore, and multi-replica sync (`SM-26`, `SM-27`)
 
 **Test (Red):**
