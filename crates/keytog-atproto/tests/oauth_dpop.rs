@@ -91,6 +91,12 @@ fn dpop_nonce(request: &Request) -> Option<String> {
         .map(str::to_string)
 }
 
+fn nonce_challenge(status: u16, nonce: &str) -> ResponseTemplate {
+    ResponseTemplate::new(status)
+        .insert_header("DPoP-Nonce", nonce)
+        .insert_header("WWW-Authenticate", r#"DPoP error="use_dpop_nonce""#)
+}
+
 fn nonce_is(expected: Option<&'static str>) -> impl Fn(&Request) -> bool + Send + Sync {
     move |request| dpop_nonce(request).as_deref() == expected
 }
@@ -139,17 +145,120 @@ async fn a_success_nonce_is_reused_and_jti_is_fresh_per_request() {
 }
 
 #[tokio::test]
+async fn resource_nonce_challenge_can_be_header_only() {
+    let as_server = MockServer::start().await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!("/xrpc/{CREATE_RECORD}")))
+        .and(nonce_is(None))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .insert_header("DPoP-Nonce", "next")
+                .insert_header(
+                    "WWW-Authenticate",
+                    r#"Basic realm="first, realm", dPoP realm="example", Error="use_dpop_nonce""#,
+                ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/xrpc/{CREATE_RECORD}")))
+        .and(nonce_is(Some("next")))
+        .respond_with(ok_with_nonce(json!({}), "next"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let session = make_session(&server, auth(&as_server, None));
+    session
+        .post_json(CREATE_RECORD, &json!({}))
+        .await
+        .expect("header challenge retries with the new nonce");
+    assert_eq!(server.received_requests().await.expect("requests").len(), 2);
+    assert!(
+        as_server
+            .received_requests()
+            .await
+            .expect("requests")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn resource_nonce_text_in_an_unrelated_error_does_not_retry() {
+    let as_server = MockServer::start().await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!("/xrpc/{CREATE_RECORD}")))
+        .respond_with(
+            error_with_nonce(
+                401,
+                json!({"error": "OtherError", "message": "use_dpop_nonce"}),
+                "next",
+            )
+            .insert_header(
+                "WWW-Authenticate",
+                r#"Bearer error="use_dpop_nonce", DPoP error="invalid_token""#,
+            ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let session = make_session(&server, auth(&as_server, None));
+    assert!(matches!(
+        session.post_json(CREATE_RECORD, &json!({})).await,
+        Err(StorageError::Xrpc { code, .. }) if code == "OtherError"
+    ));
+    assert_eq!(server.received_requests().await.expect("requests").len(), 1);
+}
+
+#[tokio::test]
+async fn token_nonce_text_in_an_error_description_does_not_retry() {
+    let as_server = MockServer::start().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/xrpc/{GET_SPACE}")))
+        .respond_with(error_with_nonce(
+            401,
+            json!({"error": "AuthMissing"}),
+            "pds-1",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(error_with_nonce(
+            400,
+            json!({"error": "invalid_grant", "error_description": "use_dpop_nonce"}),
+            "as-1",
+        ))
+        .expect(1)
+        .mount(&as_server)
+        .await;
+
+    let session = make_session(&server, auth(&as_server, None));
+    assert!(matches!(
+        session.get(GET_SPACE, &[], limits().max_json_bytes).await,
+        Err(StorageError::Auth)
+    ));
+    assert_eq!(
+        as_server.received_requests().await.expect("requests").len(),
+        1
+    );
+    assert!(session.is_dead().await);
+}
+
+#[tokio::test]
 async fn a_stale_nonce_challenge_retries_once_with_the_latest_nonce() {
     let as_server = MockServer::start().await;
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path(format!("/xrpc/{GET_SPACE}")))
         .and(nonce_is(Some("old")))
-        .respond_with(error_with_nonce(
-            400,
-            json!({"error": "use_dpop_nonce"}),
-            "new",
-        ))
+        .respond_with(nonce_challenge(400, "new"))
         .expect(1)
         .mount(&server)
         .await;
@@ -194,11 +303,7 @@ async fn a_non_400_client_nonce_challenge_is_still_retried_once() {
         Mock::given(method("GET"))
             .and(path(format!("/xrpc/{GET_SPACE}")))
             .and(nonce_is(None))
-            .respond_with(error_with_nonce(
-                status,
-                json!({"error": "use_dpop_nonce"}),
-                "pds-2",
-            ))
+            .respond_with(nonce_challenge(status, "pds-2"))
             .expect(1)
             .mount(&server)
             .await;
@@ -289,7 +394,10 @@ async fn a_nonce_challenge_without_the_header_is_an_auth_failure_without_retry()
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path(format!("/xrpc/{GET_SPACE}")))
-        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": "use_dpop_nonce"})))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .insert_header("WWW-Authenticate", r#"DPoP error="use_dpop_nonce""#),
+        )
         .expect(1)
         .mount(&server)
         .await;

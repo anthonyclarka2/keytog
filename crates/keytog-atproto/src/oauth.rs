@@ -25,10 +25,10 @@
 //!
 //! Every response to a request that carried a DPoP proof must include a
 //! non-empty `DPoP-Nonce` header (case-insensitive); a missing header is an
-//! authentication failure. Any `4xx` whose body contains `use_dpop_nonce`
-//! refreshes the cached nonce for that origin and retries the exchange exactly
-//! once. Nonce retries never mark the session dead and never advance
-//! `server_generation`. A non-nonce `401` on an idempotent read refreshes the
+//! authentication failure. A `4xx` nonce challenge updates the origin’s cached
+//! nonce and allows one retry. Resource servers signal `use_dpop_nonce` in a
+//! `WWW-Authenticate` DPoP challenge. Authorization servers use an OAuth JSON
+//! error. A non-nonce `401` on an idempotent read refreshes the
 //! access token once at `token_endpoint`; the refresh response's `sub` must
 //! equal the configured DID. `400`, `401`, and `403` refresh failures mark the
 //! session dead, while `429` and `5xx` leave it active. There is no downgrade
@@ -49,7 +49,7 @@ use data_encoding::BASE64URL_NOPAD;
 use getrandom::fill as fill_random;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, WWW_AUTHENTICATE};
 use reqwest::{Method, Url};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -606,12 +606,17 @@ impl DpopSession {
             if reply.status.is_success() {
                 return Ok(reply);
             }
-            if reply.status.is_client_error() && contains_nonce_error(&reply.body) && !nonce_retried
-            {
+            let nonce_challenge =
+                reply.status.is_client_error() && resource_nonce_challenge(&reply.headers);
+            if nonce_challenge && !nonce_retried {
                 nonce_retried = true;
                 continue;
             }
-            if reply.status == reqwest::StatusCode::UNAUTHORIZED && retry_on_401 && !auth_retried {
+            if !nonce_challenge
+                && reply.status == reqwest::StatusCode::UNAUTHORIZED
+                && retry_on_401
+                && !auth_retried
+            {
                 self.refresh_if_needed(access.as_str()).await?;
                 auth_retried = true;
                 continue;
@@ -782,7 +787,8 @@ impl DpopSession {
             if status.is_success() {
                 return self.install_refresh(body.as_slice()).await;
             }
-            if status.is_client_error() && contains_nonce_error(&body) && !nonce_retried {
+            if status.is_client_error() && authorization_server_nonce_error(&body) && !nonce_retried
+            {
                 nonce_retried = true;
                 continue;
             }
@@ -1172,7 +1178,7 @@ async fn as_form_request(
         if status.is_success() {
             return Ok(bytes);
         }
-        if status.is_client_error() && contains_nonce_error(&bytes) && !nonce_retried {
+        if status.is_client_error() && authorization_server_nonce_error(&bytes) && !nonce_retried {
             nonce_retried = true;
             continue;
         }
@@ -1231,8 +1237,33 @@ fn nonce_header(headers: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
-fn contains_nonce_error(bytes: &[u8]) -> bool {
-    std::str::from_utf8(bytes).is_ok_and(|text| text.contains(USE_DPOP_NONCE))
+fn resource_nonce_challenge(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(WWW_AUTHENTICATE)
+        .iter()
+        .filter_map(|value| http_auth::parse_challenges(value.to_str().ok()?).ok())
+        .flatten()
+        .filter(|challenge| challenge.scheme.eq_ignore_ascii_case("DPoP"))
+        .any(|challenge| {
+            let mut errors = challenge
+                .params
+                .into_iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("error"));
+            errors.next().is_some_and(|(_, value)| {
+                value.unescaped_len() == USE_DPOP_NONCE.len()
+                    && value.to_unescaped() == USE_DPOP_NONCE
+            }) && errors.next().is_none()
+        })
+}
+
+fn authorization_server_nonce_error(bytes: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct OAuthErrorResponse {
+        error: SecretJsonString,
+    }
+
+    serde_json::from_slice::<OAuthErrorResponse>(bytes)
+        .is_ok_and(|body| body.error.0.as_str() == USE_DPOP_NONCE)
 }
 
 fn xrpc_error(status: reqwest::StatusCode, bytes: &[u8]) -> StorageError {
