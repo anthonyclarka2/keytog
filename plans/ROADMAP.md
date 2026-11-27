@@ -63,6 +63,10 @@ verification method controller to the independently authenticated author DID.
 The [isolated AT Protocol test lab](ATPROTO-TEST-LAB.md) tracks the reference
 PDS, Spaces preview, CLI scenarios and independent PDS checks for Phase 6.
 
+Phase 5 transfers pin the destination revision before preflight and publish
+records with that same atomic guard (#51). The Space record write API lacks
+this guard, so generic transfer publication to a Space remains disabled.
+
 ## Account access prototype
 
 Use the [three-column sketch](../docs/prototypes/containment/account-levels.svg)

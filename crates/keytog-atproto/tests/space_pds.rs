@@ -6,9 +6,11 @@ use std::sync::{Arc, Mutex};
 
 use data_encoding::{BASE64, BASE64URL_NOPAD};
 use keytog_atproto::{
-    DpopKey, KEEP_SPACE_TYPE, PdsAuth, ResponseLimits, SpaceConfig, SpaceMember, SpacePdsAdapter,
-    SpacePolicy, StorageAdapter, StorageError, StoreRevision,
+    DpopKey, KEEP_SPACE_TYPE, MemoryAdapter, PdsAuth, ResponseLimits, SpaceConfig, SpaceMember,
+    SpacePdsAdapter, SpacePolicy, StorageAdapter, StorageError, StoreRevision,
+    TransferVerifyContext, sync_replica,
 };
+use keytog_core::backup::BackupLimits;
 use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature, VerifyingKey};
 use serde_json::{Value, json};
@@ -456,6 +458,33 @@ async fn put_record_with_swap_reads_before_and_after_and_checks_the_singleton_co
         .expect("readback");
     assert!(commit_index < put_index);
     assert!(put_index < readback_index);
+}
+
+#[tokio::test]
+async fn sync_rejects_a_space_destination_without_requests() {
+    let server = MockServer::start().await;
+    let temp = TempDir::new();
+    let dest = adapter(&server, SPACE_REF, &temp.lock_path()).await;
+    let source = MemoryAdapter::new(DID).expect("source");
+    let context = TransferVerifyContext {
+        vault_id: "11111111-1111-1111-1111-111111111111",
+        repository_did: DID,
+        namespace: "dev.keytog",
+        town_pin: None,
+        castle_pin: None,
+        keep_pin: None,
+    };
+
+    let result = sync_replica(&source, &dest, &context, &BackupLimits::DEFAULT).await;
+
+    assert!(matches!(result, Err(StorageError::Config(_))), "{result:?}");
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("requests")
+            .is_empty()
+    );
 }
 
 #[tokio::test]

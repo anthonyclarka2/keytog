@@ -22,7 +22,8 @@
 //! (`rkey == "self"`) rely on the adapter's exclusive [`FileLock`], a pre-write
 //! `getLatestCommit` check, and a post-write record CID read-back. This detects
 //! many races but cannot make an unguarded third-party writer or a dishonest
-//! Space host obey single-writer discipline; see `SECURITY.md`.
+//! Space host obey single-writer discipline; see `SECURITY.md`. Generic
+//! backup, restore, and sync therefore reject a Space publication target.
 //!
 //! # Credentials (OD-1, OD-5)
 //!

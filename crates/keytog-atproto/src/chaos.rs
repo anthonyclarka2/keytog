@@ -1343,6 +1343,10 @@ impl<A: StorageAdapter> StorageAdapter for Borrowed<'_, A> {
         self.0.get_blob(cid).await
     }
 
+    fn supports_atomic_conditional_batch(&self) -> bool {
+        self.0.supports_atomic_conditional_batch()
+    }
+
     async fn repo_revision(&self) -> Result<Option<crate::storage::StoreRevision>, StorageError> {
         self.0.repo_revision().await
     }

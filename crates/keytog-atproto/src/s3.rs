@@ -1738,6 +1738,11 @@ impl StorageAdapter for S3ReplicaAdapter {
         self.apply_writes_at(None, writes).await
     }
 
+    fn supports_atomic_conditional_batch(&self) -> bool {
+        // The journal claim fences writers under the single-writer prefix contract.
+        true
+    }
+
     async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
         let _guard = self.lock.lock().await;
         self.ensure_no_journal().await?;

@@ -885,6 +885,10 @@ impl StorageAdapter for LocalReplicaAdapter {
         Ok(bytes)
     }
 
+    fn supports_atomic_conditional_batch(&self) -> bool {
+        true
+    }
+
     async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
         Ok(Some(StoreRevision::new(
             self.revision.load(Ordering::SeqCst).to_string(),

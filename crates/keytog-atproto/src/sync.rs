@@ -8,7 +8,9 @@
 
 use keytog_core::backup::{BackupLimits, SyncReport};
 
-use crate::backup::{ReplacePolicy, TransferVerifyContext, capture_view, transfer_missing};
+use crate::backup::{
+    DestinationFence, ReplacePolicy, TransferVerifyContext, capture_view, transfer_missing,
+};
 use crate::castle_repo::{CastleLoadLimits, CastleRepository};
 use crate::keep_repo::{KeepLoadLimits, KeepRepository};
 use crate::storage::{StorageAdapter, StorageError};
@@ -19,7 +21,8 @@ use crate::storage::{StorageAdapter, StorageError};
 ///
 /// Returns [`StorageError::Conflict`] for aliased or diverging identities, an
 /// ambiguous destination revision, a terminal Keep destination, or a
-/// conflicting replacement; [`StorageError::Config`] for an unbound adapter.
+/// conflicting replacement; [`StorageError::Config`] for an unbound adapter
+/// or an unsupported destination.
 pub async fn sync_replica<A, B>(
     source: &A,
     dest: &B,
@@ -33,6 +36,7 @@ where
     limits.validate()?;
     check_identity(source, verify_ctx)?;
     check_identity(dest, verify_ctx)?;
+    let destination = DestinationFence::pin(dest).await?;
     reject_terminal_keep(dest).await?;
 
     let view = capture_view(source, verify_ctx, limits).await?;
@@ -41,7 +45,7 @@ where
         keep_newer: keep_is_newer(source, dest, verify_ctx).await?,
     };
     let (records_synced, blobs_synced) =
-        transfer_missing(source, dest, &view, limits, &policy).await?;
+        transfer_missing(source, &destination, &view, limits, &policy).await?;
     Ok(SyncReport {
         records_synced,
         blobs_synced,

@@ -947,6 +947,10 @@ impl StorageAdapter for PublicPdsAdapter {
         Ok(bytes)
     }
 
+    fn supports_atomic_conditional_batch(&self) -> bool {
+        true
+    }
+
     async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
         let query = [("did", self.repository_did.as_str())];
         let bytes = self

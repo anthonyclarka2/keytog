@@ -27,7 +27,7 @@ use crate::castle_checkpoint::{CastleHeadStore, StoredCastleHead};
 use crate::castle_repo::{CastleKeySource, CastleLoadLimits, CastleRepository};
 use crate::keep_checkpoint::{KeepHeadStore, KeepIndexStore, StoredKeepHead, StoredKeepIndex};
 use crate::keep_repo::{KeepKeySource, KeepLoadLimits, KeepRepository};
-use crate::storage::{RecordWrite, StorageAdapter, StorageError, parse_at_uri};
+use crate::storage::{RecordWrite, StorageAdapter, StorageError, StoreRevision, parse_at_uri};
 use crate::town_repo::{TownLoadLimits, TownRepository};
 
 /// Trusted identity and pins for a transfer.
@@ -87,14 +87,48 @@ pub(crate) struct SourceView {
     pub(crate) manifest: BackupManifest,
 }
 
+/// Pairs a transfer destination with the revision observed before preflight.
+pub(crate) struct DestinationFence<'a, A> {
+    adapter: &'a A,
+    revision: StoreRevision,
+}
+
+impl<'a, A: StorageAdapter> DestinationFence<'a, A> {
+    pub(crate) async fn pin(adapter: &'a A) -> Result<Self, StorageError> {
+        if !adapter.supports_atomic_conditional_batch() {
+            return Err(StorageError::Config(
+                "destination does not support atomic conditional batches",
+            ));
+        }
+        let revision = adapter
+            .repo_revision()
+            .await?
+            .ok_or(StorageError::Config("destination revision is required"))?;
+        Ok(Self { adapter, revision })
+    }
+
+    async fn check(&self) -> Result<(), StorageError> {
+        if self.adapter.repo_revision().await?.as_ref() != Some(&self.revision) {
+            return Err(StorageError::Conflict);
+        }
+        Ok(())
+    }
+
+    async fn publish(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
+        self.adapter
+            .apply_writes_at(Some(&self.revision), writes)
+            .await
+    }
+}
+
 /// Copies one verified source view into an empty destination.
 ///
 /// # Errors
 ///
-/// Returns [`StorageError::Conflict`] for a non-empty destination or aliased
-/// identity, [`StorageError::Config`] for a pin mismatch,
-/// [`StorageError::NotFound`] for a missing blob or record, and verification or
-/// adapter errors.
+/// Returns [`StorageError::Conflict`] for a non-empty, changed, or aliased
+/// destination, [`StorageError::Config`] for a pin mismatch or an unsupported
+/// destination, [`StorageError::NotFound`] for a missing blob or record, and
+/// verification or adapter errors.
 pub async fn backup_vault<A, B>(
     source: &A,
     dest: &B,
@@ -108,9 +142,10 @@ where
     limits.validate()?;
     check_identity(source, verify_ctx)?;
     check_identity(dest, verify_ctx)?;
+    let destination = DestinationFence::pin(dest).await?;
     ensure_empty(dest).await?;
     let view = capture_view(source, verify_ctx, limits).await?;
-    import_view(source, dest, &view, limits).await?;
+    import_view(source, &destination, &view, limits).await?;
     verify_destination(dest, &view.manifest, verify_ctx, limits).await?;
     Ok(view.manifest)
 }
@@ -175,8 +210,9 @@ pub async fn verify_backup<A: StorageAdapter>(
 ///
 /// # Errors
 ///
-/// Returns [`StorageError::Conflict`] for a non-empty destination, CID or
-/// record verification errors for inventory drift, and
+/// Returns [`StorageError::Conflict`] for a non-empty or changed destination,
+/// [`StorageError::Config`] for an unsupported destination, CID or record
+/// verification errors for inventory drift, and
 /// [`StorageError::SampleMismatch`] for a bad sample digest.
 pub async fn restore_vault<A, B>(
     source: &A,
@@ -194,12 +230,13 @@ where
     check_manifest_identity(manifest, &verify_ctx.transfer)?;
     check_identity(source, &verify_ctx.transfer)?;
     check_identity(dest, &verify_ctx.transfer)?;
+    let destination = DestinationFence::pin(dest).await?;
     ensure_empty(dest).await?;
     let view = capture_view(source, &verify_ctx.transfer, limits).await?;
     if view.manifest.records != manifest.records || view.manifest.blobs != manifest.blobs {
         return Err(StorageError::CidMismatch);
     }
-    import_view(source, dest, &view, limits).await?;
+    import_view(source, &destination, &view, limits).await?;
     let destination = capture_view(dest, &verify_ctx.transfer, limits).await?;
     if destination.manifest.records != manifest.records
         || destination.manifest.blobs != manifest.blobs
@@ -434,10 +471,12 @@ pub(crate) async fn capture_view<A: StorageAdapter>(
 
 async fn import_view<A: StorageAdapter, B: StorageAdapter>(
     source: &A,
-    dest: &B,
+    destination: &DestinationFence<'_, B>,
     view: &SourceView,
     limits: &BackupLimits,
 ) -> Result<(), StorageError> {
+    let dest = destination.adapter;
+    destination.check().await?;
     // Rule B1: every blob is copied and verified before any record names it.
     for (cid, size) in &view.blobs {
         let bytes = match source.get_blob(cid).await {
@@ -487,10 +526,7 @@ async fn import_view<A: StorageAdapter, B: StorageAdapter>(
     if writes.len() > limits.max_records {
         return Err(StorageError::ResourceLimit);
     }
-    let revision = dest.repo_revision().await?.ok_or(StorageError::Config(
-        "destination does not support a guarded batch",
-    ))?;
-    dest.apply_writes_at(Some(&revision), &writes).await
+    destination.publish(&writes).await
 }
 
 /// Copies missing blobs and records from `source` into `dest` without
@@ -502,40 +538,12 @@ pub(crate) struct ReplacePolicy {
 
 pub(crate) async fn transfer_missing<A: StorageAdapter, B: StorageAdapter>(
     source: &A,
-    dest: &B,
+    destination: &DestinationFence<'_, B>,
     view: &SourceView,
     limits: &BackupLimits,
     policy: &ReplacePolicy,
 ) -> Result<(usize, usize), StorageError> {
-    let mut blobs_synced = 0usize;
-    for (cid, size) in &view.blobs {
-        match dest.get_blob(cid).await {
-            Ok(bytes) => {
-                if u64::try_from(bytes.len()).ok() != Some(*size)
-                    || atproto_dasl::compute_raw_cid(&bytes).to_string() != *cid
-                {
-                    return Err(StorageError::CidMismatch);
-                }
-            }
-            Err(StorageError::NotFound) => {
-                let bytes = source.get_blob(cid).await?;
-                if atproto_dasl::compute_raw_cid(&bytes).to_string() != *cid {
-                    return Err(StorageError::CidMismatch);
-                }
-                let reference = dest.upload_blob(&bytes, crate::mime::GENERIC_MIME).await?;
-                if reference.cid != *cid || reference.size != *size {
-                    return Err(StorageError::CidMismatch);
-                }
-                let readback = dest.get_blob(cid).await?;
-                if readback != bytes {
-                    return Err(StorageError::CidMismatch);
-                }
-                blobs_synced += 1;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-
+    let dest = destination.adapter;
     let existing = capture_manifest_only(dest, view, limits).await?;
     let existing: BTreeMap<(&str, &str), &str> = existing
         .records
@@ -590,11 +598,40 @@ pub(crate) async fn transfer_missing<A: StorageAdapter, B: StorageAdapter>(
             }
         }
     }
-    if !writes.is_empty() {
-        let revision = dest.repo_revision().await?.ok_or(StorageError::Config(
-            "destination does not support a guarded batch",
-        ))?;
-        dest.apply_writes_at(Some(&revision), &writes).await?;
+    destination.check().await?;
+    let mut blobs_synced = 0usize;
+    for (cid, size) in &view.blobs {
+        match dest.get_blob(cid).await {
+            Ok(bytes) => {
+                if u64::try_from(bytes.len()).ok() != Some(*size)
+                    || atproto_dasl::compute_raw_cid(&bytes).to_string() != *cid
+                {
+                    return Err(StorageError::CidMismatch);
+                }
+            }
+            Err(StorageError::NotFound) => {
+                let bytes = source.get_blob(cid).await?;
+                if atproto_dasl::compute_raw_cid(&bytes).to_string() != *cid {
+                    return Err(StorageError::CidMismatch);
+                }
+                let reference = dest.upload_blob(&bytes, crate::mime::GENERIC_MIME).await?;
+                if reference.cid != *cid || reference.size != *size {
+                    return Err(StorageError::CidMismatch);
+                }
+                let readback = dest.get_blob(cid).await?;
+                if readback != bytes {
+                    return Err(StorageError::CidMismatch);
+                }
+                blobs_synced += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    if writes.is_empty() {
+        destination.check().await?;
+    } else {
+        destination.publish(&writes).await?;
     }
     Ok((records_synced, blobs_synced))
 }
