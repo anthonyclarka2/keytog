@@ -304,7 +304,7 @@ async fn add_member(
     let successor =
         state
             .head()
-            .add_member(&session.town_pin, &session.tak, member, vec![device])?;
+            .add_member(&session.town_pin, &session.tak()?, member, vec![device])?;
     let verified = successor.verified(&session.town_pin)?;
     let cenvelope = keytog_core::castle::Cenvelope::seal(
         &session.town_pin,
@@ -375,7 +375,7 @@ async fn add_device(
     );
     let successor = state
         .head()
-        .add_device(&session.town_pin, &session.tak, device)?;
+        .add_device(&session.town_pin, &session.tak()?, device)?;
     let verified = successor.verified(&session.town_pin)?;
     let envelope = keytog_core::castle::DeviceEnvelope::seal(
         &session.town_pin,
@@ -418,10 +418,11 @@ async fn revoke_member(
     let (_, epoch_key) = session.castle_keys(&state)?;
     let member_id = CastleId::from_text(member_text)?;
     let next_epoch = EpochKey::generate(state.head().epoch() + 1)?;
+    let tak = session.tak()?;
     let plan = state.head().verified(&session.town_pin)?.revoke_member(
         CastleRotationParams {
             trust_pin: &session.town_pin,
-            tak: &session.tak,
+            tak: &tak,
             principal_signer: &session.device,
             current_epoch_key: &epoch_key,
             next_epoch_key: &next_epoch,
@@ -474,11 +475,12 @@ async fn revoke_device(
     let current_member = previous
         .member(member_id)
         .ok_or_else(|| CliError::verification("unknown Castle member"))?;
+    let tak = session.tak()?;
     let plan = previous.revoke_device(
         DeviceRevocationParams {
             epoch: CastleRotationParams {
                 trust_pin: &session.town_pin,
-                tak: &session.tak,
+                tak: &tak,
                 principal_signer: &session.device,
                 current_epoch_key: &epoch_key,
                 next_epoch_key: &next_epoch,
@@ -520,12 +522,13 @@ async fn rotate(session: &VaultSession, dry_run: bool) -> Result<(), CliError> {
     let checked = state.require_checked()?;
     let (_, epoch_key) = session.castle_keys(&state)?;
     let next_epoch = EpochKey::generate(state.head().epoch() + 1)?;
+    let tak = session.tak()?;
     let plan = state
         .head()
         .verified(&session.town_pin)?
         .rotate_epoch(CastleRotationParams {
             trust_pin: &session.town_pin,
-            tak: &session.tak,
+            tak: &tak,
             principal_signer: &session.device,
             current_epoch_key: &epoch_key,
             next_epoch_key: &next_epoch,

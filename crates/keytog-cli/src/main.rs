@@ -4,6 +4,7 @@
 //! `keytog-atproto`, and writes machine data to stdout and diagnostics to
 //! stderr. No cryptography or storage policy lives here.
 
+mod authority;
 mod backup_cmd;
 mod castle_cmd;
 mod checkpoint;

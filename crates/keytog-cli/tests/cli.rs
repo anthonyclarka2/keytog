@@ -112,6 +112,27 @@ fn run(vault: &Path, signer: &Path, args: &[&str]) -> Output {
         .expect("run keytog")
 }
 
+fn run_with_authority(vault: &Path, signer: &Path, authority: &Path, args: &[&str]) -> Output {
+    keytog()
+        .arg("--vault")
+        .arg(vault)
+        .arg("--signer-file")
+        .arg(signer)
+        .arg("--authority-file")
+        .arg(authority)
+        .args(args)
+        .output()
+        .expect("run keytog")
+}
+
+fn authority_path(signer: &Path) -> PathBuf {
+    let name = signer
+        .file_name()
+        .expect("signer file name")
+        .to_string_lossy();
+    signer.with_file_name(format!("{name}.authority.json"))
+}
+
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
@@ -3390,10 +3411,33 @@ fn vault_init_publishes_secrets_before_replica_records() {
     );
     let signer_json: serde_json::Value =
         serde_json::from_slice(&fs::read(&signer).expect("signer")).expect("signer json");
+    assert_eq!(signer_json["version"], 2);
     assert!(
-        signer_json["takSeed"]
+        signer_json.get("takSeed").is_none(),
+        "v2 signer must not carry the Town authority seed"
+    );
+    let authority = authority_path(&signer);
+    assert!(
+        authority.is_file(),
+        "authority file must be durable before replica records"
+    );
+    let authority_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&authority).expect("authority")).expect("authority json");
+    assert_eq!(authority_json["version"], 1);
+    assert!(
+        authority_json["takSeed"]
             .as_str()
             .is_some_and(|seed| !seed.is_empty())
+    );
+    let mode = fs::metadata(&authority)
+        .expect("authority metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "authority file must be owner-only");
+    assert!(
+        stderr(&output).contains("offline"),
+        "init must warn that the authority file belongs offline"
     );
     let share_count = fs::read_dir(&shares)
         .expect("shares")
@@ -3451,6 +3495,489 @@ fn vault_init_publishes_config_last() {
     assert!(signer.is_file());
     assert!(shares.is_dir());
     assert!(replica.join("replica.json").is_file());
+}
+
+#[test]
+fn vault_init_reports_the_default_authority_path() {
+    let dir = TestDir::new();
+    let (_, signer, mut command) = init_command(&dir, "https://example.invalid");
+    let output = command
+        .args(["--allow-placeholder-namespace", "--storage", "public"])
+        .output()
+        .expect("run init");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("init report");
+    let authority = authority_path(&signer);
+    assert_eq!(
+        report["authorityFile"].as_str(),
+        Some(authority.to_str().expect("authority path"))
+    );
+    assert!(authority.is_file());
+    assert!(stderr(&output).contains("offline"));
+}
+
+#[test]
+fn routine_operations_do_not_need_the_authority_file() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let authority = authority_path(&signer);
+    fs::remove_file(&authority).expect("remove authority file");
+
+    let payload = dir.path().join("routine-payload.json");
+    write_private_payload(&payload, br#"{"$type":"dev.keytog.note","text":"routine"}"#);
+
+    let keep_write = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&keep_write), 0, "{}", stderr(&keep_write));
+    let keep_report: serde_json::Value =
+        serde_json::from_str(&stdout(&keep_write)).expect("keep report");
+    let keep_rkey = keep_report["itemRkey"].as_str().expect("keep rkey");
+    let keep_output = dir.path().join("routine-keep-output.json");
+    let keep_read = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "read",
+            "--rkey",
+            keep_rkey,
+            "--output",
+            keep_output.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&keep_read), 0, "{}", stderr(&keep_read));
+    assert_eq!(
+        fs::read(&keep_output).expect("keep output"),
+        fs::read(&payload).expect("payload")
+    );
+
+    let castle_write = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--whole-castle",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&castle_write), 0, "{}", stderr(&castle_write));
+    let castle_report: serde_json::Value =
+        serde_json::from_str(&stdout(&castle_write)).expect("castle report");
+    let castle_rkey = castle_report["itemRkey"].as_str().expect("castle rkey");
+    let castle_output = dir.path().join("routine-castle-output.json");
+    let castle_read = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "read",
+            "--rkey",
+            castle_rkey,
+            "--output",
+            castle_output.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&castle_read), 0, "{}", stderr(&castle_read));
+    assert_eq!(
+        fs::read(&castle_output).expect("castle output"),
+        fs::read(&payload).expect("payload")
+    );
+
+    for args in [
+        &["keep", "verify"][..],
+        &["castle", "verify"][..],
+        &["vault", "checkpoint", "--zone", "keep"][..],
+        &["vault", "checkpoint", "--zone", "castle"][..],
+        &["doctor"][..],
+        &["status"][..],
+    ] {
+        let output = run(&vault, &signer, args);
+        assert_eq!(code(&output), 0, "{}: {}", args[0], stderr(&output));
+    }
+
+    let town = run(
+        &vault,
+        &signer,
+        &[
+            "town",
+            "publish",
+            "--zone",
+            "town",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&town), 0, "{}", stderr(&town));
+
+    let backup = dir.path().join("routine-backup");
+    let manifest = dir.path().join("routine-manifest.json");
+    let backup_output = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "create",
+            "--dest",
+            backup.to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&backup_output), 0, "{}", stderr(&backup_output));
+    assert!(!authority.exists());
+}
+
+#[test]
+fn tak_operations_require_the_authority_file() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let authority = authority_path(&signer);
+    let authority_bytes = fs::read(&authority).expect("authority bytes");
+    fs::remove_file(&authority).expect("remove authority file");
+
+    let missing = run(
+        &vault,
+        &signer,
+        &["castle", "rotate", "--confirm", "rotate castle epoch"],
+    );
+    assert_eq!(code(&missing), 2, "{}", stderr(&missing));
+    assert!(
+        stderr(&missing).contains("authority"),
+        "missing authority must be a config error: {}",
+        stderr(&missing)
+    );
+    let missing_checkpoint = run(&vault, &signer, &["vault", "checkpoint", "--zone", "town"]);
+    assert_eq!(
+        code(&missing_checkpoint),
+        2,
+        "{}",
+        stderr(&missing_checkpoint)
+    );
+    let missing_backup = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "create",
+            "--dest",
+            dir.path()
+                .join("missing-authority-backup")
+                .to_str()
+                .expect("path"),
+            "--manifest",
+            dir.path()
+                .join("missing-authority-manifest.json")
+                .to_str()
+                .expect("path"),
+            "--evidence",
+            dir.path()
+                .join("missing-authority-evidence.json")
+                .to_str()
+                .expect("path"),
+        ],
+    );
+    assert_eq!(code(&missing_backup), 2, "{}", stderr(&missing_backup));
+
+    let mut restored = fs::File::create(&authority).expect("restore authority");
+    use std::io::Write;
+    restored
+        .write_all(&authority_bytes)
+        .expect("write authority");
+    drop(restored);
+    fs::set_permissions(&authority, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let rotate = run(
+        &vault,
+        &signer,
+        &["castle", "rotate", "--confirm", "rotate castle epoch"],
+    );
+    assert_eq!(code(&rotate), 0, "{}", stderr(&rotate));
+
+    let checkpoint = run(&vault, &signer, &["vault", "checkpoint", "--zone", "town"]);
+    assert_eq!(code(&checkpoint), 0, "{}", stderr(&checkpoint));
+
+    let backup = dir.path().join("authority-backup");
+    let manifest = dir.path().join("authority-manifest.json");
+    let evidence = dir.path().join("authority-evidence.json");
+    let backup_output = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "create",
+            "--dest",
+            backup.to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+            "--evidence",
+            evidence.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&backup_output), 0, "{}", stderr(&backup_output));
+}
+
+#[test]
+fn mismatched_unsafe_and_malformed_authority_files_fail_closed() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let authority = authority_path(&signer);
+    let original = fs::read(&authority).expect("authority");
+    let original_value: serde_json::Value =
+        serde_json::from_slice(&original).expect("authority json");
+    let original_seed = original_value["takSeed"]
+        .as_str()
+        .expect("seed")
+        .to_string();
+
+    let wrong_seed = data_encoding::BASE64.encode(&[0x5A; 32]);
+    write_private_json(&authority, &json!({"version": 1, "takSeed": wrong_seed}));
+    let mismatch = run(
+        &vault,
+        &signer,
+        &["castle", "rotate", "--confirm", "rotate castle epoch"],
+    );
+    assert_eq!(code(&mismatch), 2, "{}", stderr(&mismatch));
+    assert!(
+        stderr(&mismatch).contains("authority"),
+        "{}",
+        stderr(&mismatch)
+    );
+    assert!(!stderr(&mismatch).contains(&wrong_seed));
+    assert!(!stderr(&mismatch).contains(&original_seed));
+
+    fs::write(&authority, b"{not-json").expect("malformed authority");
+    fs::set_permissions(&authority, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let malformed = run(
+        &vault,
+        &signer,
+        &["castle", "rotate", "--confirm", "rotate castle epoch"],
+    );
+    assert_eq!(code(&malformed), 2, "{}", stderr(&malformed));
+
+    fs::write(&authority, &original).expect("restore authority");
+    fs::set_permissions(&authority, fs::Permissions::from_mode(0o644)).expect("chmod");
+    let insecure = run(
+        &vault,
+        &signer,
+        &["castle", "rotate", "--confirm", "rotate castle epoch"],
+    );
+    assert_eq!(code(&insecure), 2, "{}", stderr(&insecure));
+
+    let target = dir.path().join("authority-target.json");
+    fs::write(&target, &original).expect("target authority");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).expect("chmod target");
+    fs::remove_file(&authority).expect("remove authority");
+    std::os::unix::fs::symlink(&target, &authority).expect("authority symlink");
+    let linked = run(
+        &vault,
+        &signer,
+        &["castle", "rotate", "--confirm", "rotate castle epoch"],
+    );
+    assert_eq!(code(&linked), 2, "{}", stderr(&linked));
+
+    fs::remove_file(&authority).expect("remove symlink");
+    fs::write(&authority, &original).expect("restore authority");
+    fs::set_permissions(&authority, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let restored = run(
+        &vault,
+        &signer,
+        &["castle", "rotate", "--confirm", "rotate castle epoch"],
+    );
+    assert_eq!(code(&restored), 0, "{}", stderr(&restored));
+}
+
+#[test]
+fn v1_signer_tak_seed_is_a_legacy_fallback_only() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let authority = authority_path(&signer);
+    let authority_value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&authority).expect("authority")).expect("authority json");
+    let tak_seed = authority_value["takSeed"].as_str().expect("tak seed");
+
+    let mut signer_value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&signer).expect("signer")).expect("signer json");
+    signer_value["version"] = json!(1);
+    signer_value["takSeed"] = json!(tak_seed);
+    write_private_json(&signer, &signer_value);
+    fs::remove_file(&authority).expect("remove authority file");
+
+    let rotate = run(
+        &vault,
+        &signer,
+        &["castle", "rotate", "--confirm", "rotate castle epoch"],
+    );
+    assert_eq!(code(&rotate), 0, "{}", stderr(&rotate));
+    assert!(
+        stderr(&rotate).contains("legacy"),
+        "v1 fallback must warn: {}",
+        stderr(&rotate)
+    );
+
+    let backup = dir.path().join("legacy-backup");
+    let manifest = dir.path().join("legacy-manifest.json");
+    let evidence = dir.path().join("legacy-evidence.json");
+    let backup_output = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "create",
+            "--dest",
+            backup.to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+            "--evidence",
+            evidence.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&backup_output), 0, "{}", stderr(&backup_output));
+    assert!(stderr(&backup_output).contains("legacy"));
+}
+
+#[test]
+fn v2_signer_with_a_colocated_tak_seed_is_rejected() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let authority = authority_path(&signer);
+    let authority_value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&authority).expect("authority")).expect("authority json");
+    let tak_seed = authority_value["takSeed"].as_str().expect("tak seed");
+    let mut signer_value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&signer).expect("signer")).expect("signer json");
+    signer_value["takSeed"] = json!(tak_seed);
+    write_private_json(&signer, &signer_value);
+    fs::remove_file(&authority).expect("remove authority");
+
+    let rotate = run(
+        &vault,
+        &signer,
+        &["castle", "rotate", "--confirm", "rotate castle epoch"],
+    );
+    assert_eq!(code(&rotate), 2, "{}", stderr(&rotate));
+    assert!(
+        stderr(&rotate).contains("must not contain a TAK seed"),
+        "{}",
+        stderr(&rotate)
+    );
+}
+
+#[test]
+fn authority_out_and_authority_file_override_the_default_path() {
+    let dir = TestDir::new();
+    let custom = dir.path().join("offline-authority.json");
+    let (vault, signer, mut command) = init_command(&dir, "https://example.invalid");
+    command.arg("--authority-out").arg(&custom).args([
+        "--allow-placeholder-namespace",
+        "--storage",
+        "public",
+    ]);
+    let output = command.output().expect("run init");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("init report");
+    assert_eq!(
+        report["authorityFile"].as_str(),
+        Some(custom.to_str().expect("custom authority"))
+    );
+    assert!(custom.is_file());
+    assert!(!authority_path(&signer).exists());
+
+    let missing_default = run(
+        &vault,
+        &signer,
+        &["castle", "rotate", "--confirm", "rotate castle epoch"],
+    );
+    assert_eq!(code(&missing_default), 2, "{}", stderr(&missing_default));
+
+    let rotate = run_with_authority(
+        &vault,
+        &signer,
+        &custom,
+        &["castle", "rotate", "--confirm", "rotate castle epoch"],
+    );
+    assert_eq!(code(&rotate), 0, "{}", stderr(&rotate));
+
+    let checkpoint = run_with_authority(
+        &vault,
+        &signer,
+        &custom,
+        &["vault", "checkpoint", "--zone", "town"],
+    );
+    assert_eq!(code(&checkpoint), 0, "{}", stderr(&checkpoint));
+
+    let backup = dir.path().join("override-backup");
+    let manifest = dir.path().join("override-manifest.json");
+    let evidence = dir.path().join("override-evidence.json");
+    let backup_output = run_with_authority(
+        &vault,
+        &signer,
+        &custom,
+        &[
+            "backup",
+            "create",
+            "--dest",
+            backup.to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+            "--evidence",
+            evidence.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&backup_output), 0, "{}", stderr(&backup_output));
+
+    let payload = dir.path().join("override-payload.json");
+    write_private_payload(
+        &payload,
+        br#"{"$type":"dev.keytog.note","text":"override"}"#,
+    );
+    let routine = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&routine), 0, "{}", stderr(&routine));
+}
+
+#[test]
+fn town_checkpoint_dry_run_does_not_require_the_authority_file() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let authority = authority_path(&signer);
+    let authority_bytes = fs::read(&authority).expect("authority bytes");
+    fs::remove_file(&authority).expect("remove authority");
+
+    let dry_run = keytog()
+        .arg("--dry-run")
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&signer)
+        .args(["vault", "checkpoint", "--zone", "town"])
+        .output()
+        .expect("dry-run checkpoint");
+    assert_eq!(code(&dry_run), 0, "{}", stderr(&dry_run));
+
+    let real = run(&vault, &signer, &["vault", "checkpoint", "--zone", "town"]);
+    assert_eq!(code(&real), 2, "{}", stderr(&real));
+
+    fs::write(&authority, authority_bytes).expect("restore authority");
+    fs::set_permissions(&authority, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let real = run(&vault, &signer, &["vault", "checkpoint", "--zone", "town"]);
+    assert_eq!(code(&real), 0, "{}", stderr(&real));
 }
 
 #[test]
@@ -4119,8 +4646,12 @@ fn restore_does_not_delete_another_operations_predictable_checkpoint() {
         .expect("spawn gated keytog");
 
     let mut pid_text = String::new();
-    for _ in 0..500 {
-        if let Ok(text) = fs::read_to_string(&pidfile) {
+    // Parallel CLI suites spawn many short-lived processes; the shell creates
+    // the file before writing the PID, so ignore the empty intermediate state.
+    for _ in 0..3000 {
+        if let Ok(text) = fs::read_to_string(&pidfile)
+            && !text.trim().is_empty()
+        {
             pid_text = text;
             break;
         }

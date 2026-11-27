@@ -1,7 +1,7 @@
 //! Shared vault session: pinned config, signer keys, local adapter, and
 //! checkpoint stores. Keys are unwrapped only from verified envelopes.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use keytog_atproto::{
     CastleLoadLimits, CastleState, FileAnchorPublisher, FileCastleHeadStore, FileKeepHeadStore,
@@ -13,7 +13,9 @@ use keytog_core::castle::{
 use keytog_core::keep::{KeepTrustPin, Kenvelope};
 use keytog_core::keys::{EpochKey, XWingPublicKey};
 use keytog_core::town::{PublisherSigningKey, TakSigningKey, TownTrustPin, TownWriter};
+use zeroize::Zeroizing;
 
+use crate::authority::AuthorityFile;
 use crate::error::CliError;
 use crate::signer::SignerFile;
 use crate::vault::{VaultConfig, decode_pk_recovery};
@@ -38,8 +40,9 @@ pub struct VaultSession {
     pub town_pin: TownTrustPin,
     /// Pinned Keep identity.
     pub keep_pin: KeepTrustPin,
-    /// TAK signing key.
-    pub tak: TakSigningKey,
+    /// Path to the offline Town authority file. The file is read only on
+    /// demand by [`Self::tak`] and [`Self::evidence_key`].
+    pub authority_path: PathBuf,
     /// Publisher signing key.
     pub publisher: PublisherSigningKey,
     /// Principal device signing key.
@@ -194,9 +197,10 @@ impl VaultSession {
     pub async fn open(
         config: VaultConfig,
         signer_path: &Path,
+        authority_path: &Path,
         production: bool,
     ) -> Result<Self, CliError> {
-        Self::open_with_mode(config, signer_path, production, true).await
+        Self::open_with_mode(config, signer_path, authority_path, production, true).await
     }
 
     /// Opens every local store for a read-only command.
@@ -212,14 +216,16 @@ impl VaultSession {
     pub async fn open_read_only(
         config: VaultConfig,
         signer_path: &Path,
+        authority_path: &Path,
         production: bool,
     ) -> Result<Self, CliError> {
-        Self::open_with_mode(config, signer_path, production, false).await
+        Self::open_with_mode(config, signer_path, authority_path, production, false).await
     }
 
     async fn open_with_mode(
         config: VaultConfig,
         signer_path: &Path,
+        authority_path: &Path,
         production: bool,
         mutating: bool,
     ) -> Result<Self, CliError> {
@@ -238,7 +244,6 @@ impl VaultSession {
         }
         let (town_pin, keep_pin) = pins(&config)?;
         let stores = open_stores(&config, &town_pin, &keep_pin).await?;
-        let tak = signer.tak()?;
         let publisher = signer.publisher()?;
         let wrap = signer.device_wrap()?;
         Ok(Self {
@@ -251,11 +256,94 @@ impl VaultSession {
             keep_index_store: stores.keep_index_store,
             town_pin,
             keep_pin,
-            tak,
+            authority_path: authority_path.to_path_buf(),
             publisher,
             device,
             wrap,
         })
+    }
+
+    /// Loads the TAK from the offline authority file.
+    ///
+    /// The file is read on demand, so routine operations work without it. A
+    /// version-1 signer carrying a legacy TAK seed is accepted only when the
+    /// authority file is absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] with exit code `config` when the authority file is
+    /// missing, unsafe, malformed, unsupported, or does not match the pinned
+    /// TAK DID.
+    pub fn tak(&self) -> Result<TakSigningKey, CliError> {
+        if let Some(authority) = self.authority_file()? {
+            let tak = authority.tak()?;
+            self.ensure_tak_matches(&tak)?;
+            return Ok(tak);
+        }
+        if let Some(legacy) = self.signer.legacy_tak() {
+            self.warn_legacy_fallback();
+            let tak = legacy?;
+            self.ensure_tak_matches(&tak)?;
+            return Ok(tak);
+        }
+        Err(self.missing_authority())
+    }
+
+    /// Derives the backup evidence key from the offline TAK.
+    ///
+    /// The authority file is read on demand. A version-1 signer fallback is
+    /// used only when the authority file is absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] with exit code `config` when the authority file is
+    /// missing, unsafe, malformed, unsupported, or does not match the pinned
+    /// TAK DID.
+    pub fn evidence_key(&self) -> Result<Zeroizing<[u8; 32]>, CliError> {
+        if let Some(authority) = self.authority_file()? {
+            let tak = authority.tak()?;
+            self.ensure_tak_matches(&tak)?;
+            return authority.evidence_key();
+        }
+        if let Some(legacy) = self.signer.legacy_tak() {
+            self.warn_legacy_fallback();
+            let tak = legacy?;
+            self.ensure_tak_matches(&tak)?;
+            if let Some(key) = self.signer.legacy_evidence_key() {
+                return key;
+            }
+        }
+        Err(self.missing_authority())
+    }
+
+    fn authority_file(&self) -> Result<Option<AuthorityFile>, CliError> {
+        match std::fs::symlink_metadata(&self.authority_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            _ => Ok(Some(AuthorityFile::read(&self.authority_path)?)),
+        }
+    }
+
+    fn ensure_tak_matches(&self, tak: &TakSigningKey) -> Result<(), CliError> {
+        if tak.did_key() != self.config.tak_did_key {
+            return Err(CliError::config(
+                "authority TAK does not match the vault pin",
+            ));
+        }
+        Ok(())
+    }
+
+    fn warn_legacy_fallback(&self) {
+        eprintln!(
+            "keytog: warning: using the legacy TAK seed from the v1 signer file; move it to the offline authority file {}",
+            self.authority_path.display()
+        );
+    }
+
+    fn missing_authority(&self) -> CliError {
+        CliError::config(format!(
+            "Town authority file is missing; pass --authority-file or restore {}",
+            self.authority_path.display()
+        ))
     }
 
     /// Creates a Town writer bound to the current verified manifest.

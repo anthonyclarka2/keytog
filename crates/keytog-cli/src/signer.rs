@@ -1,8 +1,11 @@
-//! Protected signer-key file for Town, Castle, and Keep operations.
+//! Protected online signer-key file for Town, Castle, and Keep operations.
 //!
-//! The file is owner-only JSON holding 32-byte seeds encoded as standard
-//! base64 plus the canonical Castle/Keep identifiers created during
-//! `vault init`. `Debug` never renders seed material.
+//! Version 2 is owner-only JSON holding the Publisher and principal-device
+//! seeds encoded as standard base64 plus the canonical Castle/Keep identifiers
+//! created during `vault init`. The offline Town Authentication Key lives in a
+//! separate [`crate::authority::AuthorityFile`]. A version-1 file may still
+//! carry a legacy TAK seed for migration; version 2 never does. `Debug` never
+//! renders seed material.
 
 use std::fmt;
 use std::path::Path;
@@ -13,23 +16,29 @@ use keytog_core::town::{PublisherSigningKey, TakSigningKey};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::authority::{decode_seed, evidence_key_from_seed};
 use crate::error::CliError;
 use crate::vault::{
     SIGNER_FILE_LIMIT, encode_base64, read_owner_only_bounded, write_new_owner_only,
 };
 
 /// Version of the signer-key file.
-pub const SIGNER_VERSION: u32 = 1;
+pub const SIGNER_VERSION: u32 = 2;
+
+/// Version-1 signer file accepted for migration.
+pub const LEGACY_SIGNER_VERSION: u32 = 1;
+
 const BASE64: data_encoding::Encoding = data_encoding::BASE64;
 
-/// Owner-only signer key material.
+/// Owner-only online signer key material.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SignerFile {
     /// Format version.
     pub version: u32,
-    /// TAK signing seed.
-    pub tak_seed: Zeroizing<String>,
+    /// Legacy TAK signing seed. Present only in migrated version-1 files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tak_seed: Option<Zeroizing<String>>,
     /// Publisher signing seed.
     pub publisher_seed: Zeroizing<String>,
     /// Principal device signing seed.
@@ -49,7 +58,7 @@ impl fmt::Debug for SignerFile {
         formatter
             .debug_struct("SignerFile")
             .field("version", &self.version)
-            .field("tak_seed", &"[redacted]")
+            .field("legacy_tak", &self.tak_seed.is_some())
             .field("publisher_seed", &"[redacted]")
             .field("device_signing_seed", &"[redacted]")
             .field("device_wrap_seed", &"[redacted]")
@@ -61,13 +70,13 @@ impl fmt::Debug for SignerFile {
 }
 
 impl SignerFile {
-    /// Generates a fresh signer file.
+    /// Generates a fresh version-2 signer file without a TAK seed.
     ///
     /// # Errors
     ///
     /// Returns [`CliError`] when the OS CSPRNG or identifier generation fails.
     pub fn generate() -> Result<Self, CliError> {
-        let mut seeds = Zeroizing::new([[0u8; 32]; 4]);
+        let mut seeds = Zeroizing::new([[0u8; 32]; 3]);
         for seed in &mut *seeds {
             getrandom::fill(seed.as_mut_slice())
                 .map_err(|_| CliError::internal("operating-system entropy is unavailable"))?;
@@ -80,10 +89,10 @@ impl SignerFile {
             .map_err(|_| CliError::internal("operating-system entropy is unavailable"))?;
         Ok(Self {
             version: SIGNER_VERSION,
-            tak_seed: Zeroizing::new(encode_base64(&seeds[0])),
-            publisher_seed: Zeroizing::new(encode_base64(&seeds[1])),
-            device_signing_seed: Zeroizing::new(encode_base64(&seeds[2])),
-            device_wrap_seed: Zeroizing::new(encode_base64(&seeds[3])),
+            tak_seed: None,
+            publisher_seed: Zeroizing::new(encode_base64(&seeds[0])),
+            device_signing_seed: Zeroizing::new(encode_base64(&seeds[1])),
+            device_wrap_seed: Zeroizing::new(encode_base64(&seeds[2])),
             castle_member_id: castle_member_id.to_text(),
             castle_device_id: castle_device_id.to_text(),
             keep_device_id: keep_device_id.to_text(),
@@ -92,6 +101,10 @@ impl SignerFile {
 
     /// Reads and validates an owner-only signer file.
     ///
+    /// Accepts format version 1 for migration. A version-2 file carrying a
+    /// `takSeed` is rejected so the offline authority key cannot be re-colocated
+    /// with online credentials.
+    ///
     /// # Errors
     ///
     /// Returns [`CliError`] for an unsafe, malformed, or unsupported file.
@@ -99,8 +112,16 @@ impl SignerFile {
         let bytes = read_owner_only_bounded(path, "signer file", SIGNER_FILE_LIMIT)?;
         let signer: Self = serde_json::from_slice(bytes.as_slice())
             .map_err(|_| CliError::config("malformed signer file"))?;
-        if signer.version != SIGNER_VERSION {
-            return Err(CliError::config("unsupported signer file version"));
+        match signer.version {
+            SIGNER_VERSION => {
+                if signer.tak_seed.is_some() {
+                    return Err(CliError::config(
+                        "version 2 signer file must not contain a TAK seed",
+                    ));
+                }
+            }
+            LEGACY_SIGNER_VERSION => {}
+            _ => return Err(CliError::config("unsupported signer file version")),
         }
         signer.castle_member()?;
         signer.castle_device()?;
@@ -112,40 +133,49 @@ impl SignerFile {
     ///
     /// # Errors
     ///
-    /// Returns [`CliError`] on an existing path or I/O failure.
+    /// Returns [`CliError`] on an existing path, an unsupported version, or an
+    /// I/O failure.
     pub fn write_new(&self, path: &Path) -> Result<(), CliError> {
+        match self.version {
+            SIGNER_VERSION if self.tak_seed.is_none() => {}
+            LEGACY_SIGNER_VERSION => {}
+            SIGNER_VERSION => {
+                return Err(CliError::config(
+                    "version 2 signer file must not contain a TAK seed",
+                ));
+            }
+            _ => return Err(CliError::config("unsupported signer file version")),
+        }
         let mut bytes = Zeroizing::new(serde_json::to_vec_pretty(self)?);
         bytes.push(b'\n');
         write_new_owner_only(path, bytes.as_slice(), "signer file")
     }
 
-    /// Returns the TAK signing key.
+    /// Returns the legacy version-1 TAK key, when present.
+    ///
+    /// This is the migration fallback for a vault whose authority file has not
+    /// yet been created. Version-2 files always return `None`.
     ///
     /// # Errors
     ///
-    /// Returns [`CliError`] for malformed seed material.
-    pub fn tak(&self) -> Result<TakSigningKey, CliError> {
-        TakSigningKey::from_seed(&*self.seed(self.tak_seed.as_str(), "takSeed")?)
-            .map_err(|_| CliError::config("invalid TAK seed"))
+    /// Returns [`CliError`] for malformed legacy seed material.
+    pub(crate) fn legacy_tak(&self) -> Option<Result<TakSigningKey, CliError>> {
+        self.tak_seed.as_ref().map(|seed| {
+            decode_seed(seed.as_str()).and_then(|seed| {
+                TakSigningKey::from_seed(&seed).map_err(|_| CliError::config("invalid TAK seed"))
+            })
+        })
     }
 
-    /// Derives the backup evidence key from the TAK seed.
-    ///
-    /// HKDF-SHA-256 with the [`keytog_core::backup::EVIDENCE_DOMAIN`] info
-    /// string separates this key from every signing use of the TAK. The seed
-    /// itself never leaves [`Self::seed`], and the derived key is zeroizing.
+    /// Derives the backup evidence key from a legacy version-1 TAK seed.
     ///
     /// # Errors
     ///
-    /// Returns [`CliError`] for malformed seed material or a failed HKDF
-    /// expansion.
-    pub fn evidence_key(&self) -> Result<Zeroizing<[u8; 32]>, CliError> {
-        let seed = self.seed(self.tak_seed.as_str(), "takSeed")?;
-        let hkdf = hkdf::Hkdf::<sha2::Sha256>::new(None, &*seed);
-        let mut key = Zeroizing::new([0u8; 32]);
-        hkdf.expand(keytog_core::backup::EVIDENCE_DOMAIN, &mut *key)
-            .map_err(|_| CliError::internal("evidence key derivation failed"))?;
-        Ok(key)
+    /// Returns [`CliError`] for malformed legacy seed material.
+    pub(crate) fn legacy_evidence_key(&self) -> Option<Result<Zeroizing<[u8; 32]>, CliError>> {
+        self.tak_seed
+            .as_ref()
+            .map(|seed| decode_seed(seed.as_str()).and_then(|seed| evidence_key_from_seed(&seed)))
     }
 
     /// Returns the Publisher signing key.
@@ -231,43 +261,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generated_file_round_trips_ids_and_seeds() {
+    fn generated_v2_file_has_no_tak_and_round_trips_ids_and_seeds() {
         let signer = SignerFile::generate().expect("generate");
         assert_eq!(signer.version, SIGNER_VERSION);
+        assert!(signer.tak_seed.is_none());
         let text = signer.castle_member_id.as_str().to_string();
         assert_eq!(signer.castle_member().expect("member").to_text(), text);
-        assert!(signer.tak().is_ok());
         assert!(signer.device_wrap().is_ok());
-    }
-
-    #[test]
-    fn signer_file_round_trips_zeroizing_seed_fields() {
-        let signer = SignerFile::generate().expect("generate");
         let json = serde_json::to_vec(&signer).expect("serialize");
+        assert!(
+            !String::from_utf8_lossy(&json).contains("takSeed"),
+            "v2 serialization must omit takSeed"
+        );
         let read: SignerFile = serde_json::from_slice(&json).expect("deserialize");
-        assert_eq!(read.tak_seed.as_str(), signer.tak_seed.as_str());
+        assert!(read.tak_seed.is_none());
         assert_eq!(
             read.device_signing_seed.as_str(),
             signer.device_signing_seed.as_str()
         );
-        assert!(read.tak().is_ok());
         assert!(read.device_wrap().is_ok());
     }
 
     #[test]
-    fn evidence_key_derivation_is_pinned_and_domain_separated() {
+    fn v1_tak_seed_remains_a_legacy_fallback() {
         let mut signer = SignerFile::generate().expect("generate");
-        signer.tak_seed = Zeroizing::new(encode_base64(&[0x5A; 32]));
-        let key = signer.evidence_key().expect("evidence key");
-        // Regression pin for the HKDF-SHA-256 derivation with
-        // `keytog/evidence/v1`. Changing the KDF or domain must bump the
-        // evidence format.
+        signer.version = LEGACY_SIGNER_VERSION;
+        signer.tak_seed = Some(Zeroizing::new(encode_base64(&[0x5A; 32])));
+        let json = serde_json::to_vec(&signer).expect("serialize");
+        let read: SignerFile = serde_json::from_slice(&json).expect("deserialize");
+        let tak = read.legacy_tak().expect("legacy seed").expect("legacy TAK");
+        let key = read
+            .legacy_evidence_key()
+            .expect("legacy seed")
+            .expect("legacy evidence key");
         assert_eq!(
             data_encoding::HEXLOWER.encode(&*key),
             "d7df5b58ba24bbad1968e044f71062006ca7a1750aba4d73d921c7c4c711c38a"
         );
-        let other = SignerFile::generate().expect("generate");
-        assert_ne!(*key, *other.evidence_key().expect("other evidence key"));
+        assert!(tak.did_key().starts_with("did:key:"));
+    }
+
+    #[test]
+    fn v2_file_rejects_a_colocated_tak_seed() {
+        let mut signer = SignerFile::generate().expect("generate");
+        signer.tak_seed = Some(Zeroizing::new(encode_base64(&[0x5A; 32])));
+        assert!(signer.write_new(Path::new("/nonexistent")).is_err());
     }
 
     #[test]
@@ -275,12 +313,15 @@ mod tests {
         let signer = SignerFile::generate().expect("generate");
         let debug = format!("{signer:?}");
         for seed in [
-            signer.tak_seed.as_str(),
             signer.publisher_seed.as_str(),
             signer.device_signing_seed.as_str(),
             signer.device_wrap_seed.as_str(),
         ] {
             assert!(!debug.contains(seed), "debug output leaked a seed");
         }
+        let mut legacy = SignerFile::generate().expect("generate");
+        legacy.tak_seed = Some(Zeroizing::new(encode_base64(&[0x5A; 32])));
+        let debug = format!("{legacy:?}");
+        assert!(!debug.contains("WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo="));
     }
 }

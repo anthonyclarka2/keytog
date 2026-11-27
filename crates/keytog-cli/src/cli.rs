@@ -57,6 +57,10 @@ pub struct Cli {
     /// Protected signer-key file used by Town, Castle, and Keep operations.
     #[arg(long, global = true, value_name = "PATH")]
     pub signer_file: Option<PathBuf>,
+    /// Protected offline Town authority-key file. Defaults to
+    /// `<signer-file>.authority.json` beside the signer file.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub authority_file: Option<PathBuf>,
     /// Protected app-password file used only for public PDS sessions.
     #[arg(long, global = true, value_name = "PATH")]
     pub app_password_file: Option<PathBuf>,
@@ -207,6 +211,10 @@ pub struct VaultInitArgs {
     /// Protected recovery-share output directory.
     #[arg(long)]
     pub share_dir: PathBuf,
+    /// Protected offline Town authority-key output. Defaults to
+    /// `<signer-file>.authority.json` beside the signer file.
+    #[arg(long)]
+    pub authority_out: Option<PathBuf>,
     /// Recovery threshold.
     #[arg(long, default_value_t = 3)]
     pub recovery_threshold: u8,
