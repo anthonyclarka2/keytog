@@ -12,11 +12,10 @@ use async_trait::async_trait;
 use keytog_core::castle::{CastleError, CastleHead};
 use keytog_core::town::TownTrustPin;
 use serde::{Deserialize, Serialize};
-use tokio::fs::OpenOptions;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
-use crate::anchor_store::{ensure_directory, set_owner_only, sync_directory};
+use crate::append_log;
+use crate::lock::{FileLock, lock_path_for};
 use crate::storage::StorageError;
 
 /// Maximum bytes read from the local Castle checkpoint.
@@ -98,6 +97,9 @@ pub trait CastleHeadStore: Send + Sync {
 pub struct FileCastleHeadStore {
     path: PathBuf,
     lock: Mutex<()>,
+    // Held for the lifetime of the store; dropping it releases the lock.
+    #[allow(dead_code)]
+    file_lock: FileLock,
     trust_pin: TownTrustPin,
 }
 
@@ -107,41 +109,23 @@ impl FileCastleHeadStore {
     /// The file is created owner-only on Unix, opened with `O_NOFOLLOW`, and
     /// fsynced on append. Every stored head is verified against `trust_pin`
     /// before use. A malformed line fails closed; a torn final line is ignored
-    /// on read and repaired before the next append.
+    /// on read and repaired before the next append. The store holds an
+    /// exclusive interprocess [`FileLock`] on `<path>.lock` for its whole
+    /// lifetime.
     ///
     /// # Errors
     ///
     /// Returns [`StorageError::InvalidPath`] when the parent or file is a
-    /// symlink, and the usual I/O errors otherwise.
+    /// symlink, [`StorageError::Conflict`] when another store holds the lock,
+    /// and the usual I/O errors otherwise.
     pub async fn open(path: &Path, trust_pin: &TownTrustPin) -> Result<Self, StorageError> {
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        ensure_directory(parent).await?;
-        match tokio::fs::symlink_metadata(path).await {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() || !metadata.is_file() {
-                    return Err(StorageError::InvalidPath);
-                }
-                set_owner_only(path).await?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let mut options = OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-                }
-                let file = options.open(path).await?;
-                file.sync_all().await?;
-                sync_directory(parent).await?;
-            }
-            Err(error) => return Err(error.into()),
-        }
+        append_log::ensure_parent(path).await?;
+        let file_lock = FileLock::acquire(&lock_path_for(path))?;
+        append_log::open_or_create(path).await?;
         Ok(Self {
             path: path.to_path_buf(),
             lock: Mutex::new(()),
+            file_lock,
             trust_pin: trust_pin.clone(),
         })
     }
@@ -155,34 +139,9 @@ impl FileCastleHeadStore {
     /// [`MAX_CASTLE_HEAD_LOG_BYTES`], and Castle sequence errors for rollback,
     /// equivocation, or an epoch regression.
     pub async fn heads(&self, vault_id: &str) -> Result<Vec<StoredCastleHead>, StorageError> {
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = match options.open(&self.path).await {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
-        let mut bytes = Vec::new();
-        (&mut file)
-            .take(MAX_CASTLE_HEAD_LOG_BYTES.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .await?;
-        if bytes.len() as u64 > MAX_CASTLE_HEAD_LOG_BYTES {
-            return Err(StorageError::ResourceLimit);
-        }
-        let text = String::from_utf8(bytes).map_err(|_| StorageError::MalformedArchive)?;
-        // A crash during append can leave a final line without its newline. It
-        // was never acknowledged, so ignore it on read; append repairs it.
-        let complete = match text.rfind('\n') {
-            Some(index) => &text[..=index],
-            None => "",
-        };
+        let text = append_log::read_complete(&self.path, MAX_CASTLE_HEAD_LOG_BYTES).await?;
         let mut heads: Vec<StoredCastleHead> = Vec::new();
-        for line in complete.lines() {
+        for line in text.lines() {
             if line.trim().is_empty() {
                 continue;
             }
@@ -211,36 +170,7 @@ impl FileCastleHeadStore {
     }
 
     async fn repair_partial_line(&self) -> Result<(), StorageError> {
-        let mut options = OpenOptions::new();
-        options.read(true).write(true);
-        #[cfg(unix)]
-        {
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = match options.open(&self.path).await {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        let mut bytes = Vec::new();
-        (&mut file)
-            .take(MAX_CASTLE_HEAD_LOG_BYTES.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .await?;
-        if bytes.len() as u64 > MAX_CASTLE_HEAD_LOG_BYTES {
-            return Err(StorageError::ResourceLimit);
-        }
-        if bytes.last() == Some(&b'\n') {
-            return Ok(());
-        }
-        let complete_len = bytes
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .map_or(0, |index| index + 1);
-        file.set_len(complete_len as u64).await?;
-        file.sync_all().await?;
-        sync_directory(self.path.parent().ok_or(StorageError::InvalidPath)?).await?;
-        Ok(())
+        append_log::repair_partial_line(&self.path, MAX_CASTLE_HEAD_LOG_BYTES).await
     }
 }
 
@@ -286,16 +216,7 @@ impl CastleHeadStore for FileCastleHeadStore {
         }
         let mut line = serde_json::to_vec(head)?;
         line.push(b'\n');
-        let mut options = OpenOptions::new();
-        options.append(true);
-        #[cfg(unix)]
-        {
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = options.open(&self.path).await?;
-        file.write_all(&line).await?;
-        file.sync_all().await?;
-        Ok(())
+        append_log::append_line(&self.path, &line, MAX_CASTLE_HEAD_LOG_BYTES).await
     }
 
     async fn latest(&self, vault_id: &str) -> Result<Option<StoredCastleHead>, StorageError> {
@@ -480,6 +401,44 @@ mod tests {
         assert_eq!(
             store.heads(vault_text(&castle)).await.expect("heads").len(),
             2
+        );
+    }
+
+    #[tokio::test]
+    async fn a_torn_multi_byte_tail_still_reads() {
+        let dir = TestDir::new();
+        let path = dir.0.join("castle-heads.jsonl");
+        let castle = castle();
+        let head = stored(&castle, castle.head.clone());
+        let store = FileCastleHeadStore::open(&path, &castle.pin)
+            .await
+            .expect("open");
+        store.append(&head).await.expect("append");
+        drop(store);
+
+        let mut file = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .await
+            .expect("open torn");
+        tokio::io::AsyncWriteExt::write_all(&mut file, &[0xF0, 0x9F, 0x92])
+            .await
+            .expect("write torn");
+        tokio::io::AsyncWriteExt::flush(&mut file)
+            .await
+            .expect("flush torn");
+        drop(file);
+
+        let store = FileCastleHeadStore::open(&path, &castle.pin)
+            .await
+            .expect("reopen");
+        assert_eq!(
+            store
+                .heads(vault_text(&castle))
+                .await
+                .expect("a torn code point must not fail the read")
+                .len(),
+            1
         );
     }
 

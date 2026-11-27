@@ -174,6 +174,23 @@ impl TownRepository {
             .await
     }
 
+    /// Loads and verifies the singleton manifest and Town head without
+    /// scanning entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same manifest/head errors as [`Self::load`].
+    pub async fn read_state<A: StorageAdapter>(
+        adapter: &A,
+        trust_pin: &TownTrustPin,
+        limits: Option<&TownLoadLimits>,
+    ) -> Result<(TownManifest, TownHead), StorageError> {
+        let manifest = Self::read_manifest(adapter, trust_pin, limits).await?;
+        let head = Self::read_head(adapter, trust_pin, limits).await?;
+        TownVerifier::new(&manifest, &head, None, trust_pin).map_err(StorageError::Town)?;
+        Ok((manifest, head))
+    }
+
     /// Loads the manifest, head, every entry page, and the latest local anchor.
     ///
     /// # Errors

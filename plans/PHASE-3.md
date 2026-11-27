@@ -6,6 +6,10 @@
 auditor) and Seam 2 (`keytog-atproto` Castle repository, checkpoint, and session
 executor).
 
+## UI prototype follow-up
+
+The account access prototype uses the Castle member roster for the whole-Castle audience and distinguishes narrower item grants. See the [prototype plan](ROADMAP.md#account-access-prototype).
+
 ## Goal
 
 Implement the shared, encrypted Castle zone against an untrusted PDS:

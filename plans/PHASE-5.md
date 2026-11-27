@@ -1,63 +1,65 @@
 # Phase 5: Multi-Replica Sync, Spaces, Restore Drill, and CLI
 
-**Status:** Planned 2026-11-09. Pending execution.
-**Execution base:** the `dev` commit containing this plan; both worktrees start there.
-**Seams under test:** Seam 1 (`keytog-core` CAR verifier, backup inventory, CID/hash helpers), Seam 2 (`keytog-atproto` `SpacePdsAdapter`, `sync_replica`, locks, restore-drill harness), and the `keytog-cli` thin adapter (command surface, exit codes, config).
+**Status:** Planned 2026-11-09; revised 2026-11-22 after the file integrity and security review. Implementation 2026-11-23: 5.A1–5.A6, 5.B2, 5.B2b, 5.B3, 5.B4, 5.B5 (CAR + STAR paths), and the 5.B6 local drill are in `opencode-phase-5`; live Public/Space drills and the remaining hardening gates await credentials and the 2026-12-01 Public Beta profile.
+**Execution base:** `dev` containing this revised plan; both worktrees start there.
+**Seams under test:** Seam 1 (`keytog-core` CAR verifier, backup inventory, CID/hash helpers), Seam 2 (`keytog-atproto` `SpacePdsAdapter`, `backup_vault`, `restore_vault`, `sync_replica`, safe interprocess locks, restore-drill harness), and the `keytog-cli` thin adapter (command surface, exit codes, config).
+**State machines:** SM-25–SM-30 in `plans/STATE-MACHINES.md` (interprocess locks, backup, restore, Space credentials, CAR verification, and vault CLI session), plus replication publication (SM-48). See the [2026-11-22 review](REVIEW-2026-11-22-PHASE-5-INTEGRITY.md) and the [previous review](REVIEW-2026-11-18-PHASE-5-PLAN.md).
 
 ## Goal
 
-Close the ROADMAP Phase 5 criterion: full account deletion + restore drill from `LocalReplicaAdapter` reproduces all record/blob CIDs and decrypts a sample to matching hashes; CLI passes non-TTY/stdout/stderr/zeroize tests.
+Close the ROADMAP Phase 5 criterion: isolated source-loss drill from `LocalReplicaAdapter` reproduces all record/blob CIDs and decrypts a sample to matching hashes; CLI passes non-TTY/stdout/stderr/zeroize tests.
 
-- Multi-replica sync (R-1/R-2/R-3) via `sync_replica(source, dest)`: records pass plus a separate blob pass. The PDS (R-1) stays the least trusted replica; a second `PublicPdsAdapter`/`SpacePdsAdapter` is R-2; `LocalReplicaAdapter` is the R-3 principal mirror.
-- `SpacePdsAdapter` with full Space lifecycle.
-- CAR commit/MST verification of `sync.getRepo` before any "verified restore" claim.
-- Interprocess locks closing SM-7/SM-8.
+- Multi-replica sync (R-1/R-2/R-3) via `sync_replica`: trusted, revision-consistent source snapshot verification, followed by a **blob-before-record** transfer pass on `dest` (satisfying SPEC Rule B1 on PDS targets) and CAS record commits. The PDS (R-1) stays the least trusted replica; a second `PublicPdsAdapter`/`SpacePdsAdapter` is R-2; `LocalReplicaAdapter` is the R-3 principal mirror.
+- `SpacePdsAdapter` lifecycle and verified export for the profiles established by Q2.
+- CAR commit/MST verification of `sync.getRepo` (`verify_repo_car`) against a caller-supplied/resolved `#atproto` `RepoVerifyingKey` before any "verified restore" claim.
+- Safe interprocess locks (`std::fs::File::try_lock()` under `unsafe_code = "forbid"`) closing SM-7/SM-8/SM-22.
 - A shippable `keytog` CLI with full zone CRUD and a frozen exit-code contract.
 
 No new cryptographic primitive. One new dependency family: `clap` (CLI only).
 
-## Confirmed Phase 5 choices (2026-11-09)
+## Confirmed Phase 5 choices (2026-11-09, revised 2026-11-18)
 
 | Choice | Decision |
 | --- | --- |
-| CLI surface | **Full zone CRUD**, not MVP. `vault init`, Town publish/verify, Castle member/device/grant/revoke, Keep write/recover/shred, backup/restore, `doctor`/`status`. |
-| Spaces | **Full lifecycle** in `SpacePdsAdapter`: create, policy (`publicRead:false`, `publishMembers:false`), member add/remove, credential minting, space blob access. Existence of a Space never implies confidentiality. |
-| Anchoring | **Local only.** Local anchor/head/index checkpoints stay the freshness source. Rekor/RFC 3161/witness repos are deferred; CLI must surface `rollback_checked` and the phrase "local checkpoint, not an external witness". |
-| Tracks | **Two tracks** like Phases 2–4. Track A = CLI/config/backup-restore core; Track B = Space/sync/CAR verification. See `plans/PHASE-5-SPLIT.md`. |
-| Parser/config | **`clap` derive + JSON vault file**, owner-only. Secrets only via protected file or stdin, never argv/env. |
-| Restore gate | Restore refuses to overwrite a live replica. It restores into a fresh directory, verifies every record CID and blob raw CID, runs Town/Castle/Keep verifiers, verifies the CAR commit/MST, then decrypts a random sample per zone and compares plaintext hashes. Only then does it report success. |
-| Backup manifest | The backup carries a CID inventory (records + blobs) plus the existing encrypted indexes as the catalog. The manifest file is owner-only locally and is **never** uploaded to a PDS as a record. No new backup passphrase KDF. |
+| CLI surface | **Full zone CRUD**, not MVP. `vault init`, `vault checkpoint`, Town publish/verify/list, Castle write/add-member/add-device/revoke-member/revoke-device/rotate/grant/verify/list/read, Keep write/add-device/revoke-device/rotate/verify/list/read/recover/rebuild-index/shred, backup/restore/restore-drill, Space create/policy/members, `sync`, `doctor`, and `status`. |
+| Spaces | Full lifecycle is the target for a Q2-validated profile. Enable operations only when the tested profile proves their auth, policy and isolation contract. Encrypt private payloads before upload. |
+| Anchoring | **Local only.** Local anchor/head/index checkpoints stay the freshness source. Rekor/RFC 3161/witness repos are deferred; CLI must surface `rollback_checked` and the phrase `"Local checkpoint. Not an external witness."` |
+| Tracks | **Two tracks** cleanly separated by crate boundaries: Track A = `keytog-core` (`car`, `backup`) + `keytog-cli`; Track B = `keytog-atproto` (`lock`, `space`, `backup`, `sync`, `restore_drill`). See `plans/PHASE-5-SPLIT.md`. |
+| Parser/config | **`clap` 4.6.7 derive + JSON vault file**, owner-only (`0600`, `O_NOFOLLOW`). Secrets only via protected file or stdin, never argv/env. |
+| Restore gate & Rule B1 | Restore refuses to overwrite a non-empty replica (`conflict`). It restores into a fresh destination by uploading and raw-CID-verifying all referenced **blobs first** (Rule B1), then importing records in dependency order (staged records before singleton heads/manifests/indexes), re-reading and recomputing every record CID and blob raw CID from `dest`, running Town/Castle/Keep verifiers and auditors via `RestoreVerifyContext`, verifying the CAR commit/MST when `export_repo` bytes are involved, and decrypting a sample per populated private zone to compare plaintext SHA-256 hashes. Only then does it report success. |
+| Backup manifest | The backup carries a CID inventory (records `{collection, rkey, recordCid}` + blobs `{blobCid, size}`) plus the existing encrypted indexes (`CKP1`, `KBP1`, `KIP1`) as the catalog. The manifest file is owner-only locally, is **never** uploaded to a PDS as a record, and never contains plaintext hashes or filenames. No new backup passphrase KDF. Recovery also requires separately protected trust pins, freshness checkpoints, and usable key material. |
+| Interprocess locks | Per-resource safe lock files acquired via `std::fs::File::try_lock()` (`O_CREAT \| O_RDWR \| O_NOFOLLOW`, `0600` on Unix; zero `unsafe` code): `<replica_root>/.keytog-lock` acquired in `LocalReplicaAdapter::open` **before** reading metadata or running `recover_journal()`, and `<checkpoint_path>.lock` acquired in `open()` by `FileAnchorPublisher`, `FileCastleHeadStore`, `FileKeepHeadStore`, and `FileKeepIndexStore`. |
 
 ## Scope
 
 ### In scope
 
-- **CLI foundation** (before the first user-facing flow): explicit `--zone` on every zone command, `--dry-run` that runs all preflight (including signature/CID checks), typed-phrase confirmation for revoke/rotate/shred/restore (not `[y/N]`), stdout=data / stderr=diagnostics, no prompt when stdin is not a TTY, documented exit codes (below), error redaction (tokens redacted, control characters stripped, length-bounded), no secret in argv/env/logs/stdout.
-- **Vault config**: owner-only JSON vault file (`O_NOFOLLOW`, 0600 on Unix); `doctor` and `status` (expected DID, PDS URL, namespace placeholder block, vault ID, anchor age + `rollback_checked`, recovery set ID + holder list + last drill, backup last-verified + missing blobs, binary/format version, PDS-in-`rotationKeys` warning stub when a PLC query is available).
-- **`keytog-core`**: `VerifiedRepoCar` CAR verifier (header → commit signature → MST root → record CIDs, fail closed), backup inventory types, CID inventory + plaintext-hash sample helpers.
-- **`keytog-atproto`**: `SpacePdsAdapter` (full lifecycle), `sync_replica`, backup/restore engine, interprocess locks for replica + anchor/head/index stores, restore-drill harness.
-- **`keytog-cli`**: full CRUD wiring Town/Castle/Keep repositories, recovery ceremony, shred command, Space-vs-public choice prompt with the confidentiality caveat.
+- **CLI foundation** (before the first user-facing flow): explicit zone routing (`town`/`castle`/`keep` subcommands with `--zone` validation; `--zone` required on cross-zone commands like `vault checkpoint`), `--dry-run` that runs all preflight (including signature/CID checks), typed-phrase confirmation for revoke/rotate/shred/restore (not `[y/N]`), stdout=data / stderr=diagnostics, no prompt when stdin is not a TTY, documented exit codes (below), error redaction (tokens redacted, control characters stripped, length-bounded), no secret in argv/env/logs/stdout.
+- **Vault config**: owner-only JSON vault file (`O_NOFOLLOW`, `0600` on Unix); `doctor` and `status` (expected DID, PDS URL, namespace placeholder warning/block, vault ID, anchor/head/index age + `rollback_checked`, recovery set ID + threshold/count + holder list + last drill, backup last-verified + missing blobs, binary/format version, PDS-in-`rotationKeys` warning stub when a PLC query is available).
+- **`keytog-core`**: `VerifiedRepoCar` and `verify_repo_car` with `RepoVerifyingKey` (header → v3 commit map signature without mutating `"prev": null` → cycle-free, strictly ordered MST walk → record CIDs, fail closed), `BackupLimits`, `BackupManifest`, `RestoreReport`, `SyncReport`, and sample-hash helpers.
+- **`keytog-atproto`**: `StorageAdapter::{repository_did, vault_id}`, `SpacePdsAdapter` (full lifecycle), `backup_vault`, `restore_vault` (with `RestoreVerifyContext`), `sync_replica`, `export_repo_verified`, safe `FileLock` interprocess locks for replica + anchor/head/index stores, and the restore-drill harness.
+- **`keytog-cli`**: full CRUD wiring Town/Castle/Keep repositories and session executors (`CastleSessionExecutor`, `KeepSessionExecutor`), recovery ceremony, shred command, Space-vs-public choice prompt with the confidentiality caveat.
 
 ### Out of scope
 
-- S3/object-store R-2 backend (a second `PublicPdsAdapter` or `SpacePdsAdapter` is R-2 in Phase 5; S3 stays a follow-up).
+- S3/object-store R-2 backend (a second `PublicPdsAdapter` or `SpacePdsAdapter` is R-2 in Phase 5; `S3ReplicaAdapter` is Phase 6).
 - Background backup scheduler. Cadence stays caller-controlled.
-- Rekor/RFC 3161/witness repos, OAuth/DPoP (app-password Bearer only).
-- `pk_recovery` rotation/re-split, second vault per repository, `createSignedCommit`/`importRepo` migration promises (document as blocked; never claim client-signed migration on a hosted PDS).
-- Production `dev.keytog.*` replacement. Production writes stay blocked by convention until the namespace is replaced.
+- Rekor/RFC 3161/witness repos, OAuth/DPoP (app-password Bearer only in Phase 5; OAuth/DPoP is Phase 6).
+- `pk_recovery` rotation/re-split (Phase 6), second vault per repository, `createSignedCommit`/`importRepo` migration promises (document as blocked; never claim client-signed migration on a hosted PDS).
+- Production `dev.keytog.*` replacement. Pre-alpha vaults use `"namespace": "dev.keytog"` with a prominent warning; `--production` (or a non-`dev.keytog` namespace while the placeholder is compiled in) fails closed with exit code `2` (`config`).
 
 ## New dependencies and boundaries
 
-- Add `clap` 4 with `derive` to `keytog-cli` only. No `clap` in `keytog-core` or `keytog-atproto`.
-- No new cryptographic primitive and no new crypto crate. CAR verification stays on `atproto-dasl` (CAR/CID) + `p256` (low-S commit verification). Backup inventory reuses `tck-frame/v1`, `datamodel::record_cid`, `atproto_dasl::compute_raw_cid`, and existing epoch-wrap code.
+- Add `clap = { version = "4.6.7", features = ["derive"] }` and `keytog-atproto = { path = "crates/keytog-atproto" }` to `[workspace.dependencies]` in root `Cargo.toml` and wire them in `crates/keytog-cli/Cargo.toml` only. No `clap` in `keytog-core` or `keytog-atproto`.
+- No new cryptographic primitive and no new crypto crate. CAR verification stays on `atproto-dasl` (CAR/CID/DRISL) + `p256` (low-S commit verification for `0x1200` `p256-pub` repo keys; `0xe7` `secp256k1-pub` repo keys return `CarError::UnsupportedRepoKeyCurve` while `k256 0.13` remains blocked by `RUSTSEC-2026-0387`). Backup inventory reuses `tck-frame/v1`, `datamodel::record_cid`, `atproto_dasl::compute_raw_cid`, and existing epoch-wrap code.
 - `keytog-core` never imports `keytog-atproto` or `keytog-cli`. `keytog-cli` never implements crypto or storage itself; it parses args, reads inputs, invokes core + `StorageAdapter`, and formats output/exit codes.
-- `LocalReplicaAdapter` stores format version, vault ID, and repository DID; backup/restore must check them (`G4`) before any import and refuse on mismatch.
+- `StorageAdapter` retains `repository_did(&self) -> Option<&str>` and adds `vault_id(&self) -> Option<&str>`. `LocalReplicaAdapter` stores format version, vault ID, and repository DID; `backup_vault`, `restore_vault`, and `sync_replica` must check them (`G4`) before any write and refuse on mismatch.
 
 ## Core types and contracts
 
 ### Vault file
 
-Owner-only JSON (versioned). Pinned values come from `vault init`/enrollment, never from PDS responses:
+Owner-only JSON (versioned, `0600` on Unix, opened with `O_NOFOLLOW`). Pinned values come from `vault init`/enrollment, never from PDS responses:
 
 ```json
 {
@@ -65,292 +67,653 @@ Owner-only JSON (versioned). Pinned values come from `vault init`/enrollment, ne
   "vaultId": "0192f03a-7c8b-7000-8000-112233445566",
   "repositoryDid": "did:plc:…",
   "pdsUrl": "https://bsky.social",
+  "spaceDid": null,
   "namespace": "dev.keytog",
   "takDidKey": "did:key:…",
   "principalDeviceDidKey": "did:key:…",
-  "pkRecovery": "<hex-or-base64 XWing public key>",
+  "pkRecovery": "<standard base64 1216-byte XWing public key>",
   "replicaPath": "/abs/path/to/replica",
   "anchorPath": "/abs/path/to/anchors.jsonl",
   "castleCheckpointPath": "/abs/path/to/castle.head.jsonl",
   "keepCheckpointPath": "/abs/path/to/keep.head.jsonl",
-  "keepIndexPath": "/abs/path/to/keep.index.jsonl"
+  "keepIndexPath": "/abs/path/to/keep.index.jsonl",
+  "recoverySetId": "a1b2c3d4",
+  "recoveryThreshold": 3,
+  "recoveryShareCount": 5,
+  "recoveryHolders": ["offline-card-1", "offline-card-2", "offline-card-3", "offline-card-4", "offline-card-5"],
+  "lastRestoreDrillAt": null,
+  "lastBackupVerifiedAt": null,
+  "lastBackupManifestPath": null
 }
 ```
 
-Secrets (`appPassword`, `K_root`, shares, private keys) are never in the vault file. They are read from a protected file (0600, `O_NOFOLLOW`) or stdin into `Zeroizing` buffers. App passwords are never accepted via argv or environment variables.
+`pkRecovery` is canonically encoded as standard base64 (matching the `{"$bytes": "..."}` representation in `KeepHead`). Trust and key inputs must come from independent enrollment or recovery material. Secrets (`appPassword`, `K_root`, shares, private keys) are never stored in the vault file. They are read from a protected file (`0600`, `O_NOFOLLOW`) or stdin into `Zeroizing` buffers. App passwords and keys are never accepted via argv or environment variables.
 
 ### Exit-code contract (frozen)
 
 ```text
 0  success (operation completed and verified)
-1  usage (bad argv, unknown flag, missing required flag)
-2  config (missing/invalid vault file, namespace placeholder that blocks production writes, format-version mismatch)
-3  auth (wrong expected DID, bad token, dead session, redirect/HTTP violation)
-4  verification (bad signature/CID/AAD, attacker mutation rejected, rollback unchecked where checked is required)
-5  conflict (already-exists, swap_cid/CAS conflict, stale head)
+1  usage (bad argv, unknown flag, missing required flag, conflicting --zone, non-TTY without required flags)
+2  config (missing/invalid vault file, --production block on dev.keytog.* placeholder, format-version mismatch, vault/DID mismatch)
+3  auth (wrong expected DID, bad token, dead session, redirect/HTTP policy violation)
+4  verification (bad signature/CID/AAD, attacker mutation rejected, rollback unchecked where checked is required, malformed archive/CAR)
+5  conflict (already-exists, swap_cid/CAS conflict, stale head, active interprocess lock held)
 6  resource limit (page/blob/count/depth/node cap exceeded)
 7  not found (record/blob missing, backup manifest missing a blob)
 8  transport (XRPC/HTTP/timeout, PDS refused service)
 9  internal (invariant/canonicalization failure, unknown)
 ```
 
-Rules: data on stdout, diagnostics on stderr; no prompt when stdin is not a TTY (fail with `usage`); `--yes` skips confirmation prompts only, never verification; `--dry-run` exits 0 only when the real operation would pass preflight (including signature/CID checks) and never writes. Every command documents its codes in `--help`; tests pin the mapping.
+`StorageError` to `ExitCode` mapping rules:
+- `StorageError::RollbackUnchecked` (or unchecked-state rejection from `CastleState::require_checked` / `KeepState::require_checked`), `StorageError::CidMismatch`, `StorageError::SizeMismatch`, `StorageError::MimeNotGeneric`, `StorageError::MalformedArchive`, `StorageError::InvalidRecord`, and core signature/audit/AAD verification errors map to exit `4` (`verification`).
+- `StorageError::FormatVersionMismatch`, `StorageError::InvalidPath`, and vault/DID configuration mismatches map to exit `2` (`config`).
+- `StorageError::Auth` and non-loopback HTTP / redirect policy rejections map to exit `3` (`auth`).
+- `StorageError::AlreadyExists` and `StorageError::Conflict` (including `FileLock` contention) map to exit `5` (`conflict`).
+- `StorageError::ResourceLimit` maps to exit `6` (`resource limit`).
+- `StorageError::NotFound` maps to exit `7` (`not found`).
+- `StorageError::Http` and `StorageError::Xrpc` map to exit `8` (`transport`) except `status: 401 | 403` auth failures (`3`) and `status: 409 | 412` CAS conflicts (`5`).
 
-### Backup / restore engine (`keytog-atproto`)
+Rules: data on stdout, diagnostics on stderr; no prompt when stdin is not a TTY (fail with `usage` exit `1`); `--yes` skips ordinary confirmation prompts. Typed confirmation and verification remain mandatory where required; `--dry-run` exits `0` only when the real operation would pass preflight (including signature/CID checks) and makes no local or remote persistent changes, including store initialization, repair, checkpoint advances, credential-cache writes and lock-file creation. Every command documents its codes in `--help`; tests pin the mapping.
+
+### Backup / restore / sync engine (`keytog-core::backup` + `keytog-atproto::{backup,sync}`)
 
 ```rust
-pub struct BackupLimits { /* record, blob, byte, depth, node caps */ }
-pub struct BackupManifest { /* version, vaultId, repositoryDid, namespace,
-                               records[{collection, rkey, recordCid, epoch?,
-                                        objectId?}], blobs[{blobCid, size}] */ }
-pub struct RestoreReport { /* counts, verified sample hashes, rollback_checked,
-                              missing: Vec<MissingBlob> */ }
+// keytog-core::backup
+pub const VAULT_COLLECTIONS: [&str; 15] = [
+    "dev.keytog.manifest",
+    "dev.keytog.townHead",
+    "dev.keytog.entry",
+    "dev.keytog.castleHead",
+    "dev.keytog.cenvelope",
+    "dev.keytog.deviceEnvelope",
+    "dev.keytog.pukRotation",
+    "dev.keytog.castleEpochLink",
+    "dev.keytog.citem",
+    "dev.keytog.grant",
+    "dev.keytog.keepHead",
+    "dev.keytog.kenvelope",
+    "dev.keytog.keepEpochLink",
+    "dev.keytog.kitem",
+    "dev.keytog.keepIndex",
+];
+
+pub struct BackupLimits { /* per-entry and cumulative work, size and count limits */ }
+pub struct BackupRecordEntry { pub collection: String, pub rkey: String, pub record_cid: String }
+pub struct BackupBlobEntry { pub blob_cid: String, pub size: u64 }
+pub struct BackupManifest {
+    pub version: u32,
+    pub vault_id: String,
+    pub repository_did: String,
+    pub namespace: String,
+    pub records: Vec<BackupRecordEntry>,
+    pub blobs: Vec<BackupBlobEntry>,
+}
+pub struct VerifiedSample {
+    pub zone: ZoneId,
+    pub rkey: String,
+    pub object_id: String,
+    // Hash comparisons are private to the verifier.
+}
+pub struct RestoreReport {
+    pub records_restored: usize,
+    pub blobs_restored: usize,
+    pub town_rollback_checked: Option<bool>,
+    pub castle_rollback_checked: Option<bool>,
+    pub keep_rollback_checked: Option<bool>,
+    pub verified_samples: Vec<VerifiedSample>,
+    pub missing_blobs: Vec<String>,
+}
+pub struct SyncReport { pub records_synced: usize, pub blobs_synced: usize }
+
+// keytog-atproto::backup / sync
+// Conceptual inputs. Settle adapter and checkpoint APIs at the design gate.
+pub struct TransferVerifyContext<'a> { /* enrolled zones and placement,
+    independent trust pins, read-only freshness baselines */ }
+pub struct RestoreVerifyContext<'a> { /* transfer verification context,
+    protected key and sample evidence for each populated private zone */ }
 
 pub async fn backup_vault<A: StorageAdapter, B: StorageAdapter>(
-    source: &A, dest: &B, limits: &BackupLimits,
+    source: &A,
+    dest: &B,
+    verify_ctx: &TransferVerifyContext<'_>,
+    limits: &BackupLimits,
 ) -> Result<BackupManifest, StorageError>;
 
 pub async fn restore_vault<A: StorageAdapter, B: StorageAdapter>(
-    source: &A, dest: &B, manifest: &BackupManifest,
+    source: &A,
+    dest: &B,
+    manifest: &BackupManifest,
+    verify_ctx: &RestoreVerifyContext<'_>,
     limits: &BackupLimits,
 ) -> Result<RestoreReport, StorageError>;
 
 pub async fn sync_replica<A: StorageAdapter, B: StorageAdapter>(
-    source: &A, dest: &B, limits: &BackupLimits,
+    source: &A,
+    dest: &B,
+    verify_ctx: &TransferVerifyContext<'_>,
+    limits: &BackupLimits,
 ) -> Result<SyncReport, StorageError>;
 ```
 
-Backup is two passes, mirroring SPEC §13.3: (1) records pass (enumerate `list_records` per collection, verify each record CID, stream into dest journals), then (2) blob pass (enumerate referenced `BlobRef`s from every record, fetch each blob once, verify raw CID, upload to dest). A records-only backup is incomplete and must fail the manifest's blob check (`G2`). The CAR contains no blobs; the blob pass is mandatory and tested separately.
+### Transfer safety contract (5.B4)
 
-Restore is the mirror: fresh-dest only (refuses non-empty dest with `conflict`), import records, import blobs, recompute every CID, run the Town/Castle/Keep verifiers, verify the CAR commit/MST when `export_repo` bytes are involved, then decrypt a random sample per zone and compare plaintext hashes. `RestoreReport` names every verified sample so a reviewer can see the drill ran.
+1. **Identify endpoints.** Bind the vault ID, original repository DID,
+   namespace and configured placement from trusted enrollment. Check each
+   adapter against these pins, distinguish an unbound adapter from a match,
+   and resolve endpoint identity down to the account, Space or local replica.
+   Refuse aliasing between source and destination. Ordinary transfers preserve
+   identity and placement. A Space-to-public publication requires a separate,
+   explicit decision; generic sync and restore refuse it.
+2. **Capture one source view.** Use a pinned immutable view (a verified full
+   export or locked local snapshot), or bracket the complete enumeration and
+   blob inventory with the same supported source revision. Retain the exact
+   validated values; drift, missing revision support, incomplete pages, or
+   cursor loops fail before destination mutation. Revision fencing detects
+   concurrent writes on conforming adapters. PDS revision tokens and its
+   repo signature supply no independent freshness guarantee.
+3. **Validate the transfer plan.** Treat the manifest as an inventory, not
+   proof of completeness or a trust root. Validate version, identity, unique
+   paths, collection and record type, signed record key and vault binding,
+   and CID syntax before path access or network requests. Check exact coverage
+   against the pinned source view, including the signed heads, index and
+   dependencies of every expected zone. Derive the blob set independently
+   from records (including historical dependencies) and require exact agreement
+   with inventory CIDs, sizes and allowed metadata. Run zone verifiers and
+   auditors against the read-only source view using independent pins and
+   checkpoints. Verify authorization, signed path and referenced-object
+   bindings for every private item/grant, including historical and unsampled
+   objects. A head audit or a matching CID alone does not do this. Where
+   signed zone state does not enumerate all objects, require independent
+   retained object evidence for a completeness claim. A signed PDS export
+   may omit objects known to the client. Without a trusted expected set,
+   report verified coverage only for the records actually supplied. Missing
+   previously enrolled zones or unverifiable freshness block verified acceptance. Apply cumulative byte, page, record, blob and
+   work limits, including input decoding and retries. Abort on any gap.
+4. **Stage verified blobs.** Check declared size, generic MIME and raw CID
+   against the retained snapshot, then upload before referencing records
+   (Rule B1). Use bounded processing and test the backend's upload retention
+   and association behaviour. An upload acknowledgement alone proves no
+   durability. Verify referenced blobs by reading back after record association.
+5. **Publish behind one commit boundary.** Fence the destination revision
+   before checking emptiness or planning updates. A fresh restore uses an
+   operation-owned isolated destination. On a live replica only new,
+   unreachable immutable dependencies may be staged separately. If staging
+   changes the revision, carry forward the exact result of the operation's
+   guarded batch and reconcile uncertain acknowledgements before continuing.
+   Publish mutable replacements and the related pointers (including Keep
+   head/index) in one guarded commit, or verify an isolated generation and
+   durably activate it. Refuse targets or sizes that cannot provide the
+   necessary isolation/atomicity. Record interrupted or ambiguous outcomes
+   and reconcile using the verified operation identity, destination revision
+   and exact operation inventory. Resume safely or use a newly provisioned
+   isolated target. Preserve unrelated data and keep partial data inactive.
+6. **Verify before claiming success.** Verify staged data before activation
+   wherever isolation permits. Verify the exact post-commit inventory and
+   CIDs at a stable destination revision and run zone verifiers with
+   read-only checkpoint views. Do not advance production checkpoints
+   during staging, verification, failure or drill. A restore drill must match
+   independently captured expected sample hashes for each enrolled private
+   zone containing objects. Missing keys, samples, zone verification or
+   checkpoint evidence cannot silently downgrade a verified operation.
+   Sample results expose only coverage and match status. Keep fingerprints
+   in protected memory or an approved encrypted evidence store. Report
+   inventory verification and successful restore-drill evidence separately,
+   bound to the exact backup generation. Sample success says which objects
+   were decrypted and leaves other ciphertext untested for decryptability.
 
-Encrypted-manifest note: the per-zone indexes (`CKP1` headers, `KIP1` index, Castle `citem` headers) are the encrypted catalog. The backup manifest is a local owner-only file and is never published as a record; it carries CIDs only (no filenames, no plaintext metadata), satisfying SPEC §13.3 step 3 without a new KDF.
+**Backup publication (SM-26).** Keep the previous verified generation intact
+until a new one is complete and durable. Stage records, blobs and the
+inventory as one generation. Flush files and required directories, atomically
+publish the generation, and propagate durability errors. A returned report is
+evidence of the transition. Recovery after interruption must find either the
+previous verified generation or the fully published one. The inventory remains
+owner-only locally and carries no filenames or plaintext fingerprints. Retain
+the original trust and recovery inputs independently of the source host.
+Keep enough signed predecessor evidence to authorize later-enrolled writers
+and validate historical epochs on a replacement machine. That evidence and
+the independent freshness baseline serve distinct purposes. Exercise quorum
+recovery with a later-enrolled Keep signer, old-epoch data, and fresh local
+state without cached epoch keys.
 
-### SpacePdsAdapter
+**Restore (SM-27).** A fresh target must be empty across all vault collections.
+Apply the above gates and enforce the original DID. A new account with a
+different DID, or a host that cannot provision the original DID, is outside
+Phase 5. A local restore with the original identity must work offline. A
+same-DID remote drill demonstrates only the provisioning path actually tested.
+
+**Sync (SM-48).** Validate signed ancestry using the actual per-collection
+rules, with no sequence-only or server-CID shortcuts. Equal sequences require
+equal CIDs. Use the zone's guarded replacement rules for mutable records
+(including Castle and Keep items); require identical CIDs for reused immutable paths.
+Require a
+trusted common base or explicit per-record continuity evidence for
+replacements; a higher Keep index sequence alone is insufficient.
+Reject divergence, older state, unsupported revisions or atomicity, and
+known terminal Keep destinations. Do not infer deletion from absence or
+automatically repopulate a partial or shredded live Keep. Verified sync
+reports only what was checked; historical backup recovery is a separate
+explicit operation.
+
+**Pre-implementation design gates.** Record the supported snapshot,
+publication, recovery and lifecycle semantics per adapter before implementing
+5.B4. Prove that the backend can satisfy them at its actual batch/blob limits.
+Keep nonconforming adapter paths disabled. Before exposing `keep shred`,
+settle how a durable terminal state fences normal replication and interrupted
+shred across supported destinations. Until then the CLI must refuse the
+operation and transfer verification must reject the known post-shred shape.
+
+### OAuth 2.1 / RFC 9449 DPoP session (`keytog-atproto::pds`, `SM-33`, moved from Phase 6 per OD-1)
+
+Because `com.atproto.space.*` enforces `ACCESS_FULL` (`[AuthScope.Access]`) and rejects app passwords (`packages/pds/src/auth-scope.ts`), `OAuth 2.1 + DPoP` moves into Phase 5 (`5.B2b`) ahead of `SpacePdsAdapter`:
 
 ```rust
-pub struct SpaceConfig { /* pdsUrl, expectedDid, spaceDid, credentialPath, limits */ }
-pub struct SpacePolicy { pub public_read: bool, pub publish_members: bool }
-pub struct SpacePdsAdapter; // implements StorageAdapter
+pub struct DpopKey { /* zeroizing P-256 signing key + public ES256 JWK */ }
 
-impl SpacePdsAdapter {
-    pub async fn create(&self, policy: SpacePolicy) -> Result<SpaceInfo, StorageError>;
-    pub async fn get_policy(&self) -> Result<SpacePolicy, StorageError>;
-    pub async fn put_policy(&self, policy: SpacePolicy) -> Result<(), StorageError>;
-    pub async fn list_members(&self) -> Result<Vec<SpaceMember>, StorageError>;
-    pub async fn add_member(&self, member: SpaceMember) -> Result<(), StorageError>;
-    pub async fn remove_member(&self, memberDid: &str) -> Result<(), StorageError>;
+pub enum PdsAuth {
+    AppPassword {
+        identifier: String,
+        app_password: Zeroizing<String>,
+    },
+    OAuthDpop {
+        client_id: String,
+        token_endpoint: String,
+        dpop_key: DpopKey,
+        initial_access_token: Zeroizing<String>,
+        initial_refresh_token: Zeroizing<String>,
+        as_nonce: Option<String>,
+        pds_nonce: Option<String>,
+    },
+}
+
+pub enum SessionV2 {
+    ActiveBearer {
+        access_jwt: Zeroizing<String>,
+        refresh_jwt: Zeroizing<String>,
+        server_generation: u64,
+    },
+    ActiveDpop {
+        access_token: Zeroizing<String>,
+        refresh_token: Zeroizing<String>,
+        token_endpoint: String,
+        dpop_key: DpopKey,
+        as_nonce: Option<String>,
+        pds_nonce: Option<String>,
+        server_generation: u64,
+    },
+    Dead,
 }
 ```
 
-Uses `com.atproto.space.*` for `getBlob`/`listBlobs` and space record XRPC; creation/policy/members use the Space Authority's online `#atproto` key endpoints. Credentials are short-lived JWTs read from a protected file or minted per session; they are never logged. The CLI prints "Access control, not confidentiality. The Space host can still read the bytes." at the public-vs-Space choice and for every Space status output.
+- Access tokens are treated as **opaque** (never parsed as JWTs, `atproto-website#606`). Requests request `space:<spaceType>?authority=...&manage=...` plus standalone `blob:application/octet-stream` (`blob:` is disallowed inside permission sets, `5a64fdd`).
+- `ActiveDpop` sends `Authorization: DPoP <access_token>` and `DPoP: <proof_jwt>` (`typ: "dpop+jwt"`, `alg: "ES256"`, public `jwk` with `kty`/`crv`/`x`/`y` only, random `jti`, `htm`, normalized `htu` stripped of query/fragment, `iat`, `ath = base64url_no_pad(SHA-256(access_token))`, and cached per-origin `nonce`).
+- **Mandatory `DPoP-Nonce` & `use_dpop_nonce` retry (`e09d0a89`):** Reject any DPoP response missing a `DPoP-Nonce` header (case-insensitive). On any HTTP `4xx` with `use_dpop_nonce` and `DPoP-Nonce` (from either AS `/oauth/token` or PDS), update that origin's cached nonce (`as_nonce` or `pds_nonce`), mint a fresh DPoP proof, and retry **at most once** (including POST writes and token refresh) without incrementing `server_generation` or marking `Dead`.
+- **Token refresh (`SM-42`):** On a non-nonce `401` on idempotent reads, acquire `refresh_lock`, refresh once at `token_endpoint` (`grant_type=refresh_token`), verify `sub == expected_did`, increment `server_generation`, and retry. `400/401/403` refresh failure marks `Dead`; `429/5xx` stays `ActiveDpop`. No automatic downgrade from `OAuthDpop` to `AppPassword`/Bearer is permitted.
 
-Blocking precondition 5.B1 (Spaces Q2 verification): against the reference PDS `permissioned-data` branch, confirm the method list, `publicRead`/`publishMembers` semantics, credential mint/response shape, and that `sync.getBlob`/`listBlobs` exclude space-only blobs. Record the branch commit and date in `PHASE-5.md`; if a capability is absent on the target operator, the adapter must return `NotFound`/`Auth` rather than falling back to the public repo.
-
-### CAR verifier (`keytog-core`)
+### `SpacePdsAdapter` (`keytog-atproto::space`, `SM-28`, revised 2026-11-22 per OD-1–OD-5)
 
 ```rust
-pub struct VerifiedRepoCar<'a> { /* parsed CAR, commit, root, records */ }
+pub struct SpaceConfig { /* pds_url, expected_did, space_ref, auth: PdsAuth::OAuthDpop,
+                            local_lock_path: PathBuf, limits, timeouts */ }
+pub enum SpacePolicy {
+    Personal, // com.atproto.personalspace.policy (Keep, dev.keytog.keepSpace)
+    Member {
+        public_read: bool,
+        public_write: bool,
+        allowed_apps: Option<Vec<String>>,
+        publish_policy: bool,
+        publish_members: bool,
+    }, // com.atproto.memberspace.policy (Castle, dev.keytog.castleSpace; all bools default false)
+}
+pub struct SpacePdsAdapter { /* client, config, session: SessionV2, space_credential,
+                                ephemeral_cred_key, local_lock: FileLock */ }
+
+impl SpacePdsAdapter {
+    pub async fn connect(config: SpaceConfig) -> Result<Self, StorageError>;
+    pub fn repository_did(&self) -> &str;
+    pub fn space_ref(&self) -> &str;
+    pub async fn create_space(&self, space_type: &str, skey: Option<&str>, policy: &SpacePolicy) -> Result<SpaceInfo, StorageError>;
+    pub async fn get_space(&self) -> Result<SpaceInfo, StorageError>;
+    pub async fn update_space(&self, policy: &SpacePolicy) -> Result<(), StorageError>;
+    pub async fn list_members(&self) -> Result<Vec<SpaceMember>, StorageError>;
+    pub async fn put_members(&self, members: &[SpaceMember]) -> Result<(), StorageError>;
+    pub async fn remove_members(&self, member_dids: &[String]) -> Result<(), StorageError>;
+    pub async fn delete_space(&self) -> Result<(), StorageError>;
+    pub async fn authorize_space_sync(&self) -> Result<SpaceCredential, StorageError>;
+    pub async fn export_repo(&self) -> Result<(Vec<u8>, SpaceCommitMacHeaders), StorageError>;
+    pub async fn export_repo_verified<'a>(
+        &self,
+        bytes: &'a [u8],
+        mac_headers: &SpaceCommitMacHeaders,
+        author_kem_key: &KemVerifyingKey,
+        ephemeral_secret: &Zeroizing<[u8; 32]>,
+        limits: &StarLimits,
+    ) -> Result<VerifiedSpaceStar<'a>, StorageError>;
+    pub async fn export_space_meta(&self) -> Result<Vec<u8>, StorageError>;
+}
+```
+
+- **Auth & credential presentation (OD-1, OD-5):** Uses `PdsAuth::OAuthDpop` (`space:` + standalone `blob:` scopes) for owner CRUD/management, and `com.atproto.space.getDelegationToken` → `POST com.atproto.space.authorizeSpaceSync` (with a fresh ephemeral P-256 `credentialKey`, zeroized on drop/expiry) → `Authorization: Atproto-Space-Credential <jwt>` + `Atproto-Space-Audience: <did>` + RFC 9421 `ecdsa-p256-sha256` signature for credential-authenticated reads/sync. Phase 5 targets single-repo Space storage + reader-side `authorizeSpaceSync`; multi-PDS `listWriters` fan-in is deferred (OD-5).
+- **Exact 2026-11-12 Lexicons:** Stages blobs via `com.atproto.repo.uploadBlob` (verifying raw CID & MIME), reads/lists Space blobs via `com.atproto.space.{getBlob,listBlobs}`, manages records via `com.atproto.space.{createRecord,putRecord,deleteRecord,applyWrites,getRecord,listRecords,clearRecords}` (mapping `listRecords`'s `{ collection, rkey, cid, value? }` into `RecordEntry`), manages lifecycle via `com.atproto.space.{createSpace,getSpace,updateSpace,deleteSpace,listSpaces,exportSpaceMeta,importSpaceMeta,importRepo}`, and manages `memberspace` membership via `com.atproto.memberspace.{putMembers,removeMembers,listMembers}`.
+- **Zone policy mapping (OD-3):** Keep → `com.atproto.personalspace.policy` (`dev.keytog.keepSpace`, `literal:self`); Castle → `com.atproto.memberspace.policy` (`publicRead/publicWrite/publishPolicy/publishMembers = false`, `dev.keytog.castleSpace`, `any`).
+- **Spaces CAS contract (OD-2):** Because `com.atproto.space.{putRecord,deleteRecord,applyWrites}` omit `swapCommit` and `swapRecord`, per-object records rely on `createRecord` (`RecordAlreadyExists`), while Space singletons (`castleHead`, `keepHead`, `keepIndex`) enforce single-writer discipline via local `FileLock` (`SM-25`) + pre-write `getLatestCommit` check + post-write read-back CID verification (limitation documented in `SECURITY.md` and `SM-28`).
+- **Error mapping, origin binding, & caveats:** Bind auth to the configured origin, subject, repository, and Space; prevent credentials from crossing origins; validate effective private policy before the first private write; test wrong-scope credentials, policy drift, and public metadata exposure. Maps `SpaceDeleted`, `RepoTakendown`, `RepoSuspended`, `RepoDeactivated`, `InvalidSpaceMac`, `UnsupportedPolicy`, `RecordAlreadyExists`, `SpaceAlreadyExists`; an absent or incompatible Space endpoint fails closed and never falls back to the public repo; CLI prints `"Access control only. The Space host can still read the bytes."` (Space access control cannot guarantee metadata privacy from its operator).
+
+#### Spaces Q2 Verification Log (`5.B1`, Verified 2026-11-22)
+
+- **Specs & branch pinned:** Proposal `0016-permissioned-data` rev `b54ec685` (2026-11-12, `proposals#143`), `bluesky-social/atproto` `permissioned-data` rev `9ded2074` (2026-11-20, `atproto#5187`), Public Beta scheduled **2026-12-01** (`atproto-website#825`, advising against production data on alpha hosts). Full audit and confirmed decisions `OD-1`–`OD-5` (OAuth 2.1 + DPoP, RFC 9421 HTTP Message Signatures, STAR verifier) live in `plans/RESEARCH-atproto-spaces-updates.md`.
+- **Verified behaviors:** `ACCESS_FULL` rejects app passwords (`packages/pds/src/auth-scope.ts`); `com.atproto.repo.uploadBlob` stages Space blobs and `sync.getBlob`/`listBlobs` isolate `space_record_blob` (`space/getBlob.ts` vs `sync/getBlob.ts`); `memberspace` booleans default `false`; `authorizeSpaceSync` replaces `getSpaceCredential`; `getRepo` returns DASL STAR + LtHash + HPKE Secret Export + RFC 9421 Commit MAC; `space:` scope parameter remains `authority` (`proposals#145` closed unmerged). Re-verify against the 2026-12-01 Public Beta tag and versioned reference fixtures before shipping live tests.
+
+### STAR, LtHash, HPKE Secret Export & RFC 9421 verifier (`keytog-core::star`, `SM-47`, OD-4)
+
+```rust
+pub struct KemVerifyingKey(p256::PublicKey); // parsed from #atproto_kem P-256 Multikey
+pub struct StarLimits { /* max_star_bytes, max_metadata_bytes (64 KiB),
+                           max_key_bytes (4 KiB), max_value_bytes (1 MiB), max_records */ }
+pub struct VerifiedSpaceStar<'a> { /* repo, space, rev, data, records */ }
+
+pub fn derive_space_mac_secret(
+    author_kem: &KemVerifyingKey,
+) -> Result<(String /* did:key */, Zeroizing<[u8; 32]>), StarError>;
+
+pub fn verify_space_repo_star<'a>(
+    bytes: &'a [u8],
+    expected_repo: &str,
+    expected_space: &str,
+    commit_mac_headers: &SpaceCommitMacHeaders,
+    shared_secret: &Zeroizing<[u8; 32]>,
+    limits: &StarLimits,
+) -> Result<VerifiedSpaceStar<'a>, StarError>;
+```
+
+- Parses DASL STAR (`0x2A 0x6C 0x01 0x00`, unsigned varints, `0x01` K/V prefix, `0x00` EOF, size limits), validates canonical DRISL metadata (`atproto-space-repo` / `atproto-space-meta`), verifies RFC 9421 `hmac-sha256` Commit/Record MACs (using HPKE Secret Export `DHKEM(P-256, HKDF-SHA256)`, `info = "atproto-mac"`, `exporter_context = ""`, `L = 32`), signs/verifies RFC 9421 `ecdsa-p256-sha256` Space Credential signatures (accepting both low-S and high-S), streams records in strict lexicographic key order into a 2048-byte BLAKE3-XOF LtHash (`[u16; 1024]` LE wrapping add), and requires `SHA-256(state) == commit.data`. Adds vetted `blake3` and `hmac` crates to `keytog-core`.
+
+### CAR verifier (`keytog-core::car`)
+
+```rust
+pub enum RepoVerifyingKey {
+    P256(p256::ecdsa::VerifyingKey),
+}
+
+impl RepoVerifyingKey {
+    pub fn from_did_key(did_key: &str) -> Result<Self, CarError>;
+}
+
+pub struct VerifiedRepoCar<'a> { /* repository_did, rev, prev, mst_root, records */ }
+
 pub fn verify_repo_car<'a>(
     bytes: &'a [u8],
     repository_did: &str,
+    repo_signing_key: &RepoVerifyingKey,
     limits: &CarLimits,
 ) -> Result<VerifiedRepoCar<'a>, CarError>;
 ```
 
-Parses the CAR, recomputes the signed commit root, verifies the commit signature (low-S) against the DID's `#atproto` public key, walks the MST root, and checks every record CID. The raw bytes from `PublicPdsAdapter::export_repo` / `SpacePdsAdapter::export_repo` are **untrusted** until `verify_repo_car` passes. Adapter inherent `export_repo_verified()` returns `VerifiedRepoCar`; plain `export_repo` stays for low-level access and its docs must say "unverified — do not claim a verified restore from these bytes".
+1. Recomputes the permitted CID from exact block bytes for every consumed commit, MST, and record block before following links. Parses the CAR v1 header and blocks within `limits` (`max_car_bytes`, `max_blocks`, `max_mst_depth`, `max_records`, `max_record_bytes`, `max_record_depth`, `max_record_nodes`), tolerating arbitrary CAR block ordering while enforcing repository CIDv1/DRISL rules and strict framing; handles valid duplicate and extra blocks within limits while rejecting conflicting bytes for a CID.
+2. Decodes the single root v3 commit block as `Ipld::Map`, checks `did == repository_did`, `version == 3`, `data` (MST root CID), non-empty `rev`, optional/null `prev`, and 64-byte `sig`. Clones the map without `"sig"` (preserving whether `"prev"` was `Ipld::Null` or absent so re-encoded bytes match `@atproto/repo`), encodes with `atproto_dasl::to_vec`, and verifies the low-S ECDSA signature under `repo_signing_key` (`atproto.com/specs/cryptography` `b389b84e`).
+3. `RepoVerifyingKey::from_did_key` decodes multibase `base58btc` (`z`) and checks the varint multicodec: `0x1200` (`p256-pub`, 33-byte compressed SEC1) constructs `RepoVerifyingKey::P256`; `0xe7` (`secp256k1-pub`, 33-byte compressed SEC1) returns `CarError::UnsupportedRepoKeyCurve` (documented in `SECURITY.md` while `k256 0.13` is blocked by `RUSTSEC-2026-0387`).
+4. Walks the MST in-order from `commit.data` with a `visited` set (rejecting cycles/DAG diamond reuse) and depth bound `limits.max_mst_depth`, enforcing `atproto#5975` invariants: height `>= 0`, pruned tree (no empty non-root node, root may not be a lone subtree link), canonical prefix compression (`entry[0].p == 0`, maximal shared prefix with prior key), hash-derived MST layers, valid `<collection>/<rkey>` syntax, strict global ascending key order across the entire tree (`left_subtree < key_i < right_subtree < key_{i+1}`), and `datamodel::record_cid(&record_value) == entry.v` for every referenced record block.
+5. The raw bytes from `PublicPdsAdapter::export_repo` are **untrusted** until `verify_repo_car` passes; raw bytes from `SpacePdsAdapter::export_repo` are **untrusted** until `verify_space_repo_star` passes. Resolve or pin `#atproto` and `#atproto_kem` independently of the export host and bind them to the expected DID. This certifies repository bytes for that signed/MACed commit; verify Keytog signatures and independent freshness before trusting vault state. Plain `export_repo` docs state `"unverified — do not claim a verified restore from these bytes"`.
 
-### Interprocess locks (closing SM-7/SM-8)
+### Interprocess locks (`keytog-atproto::lock`, closing SM-7/SM-8/SM-22/SM-25)
 
-One lock domain (`.keytog-lock` file in the replica root, `flock`-style via `libc::flock`, or the platform equivalent with the same semantics) guards: `LocalReplicaAdapter` journals, the Town anchor log, Castle head store, Keep head store, and Keep index store. A second process opening the same root fails with `conflict` before any write; it never corrupts a journal. Same-instance `RwLock` behavior stays for intra-process threads. Crash recovery (journal rollback, partial-line repair) is unchanged; the lock is the acquisition point, not a journal rewrite.
+`FileLock` in `crates/keytog-atproto/src/lock.rs` opens a lock file with `OpenOptions` (`read(true).write(true).create(true)`, mode `0o600` and `libc::O_NOFOLLOW` on Unix, rejecting symlinks) and calls safe `std::fs::File::try_lock()` (stabilized in Rust 1.89, compliant with `unsafe_code = "forbid"` on MSRV 1.90). `TryLockError::WouldBlock` maps to `StorageError::Conflict`.
+
+Because OS file locks (`flock`) are per open file description rather than per PID, and checkpoint files in `VaultConfig` may live outside `replicaPath`, each local store acquires and holds its own `FileLock` for the lifetime of the struct:
+- `LocalReplicaAdapter::open(root, ...)` acquires `<root>/.keytog-lock` **before** reading/writing `replica.json` or running `recover_journal()`.
+- `FileAnchorPublisher::open(path)`, `FileCastleHeadStore::open(path, ...)`, `FileKeepHeadStore::open(path, ...)`, and `FileKeepIndexStore::open(path, ...)` each acquire `<path>.lock` in `open()` **before** any read, `repair_partial_line`, or append.
+
+Use a stable lock inode in a trusted, owner-controlled directory. Validate
+the opened descriptor for regular-file type, ownership and permissions, and
+reject aliased resource paths and unsupported filesystems. Never unlink or
+replace a lock file during normal operation. Acquire the lock before mutable
+initialization or recovery. Prove durability on supported filesystems,
+including directory flushes for newly created directories and record
+deletions. After a commit or rollback I/O error, block further writes until
+recovery resolves the journal. Failure injection must cover every durable
+step. Read-only verification uses a stable view or fails when obtaining one
+would require mutation.
+
+A second process (or second instance in the same process) opening an already-locked replica or checkpoint store fails immediately with `StorageError::Conflict` before touching any journal or log file. Same-instance concurrent async tasks continue to serialize through the store's internal `tokio::sync::Mutex`.
 
 ## CLI command surface (full CRUD)
 
-All commands accept `--vault <path>` (default: `./keytog.vault.json` with an absolute-path sign-off prompt is forbidden on non-TTY; on non-TTY, require `--vault`), `--dry-run`, and `--yes`. Secrets come only from `--app-password-file`, `--share-dir`, `--signer-file`, or stdin. Zone is an explicit required flag (`--zone town|castle|keep`); there is no implicit default zone and no `remove` verb that means "delete record" and "crypto-shred" interchangeably (`G9`/`I9`).
+All commands accept `--vault <path>` (required when stdin is not a TTY; interactive TTY defaults to `./keytog.vault.json` only after printing the resolved absolute path), `--dry-run`, and `--yes`. Secrets come only from `--app-password-file`, `--share-dir`, `--signer-file`, `--key-file`, or stdin. `--zone town|castle|keep` is required on cross-zone commands (`vault checkpoint`) and accepted on all `town`/`castle`/`keep` subcommands (where a mismatch between the subcommand and `--zone` fails immediately with `usage` exit `1`). There is no implicit default zone and no generic `remove`/`delete` verb (`G9`/`I9`).
 
 | Group | Commands (each documents exit codes + consequence) |
 | --- | --- |
-| Vault | `vault init` (creates pins, TAK/Publisher keys, vault file), `doctor`, `status`, `vault checkpoint` (explicit anchor/head/index checkpoint; caller-chosen cadence) |
+| Vault | `vault init` (creates pins, TAK/Publisher/device keys, recovery shares, vault file), `doctor`, `status`, `vault checkpoint --zone town\|castle\|keep` (explicit anchor/head/index checkpoint; caller-chosen cadence) |
 | Town | `town publish --payload-file`, `town verify`, `town list` (cursor-capped) |
-| Castle | `castle add-member`, `castle add-device`, `castle revoke-member`, `castle revoke-device`, `castle grant`, `castle verify`, `castle list`, `castle read` |
-| Keep | `keep write`, `keep list`, `keep read`, `keep recover` (exact-`k` subset picker), `keep shred` (typed phrase), `keep rotate` |
-| Sync/backup | `backup create`, `backup verify`, `restore` (fresh dest only), `restore drill` (wipe + restore + sample-hash compare), `space create`, `space policy`, `space members`, `sync` |
+| Castle | `castle write` (requires `--recipient <member_id>` for default mousehole or `--whole-castle`), `castle add-member`, `castle add-device`, `castle revoke-member`, `castle revoke-device`, `castle rotate`, `castle grant`, `castle verify`, `castle list`, `castle read` |
+| Keep | `keep write` (via `KeepSessionExecutor` / `put_index`), `keep add-device`, `keep revoke-device`, `keep rotate`, `keep verify`, `keep list`, `keep read`, `keep recover` (exact-`k` subset picker), `keep rebuild-index`, `keep shred` (typed phrase) |
+| Sync/backup | `backup create`, `backup verify`, `restore` (fresh dest only), `restore drill` (isolated source-loss simulation + restore + verifier + sample-hash compare), `space create`, `space policy`, `space members`, `space delete`, `sync` |
 
-Consequence copy is required on every mutating command (USER-MISTAKES §2): "Readable by anyone on the network" (Town), "Encrypted, readable by Castle members" (Castle), "Encrypted, readable only by your devices" (Keep), "Stops future access. Objects this member already decrypted stay readable.", "Destroys the key material permanently, including backups.", "Access control only. The Space host can still read the bytes.", "Records only. Blobs need a separate backup pass.", "Local checkpoint. Not an external witness."
+Before writing decrypted private content or secret material, require an explicit protected destination
+and validate the opened descriptor and directory. Write privately from creation,
+verify complete contents before atomic no-clobber publication, and prevent
+partial final files on failure. Never emit decrypted private content, shares,
+private keys, or sample fingerprints via normal stdout, stderr, or JSON reports.
+`vault init` durably stages keys and shares before publishing config; interruption
+must leave a recoverable set or no active config. Dry runs, reads and failed
+verification must leave production freshness state unchanged.
+
+For `castle write --recipient`, use authenticated recipient-only sealing and
+publish the corresponding grant. Test with two current members: the recipient
+can open the object, while a second member holding the epoch key cannot.
+The existing whole-Castle session path is only for `--whole-castle`.
+Recipient-only failure must abort without a broader wrap and preserve the
+applicable session cadence constraints.
+
+Require the operation-specific typed phrase for revoke, rotate, shred and
+restore even with `--yes`. For noninteractive use, require the phrase as an
+explicit nonsecret argument and fail usage when it is absent or wrong. Bind
+confirmation to the displayed vault, destination and operation before mutation.
+`space delete` is destructive and follows the same typed confirmation rule
+after the Q2 gate verifies its real scope.
+
+Consequence copy is required on every mutating command (USER-MISTAKES §2):
+- `"Readable by anyone on the network"` (Town)
+- `"Encrypted for active Castle members"` (whole-Castle write) or an explicit selected-recipient consequence (recipient-only write)
+- `"Encrypted for your authorized devices and recovery quorum"` (Keep)
+- `"Stops access to future epochs. Earlier content may remain readable with retained keys or copies."` (Revoke)
+- `"Removes selected replica key records. Surviving copies of keys, shares or plaintext may still allow recovery."` (Shred)
+- `"Access control only. The Space host can still read the bytes."` (Space)
+- `"Records only. Blobs need a separate backup pass."` (Raw CAR export note)
+- `"Local checkpoint. Not an external witness."` (Checkpoint / status)
 
 ## New state machines (registry additions)
 
-| ID | Machine / commit point | State tuple | Legal transitions | Status target |
-| --- | --- | --- | --- | --- |
-| SM-25 | Interprocess lock domain (`local.rs`, `anchor_store.rs`, `castle_checkpoint.rs`, `keep_checkpoint.rs`) | lock file + holder PID | acquire (fail on hold) → hold → release; crash → OS releases; no journal edit under a held lock by a second holder | **Before Phase 5 CLI use** |
-| SM-26 | Backup (`backup_vault`) | (manifest version, record cursor set, blob set, journal) | enumerate → verify record CIDs → write manifest → blob pass → fsync manifest (commit) | **Planned** |
-| SM-27 | Restore (`restore_vault`) | (dest vault/DID, record cursor, blob cursor, verified sample hashes) | fresh dest → import records → import blobs → verify CIDs → verify verifiers → sample-decrypt (commit = verified report) | **Planned** |
-| SM-28 | Space credential (`SpacePdsAdapter`) | (minted JWT, expiry, space DID, member set) | mint → use (HTTPS, expected DID) → expire/revoke; member change → new credential epoch | **Planned** |
-| SM-29 | Repo CAR verification | (CAR bytes, commit root, MST root, record CIDs) | parse → commit-sig verify → MST walk → record CID checks (fail closed at each step) | **Planned** |
-| SM-30 | Vault config + CLI session | (vault file version, lock holder, rollback_checked, backup report) | init → checkpoint → verify → backup → restore → drill; each transition names its commit point | **Planned** |
+See [the state-machine registry](STATE-MACHINES.md) for SM-25–SM-30, SM-33
+(moved from Phase 6 per OD-1), SM-47 (`keytog-core::star`, OD-4), and SM-48.
+The storage transitions are specified under the transfer safety contract. CLI
+verification consumes read-only storage and checkpoint views.
 
-## Track A — CLI & backup/restore core (`keytog-core` + `keytog-cli`, Seam 1 + CLI seam)
+## Track A — CAR verifier, backup inventory & CLI (`keytog-core` + `keytog-cli`, Seam 1 + CLI seam)
 
 ### Slice 5.A1 — CLI foundation
 
 **Test (Red):**
 
-- `clap` parse: every command rejects an unknown flag (`usage` exit 1); secret flags (`--password`, `--share`, `--k-root`) are rejected on parse; help text lists exit codes and consequences.
+- `clap` parse: every command rejects an unknown flag (`usage` exit `1`); secret flags (`--password`, `--app-password`, `--share`, `--k-root`) are rejected on parse; conflicting `--zone` (e.g. `town publish --zone keep`) fails with exit `1`; help text lists exit codes and consequences.
 - stdout carries only machine data; diagnostics go to stderr (captured separately in tests).
-- Non-TTY stdin never prompts: a destructive command without `--yes`/typed phrase fails `usage` instead of hanging.
-- `--dry-run` on a preflight failure exits non-zero; on success exits 0 without writing.
-- Error text redacts tokens/passwords, strips control chars, caps length (reuse Phase 2 redaction).
+- Non-TTY stdin never prompts: a destructive command without the required typed phrase, even with `--yes`, or without `--vault` fails `usage` (exit `1`) instead of hanging.
+- `--dry-run` on a preflight failure exits non-zero; on success exits `0` without writing.
+- Error text redacts tokens/passwords, strips control chars, caps length; `StorageError` variants map to the exact frozen exit codes `0`..`9`.
 
 **Implementation (Green):**
 
-- `keytog-cli` with `clap` derive, `ExitCode` mapping to the frozen table, `XKeytogError` redaction, `--dry-run`/`--yes` + typed-phrase helpers.
+- `keytog-cli` with `clap` derive, `ExitCode` mapping to the frozen table, error redaction, `--dry-run`/`--yes` + typed-phrase helpers.
 
 ### Slice 5.A2 — Vault config, `doctor`, `status`
 
 **Test (Red):**
 
-- Vault JSON round-trip; v1 version pin; 0600 + `O_NOFOLLOW` enforced; symlink vault file rejected; relative-path ambiguity rejected or sign-off printed.
-- `doctor` reports DID/handle/PDS, namespace placeholder block, vault ID, anchor/head/index age + `rollback_checked`, recovery set ID/held count/last drill, backup last-verified + missing blobs, binary/format version.
-- Secret-file inputs require 0600 on Unix and are read into zeroizing buffers; missing file is `config` exit 2.
+- `VaultConfig` JSON round-trip (including `principalDeviceDidKey`, canonical base64 `pkRecovery`, and recovery/backup metadata); v1 version pin; `0600` + `O_NOFOLLOW` enforced; symlink vault file rejected; relative-path ambiguity rejected on non-TTY.
+- `doctor` and `status` report DID/handle/PDS, namespace placeholder warning (and exit `2` block under `--production`), vault ID, anchor/head/index age + `rollback_checked`, recovery set ID/threshold/count/holders/last drill, backup last-verified + missing blobs, binary/format version.
+- Secret-file inputs require `0600` on Unix and are read into `Zeroizing` buffers; missing file is `config` exit `2`.
 - No secret bytes in `Debug`, logs, or error text.
 
 **Implementation (Green):**
 
-- `vault.rs` (`VaultConfig` serde, preflight), `doctor`/`status` renderers, secret-file helpers.
+- `vault.rs` (`VaultConfig` serde, preflight), `doctor.rs` (`doctor`/`status` renderers), secret-file helpers.
 
-### Slice 5.A3 — Backup engine
-
-**Test (Red):**
-
-- Backup of a Town+Castle+Keep fixture copies every record and every referenced blob exactly once (blob pass is separate; a records-only backup fails the manifest blob check).
-- Blob byte corruption in the source is caught by raw-CID recomputation; missing blob is `NotFound` with the `objectId` named.
-- Backup into a vault/DID-mismatched dest is refused before any write.
-- Two sequential backups are idempotent (same manifest CIDs).
-
-**Implementation (Green):**
-
-- `backup_vault`/`sync_replica` over `StorageAdapter` with journaled `apply_writes`; `BackupManifest` versioning.
-
-### Slice 5.A4 — Restore + CAR verification
+### Slice 5.A3 — Backup inventory & manifest types (`keytog-core::backup`)
 
 **Test (Red):**
 
-- `verify_repo_car` accepts a genuine `export_repo` CAR; rejects flipped payload, forged commit sig, wrong MST root, swapped record, CIDv0 `$link`, and over-limit depths.
-- Restore into a non-empty dest fails `conflict`.
-- Restore into a fresh dest reproduces every record/blob CID; random sample per zone decrypts to the stored plaintext hash.
-- `RestoreReport` carries sample hashes and `rollback_checked`; partial restore never reports success.
+- `BackupManifest` v1 round-trip, `VAULT_COLLECTIONS` completeness (all 15 Town/Castle/Keep collections), record/blob CID deduplication, referenced-blob extraction from `citem`/`kitem`/`keepIndex`, missing-blob detection naming the `objectId`, and `VerifiedSample` SHA-256 computation.
+- `BackupManifest` contains no filenames, no plaintext timestamps, and no plaintext hashes.
 
 **Implementation (Green):**
 
-- `keytog-core::car::verify_repo_car`, `restore_vault`, `RestoreReport`.
+- `crates/keytog-core/src/backup.rs` (`VAULT_COLLECTIONS`, `BackupLimits`, `BackupManifest`, `BackupRecordEntry`, `BackupBlobEntry`, `VerifiedSample`, `RestoreReport`, `SyncReport`).
 
-### Slice 5.A5 — Full zone CRUD
+### Slice 5.A4 — CAR commit & MST verifier (`keytog-core::car`)
 
 **Test (Red):**
 
-- Town publish/verify, Castle add/revoke/grant, Keep write/recover/shred paths exercised end-to-end on `LocalReplicaAdapter` + `MemoryAdapter`.
-- `keep recover` requires exactly `k` shares (`WrongShareCount` otherwise); CLI names the subset picker.
-- `keep shred` requires the typed phrase; without it, no record is deleted.
-- Every mutating command prints its consequence line (asserted in stdout/stderr capture).
+- `verify_repo_car` accepts a genuine P-256-signed v3 repository CAR (both with `"prev": null` and with `"prev"` omitted or set to a CID link).
+- Rejects flipped payload bytes, forged or high-S commit signatures, wrong `did`, wrong `version`, wrong MST root, out-of-order MST keys, non-zero first-entry prefix `p`, cyclic/diamond MST node links, swapped record block, CIDv0 `$link`, float values, and over-limit block/depth/byte counts.
+- `RepoVerifyingKey::from_did_key` parses `0x1200` (`p256-pub`) and returns `CarError::UnsupportedRepoKeyCurve` for `0xe7` (`secp256k1-pub`).
 
 **Implementation (Green):**
 
-- Command handlers wiring `TownRepository`/`CastleRepository`/`KeepRepository`, `CastleSessionExecutor`/`KeepSessionExecutor`, checkpoints.
+- `crates/keytog-core/src/car.rs` (`RepoVerifyingKey`, `CarLimits`, `VerifiedRepoCar`, `CarError`, `verify_repo_car`, including `atproto#5975` pruned-tree and canonical-prefix checks).
+
+### Slice 5.A4b — STAR, LtHash, HPKE Secret Export & RFC 9421 verifier (`keytog-core::star`, `SM-47`, OD-4) + Space Type Lexicons
+
+**Test (Red):**
+
+- `crates/keytog-core/tests/vectors/spaces_vectors.json`: RFC 9180 P-256 export-only HPKE vector, empty LtHash digest (`e5a00aa9991ac8a5ee3109844d84a55583bd20572ad3ffcd42792f3c36b183ad`) and multi-record commutativity, STAR v1 (`atproto-space-repo` & `atproto-space-meta`) fixtures, RFC 9421 `ecdsa-p256-sha256` (accepting both low-S and high-S) and `hmac-sha256` (`;sf` normalized) vectors.
+- Rejects bad STAR magic, missing `0x01`/`0x00` control bytes, out-of-order or duplicate keys, over-limit metadata/key/value sizes, mismatched Commit/Record MAC, and mismatched LtHash digest.
+- Validates unpublished Space Type Lexicons (`lexicons/dev/keytog/castle_space.json` and `keep_space.json`).
+
+**Implementation (Green):**
+
+- `crates/keytog-core/src/star.rs` (`KemVerifyingKey`, `StarLimits`, `VerifiedSpaceStar`, `SpaceCommitMacHeaders`, `StarError`, `derive_space_mac_secret`, `verify_space_repo_star`, RFC 9421 helpers; adds `blake3` and `hmac` crates) and `lexicons/dev/keytog/{castle_space,keep_space}.json`.
+
+### Slice 5.A5 — Full zone CRUD CLI wiring
+
+**Test (Red):**
+
+- Town publish/verify/list, Castle write (mousehole default vs `--whole-castle`)/add-member/add-device/revoke-member/revoke-device/rotate/grant/verify/list/read, Keep write (updating `keepIndex` via `KeepSessionExecutor`)/add-device/revoke-device/rotate/verify/list/read/recover/rebuild-index/shred, and backup/restore/restore-drill/sync/space commands exercised end-to-end on `LocalReplicaAdapter` + `MemoryAdapter` + mock PDS.
+- `keep recover` requires exactly `k` shares (`WrongShareCount` otherwise); CLI provides an explicit `k`-share subset selector and displays `Share::{set_id, threshold, count, id}`.
+- `keep shred` requires the typed confirmation phrase; without it, no record is deleted. Test scope text, terminal replication fencing and failure recovery before enabling the command.
+- Every mutating command prints its required consequence line (asserted in stdout/stderr capture).
+
+**Implementation (Green):**
+
+- Command handlers wiring `TownRepository`/`CastleRepository`/`KeepRepository`, `CastleSessionExecutor`/`KeepSessionExecutor`, `backup_vault`/`restore_vault`/`sync_replica`, `SpacePdsAdapter`, and checkpoints.
 
 ### Slice 5.A6 — CLI integration tests
 
 **Test (Red):**
 
-- Argv-secret rejection, exit-code pinning per failure class, non-TTY no-hang, dry-run codes, lock contention (`conflict`), redaction.
+- Argv-secret rejection, exit-code pinning for every code `0`..`9`, non-TTY no-hang, `--dry-run` preflight pass/fail codes, interprocess lock contention (`conflict` exit `5`), token/password redaction.
 
 **Implementation (Green):**
 
-- `keytog-cli/tests/` with `assert_cmd`-free subprocess harness (std-only; `wiremock` stays dev-only).
+- `crates/keytog-cli/tests/` subprocess harness (`std::process::Command`; no new test dependency).
 
-## Track B — Space & multi-replica sync (`keytog-atproto`, Seam 2)
+## Track B — Locks, Space, backup/restore/sync & drills (`keytog-atproto`, Seam 2)
 
 ### Slice 5.B1 — Spaces Q2 verification
 
 **Test (Red):**
 
-- A written Q2 log in `PHASE-5.md` naming the `permissioned-data` branch commit, the `com.atproto.space.*` methods, `publicRead`/`publishMembers` defaults, credential mint shape, and `getBlob`/`listBlobs` space-isolation behavior on the reference PDS.
-- An ignored probe test that lists/create-checks (or safely skips when unconfigured) a test Space under the dedicated test account; it performs no network I/O in CI.
+- A written Q2 log and reference fixtures demonstrate the exact auth, endpoint, export and isolation profile required above.
+- An ignored probe test that checks (or safely skips when unconfigured) a test Space under the dedicated test account; performs no network I/O in CI.
 
 **Implementation (Green):** Documentation + probe; no adapter code yet.
 
-### Slice 5.B2 — `SpacePdsAdapter`
+### Slice 5.B2 — Interprocess locks (`SM-25`) & `StorageAdapter` metadata
 
 **Test (Red):**
 
-- CRUD parity with `PublicPdsAdapter` tests (records, `applyWrites`, blob upload CID check, XRPC error mapping) through `com.atproto.space.*`.
-- Credential expiry forces refresh; wrong space DID is `auth`; HTTP outside loopback rejected; redirects on credential-bearing requests refused.
-- Empty-policy and member-list edge cases; full lifecycle create → policy → add/remove member → delete.
+- Opening a second `LocalReplicaAdapter` on the same replica root while the first is open fails immediately with `StorageError::Conflict` before `recover_journal()` runs.
+- Opening a second `FileAnchorPublisher`, `FileCastleHeadStore`, `FileKeepHeadStore`, or `FileKeepIndexStore` on the same path while the first is open fails with `StorageError::Conflict`.
+- Opening `LocalReplicaAdapter` and all four checkpoint stores inside the same directory in the same process succeeds (distinct `.keytog-lock` and `<path>.lock` files; no self-deadlock).
+- Lock files are created owner-only (`0600`) with `O_NOFOLLOW`; dropping the adapter/store releases the OS lock cleanly.
+- `StorageAdapter::repository_did()` and `vault_id()` return the bound identifiers across all adapters.
 
 **Implementation (Green):**
 
-- `space.rs` with Space XRPC client, `SpaceConfig`, per-session credential holder.
+- `crates/keytog-atproto/src/lock.rs` (`FileLock` via safe `std::fs::File::try_lock()`), integrated into `local.rs`, `anchor_store.rs`, `castle_checkpoint.rs`, and `keep_checkpoint.rs`; `repository_did` and `vault_id` on `StorageAdapter`.
 
-### Slice 5.B3 — Multi-replica sync
+### Slice 5.B2b — OAuth 2.1 / RFC 9449 DPoP session (`SM-33`, moved from Phase 6 per OD-1)
 
 **Test (Red):**
 
-- `sync_replica` from LocalReplica → Public, LocalReplica → Space, and Public → fresh Local all converge to identical record/blob CID sets.
-- Cursor pagination reaches the full collection; repeated cursors and limit overflows rejected.
-- Interleaved writes on both sides fail with `conflict` (CAS), never silent overwrite.
+- `PdsAuth::OAuthDpop` (`SessionV2::ActiveDpop`) completes `/oauth/par` (PKCE `S256`) + `/oauth/token` (`sub == expected_did`) + XRPC calls with `Authorization: DPoP` and ES256 `DPoP` proof (`ath`, query-stripped `htu`, `jti`, `iat`, `nonce`) against offline `wiremock` AS/PDS servers, requesting `space:` + standalone `blob:` scopes.
+- Rejects any DPoP response missing a `DPoP-Nonce` header (`e09d0a89`); retries `use_dpop_nonce` at most once on any HTTP `4xx` (reads, POST writes, and `/oauth/token` refresh) without marking `Dead`; treats access tokens as opaque; `400/401/403` refresh failure marks `Dead`, `429/5xx` stays `ActiveDpop`; never downgrades to Bearer; `PdsAuth::AppPassword` continues to pass.
 
 **Implementation (Green):**
 
-- `sync_replica` + `SyncReport`; R-2/R-3 modeling via adapter pairing only.
+- `DpopKey`, `PdsAuth`, `SessionV2` in `crates/keytog-atproto/src/pds.rs`.
 
-### Slice 5.B4 — Verified repo export
+### Slice 5.B3 — `SpacePdsAdapter` (`SM-28`, OD-1–OD-5)
 
 **Test (Red):**
 
-- `export_repo_verified` returns a `VerifiedRepoCar` for genuine bytes and fails closed for every hostile mutation (flipped byte, forged commit, swapped MST root, truncated CAR).
-- Docs/lint: no caller may pattern-match an unverified `export_repo` as proof of a verified restore (type-level).
+- CRUD parity against offline `wiremock` servers using exact 2026-11-12 Lexicons: `com.atproto.space.{createRecord,putRecord,deleteRecord,applyWrites,getRecord,listRecords,clearRecords}` (`listRecords` `{ collection, rkey, cid, value? }` mapping), `com.atproto.repo.uploadBlob` raw-CID/MIME check, `com.atproto.space.{getBlob,listBlobs}`, and XRPC error mapping (`SpaceDeleted`, `InvalidSpaceMac`, `UnsupportedPolicy`, `RecordAlreadyExists`, `RepoTakendown`/`RepoDeactivated`) + redaction.
+- Auth & credential flow: rejects app-password auth; `getDelegationToken` → `POST authorizeSpaceSync` (fresh ephemeral P-256 `credentialKey`, zeroized on drop) → `Authorization: Atproto-Space-Credential` + `Atproto-Space-Audience` + RFC 9421 `ecdsa-p256-sha256` signature; Commit/Record MAC verification via `#atproto_kem` HPKE Secret Export with single DID-doc refresh retry on mismatch; 401 refresh follows `SM-42`; HTTPS outside loopback and no redirects enforced.
+- Full lifecycle: `connect` → `create_space` (`personalspace` for Keep, `memberspace` for Castle) → `get_space`/`update_space` → `put_members`/`list_members`/`remove_members` (`com.atproto.memberspace.*`) → `delete_space`, plus local `FileLock` + pre-write `getLatestCommit` + post-write CID read-back for Space singletons (OD-2).
 
 **Implementation (Green):**
 
-- Adapter inherent verified helpers; plain `export_repo` docs updated.
+- `crates/keytog-atproto/src/space.rs` (`SpaceConfig`, `SpacePolicy`, `SpaceInfo`, `SpaceMember`, `SpaceCredential`, `SpacePdsAdapter`).
 
-### Slice 5.B5 — Interprocess locks
+### Slice 5.B4 — Backup, restore, and multi-replica sync (`SM-26`, `SM-27`)
 
 **Test (Red):**
 
-- A second adapter/process opening the same replica root while the first holds the lock fails `conflict`; same-instance threads still serialize via `RwLock`.
-- Lock file create is owner-only + `O_NOFOLLOW`; crash releases the OS lock and recovery rolls back the journal cleanly.
-- Lock contention tests for all four checkpoint logs under one domain.
+- `backup_vault` of a Town+Castle+Keep fixture copies every record and every referenced blob in blob-before-record order on `dest`; a records-only source missing a blob fails with `StorageError::NotFound` naming the `objectId`.
+- `restore_vault` into a non-empty `dest` fails with `StorageError::Conflict`; into a vault/DID-mismatched `dest` fails with `StorageError::Config` before any write.
+- `restore_vault` into a provisioned same-DID `PublicPdsAdapter` (`wiremock` enforcing Rule B1 that blobs must be uploaded before referencing records!) or `LocalReplicaAdapter` uploads blobs first, writes records in dependency order, recomputes every CID, runs Town/Castle/Keep verifiers and auditors, decrypts sample objects per zone, verifies plaintext SHA-256 digests, and populates a redacted `RestoreReport` only after full verification.
+- `sync_replica` from `LocalReplica` → `Public`, `LocalReplica` → `Space`, and `Public` → fresh `Local` on compatible same-identity fixtures converge to identical record/blob CID sets; interleaved conflicting writes on both sides fail with `StorageError::Conflict` (CAS), never silent overwrite.
 
 **Implementation (Green):**
 
-- Lock-domain module shared by `local`, anchor, Castle, and Keep stores.
+- `crates/keytog-atproto/src/backup.rs` (`backup_vault`, `restore_vault`, `RestoreVerifyContext`) and `crates/keytog-atproto/src/sync.rs` (`sync_replica`).
+
+### Slice 5.B5 — Verified repo export (`SM-29`, `SM-47`)
+
+**Test (Red):**
+
+- `PublicPdsAdapter::export_repo_verified` returns `VerifiedRepoCar` for genuine P-256-signed CAR bytes, verifies `#atproto` key extraction from a DID document JSON fixture, and fails closed for every hostile mutation (flipped byte, forged/high-S commit, swapped MST root, non-pruned MST, non-canonical prefix, out-of-order MST key, truncated CAR, or `UnsupportedRepoKeyCurve`).
+- `SpacePdsAdapter::export_repo_verified` returns `VerifiedSpaceStar` for genuine `atproto-space-repo` STAR bytes with valid Commit MAC and LtHash digest, verifies `#atproto_kem` extraction from a DID document JSON fixture, and fails closed on bad STAR framing, MAC mismatch, out-of-order keys, or LtHash mismatch.
+- Plain `export_repo` docs state that its raw bytes are unverified.
+
+**Implementation (Green):**
+
+- `export_repo_verified`, `extract_atproto_repo_key`, and `extract_atproto_kem_key` in `pds.rs` and `space.rs` (for the CAR and Q2-verified STAR/LtHash/HPKE-MAC profiles).
 
 ### Slice 5.B6 — Restore-drill harness + live tests
 
 **Test (Red):**
 
-- Harness: seed Town+Castle+Keep fixture → backup → wipe source → restore into clean Public and Space adapters → assert every CID + sample hashes.
-- Ignored live tests (Public + Space) run the same drill against a dedicated test account with a protected password-file path; CI runs none of them.
+- Harness (`tests/restore_drill.rs`): seed Town+Castle+Keep fixture → capture expected sample SHA-256 hashes in protected memory → `backup_vault` to `LocalReplicaAdapter` → take source offline with original intact → `restore_vault` into clean `PublicPdsAdapter` (`wiremock`), `SpacePdsAdapter` (`wiremock`), and `LocalReplicaAdapter` on compatible same-identity fixtures → assert every record/blob CID + verified sample SHA-256 hashes + `rollback_checked`.
+- Ignored live tests (Public + Space) in `tests/live_pds.rs` run the non-destructive drill against an isolated fixture account and fresh destination with protected credential-file paths (handling `CarError::UnsupportedRepoKeyCurve` explicitly if the live PDS uses a `K-256` `#atproto` key); CI runs none of them.
 
 **Implementation (Green):**
 
-- `tests/restore_drill.rs`, `tests/live_pds.rs` extension, `RestoreReport` sample-hash assertions.
+- `crates/keytog-atproto/tests/restore_drill.rs`, `crates/keytog-atproto/tests/live_pds.rs` extension.
 
 ## Completion criterion
 
 All of the following pass:
 
-1. Restore drill from `LocalReplicaAdapter` into a clean `PublicPdsAdapter` and `SpacePdsAdapter` reproduces every record CID and blob CID and decrypts the random sample per zone to matching plaintext hashes. A backup that has never been restored is never reported valid.
-2. `verify_repo_car` rejects flipped payload bytes, forged commit signatures, MST-root swaps, and truncated CARs; no restore is called verified from unverified `export_repo` bytes.
-3. The CLI passes the non-TTY/stdout/stderr/zeroize suite: no secret in argv/env/logs/stdout, no prompt on non-TTY, `--dry-run` codes correct, exit codes match the frozen table, `--yes` never skips verification.
-4. `SpacePdsAdapter` full lifecycle works on the reference PDS (ignored live test); the Space-vs-public CLI choice prints "Access control, not confidentiality." and encryption-before-upload is mandatory.
-5. Second-process opens of a locked replica/checkpoint fail with `conflict` (SM-25 closed).
-6. No default test performs network I/O; live Public/Space tests are `#[ignore]` and read the app password from a protected file path in the environment.
-7. Docs reflect the Phase 5 behavior: `SECURITY.md` drops the "CAR verification deferred" limit for the verified path; `CONTEXT.md`/`ROADMAP.md` mark Phase 5 planned/complete as appropriate.
+1. Restore drill from `LocalReplicaAdapter` into fresh same-identity local and conforming remote targets uploads blobs before records (Rule B1), reproduces every record CID and blob raw CID, runs Town/Castle/Keep verifiers and auditors, and decrypts the sample per populated private zone to matching plaintext SHA-256 hashes. A successful drill attests to one exact backup generation. Separate integrity-only status from drill success.
+2. `verify_repo_car` verifies the v3 commit signature against `RepoVerifyingKey` (preserving `"prev": null`), enforces a cycle-free strictly ordered MST walk, and rejects flipped payload bytes, forged commit signatures, MST-root swaps, and truncated CARs; no restore is called verified from unverified `export_repo` bytes.
+3. The CLI passes the non-TTY/stdout/stderr/zeroize suite: no secret in argv/env/logs/stdout, no prompt on non-TTY, `--dry-run` codes correct, exit codes match the frozen `0`..`9` table, `--yes` never skips verification, and all mutating commands print their consequence copy.
+4. `SpacePdsAdapter` full lifecycle works against offline `wiremock` suites and the ignored live test for the Q2-supported profile; when available, the Space-vs-public CLI choice prints `"Access control only. The Space host can still read the bytes."` and encryption-before-upload is mandatory.
+5. Second-instance opens of a locked replica (`.keytog-lock`) or checkpoint log (`<path>.lock`) fail with `StorageError::Conflict` before journal recovery or log repair (`SM-25` closed using safe `std::fs::File::try_lock()`).
+6. No default test performs network I/O; live Public/Space tests are `#[ignore]` and read the credentials for the supported auth profile from protected files.
+7. The adversarial tests in the [review](REVIEW-2026-11-22-PHASE-5-INTEGRITY.md) pass, including interrupted transfer and verified-generation recovery, incomplete snapshots, rollback, dry-run, interrupted output, and post-shred replication. Feature paths blocked by an unresolved design gate cannot count as passing.
+8. Docs reflect the Phase 5 behavior: `SECURITY.md` documents `verify_repo_car` (and the `K-256` `#atproto` repo-key limitation while `k256 0.13` is blocked by `RUSTSEC-2026-0387`); `CONTEXT.md`/`ROADMAP.md`/`STATE-MACHINES.md` mark Phase 5 complete when shipped.
 
 ## Risks and follow-ups
 
 - Spaces alpha churn: the Q2 branch may move during implementation; every Space wire change updates `PHASE-5.md`, the Q2 log, and the fixture in the same commit.
-- `sync.getRepo` commit keys rotate on DID-document updates; the verifier must resolve the current `#atproto` key from the DID document at verification time, not a cached key.
-- Full zone CRUD is the largest CLI slice; if it slips, the fallback is verify + backup/restore + recovery/shred first, but the plan's exit criterion still names full CRUD — shrink the plan explicitly, don't silently drop commands.
-- S3 R-2, external anchoring, and multi-writer CAS beyond `swap_cid`/`swapCommit` remain follow-ups, not Phase 5 deliverables.
+- `sync.getRepo` commit keys on hosted PDS instances often use `K-256` (`secp256k1`, `0xe7`); until a compatible, policy-approved dependency is verified, `RepoVerifyingKey::from_did_key` returns `CarError::UnsupportedRepoKeyCurve` for `0xe7` keys rather than pulling vulnerable `crypto-bigint 0.5` (`RUSTSEC-2026-0387`).
+- Full zone CRUD is the largest CLI slice; every command in the table above is part of the exit criterion.
+- S3 R-2 (`S3ReplicaAdapter`), `SpaceCompatStatus` Public Beta matrix (`SM-36`), `pk_recovery` re-split, and the SPEC §17 adversarial harness are Phase 6 deliverables (OAuth/DPoP `SessionV2` moved to Phase 5 `5.B2b` per OD-1).

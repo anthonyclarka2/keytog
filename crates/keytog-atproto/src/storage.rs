@@ -77,6 +77,39 @@ pub enum StorageError {
     /// Authentication or session refresh failed.
     #[error("authentication failed")]
     Auth,
+    /// The Space host reported that the space was deleted.
+    #[error("space deleted")]
+    SpaceDeleted,
+    /// The Space host reported that the space does not exist.
+    #[error("space not found")]
+    SpaceNotFound,
+    /// The Space host reported that the space already exists.
+    #[error("space already exists")]
+    SpaceAlreadyExists,
+    /// The repository host reported that the repository was taken down.
+    #[error("repository takendown")]
+    RepoTakendown,
+    /// The repository host reported that the repository was suspended.
+    #[error("repository suspended")]
+    RepoSuspended,
+    /// The repository host reported that the repository was deactivated.
+    #[error("repository deactivated")]
+    RepoDeactivated,
+    /// The Space host rejected or could not produce the requested space MAC.
+    #[error("invalid space MAC")]
+    InvalidSpaceMac,
+    /// A Space policy is absent, unsupported, or less private than required.
+    #[error("unsupported space policy")]
+    UnsupportedPolicy,
+    /// The Space host reported that the account is not authorized for the space.
+    #[error("account not authorized for space")]
+    AccountNotAuthorized,
+    /// The Space host refused the request as unauthorized.
+    #[error("not authorized")]
+    NotAuthorized,
+    /// The Space host reported that a blob is not referenced in the space.
+    #[error("blob not found in space")]
+    BlobNotFound,
     /// A CAR archive or record index is malformed.
     #[error("malformed archive")]
     MalformedArchive,
@@ -101,9 +134,30 @@ pub enum StorageError {
     /// Castle verification failed.
     #[error(transparent)]
     Castle(#[from] keytog_core::castle::CastleError),
+    /// Keep verification failed.
+    #[error(transparent)]
+    Keep(#[from] keytog_core::keep::KeepError),
     /// Castle container opening failed.
     #[error(transparent)]
     Container(#[from] keytog_core::container::ContainerError),
+    /// A backup inventory or transfer gate failed.
+    #[error(transparent)]
+    Backup(#[from] keytog_core::backup::BackupError),
+    /// A required freshness checkpoint is missing or a gap is unchecked.
+    #[error("rollback is not checked against a local checkpoint")]
+    RollbackUnchecked,
+    /// A stored format version is unsupported.
+    #[error("unsupported format version")]
+    FormatVersionMismatch,
+    /// A decrypted sample did not match the independently captured digest.
+    #[error("restore sample digest mismatch")]
+    SampleMismatch,
+    /// A CAR or STAR commit signature failed verification.
+    #[error("repository commit verification failed")]
+    CommitVerification,
+    /// Space STAR, LtHash, HPKE-MAC, or RFC 9421 verification failed.
+    #[error(transparent)]
+    Star(#[from] keytog_core::star::StarError),
 }
 
 /// A record returned by an adapter.
@@ -212,6 +266,24 @@ impl RecordWrite {
 /// return each [`RecordPage`] ordered by record key. `limit` is `1..=100`.
 #[async_trait]
 pub trait StorageAdapter: Send + Sync {
+    /// Returns the repository DID this adapter writes, when it knows one.
+    ///
+    /// Keep bootstrap requires a bound DID so a signed genesis cannot be
+    /// provisioned into a different repository. Adapters without a single bound
+    /// repository leave this as `None`.
+    fn repository_did(&self) -> Option<&str> {
+        None
+    }
+
+    /// Returns the vault ID this adapter is bound to, when it knows one.
+    ///
+    /// Backup, restore, and sync must compare this against the pinned vault ID
+    /// before any write. A value reported by a remote store is not trusted as
+    /// a binding; adapters that only know the repository leave this as `None`.
+    fn vault_id(&self) -> Option<&str> {
+        None
+    }
+
     /// Reads one record. Missing records return `Ok(None)`.
     async fn get_record(
         &self,
@@ -322,6 +394,15 @@ impl MemoryAdapter {
 
 #[async_trait]
 impl StorageAdapter for MemoryAdapter {
+    fn repository_did(&self) -> Option<&str> {
+        Some(&self.repository_did)
+    }
+
+    // MemoryAdapter has no vault binding; callers pin the vault separately.
+    fn vault_id(&self) -> Option<&str> {
+        None
+    }
+
     async fn get_record(
         &self,
         collection: &str,

@@ -1,0 +1,137 @@
+name: Release
+
+# Release gate for v* tags and manual dispatch.
+#
+# This workflow does not publish artifacts. It proves that the tagged commit
+# passes the release gates and that the CLI no longer compiles the dev.keytog
+# placeholder namespace.
+#
+# Reproducible-build intent, not a bit-identical claim:
+# - Cargo.lock is committed and every cargo command uses --locked.
+# - The release profile is fixed in Cargo.toml (opt-level 3, fat LTO,
+#   one codegen unit, panic=abort, strip).
+# - The MSRV gate uses Rust 1.90.0; the build uses stable and records the
+#   exact rustc/cargo versions and the binary SHA-256.
+# Output can still differ by OS, linker, C library, CPU features, filesystem
+# order, or Rust release. No bit-identical reproducibility is claimed.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  namespace-gate:
+    name: Placeholder namespace gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Block dev.keytog release
+        shell: bash
+        run: |
+          set -euo pipefail
+          pattern='^[[:space:]]*(pub([[:space:]]*\([^)]*\))?[[:space:]]+)?const[[:space:]]+(DEFAULT_NAMESPACE|PLACEHOLDER_NAMESPACE)[[:space:]]*:[^=]*=[[:space:]]*"dev\.keytog"'
+          set +e
+          assignments="$(git grep -nE "$pattern" -- crates)"
+          status=$?
+          set -e
+          case "$status" in
+            0)
+              printf '%s\n' "$assignments"
+              echo "::error title=Release blocked::The CLI still compiles the dev.keytog placeholder namespace. Replace DEFAULT_NAMESPACE/PLACEHOLDER_NAMESPACE with the production reverse-DNS namespace, update the guard and tests, and re-run this workflow."
+              exit 1
+              ;;
+            1)
+              echo "Namespace gate passed: no CLI constant assigns \"dev.keytog\"."
+              ;;
+            *)
+              echo "::error title=Namespace gate failed::git grep exited with status $status. The placeholder-namespace guard could not complete; fix the search or repository state before releasing."
+              exit "$status"
+              ;;
+          esac
+
+  gates:
+    name: Release gates (stable)
+    needs: namespace-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Check
+        run: cargo check --workspace --all-targets --locked
+      - name: Docs (warnings are errors)
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+
+  msrv:
+    name: MSRV (1.90)
+    needs: namespace-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
+        with:
+          toolchain: 1.90.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check on the minimum supported Rust version
+        run: cargo +1.90.0 check --workspace --all-targets --locked
+
+  deny:
+    name: Dependency policy
+    needs: namespace-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        with:
+          command: check
+
+  build:
+    name: Release build
+    needs: [namespace-gate, gates, msrv, deny]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Record toolchain
+        run: |
+          rustc -Vv
+          cargo -V
+      - name: Build release binary
+        run: cargo build --release --locked -p keytog-cli
+      - name: Record artifact digest and build note
+        run: |
+          sha256sum target/release/keytog | tee keytog.sha256
+          {
+            echo "### Release build"
+            echo ""
+            echo "- Profile: release (opt-level 3, fat LTO, codegen-units 1, panic=abort, strip)"
+            echo "- Dependencies: Cargo.lock, all cargo commands use --locked"
+            echo "- Toolchain: stable for the build; MSRV 1.90.0 checked separately"
+            echo "- Digest: $(cut -d' ' -f1 keytog.sha256)"
+            echo ""
+            echo "This digest identifies the binary produced by this runner and toolchain."
+            echo "It is not a claim of bit-identical output on another host."
+          } >> "$GITHUB_STEP_SUMMARY"

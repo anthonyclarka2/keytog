@@ -13,6 +13,14 @@ chunked authenticated containers).
 - **Adversarial review, protocol findings, corrected key hierarchy, and D1–D10
   principal decisions:** read `plans/RESEARCH-atproto-keybase.md` before
   changing cryptographic designs, record schemas, or scope.
+- **Isolated ATProto lab (2026-11-26, Issue #108):** use
+  [the PDS review and lab plan](plans/ATPROTO-TEST-LAB.md) for the Docker
+  reference lane, separate Spaces preview, CLI scenarios, and live acceptance
+  dependencies. The default application tests continue to run without a live PDS.
+- **ATProto Core & Spaces Public Beta spec updates (2026-11-22, Issue #13,
+  OD-1–OD-5):** read `plans/RESEARCH-atproto-spaces-updates.md` before
+  implementing OAuth/DPoP, `SpacePdsAdapter`, `keytog-core::star`, or
+  `verify_repo_car` MST checks.
 - **Original input specification (v0.1, with known errata):** read
   `plans/SPEC-atproto-town-castle-keep-v0.1.md` when checking original
   requirements (R1, R2, B1–B5, P1–P6).
@@ -21,8 +29,10 @@ chunked authenticated containers).
 - **Parallel work split and cross-track interfaces:** read
   `plans/PHASE-1-SPLIT.md` before Phase 1 tracks,
   `plans/PHASE-2-SPLIT.md` before Phase 2 tracks,
-  `plans/PHASE-3-SPLIT.md` before Phase 3 tracks, and
-  `plans/PHASE-4-SPLIT.md` before Phase 4 tracks.
+  `plans/PHASE-3-SPLIT.md` before Phase 3 tracks,
+  `plans/PHASE-4-SPLIT.md` before Phase 4 tracks,
+  `plans/PHASE-5-SPLIT.md` before Phase 5 tracks, and
+  `plans/PHASE-6-SPLIT.md` before Phase 6 tracks.
 - **Phase 2 behavior, wire formats, and acceptance tests:** read
   `plans/PHASE-2.md` before implementing storage, Town signing, or verification.
 - **Phase 3 behavior, wire formats, and acceptance tests:** read
@@ -32,6 +42,15 @@ chunked authenticated containers).
   `plans/PHASE-4.md` and `plans/REVIEW-2026-11-18-PHASE-4-PLAN.md` before
   implementing Keep genesis/recovery, head/envelopes, the `KIP1` index, the Keep
   Auditor, or crypto-shredding.
+- **Phase 5 behavior, wire formats, and acceptance tests:** read
+  `plans/PHASE-5.md` and `plans/REVIEW-2026-11-18-PHASE-5-PLAN.md` before
+  implementing CAR verification, backup/restore/sync, `SpacePdsAdapter`,
+  interprocess locks, or the CLI.
+- **Phase 6 behavior, wire formats, and acceptance tests:** read
+  `plans/PHASE-6.md` and `plans/REVIEW-2026-11-18-PHASE-6-PLAN.md` before
+  implementing the SPEC §17 adversarial harness, fuzz targets, OAuth 2.1/DPoP,
+  `S3ReplicaAdapter`, `pk_recovery` re-split, `SpaceCompatStatus`, or the
+  production-readiness release gate.
 - **User mistake model and UX guardrails:** read `plans/USER-MISTAKES.md`
   before designing CLI commands, onboarding, destructive flows, recovery,
   backup/restore, or Space-versus-public choices.
@@ -109,7 +128,9 @@ chunked authenticated containers).
 - State-machine review fixes (2026-11-08): SM-1 through SM-7 and SM-10 are
   fixed, including a `VerifiedCastleHead` typestate, Town writer cursor and
   store-revision CAS, PDS session states, and anchor partial-line repair.
-  SM-7/SM-8 cross-process locks remain before multi-process use. SM-16 is
+  SM-7/SM-8 cross-process locks landed in Phase 5 (`FileLock` on
+  `<root>/.keytog-lock` and `<path>.lock`); full SM-25 failure injection and
+  read-only views remain. SM-16 is
   encoded: the Castle repository head-pins item/grant writes, audits before
   `update_head`, and the checkpoint verifies the TAK and repairs torn lines.
   `plans/STATE-MACHINES.md` is the registry.
@@ -121,13 +142,69 @@ chunked authenticated containers).
   pin; active members require an active device; rotation rejects all-zero key
   material; the session counts observed uploads. The next work is Phase 4
   (Keep).
+- Phase 4 complete (2026-11-19). `keytog-core::keep` provides `KeepTrustPin`
+  with the pinned principal device key, `KeepHead`/`VerifiedKeepHead` with
+  prior-head active-signer transitions, `KeepGenesis` + 3-of-5 Shamir recovery,
+  `kenvelope`/`keepEpochLink` with verify-before-unwrap chains, `kitem` with
+  the `KBP1` header, the singleton `KIP1` index, the Keep Auditor, the fixed
+  cadence planner, and the terminal `KeepShredPlan`. `keytog-atproto` provides
+  `FileKeepHeadStore`/`FileKeepIndexStore` with full-line replay and torn-byte
+  repair, hostile Keep mutations, `KeepRepository` (`initialize`, `load_state`,
+  `update_head`, `append_item`, `replace_item`, `put_index`, `rebuild_index`,
+  `list_objects`, `load_object`, `shred`), and the fixed-cadence
+  `KeepSessionExecutor`. The SPEC §17.2 truth table is in
+  `crates/keytog-core/tests/keep_gates.rs` (rows 1–6, 8) and row 7's offline
+  local-replica path in `crates/keytog-atproto/tests/keep_repo.rs`. Keep
+  Lexicon declarations are under `lexicons/dev/keytog/` (not published). The
+  workspace suite is 504 passed plus two ignored live-PDS tests; all gates
+  pass, including MSRV 1.90 and `cargo deny check`. Phase 4 interface
+  clarifications are recorded in `plans/PHASE-4.md` and `plans/PHASE-4-SPLIT.md`.
+- Phase 5 implementation (2026-11-23; landed before the Phase 6 merge, with
+  live-profile drills still open): `keytog-core::car`
+  verifies v3 commits and strict MSTs against an independently supplied
+  `#atproto` key (`0x1200` only; `0xe7` fails closed on RUSTSEC-2026-0387);
+  `keytog-core::star` verifies STAR, BLAKE3-XOF LtHash, P-256 HPKE Secret
+  Export, and RFC 9421 MAC/credential signatures; `keytog-core::backup`
+  defines the 15-collection inventory and redacted reports. `FileLock` closes
+  SM-7/SM-8/SM-22 with owner-only advisory locks acquired before recovery or
+  repair. `backup_vault`/`restore_vault`/`sync_replica` capture one source
+  view, require empty destinations, stage blobs before records, verify every
+  destination CID, run zone verifiers with disposable checkpoint state, and
+  compare independent sample digests; sync refuses conflicting rewrites and
+  terminal Keep shapes. `keytog-cli` exposes the full command tree, frozen
+  exit codes `0`–`9`, owner-only vault/signer/share files, `vault init`,
+  checkpoints, Town/Castle/Keep CRUD (principal-device scope), backup, restore,
+  restore drill, and sync. OAuth 2.1 + DPoP (`SessionV2`) and
+  `SpacePdsAdapter` provide the 2026-11-12 Space lifecycle, members, record,
+  blob, credential, and raw-export surfaces; `export_repo_verified` feeds raw
+  STAR bytes and MAC headers to `keytog-core::star`. See `plans/PHASE-5.md` for
+  the remaining hardening and live-profile work.
+- Phase 6 implemented (2026-11-26) from the `e8c6834` execution base. Six
+  track branches merged in order: `opencode-phase-6-harness` (6.A1–6.A2),
+  `opencode-phase-6-space` (6.B1, 6.B2, 6.B5), `opencode-phase-6-resplit`
+  (6.B4), `opencode-phase-6-fuzz` (6.A3–6.A4), `opencode-phase-6-s3` (6.B3),
+  and `opencode-phase-6-docs` (6.C1–6.C3, 6.C5); the integration branch adds
+  6.C4 and the final reconciliation. The workspace suite is 927 passed plus 3
+  ignored live-profile tests. The adversarial harness, fuzz-corpus replay,
+  OAuth 2.1/DPoP hardening, `S3ReplicaAdapter`, `pk_recovery` re-split with
+  `supersededPkRecovery`, the Space-preferred default, the seven-task usability
+  suite, and the release gate are in place. Residual live-profile and follow-up
+  work is tracked by issues #101–#107 (Space host allowlist, OAuth issuer
+  binding, live S3 probe, full-vault S3 batch cap, full PDS CAR harness
+  fidelity, OAuth token-JSON fuzz seam, and S3 open-versus-writer lease). The
+  `dev.keytog.*` namespace remains a hard-blocked placeholder: writes require
+  `--allow-placeholder-namespace` at `vault init`, warn on every write, and
+  release tags stay blocked while the constant is compiled in.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key
   hierarchy, `hpke 0.15.1` (`XWing` PQ KEM), `badge.blue` attestations, PDS
   MIME-sniffing (`file-type`), Spaces blob isolation, and Keybase server
   feasibility.
-- No open architectural questions block Phase 4 execution. D2 remains the
+- The [Phase 5 integrity review](plans/REVIEW-2026-11-22-PHASE-5-INTEGRITY.md)
+  gates the dependent slices on snapshot and publication capability,
+  recoverable original-identity restore, terminal Keep replication fencing,
+  and current Spaces authentication/export compatibility. D2 remains the
   placeholder `dev.keytog.*` NSID namespace; production Town records stay blocked
   until it is replaced with the production reverse-DNS domain. Phase 3 and
   Phase 4 choices are recorded in the decisions table below.
@@ -164,9 +241,13 @@ chunked authenticated containers).
 - **`badge.blue`**: CID-first ECDSA (P-256 / K-256 low-S) record attestation
   spec (`atproto-attestation 0.14.5`), used with a hash-chained `prev`/`seq` log
   for Town authenticity and truncation detection.
-- **Spaces**: ATProto permissioned-data alpha (Proposal 0016, PR #5187 branch
-  `permissioned-data`). Provides access control (not confidentiality) and
-  isolates `space_record_blob` from public `sync.getBlob`/`listBlobs`.
+- **Spaces**: ATProto permissioned-data protocol (Proposal 0016 rev `b54ec685`,
+  PR #5187 branch `permissioned-data` rev `9ded2074`, Public Beta launching
+  2026-12-01). Provides access control (not confidentiality), requires
+  `ACCESS_FULL` OAuth 2.1 + DPoP (`space:` + standalone `blob:` scopes) or
+  RFC 9421-bound `Atproto-Space-Credential`, uses DASL STAR + BLAKE3-XOF LtHash
+  + HPKE Secret Export (`#atproto_kem`) + RFC 9421 MACs for repos, and isolates
+  `space_record_blob` from public `sync.getBlob`/`listBlobs`.
 
 ## Shape (Deep Modules & Seams)
 
@@ -206,23 +287,28 @@ chunked authenticated containers).
 | Key construction | `RootSeed`, `EpochKey`, and `ObjectDek` implement `TryFrom<&[u8]>` (`KeyError::InvalidLength`) and `generate` returns `KeyError::Entropy`. `XWingPublicKey` implements `TryFrom<&[u8]>`. | Three ad-hoc constructors returned `Option`, `Result`, and a bare `getrandom::Error`; validating at the boundary gives one error type. |
 | Public input types | `BlobInput` is `#[non_exhaustive]` with `new` and `with_*` builders. `ObjectContext` and `ZoneId` stay exhaustive because they are format-locked. `ObjectHeader` is crate-private; no public function exposes it. | Adding a field to `BlobInput` must not break callers. |
 | Error sources | `DataModelError::Encoding` keeps its `atproto_dasl::EncodeError` as `#[source]`. `ShamirError::Split`/`Combine`, `ContainerError`, and `WrapError` stay coarse: `vsss-rs::Error` implements `Display` but not `std::error::Error`, and AEAD/HPKE failures must not say which check failed. | Debuggability where it is free; no oracle where it is not. |
-| Dependency and publishing policy | The workspace sets `publish = false`; crates are not published. `x-wing` is a direct dependency with the `zeroize` feature so the `XWingPrivateKey` `ZeroizeOnDrop` marker cannot silently lose its premise. `proptest` and `criterion` are dev-only. `p256` is pinned at `>= 0.14.0`, which shares the `elliptic-curve` 0.14 / `crypto-bigint` 0.7 generation with `hpke` and `chacha20poly1305`; the tree resolves one RustCrypto generation. `libc` is a direct dependency only for `O_NOFOLLOW` in the local anchor log; it was already in the tree through the runtime dependencies. | Publishing was never decided; metadata is not required for unpublished crates. p256 0.14 also removes `crypto-bigint 0.5.5`, affected by RUSTSEC-2026-0387. |
+| Dependency and publishing policy | The workspace sets `publish = false`; crates are not published. `x-wing` is a direct dependency with the `zeroize` feature so the `XWingPrivateKey` `ZeroizeOnDrop` marker cannot silently lose its premise. `proptest` and `criterion` are dev-only. `p256` is pinned at `>= 0.14.0`, which shares the `elliptic-curve` 0.14 / `crypto-bigint` 0.7 generation with `hpke` and `chacha20poly1305`; the tree resolves one RustCrypto generation. `libc` is a direct dependency only for `O_NOFOLLOW` in the local anchor log; it was already in the tree through the runtime dependencies. `rustix` is a Unix-only direct dependency for the safe `geteuid` used by lock-file ownership validation; it avoids `unsafe` under `unsafe_code = "forbid"` and was already resolved in the dependency graph. | Publishing was never decided; metadata is not required for unpublished crates. p256 0.14 also removes `crypto-bigint 0.5.5`, affected by RUSTSEC-2026-0387. |
 | Phase 2 PDS access | `PublicPdsAdapter` is a small `reqwest` XRPC client with app-password Bearer auth; no `atproto-client`, OAuth, or DPoP in Phase 2. Require HTTPS except for loopback mocks; credential-bearing requests do not follow redirects. Store `accessJwt` and `refreshJwt` in zeroizing values and refresh the session. Apply configurable connect/request timeouts (10 s / 60 s defaults). Verify that `uploadBlob` returns the raw CID computed from the uploaded bytes, not just the size and MIME type. Redact known tokens from XRPC error text, strip control characters, and bound the message length. The ignored live test uses a dedicated account, checks `KEYTOG_TEST_PDS_EXPECTED_DID`, and reads the password from a protected file whose path is supplied by `KEYTOG_TEST_PDS_APP_PASSWORD_FILE`; the environment never contains the password itself. | `atproto-client` 0.14.5 lacks `uploadBlob` and `sync.*`, so using it would still leave raw XRPC to write while adding the OAuth/identity stack. A narrow client keeps secret handling and error mapping auditable. No default test performs network I/O. Timeouts turn a hostile or stalled PDS into a bounded error; the CID check prevents a PDS from substituting a different blob reference into a signed record. |
 | Phase 2 Town cardinality | One Town vault per ATProto repository. The manifest and `TownHead` use singleton `rkey = "self"`; entry rkeys are sequence numbers. Every record must match the repository's `vaultId`. | The chosen singleton collections and sequence keys do not namespace multiple Towns in one repository. |
 | Phase 2 Town head | The TAK signs the manifest and Publisher delegation history. One delegated Publisher is active at a time, with one writer process per repository. A separate singleton `dev.keytog.townHead` points to the latest entry; the Publisher signs entries and head updates with `scope = "town.write"`. Entry/head writes are atomic. Manifest/delegation changes quiesce the writer. `manifestSeq` counts manifest revisions; `entrySeq` counts Town entries. Old delegations remain in the manifest for historical verification; TAK-signed `revokedAt` ends a key's write authority without invalidating earlier entries. This supersedes Research §6.1's mutable `manifest.town.head/seq`. | The TAK remains offline for routine publishing. A separate head record avoids requiring a TAK signature for every entry while preserving the manifest as the trust/delegation record. |
 | Phase 2 Town trust | `TownTrustPin` contains the expected repository DID, `vaultId`, and TAK P-256 `did:key`, from trusted enrollment or caller configuration, never from the PDS response. A verifier without a local anchor can validate signatures and chain integrity but cannot claim rollback resistance. | A self-described DID, vault ID, or key from the same hostile PDS is not a trust bootstrap. |
-| Phase 2 anchor | A signed local append-only anchor log behind an `AnchorPublisher` seam, never a PDS record. An explicit checkpoint operation stores anchors; Phase 2 has no background scheduler, so the caller chooses cadence. Each anchor pins `manifestCid`, `manifestSeq`, `entryHead`, and `entrySeq`; verification checks that the anchored entry is an ancestor of the current head. Equal sequences require equal CIDs. Rekor, RFC 3161, and witness repos are deferred. | Phase 2's truncation test needs a durable checkpoint, not an external service. A local anchor catches rollback relative to the last local checkpoint; it does not resist an attacker who can rewrite the anchor file. External anchoring is the Phase 5 hardening step. |
+| Phase 2 anchor | A signed local append-only anchor log behind an `AnchorPublisher` seam, never a PDS record. An explicit checkpoint operation stores anchors; Phase 2 has no background scheduler, so the caller chooses cadence. Each anchor pins `manifestCid`, `manifestSeq`, `entryHead`, and `entrySeq`; verification checks that the anchored entry is an ancestor of the current head. Equal sequences require equal CIDs. Rekor, RFC 3161, and witness repos are deferred. | Phase 2's truncation test needs a durable checkpoint, not an external service. A local anchor catches rollback relative to the last local checkpoint; it does not resist an attacker who can rewrite the anchor file. External anchoring is deferred beyond Phase 5. |
 | Phase 2 anchor log | `FileAnchorPublisher` stores one TAK-signed `TownAnchor` per line as newline-delimited JSON. The file is created owner-only on Unix, each append is fsynced before success, reads are capped at 16 MiB, and every open uses `O_NOFOLLOW` so a replaced path cannot redirect an append. Reading enforces monotonic manifest/entry sequences and equal-sequence CID equality. A malformed line fails closed. The repository verifies the latest anchor's TAK signature; the log itself has no pin. | Newline-delimited JSON is append-only without rewriting history, is inspectable, and needs no database. Sequence checks catch rollback/equivocation before the core verifier; the verifier remains the signature authority. `O_NOFOLLOW` closes the local append TOCTOU without changing the format. |
 | Phase 2 local archives | `PublicPdsAdapter::export_repo` is an inherent method returning a full ATProto repo CAR. `LocalReplicaAdapter` exports/imports a separate versioned `LocalRecordArchiveV1` CAR rooted at a `dev.keytog.localReplicaIndex` block; it contains records, not blobs, and is not PDS-importable. Blob files remain separately content-addressed. | A local JSON-record store has no ATProto MST or signed repo commit. Calling both formats `RepoArchive` would claim interoperability they do not provide. |
 | Phase 2 Town verifier defaults | Missing `signatures` arrays deserialize as empty vectors on all Town records, so the verifier returns `MissingSignatures` instead of a generic JSON error. `TownHead::for_manifest` re-signs a head under a revised manifest while preserving an already-verified entry head/sequence; `TownRepository::update_manifest` uses it. `update_manifest` verifies the current manifest/head from the adapter before using its sequence or entry head, and `append` verifies the new entry/head signatures before writing. `TownRepository` rejects AT-URI/rkey mismatches and PDS-reported CID mismatches before core parsing. | A hostile PDS can strip a field or relocate a record; both must be reported as verification failures, not parser accidents. A manifest revision must not force a new entry or a TAK-signed entry head rewrite. Verifying both sides of a write keeps an untrusted adapter from supplying the state or signatures that get published. |
-| Phase 2 LocalReplicaAdapter | Local directory stores format version, vault ID, and repository DID; validated collection/rkey path components; JSON record files; content-addressed blobs; journaled atomic batches; and `LocalRecordArchiveV1`. Missing records return `None`; missing blobs return `NotFound`. S3 and multi-replica sync are Phase 5. | AT-URIs require a repository DID; validate path components before filesystem access and keep `swap_cid` checks atomic under concurrent callers. |
+| Phase 2 LocalReplicaAdapter | Local directory stores format version, vault ID, and repository DID; validated collection/rkey path components; JSON record files; content-addressed blobs; journaled atomic batches; and `LocalRecordArchiveV1`. Missing records return `None`; missing blobs return `NotFound`. Multi-replica sync is Phase 5. S3 is Phase 6. | AT-URIs require a repository DID; validate path components before filesystem access and keep `swap_cid` checks atomic under concurrent callers. |
 | Phase 2 runtime dependencies | `keytog-atproto` adds `reqwest` (rustls), `tokio`, and `async-trait`; `wiremock` is dev-only. `keytog-core` adds `time` (formatting/parsing/macros) for canonical UTC RFC 3339 timestamps with fixed millisecond precision and direct `multibase`/`unsigned-varint` dependencies for P-256 `did:key` encoding. No new cryptographic primitive. | These dependencies replace hand-written timestamp and multiformats codecs; rustls avoids a system OpenSSL dependency, and `wiremock` keeps PDS tests offline. |
 | Phase 2 metadata scope | Phase 2 has no media-specific ingestion or EXIF scrubber. Town payloads are public and caller-supplied; callers that include media must scrub EXIF/location data. Future media writers must enforce that gate. Castle/Keep upload jitter and fixed cadence are Phase 3/4 gates. Town `createdAt` and `issuedAt` are public by design. | Apply each metadata gate in the phase that adds the corresponding write path; do not imply Phase 2 implements media hygiene or private timing protection. |
 | Phase 3 Castle authority | The pinned offline TAK signs `dev.keytog.castleHead`, `pukRotation`, and every head transition that changes membership, devices, PUK generation, or current epoch. Principal devices sign `cenvelope` and `castleEpochLink`; member devices sign their own envelopes and object writes. The head retains bounded member/device history with `addedAtSeq`/`removedAtSeq`, so old senders remain verifiable after removal. The head is the only signed source of membership and current epoch; envelopes and epoch links do not define that state. Routine object writes stay online; state changes require the TAK. There is no CAK in Phase 3, and the PUK is an XWing decryption key with no separate signing role. | Reusing the Town trust root avoids a second authority key, a Town manifest change, and CAK rotation. Membership changes are infrequent and high-stakes, so an offline-key ceremony is acceptable; object writes remain online. Retained history is required to verify old senders after removal. TAK-authorized PUK rotation removes the need for a PUK signing key in this phase. |
 | Phase 3 Castle records | `castleHead` is singleton `rkey = "self"`; `cenvelope`, `deviceEnvelope`, `pukRotation`, `castleEpochLink`, `citem`, and `grant` use random 26-character base32 rkeys. Member, device, PUK, and object IDs use 16 random bytes in the same encoding. Castle records carry no plaintext `createdAt` or `issuedAt`; `castleSignature` metadata omits time, and a `CKP1` header inside ciphertext carries logical timestamps, name, media type, and part links. Versioned, type-specific binary AAD uses raw 16-byte IDs and big-endian 64-bit counters; exact layouts are in `plans/PHASE-3.md`. A current Castle epoch key opens earlier epoch keys through signed `castleEpochLink` records. Mousehole grants target active Castle members only; external counterparties are deferred, and paginated grant lookup is capped by `CastleLoadLimits.max_grants`. A session fixes upload requests across every full MIME attempt and citem writes, including no-op rewrites under fresh nonces; upload times are jittered. | Public record keys and timestamps would leak creation time and session timing. A timestamp-free signature keeps the sender-authentication gate without a public per-write time. The encrypted header gives logical ordering and labels without a separate index. Fixed upload attempts and jitter do not hide session existence; every attempt consumes the fixed budget. |
 | Phase 3 Castle revocation | Revoking a member generates a fresh `K_castle_{e+1}`, wraps `K_castle_e` under it in one signed `castleEpochLink`, creates one `cenvelope` per remaining active member, then compare-and-swap updates the TAK-signed head. These are staged record writes, not an atomic multi-record batch; the head CAS is the commit point. Revoking a device also rotates that member's PUK and sends the new PUK only to surviving devices. Removed key holders keep old epoch keys and already accessible objects/grants (forward-only); they receive no new epoch key or PUK. PUK rotation is a TAK-signed chain link wrapping the old PUK seed to the new PUK. The Box/Epoch Auditor checks current-epoch coverage, epoch-link continuity, stale PUK/head injection, duplicate keys, removed-recipient envelopes, and sender authorization. A checkpoint only reports rollback checked when the new head directly links to the local checkpoint; sequence gaps stay unchecked and do not advance it. | Re-wrapping the epoch key is O(N) in members and independent of stored objects, satisfying R1. Backward epoch links give current and new members historical whole-Castle access while preventing old keys from opening future epochs. Old objects cannot be revoked without re-encryption, so the limit is explicit. The local signed-head checkpoint catches rollback only when continuity is proven. |
 | Castle vectors | `crates/keytog-core/tests/vectors/castle_vectors.json` is generated by `scripts/castle_vectors.mjs` with `@atproto/lex-json` / `@atproto/lex-cbor` 0.1.7 and `multiformats` 13.4.2. It pins record CIDs for every Castle record type, repository-bound content CIDs, a two-signature citem, and all six frozen AAD layouts. Records are independent CID samples, not one consistent chain; the XWing public key comes from the checked-in HPKE vector. `castle_gates.rs` covers the gate-chain roles, and Castle/Keep zone separation is the R2 placeholder until Phase 4. | Independent reference CIDs catch data-model and wire-shape drift; the fixture deliberately separates CID evidence from chain-validity evidence so it cannot be mistaken for a full Castle KAT. |
-| Phase 4 Keep authority, index, and shred | `KeepTrustPin` pins `vault_id`, `pk_recovery`, `repository_did`, and the enrolled `principal_device_did_key`. Genesis `keepHead` (`headSeq = 1`) must be signed by `principal_device_did_key`; every `headSeq + 1` transition is built on a pin-bound `VerifiedKeepHead` and must be signed by a device already active in `headSeq` (preventing self-enrolling or revoked signers). Uncheckpointed or gap loads at `headSeq > 1` require the pinned `principal_device_did_key`. `kenvelope` carries `deviceId: Option<KeepId>` (`Some` for a device, `None` for `pk_recovery`). `keepIndex` (`KIP1`, singleton `self`) uses `ObjectId = b"keepidx1" \|\| index_seq.to_be_bytes()` in its `tck-frame/v1` chunk AAD and a fresh `ObjectDek` wrapped under `K_keep_e` (`KeepIndexAad`). Every Keep session ends with 1 mandatory trailing `keepIndex` CAS write (`put_index` at `indexSeq + 1` under a fresh DEK, real or no-op); a crash between `append_item` and `put_index` is recovered by `rebuild_index`. Mutations require `CheckedKeepState` (both head and index checkpoints checked). `KeepRepository::shred` is a whole-Keep terminal operation that deletes all `kenvelope`s, all `keepEpochLink`s, and `keepIndex` under a head-pinned store-revision CAS and zeroizes `KeepKeyring`. | Pinning `principal_device_did_key` in `KeepTrustPin` and enforcing prior-head signer continuity prevents a hostile PDS from forging a self-signed `keepHead` on first load or across a gap without introducing an offline TAK ceremony into Keep. The `deviceId` field lets the Keep Auditor check device and recovery envelope coverage without private keys. A mandatory trailing `keepIndex` write gives every session a uniform record tail and advances `indexSeq` cleanly without equal-sequence CID equivocation. Whole-Keep shred deletes backward `keepEpochLink`s alongside `kenvelope`s so older epochs cannot be recovered from a surviving newer epoch key. |
+| Phase 4 Keep authority, index, and shred | `KeepTrustPin` pins `vault_id`, `pk_recovery`, `repository_did`, and the enrolled `principal_device_did_key`. Genesis `keepHead` (`headSeq = 1`) must be signed by `principal_device_did_key`; every `headSeq + 1` transition is built on a pin-bound `VerifiedKeepHead` and must be signed by a device already active in `headSeq` (preventing self-enrolling or revoked signers). Uncheckpointed or gap loads at `headSeq > 1` require the pinned `principal_device_did_key`. `kenvelope` carries `deviceId: Option<KeepId>` (`Some` for a device, `None` for `pk_recovery`). `keepIndex` (`KIP1`, singleton `self`) uses `ObjectId = b"keepidx1" \|\| index_seq.to_be_bytes()` in its `tck-frame/v1` chunk AAD and a fresh `ObjectDek` wrapped under `K_keep_e` (`KeepIndexAad`). Every Keep session ends with 1 mandatory trailing `keepIndex` CAS write (`put_index` at `indexSeq + 1` under a fresh DEK, real or no-op); a crash between `append_item` and `put_index` is recovered by `rebuild_index`. Mutations require `CheckedKeepState` (both head and index checkpoints checked). `KeepRepository::shred` is a whole-Keep terminal operation that deletes all `kenvelope`s, all `keepEpochLink`s, and `keepIndex` under a head-pinned store-revision CAS and zeroizes `KeepKeyring`. | Pinning `principal_device_did_key` in `KeepTrustPin` and enforcing prior-head signer continuity prevents a hostile PDS from forging a self-signed `keepHead` on first load or across a gap without introducing an offline TAK ceremony into Keep. The `deviceId` field lets the Keep Auditor check device and recovery envelope coverage without private keys. A mandatory trailing `keepIndex` write gives every session a uniform record tail and advances `indexSeq` cleanly without equal-sequence CID equivocation. Whole-Keep shred deletes backward `keepEpochLink`s alongside `kenvelope`s so older epochs cannot be recovered from a surviving newer epoch key, re-reads every deleted rkey and the index before zeroizing (`DeleteNotApplied` otherwise, keyring intact), and shares `MAX_KEEP_SHRED_WRITES = 2 * MAX_KEEP_SHRED_RECORDS + 1` between plan and execution. Local checkpoint caps are configurable (`open_with_cap`); a verified state that cannot be appended at the cap loads with `KeepCheckpointStatus::Capacity` and `rollback_checked = false` instead of failing. A current-epoch `kenvelope` must be signed by a device active at the verified tip and, when the retained chain reaches the transition, at or after the head sequence that introduced the epoch (`EnvelopeAuthority`); more than one current-epoch envelope per device or for recovery makes the audit unclean (`ambiguous`). Genesis is one `apply_writes_at` batch after a preflight that refuses an existing `keepHead`, `keepIndex`, or any `kenvelope` (`AlreadyExists`), so a retry cannot stage a second epoch-1 envelope set; every batch write is re-read and CID-checked. `append_item` refuses an object identifier already named by a live `kitem` (`DuplicateObjectId`) using a caller-supplied `LiveKeepObjects` built from the decrypted index plus `live_object_ids`; `rebuild_index` reads no blobs, resolves duplicate object IDs by highest `senderHeadSeq` then record CID, and reports superseded rkeys; `delete_item` is the in-band remedy. `KeepLoadLimits.max_objects` cannot be set below `MAX_KEEP_INDEX_ENTRIES` (13 443, the exact 1 MiB `KIP1` capacity), so any decryptable index is rebuildable. |
+| Phase 4 Keep storage interfaces | `KeepIndexStore::append`/`latest` take `&VerifiedKeepHead<'_>`; `KeepHeadStore` also exposes `chain`; `KeepLoadLimits.max_head_chain` bounds replay; `StoredKeepHead::{from_successor, from_verified}` are the checked trust-transfer constructors; `KeepState` stores the validated chain and lends verified views; `KeepRepository::replace_item` is the authenticated no-op rewrite; `KeepKeyring::insert_epoch` takes `&EpochKey`; Keep Lexicons live under `lexicons/dev/keytog/` with `any` per-object keys and `literal:self` singletons. Every append-only JSONL checkpoint (Keep head/index, Castle head, Town anchor) uses one `append_log` implementation: owner-only create, `O_NOFOLLOW`, capped read, torn-tail truncation as raw bytes before UTF-8, repair-before-append, and `fsync`. The fixed-attempt MIME gate is one implementation with an injectable `UploadPacer` (the session supplies jitter) that also returns the observed upload count. | Gate 2 and Gate 4 require every complete index checkpoint line to be signature-checked against a verified head and a valid non-principal tip to be replayed rather than reverified statically, so the head must be part of the trait call. `from_verified` carries an already-replayed proof instead of re-deriving trust from public fields. The Lexicon declarations make the `any`/`self` key contract auditable and testable without publishing them. |
+| Phase 5 file integrity and security | [Phase 5](plans/PHASE-5.md) requires a pinned, authorized source view, durable backup generations, isolated restore with the original DID, independent recovery and checkpoint inputs, and destination CAS publication. Restore drills leave the source intact. CLI preflight uses read-only views and private outputs commit without clobbering. Shred is gated on terminal replication fencing and can only report its actual scope. Space auth and signed export compatibility must pass Q2 for each supported profile. | A matching CID alone establishes byte integrity. Local checkpoints are the freshness baseline. Successful recovery also needs usable keys and the evidence that authorized writers and historical epochs. |
+| Phase 5 CAR/STAR verification, OAuth/DPoP, Spaces, backup/restore, locks, and CLI | `verify_repo_car` in `keytog-core::car` takes an explicit `&RepoVerifyingKey` (parsed from `#atproto` `did:key` / Multikey; `0x1200` P-256 verified low-S, `0xe7` K-256 returns `CarError::UnsupportedRepoKeyCurve` while `k256 0.13` is blocked by `RUSTSEC-2026-0387`), verifies the v3 commit signature over the unsigned `Ipld::Map` without dropping `"prev": null`, and walks the MST in-order with cycle detection, pruned-tree invariants (`atproto#5975`), canonical prefix encoding, height `>= 0`, and strict global ascending key order. `keytog-core::star` (`5.A4b`, `SM-47`, OD-4) verifies DASL STAR archives (`0x2A 0x6C 0x01 0x00`, `0x01`/`0x00` control bytes), BLAKE3-XOF LtHash digests (adding `blake3` and `hmac`), HPKE Secret Export (`DHKEM(P-256, HKDF-SHA256)`, `info="atproto-mac"`) against `#atproto_kem`, and RFC 9421 HTTP Message Signatures (`ecdsa-p256-sha256` accepting high-S/low-S, and `hmac-sha256`). `PdsAuth::OAuthDpop` (`SessionV2::ActiveDpop`, `SM-33`, `5.B2b`, OD-1) moves into Phase 5 ahead of `SpacePdsAdapter` with `space:` + standalone `blob:` scopes, per-origin `as_nonce`/`pds_nonce` caches, single `use_dpop_nonce` retry on any HTTP `4xx`, mandatory `DPoP-Nonce` header validation (`e09d0a89`), opaque access tokens, and no automatic downgrade to Bearer. `SpacePdsAdapter` (`5.B3`, `SM-28`) maps Keep to `com.atproto.personalspace.policy` (`dev.keytog.keepSpace`) and Castle to `com.atproto.memberspace.policy` (`publicRead/publicWrite/publishPolicy/publishMembers = false`, `dev.keytog.castleSpace`, OD-3), stages blobs via `com.atproto.repo.uploadBlob`, uses exact 2026-11-12 `com.atproto.space.*` and `com.atproto.memberspace.*` Lexicons (including `authorizeSpaceSync` + RFC 9421 presentation, single-repo scope in Phase 5 per OD-5), enforces `createRecord` `RecordAlreadyExists` for per-object records and local `FileLock` (`SM-25`) + pre-write `getLatestCommit` + post-write CID verify for Space singletons (OD-2, since Space writes omit `swapCommit`/`swapRecord`), and verifies `getRepo` STAR exports via `keytog-core::star`. `backup_vault`, `restore_vault`, and `sync_replica` live in `keytog-atproto`, check `StorageAdapter::{repository_did, vault_id}` (`G4`), upload and verify all referenced blobs to `dest` **before** writing records (Rule B1), and write non-singleton records before singleton heads/manifests/indexes. `restore_vault` takes `RestoreVerifyContext` to run Town/Castle/Keep verifiers and decrypt sample objects per populated private zone; `BackupManifest` stores only CIDs and sizes. Interprocess locks (`SM-25`) use safe `std::fs::File::try_lock()` (`unsafe_code = "forbid"`) on `<root>/.keytog-lock` and `<path>.lock`. | Pure `keytog-core` has no network I/O, so verifying keys (`#atproto`, `#atproto_kem`) must be passed in. `com.atproto.space.*` requires `ACCESS_FULL` and rejects app passwords, so OAuth 2.1 + DPoP must precede `SpacePdsAdapter` (OD-1). Space repos use STAR + LtHash + HPKE-MAC rather than CAR/MST (OD-4); `blake3` and `hmac` are vetted crates avoiding hand-rolled primitives. Space writes omit `swapCommit`/`swapRecord`, requiring explicit local lock + verify semantics for singletons (OD-2). Uploading blobs before records on `dest` is required by ATProto PDS `verifyBlob` (`Rule B1`). |
+| Phase 5 implementation shape | `keytog-cli` owns a protected signer file (standard-base64 32-byte TAK, Publisher, device signing, and device wrap seeds plus the Castle/Keep principal IDs) and a protected recovery-share directory; neither is in the vault JSON. `vault init` stages keys/shares, initializes Town/Castle/Keep records in one local replica, and publishes the vault file last. Backup and restore require an empty destination, so each run creates one generation; rotation of a previous generation and resumable operation identity remain open. Restore reports `rollbackChecked` by comparing the restored signed head and index CIDs to the CIDs the manifest inventoried, not to an external witness. `sync_replica` accepts same-rkey citem/kitem rewrites only when the source zone head is newer and refuses a destination with `keepHead` but no `keepIndex`. `keep shred` stays disabled until terminal replication fencing is defined. | One explicit command and file boundary keeps secrets out of argv and the vault JSON. Empty-destination generations avoid overwriting a prior backup before a replacement is complete without inventing an unverified atomic-rename protocol. Manifest-pinned head comparison is the only freshness evidence a fresh destination can reproduce; it is labelled local. Refusing rewrites without a proven continuity path prevents silent divergence. |
+| Phase 6 adversarial harness, S3, `pk_recovery` re-split, and release gate | The SPEC §17 adversarial harness is split across Seam 1 (`keytog-core::adversary::{AttackerView, Countermeasures, AdversaryReport, analyze_view}`) and Seam 2 (`keytog-atproto::chaos::{TestDeployment, simulate_deployment, ChaosPlan, run_chaos}`), with `AdversaryReport` tracking all five countermeasure-ablation axes. `fuzz/` is excluded from the root workspace (`exclude = ["fuzz"]`) while checked-in seed and regression corpora (including STAR and RFC 9421 parsers) replay deterministically in `cargo test --workspace --locked`. `S3ReplicaAdapter` uses `reqwest` + AWS SigV4 (verified by official AWS SigV4 KAT vectors) and conditional writes (`If-None-Match: "*"` on `journal.json` and `create_record`; `If-Match: "<etag>"` on `replica.json` and `put_record`). `plan_resplit` (`SM-35`) requires an active principal device holding `K_keep_e` (never requiring the old `RootSeed`), generates a fresh `new_root_seed`, rotates the Keep epoch to `e + 1`, deletes old `deviceId == None` recovery `kenvelope`s, and appends the old key to `keepHead.supersededPkRecovery`. `space_compat_for` returns `SpaceCompatStatus::{Supported, StaleMatrix, UnsupportedHost}` targeting the 2026-12-01 Spaces Public Beta PDS release (with optional `/xrpc/_health` `spacesMigration` probe) so an aged-out matrix fails closed (exit `2`). CLI writes to `dev.keytog.*` require explicit `--allow-placeholder-namespace` in Phase 6 (`6.C5`), and compromised-TAK recovery uses vault supersession (`vaultId'`). OAuth/DPoP (`SM-33`) landed in Phase 5 (`5.B2b`) and receives live/adversarial hardening in Phase 6. | `keytog-core` cannot run storage adapters or resilience drills, so Seam 1 analyzes views while Seam 2 runs deployments. Reusing `reqwest` + SigV4 avoids the 100+ crate `aws-sdk-s3` dependency tree. Rotating to `K_keep_{e+1}` on re-split ensures compromised old shares cannot decrypt future Keep epochs, and not requiring the old `RootSeed` allows an active device to re-split when $\ge 3$ shares are lost. Pinning `SpaceCompat` to Public Beta replaces the retired alpha PDS. |
 | Open-source release posture | Pre-alpha and unaudited. `SECURITY.md` states the threat model, known limitations, and private reporting path; `README.md` carries the same warning and links to it. Crates stay `publish = false`, and production Town writes stay blocked on the `dev.keytog.*` placeholder NSIDs. | Publishing source is not a production-readiness claim. A crypto tool needs a user-facing warning and a private disclosure channel before it invites use, and the placeholder namespace must not become a de facto production namespace. |
 | Security advisories | `p256` 0.14.0 is the minimum: it uses `crypto-bigint 0.7.10`, patched for RUSTSEC-2026-0387 (timing variability in `crypto-bigint < 0.7.6`). CI runs `cargo deny check advisories`. | `p256` verifies public-key signatures only, so the affected secret-integer paths were not reachable, but the dependency is removed rather than ignored. |
 | Frozen `tck-frame/v1` digest | `container::tests::sealed_bytes_match_the_frozen_digest` pins the SHA-256 of a seeded 3-chunk seal (padded to 4). No sibling implements `tck-frame/v1`, so this is a regression pin, not interop evidence. It changes only with a format version bump. `sha2` is a test-only dev-dependency, already in `Cargo.lock`. |
@@ -252,6 +338,18 @@ left in `rotationKeys` can rewrite the DID document and redirect the account;
 the 72-hour PLC recovery window is the only mitigation. `keytog` never treats the
 PDS as a trusted rotation authority. This warning must also appear in `README.md`
 and any user-facing account-setup flow.
+
+## Account access levels (UI prototype)
+
+The prototype presents Town, Castle, and Keep as three columns. Each row is a
+person identified by an ATProto handle. Several accounts can share one physical
+device. Enrollment is one access check for the selected account.
+
+For ordinary Keep access, the planned policy requires active Castle membership
+followed by the independent Keep checks. D3 still governs key wrapping. After
+Castle revocation, three of five recovery shares can recover Keep while Castle
+membership stays revoked. The Castle prerequisite is a design decision for
+future implementation. See the [prototype plan](plans/ROADMAP.md#account-access-prototype).
 
 ## Near-term sequence
 
@@ -285,21 +383,31 @@ and any user-facing account-setup flow.
    crash recovery, offline access, and whole-Keep terminal library
    crypto-shredding.
 10. ~~Plan Phase 5 (Multi-Replica Sync, Spaces, Restore Drill, and CLI).~~
-    Completed 2026-11-09 in `plans/PHASE-5.md` and `plans/PHASE-5-SPLIT.md`:
-    full zone CRUD CLI with frozen exit codes, `SpacePdsAdapter` with full
-    lifecycle, two-pass backup/restore with CAR commit/MST verification,
-    interprocess locks, and the end-to-end restore drill.
+    Drafted 2026-11-09 and revised 2026-11-22 in [the phase plan](plans/PHASE-5.md)
+    and [track split](plans/PHASE-5-SPLIT.md). The implementation landed
+    2026-11-23; live Public Beta and Space drills remain open. See the
+    [file integrity and security gates](plans/REVIEW-2026-11-22-PHASE-5-INTEGRITY.md).
 11. ~~Plan Phase 6 (Adversarial Harness, Production Hardening, and
-    Documentation).~~ Completed 2026-11-09 in `plans/PHASE-6.md` and
-    `plans/PHASE-6-SPLIT.md`: SPEC §17 adversarial harness + fuzz/chaos in
-    CI (Track A), OAuth/DPoP, S3 R-2, `pk_recovery` re-split ceremony and
-    backup-keys research, Space-preferred default (Track B), and
-    zone-reference docs + usability tasks + production gate with
-    `dev.keytog.*` placeholder kept (Track C). Three-track split.
+    Documentation).~~ Completed 2026-11-09 and revised 2026-11-18 in
+    `plans/PHASE-6.md` and `plans/PHASE-6-SPLIT.md`: SPEC §17 adversarial
+    harness split across Seam 1 (`analyze_view`) and Seam 2
+    (`simulate_deployment`) + isolated `fuzz/` with deterministic corpus replay
+    in CI (Track A), ATProto OAuth 2.1/DPoP with `use_dpop_nonce` retry,
+    `S3ReplicaAdapter` over `reqwest` + AWS SigV4 with conditional-PUT journal,
+    `pk_recovery` re-split with fresh `RootSeed` and mandatory epoch rotation
+    to `e + 1`, backup-keys research, and `SpaceCompatStatus` default (Track B),
+    and zone-reference docs + incident runbooks + usability tasks +
+    `--allow-placeholder-namespace` release gate (Track C). Three-track split.
 12. ~~Apply the Phase 2/3 review pre-Phase-4 fixes.~~ Completed 2026-11-17
     (`037da41`); see `plans/REVIEW-2026-11-08-PHASE-2-3.md` §11.
-13. Execute `plans/PHASE-4.md` (Keep gate) from `037da41`.
-14. Execute `plans/PHASE-5.md` (multi-replica sync, Spaces, restore drill, and
-    CLI).
-15. Execute `plans/PHASE-6.md` (adversarial harness, production hardening, and
-    documentation).
+13. ~~Execute `plans/PHASE-4.md` (Keep gate).~~ Completed 2026-11-19: Tracks
+    4.A1–4.A7 and 4.B1–4.B6, the eight-row §17.2 gate table, reference
+    vectors, Lexicon declarations, and the ignored live-PDS Keep smoke.
+14. ~~Execute `plans/PHASE-5.md` (multi-replica sync, Spaces, restore drill,
+    and CLI).~~ Implementation landed 2026-11-23; live Public Beta and Space
+    drills remain open.
+15. ~~Execute `plans/PHASE-6.md` (adversarial harness, production hardening,
+    and documentation).~~ Implemented 2026-11-26 on the Phase 5 base: all
+    six tracks merged, 927 workspace tests plus three ignored live-profile
+    tests, the seven-task usability suite, and the release gate. Residual
+    live-profile and follow-up items are tracked by issues #101–#107.

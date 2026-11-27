@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Validate the public CLI and the bytes stored by a disposable local replica.
+# shellcheck source=scripts/lab/cli-fixture.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/cli-fixture.sh"
+
+[[ $# == 0 ]] || fail 'Usage: test-encryption'
+new_vault did:plc:abcdefghijklmnopqrstuvwx https://example.invalid
+
+jq -cn '{"$type":"dev.keytog.note","text":"lab-public-town"}' >"$fixture/town.json"
+cli town publish --payload-file "$fixture/town.json" >/dev/null
+cli town verify | jq -e '.entryCount == 1' >/dev/null
+cli town list | jq -e '.. | strings | select(. == "lab-public-town")' >/dev/null
+
+for zone in castle keep; do
+    canary="keytog-lab-private-${zone}-7cf7c653"
+    jq -cj --arg text "$canary" '{"$type":"dev.keytog.note",$text}' >"$fixture/$zone.json"
+    extra=()
+    if [[ $zone == castle ]]; then
+        extra=(--whole-castle)
+    fi
+    cli "$zone" write --payload-file "$fixture/$zone.json" ${extra[@]+"${extra[@]}"} >/dev/null
+    cli "$zone" verify >/dev/null
+    rkey=$(cli "$zone" list | jq -er '.items | select(length == 1) | .[0].rkey')
+    cli "$zone" read --rkey "$rkey" --output "$fixture/$zone-out.json" >/dev/null
+    cmp "$fixture/$zone.json" "$fixture/$zone-out.json"
+
+    if grep -aRFq -- "$canary" "$fixture/replica"; then
+        fail "$zone plaintext appeared in replica files."
+    elif [[ $? != 1 ]]; then
+        fail "Could not scan replica files for $zone plaintext."
+    fi
+    expect_exit 7 "$zone" read --rkey aaaaaaaaaaaaaaaaaaaaaaaaaa --output "$fixture/missing.json"
+    [[ ! -e $fixture/missing.json ]] || fail "$zone wrote an output for a missing record."
+    printf '%s encrypted write/read and missing-record checks passed.\n' "$zone"
+done

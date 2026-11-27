@@ -6,12 +6,42 @@
 audited. **Do not use it to protect real secrets, production accounts, or other
 people's data.**
 
-Phase 2 implements public Town records and local Town storage. Phase 3
-implements the Castle head, envelopes, PUK and epoch chains, items, grants,
-auditor, repository, and fixed-cadence session executor; Keep (the
-principal-only zone) is not implemented. Known-answer tests (KATs) show format
-compatibility with the named references; they do not prove the absence of
-implementation flaws.
+Phases 0 through 4 are complete. The Phase 5 implementation has landed with
+live-profile drills still open. Phase 6 is implemented as of 2026-11-26: the
+adversarial harness, fuzz-corpus replay, S3 replica, `pk_recovery` re-split,
+Space compatibility default, task-based usability suite, and release gate have
+landed. The workspace suite is 927 passed plus 3 ignored live-profile tests. The
+CLI reads and writes a local replica for Town, Castle, and Keep; PDS and Space
+publication paths exist in `keytog-atproto` but are not wired through those zone
+commands. Known-answer tests (KATs) show format compatibility with the named
+references; they do not prove the absence of implementation flaws. Live-profile
+and follow-up gaps are tracked in issues #101–#107.
+
+## Production readiness
+
+No version is production-ready. The release workflow
+(`.github/workflows/release.yml`) blocks `v*` tags while the CLI compiles the
+`dev.keytog` placeholder namespace and runs the full gates, `cargo deny`, MSRV
+1.90, and a release build. The current CLI refuses `--production` while the
+placeholder is compiled in. Writes are blocked by default unless the vault was
+initialized with `--allow-placeholder-namespace`; every such write warns, and
+read-only commands still work on a blocked-write vault.
+
+Read the detail pages before deploying anything:
+
+- [`docs/posture/production-readiness.md`](docs/posture/production-readiness.md)
+  — release gate, reproducible-build note, and the pre-production checklist.
+- [`docs/posture/leaks.md`](docs/posture/leaks.md) — timing, forward-only
+  revocation, crypto-shred limits, computational recovery, and
+  placeholder-namespace posture.
+- [`docs/reference/town.md`](docs/reference/town.md),
+  [`docs/reference/castle.md`](docs/reference/castle.md), and
+  [`docs/reference/keep.md`](docs/reference/keep.md) — per-zone readers,
+  writers, host visibility, pins, epochs, grants, recovery, and device-loss
+  behavior.
+- [`docs/runbooks/README.md`](docs/runbooks/README.md) — incident response for
+  lost device, lost recovery share, compromised Publisher, compromised TAK,
+  and a PDS in `rotationKeys`.
 
 ## Supported versions
 
@@ -47,7 +77,13 @@ bounty.
 - The PDS URL must use HTTPS outside loopback. Credential-bearing requests do not
   follow redirects. Responses are byte-bounded, and XRPC calls have connect and
   request timeouts.
-- Phase 2 uses app-password Bearer sessions. OAuth and DPoP are future work.
+- Phase 2 public-repository access uses app-password Bearer sessions. Phase 5
+  adds OAuth 2.1 with RFC 9449 DPoP for Space access: access tokens are opaque,
+  every DPoP response must carry `DPoP-Nonce`, a `4xx use_dpop_nonce` challenge
+  updates that origin's nonce and is retried once, and a non-nonce `401` on an
+  idempotent read refreshes once at the token endpoint. A `400`/`401`/`403`
+  refresh failure marks the session dead; `429`/`5xx` leaves it active. There is
+  no automatic downgrade to Bearer or app-password auth.
 
 ## Known limitations
 
@@ -74,26 +110,147 @@ bounty.
   not checkpointed; local write access can rewrite the log.
 - Castle `senderHeadSeq` is self-asserted. A removed device can create a new
   envelope or citem claiming an older sequence and still verify as a historical
-  sender. Readers must display the author, claimed sequence, and current
-  membership; preventing old-key writes needs re-encryption or a trusted
-  append-only log.
-- The local replica and anchor log are single-process. Same-instance readers and
-  writers share a lock, but a second adapter or process opening the same root is
-  unsupported. The anchor log repairs a crash-partial trailing line; it does not
-  yet take an interprocess lock.
-- PDS repo CAR commit/MST verification is deferred to Phase 5.
-  `PublicPdsAdapter::export_repo` returns untrusted bytes.
+  sender. The same historical-sender limitation applies to Keep records that
+  claim an earlier `senderHeadSeq`. Readers must display the author, claimed
+  sequence, and current membership; preventing old-key writes needs
+  re-encryption or a trusted append-only log.
+- Castle and Keep revocation is forward-only. A removed member or device keeps
+  the epoch keys and objects it already held. `keep resplit` protects epochs
+  `>= e + 1`; it does not re-encrypt or revoke epochs `<= e`, and old shares can
+  still decrypt historical ciphertext if the attacker has it. The command
+  requires the typed phrase `resplit keep recovery` and does not read the old
+  share set, so it works when every old share is lost. `docs/posture/leaks.md`
+  records the exact claim.
+- Commit `rev` and firehose `time` remain visible for every write. Fixed write
+  cadence and jitter blur when a session happened, not whether it happened.
+  There is no constant-rate cover traffic. Phase 3/4 "zero bits" claims cover
+  plaintext and key material, not timing. Castle heads expose membership,
+  device public keys, PUK generations, and epochs; Keep heads expose the device
+  set, `pkRecovery`, and superseded recovery keys. Envelopes and grants expose
+  recipient IDs.
+- Crypto-shredding is a library operation. `keep shred` is refused by the Phase
+  5 CLI until terminal replication fencing is implemented. A shred removes the
+  key path in the repository it operates on; it does not reach PDS copies,
+  Space host copies, S3 replicas, backups, snapshots, or keys and plaintext
+  held elsewhere. It is not secure erase.
+- Keep recovery is computational against a public-key attacker. `pk_recovery`
+  is public; the intended XWing margin is about 128-bit post-quantum and
+  about 128-bit classical, not a formal proof. Fewer than the threshold shares
+  reveal nothing information-theoretically. A sub-threshold share holder is not
+  a computational attacker.
+- The current CLI has no clean-device Keep recovery path. `keep recover`
+  verifies a share subset and reports recovered epochs, but it needs the
+  existing vault and a signer matching `principal_device_did_key`. A fresh
+  signer cannot open the session, and no command enrolls a new device from
+  shares alone. Keep a protected offline copy of the signer material and test
+  the recovery plan.
+- The CLI operates on the local replica for Town, Castle, and Keep. The PDS and
+  Space adapters exist in `keytog-atproto`, but the zone commands do not upload
+  to them in Phase 5. A local write is not a remote publication.
+- `keep resplit` and `supersededPkRecovery` are implemented. The re-split is
+  forward-only and replaces the recovery share set; it does not change the
+  principal device set. Old shares remain useful only for historical epochs.
 - Castle sender authentication, fixed write cadence, and timing jitter landed in
-  Phase 3. Keep sender authentication, fixed write cadence, and timing jitter are
-  Phase 4. Town timestamps are public by design.
+  Phase 3. Keep sender authentication, fixed write cadence, and timing jitter
+  landed in Phase 4. Town timestamps are public by design.
+- The local replica and the anchor/Castle/Keep checkpoint files take an
+  exclusive advisory interprocess lock for the lifetime of the open adapter or
+  store (`<root>/.keytog-lock` and `<path>.lock`, owner-only, `O_NOFOLLOW`). A
+  second open in the same process or another process fails with a conflict
+  instead of interleaving writes. The anchor log also repairs a crash-partial
+  trailing line. Lock identity is the inode: deleting or replacing a lock file
+  while it may be held breaks mutual exclusion, and filesystems without
+  reliable advisory locks are unsupported.
+- `PublicPdsAdapter::export_repo` still returns untrusted bytes. Call
+  `export_repo_verified` with an independently resolved `#atproto` key to verify
+  the v3 commit signature and the strict pruned MST (`verify_repo_car`). A
+  `K-256` (`0xe7`) repository key returns `UnsupportedRepoKeyCurve` while
+  `k256 0.13` remains blocked by RUSTSEC-2026-0387; those exports stay
+  unverified.
+- Backup and restore write only to an empty destination and stage blobs before
+  records. A manifest is an inventory, not a completeness or freshness proof:
+  the caller must pin the vault, repository, namespace, trust pins, and sample
+  evidence. A fresh destination has no local checkpoint, so restore reports
+  `rollbackChecked` only when the restored signed heads and index CID equal the
+  CIDs pinned by the backup manifest. That is generation equivalence, not an
+  external freshness witness.
+- `sync_replica` copies missing paths and refuses a conflicting non-singleton
+  rewrite; it never infers deletion from absence. Same-rkey Castle/Keep item
+  rewrites are accepted only when the source zone head is newer than the
+  destination's, and a destination with a `keepHead` but no `keepIndex`
+  (post-shred shape) is refused.
+- Space records are served with a server-side CAS gap: the 2026-11-12
+  `com.atproto.space.{putRecord,deleteRecord,applyWrites}` Lexicons have no
+  `swapRecord` or `swapCommit`. Per-object creates are atomic through
+  `createRecord` and `RecordAlreadyExists`. Mutable Space singletons
+  (`rkey == "self"`) rely on the adapter's exclusive `FileLock` (SM-25), a
+  pre-write `getLatestCommit` check, and a post-write record CID read-back.
+  A second writer on another host, or a Space host that ignores single-writer
+  discipline, can still race between the check and the write. `apply_writes_at`
+  checks the commit revision before the batch but cannot make the batch itself
+  conditional.
+- `SpacePdsAdapter` accesses only Space endpoints and fails closed on an absent
+  or incompatible Space profile. It never falls back to the public repository.
+  Town records must stay in the public broadcast repo; the adapter rejects
+  Space types outside `dev.keytog.castleSpace` and `dev.keytog.keepSpace`.
+- Space access control is not confidentiality from the Space host. The host can
+  read every record and blob it stores. The CLI must print
+  `"Access control only. The Space host can still read the bytes."`
+- `SpacePdsAdapter::authorize_space_sync` stores the Space credential JWT in a
+  zeroizing buffer and enforces its expiry, `iss`, `sub`, and `cnf.kid` binding.
+  It does not verify the Space host's JWT signature, and it does not implement
+  revocation notification or credential rotation. Readers obtain a fresh
+  credential when the stored one expires.
+- `SpacePdsAdapter::export_repo` returns raw `com.atproto.space.getRepo` STAR
+  bytes and unverified `Atproto-Space-Commit`/`Signature-Input`/`Signature`
+  headers. `export_repo_verified` feeds exactly those values to
+  `keytog-core::star` (STAR framing, DRISL metadata, HPKE Secret Export MAC, and
+  LtHash digest). Do not claim a verified restore from raw bytes before that
+  check runs; the adapter does not request `Accept-Signature` or perform a
+  DID-document refresh retry.
 - Town payloads are public and caller-supplied. There is no EXIF or location
   scrubber; a future media writer must add one.
-- `dev.keytog.*` NSIDs are placeholders. Production Town writes are blocked by
-  convention until the namespace is replaced; do not publish them.
+- `dev.keytog.*` NSIDs are placeholders. The CLI refuses `--production` and
+  refuses any namespace other than the compiled placeholder. Writes are blocked
+  by default with exit code `2` unless the vault is initialized with
+  `--allow-placeholder-namespace`, and `.github/workflows/release.yml` blocks
+  `v*` tags while the constant is `"dev.keytog"`. Do not publish placeholder
+  records as production data.
 - `hpke 0.15.1` X-Wing is used in Base mode. HPKE alone does not authenticate the
   sender; Castle/Keep must add a signature over the envelope before accepting a
   key wrap.
 - `MemoryAdapter` and `HostilePdsAdapter` are test tools, not production stores.
+
+## Tracked Phase 6 limitations
+
+These are open engineering gaps with tracking issues, not accepted design
+choices.
+
+- **Space host matrix.** The allowlist is `bsky.social` on the default HTTPS
+  port, and the matrix still needs the published Public Beta fleet and release
+  tag. Other hosts fail closed as `UnsupportedHost`; the default falls back to
+  public with a doctor-visible reason. See #101.
+- **OAuth issuer binding.** Login validates `sub`, the configured token
+  endpoint, and DPoP key possession, but does not fetch and pin the
+  authorization-server `issuer` metadata or prove the token/PAR origins belong
+  to it. See #102.
+- **S3 live probe.** `S3ReplicaAdapter` is validated against a stateful mock S3.
+  Provider differences in `If-Match`/`If-None-Match`, ETag quoting, ListObjectsV2
+  pagination, and SigV4 path-style/session-token canonicalization are not yet
+  exercised against a live B2/R2/MinIO bucket. See #103.
+- **S3 full-vault batch cap.** `sync_replica` can exceed the adapter's
+  per-batch write cap or 64 MiB journal bound, failing after blobs are staged.
+  There is no chunked or resumable path. See #104.
+- **Harness CAR fidelity.** The adversarial harness uses a local
+  `LocalRecordArchiveV1` record CAR, not a full PDS MST/commit CAR. Commit times
+  come from a simulated firehose transcript. Exact-size and MIME metrics are
+  analyzer-sensitivity axes, not claims that the deployment exposes them. See
+  #105.
+- **OAuth fuzz seam.** Only Space policy/member JSON is fuzzed; the private
+  token-response parser has no public seam for the fuzz target. See #106.
+- **S3 open-versus-writer lease.** A second process that calls `open()` while
+  another process is mid-batch cannot distinguish a live journal from a crashed
+  one. The contract is single-writer per prefix. See #107.
 
 ## Dependency policy
 

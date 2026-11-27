@@ -114,6 +114,27 @@ impl Share {
         self.id
     }
 
+    /// Returns the shared set identifier.
+    ///
+    /// Every share from one split carries the same set ID; `combine` rejects a
+    /// mixed set. This is ceremony and doctor metadata, not an authenticator.
+    #[must_use]
+    pub fn set_id(&self) -> [u8; 4] {
+        self.set_id
+    }
+
+    /// Returns the reconstruction threshold recorded in the share.
+    #[must_use]
+    pub fn threshold(&self) -> u8 {
+        self.threshold
+    }
+
+    /// Returns the total share count recorded in the share.
+    #[must_use]
+    pub fn count(&self) -> u8 {
+        self.count
+    }
+
     /// Encodes the share as `version || k || n || set ID || id || secret || CRC32`.
     ///
     /// The encoding contains the secret, so it is returned in a zeroizing buffer.
@@ -629,6 +650,14 @@ mod tests {
 
         let decoded = Share::decode(encoded.as_slice()).expect("decode the pinned vector");
         assert_eq!(decoded.id(), 1);
+        assert_eq!(decoded.threshold(), 3);
+        assert_eq!(decoded.count(), 5);
+        assert_eq!(decoded.set_id(), [0x0c, 0x22, 0x2d, 0x59]);
+        assert_eq!(
+            decoded.set_id(),
+            shares[1].set_id(),
+            "one split shares one set ID"
+        );
         assert_eq!(*decoded.encode(), *encoded);
     }
 

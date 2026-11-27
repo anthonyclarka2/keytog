@@ -1,14 +1,24 @@
 # Roadmap: `keytog` (ATProto Town / Castle / Keep)
 
 **Status:** Active. Principal decisions D1–D10 confirmed 2026-11-03.
-**Phase status:** Phases 0–3 complete; Phase 4 (Keep) is next; Phases 5–6 are
-planned. Phase 0 built the scaffold and KAT harness; Phase 1 added
+**Phase status:** Phases 0–4 complete; Phase 5 implementation landed with
+live-profile drills still open; Phase 6 is implemented (2026-11-26: adversarial
+harness, fuzz-corpus replay, OAuth/DPoP hardening, `S3ReplicaAdapter`,
+`pk_recovery` re-split, Space-preferred default, seven-task usability suite,
+and release gate). Residual live-profile and follow-up items are tracked by
+issues #101–#107. Phase 0 built the scaffold
+and KAT harness; Phase 1 added
 `tck-frame/v1` and the adversary inspector; Phase 2 added the storage seam, MIME
 gate, Town gate, local anchor log, and `TownRepository`; Phase 3 completed
 Castle/Ramparts on 2026-11-08 (Track A: head, envelopes, epoch links, items,
 grants, auditor, cadence, vectors, and gate-chain tests; Track B: fixed MIME
 gate, checkpoint, hostile mutations, repository, object/grant path, and session
-executor). The 2026-11-17 Phase 2/3 review fixes closed the pre-Phase-4 window
+executor); Phase 4 completed Keep on 2026-11-19 (genesis, Shamir recovery, pinned
+head authority and epoch chain, `KIP1` index with trailing session CAS and
+`rebuild_index` recovery, checkpoint stores, offline local-replica access,
+Lexicon declarations, the §17.2 truth table, and whole-Keep shred; 25 review
+findings fixed with regressions, 3 rejected as coverage gaps folded into them).
+The 2026-11-17 Phase 2/3 review fixes closed the pre-Phase-4 window
 (see `plans/REVIEW-2026-11-08-PHASE-2-3.md` §11). Phase 2 post-completion
 hardening (2026-11-06) added upload CID verification, XRPC timeouts, error
 redaction, append/update verification, and anchor `O_NOFOLLOW`; `SECURITY.md`
@@ -43,8 +53,39 @@ Every phase writes failing tests first at one of two seams before writing implem
 | **Phase 2** | `plans/PHASE-2.md`, `plans/PHASE-2-SPLIT.md` | `StorageAdapter` (`LocalReplicaAdapter`, `HostilePdsAdapter`, `PublicPdsAdapter`), atomic entry/`TownHead` writes, blocking upload gate, TAK-signed manifest, delegated Publisher-signed entries and head, local anchor log, and verifier. Local record CARs are distinct from full PDS repo CARs. | Verifier rejects all 6 hostile mutations, including path-only `rkey` relocation and head rollback against a local anchor; entry/head batches are atomic; MIME gate writes only returned metadata; Town CIDs/signatures match independent ATProto/badge.blue vectors; local record archive round-trips; cursor pagination reaches the full collection; ignored live-PDS test verifies a valid Town. |
 | **Phase 3** | `plans/PHASE-3.md`, `plans/PHASE-3-SPLIT.md` | Castle / Ramparts gate: TAK-signed Castle head with bounded member/device history, member PUK chain, `cenvelope`, backward `castleEpochLink` history, inline `citem` DEK wrap, member-only `grant` mouseholes with bounded lookup, device/member revocation, verify-before-open sender authentication, Box/Epoch Auditor, strict local head continuity, encrypted logical metadata, and fixed upload-attempt cadence plus jitter. | Member revocation stages $N-1$ `cenvelope` records plus one epoch link before one head CAS commit; device revocation rotates the member PUK and Castle epoch. Removed holders cannot open future epochs but retain previously accessible objects and grants. New members read historical whole-Castle items through epoch links; mouseholes still require a grant. The auditor rejects stale PUK injection, broken epoch/head continuity, missing or revoked-recipient envelopes, duplicate keys, and unknown senders. Every HPKE or symmetric unwrap follows signature verification. Each successful session emits exactly the configured blob-upload requests, including every MIME attempt, and citem writes; jitter is bounded. Relocated Castle records fail; no Castle record carries plaintext `createdAt` or `issuedAt`; rkeys are random 26-character base32. |
 | **Phase 4** | `plans/PHASE-4.md`, `plans/PHASE-4-SPLIT.md` | Keep gate: Genesis `K_root` -> `XWing` `pk_recovery` + 3-of-5 Shamir split + zeroization; pinned principal-device `KeepTrustPin` and prior-head active-signer transitions; independent epoch-bound `K_keep_e` chain; encrypted `KIP1` Keep index with mandatory trailing session index CAS and `rebuild_index` crash recovery; offline `LocalReplicaAdapter` access; whole-Keep terminal crypto-shredding. | Full 8-row §17.2 Gate-Chain Truth Table passes; Castle + hostile PDS learn 0 bits of Keep plaintext and key material (session timing is the accepted leak below); offline Keep read/write and `rebuild_index` work without PDS; 3-of-5 shares recover all Keep epochs, and recovery fails unless the seed matches `pk_recovery`; fewer than 3 shares alone leak 0 bits, while the public `pk_recovery` makes recovery security computational (~128-bit PQ), not information-theoretic; whole-Keep `shred` deletes all `kenvelope`s, `keepEpochLink`s, and `keepIndex` and zeroizes `KeepKeyring`. |
-| **Phase 5** | `plans/PHASE-5.md`, `plans/PHASE-5-SPLIT.md` | Multi-replica sync (`R-1 / R-2 / R-3`), `SpacePdsAdapter`, end-to-end restore drill, and `keytog` CLI commands with exit-code contract. | Full account deletion + restore drill from `LocalReplicaAdapter` reproduces all record/blob CIDs and decrypts sample to matching hashes; CLI passes non-TTY/stdout/stderr/zeroize tests. |
-| **Phase 6** | `plans/PHASE-6.md`, `plans/PHASE-6-SPLIT.md` | Adversarial test harness (SPEC §17 in CI), fuzz/chaos hardening, production hardening (OAuth/DPoP, S3 R-2, `pk_recovery` re-split, Space-preferred default), and documentation + usability validation. | Adversary summary report shows 0 plaintext bytes / 0 exact sizes / 0 equality classes for Castle/Keep; fuzz smoke passes; OAuth full cycle + S3 sync + re-split of all epochs pass; Space-preferred `vault init` works against the pinned compat matrix; docs answer "who can read this?" and "what happens if a phone is stolen?" without code. |
+| **Phase 5** | [Phase plan](PHASE-5.md), [track split](PHASE-5-SPLIT.md), [integrity review](REVIEW-2026-11-22-PHASE-5-INTEGRITY.md), [Spaces spec updates](RESEARCH-atproto-spaces-updates.md) | Verified single-snapshot backup, isolated restore, guarded replica sync (`R-1 / R-2 / R-3`, Rule B1), ATProto OAuth 2.1 + RFC 9449 DPoP (`SessionV2`, `SM-33`, `space:` + standalone `blob:` scopes, moved from Phase 6 per OD-1), `SpacePdsAdapter` over 2026-11-12 `com.atproto.space.*` / `memberspace.*` / `personalspace` Lexicons (`authorizeSpaceSync`, RFC 9421, non-CAS singleton lock/verify per OD-2/OD-3/OD-5), CAR v3 commit/MST verifier (`verify_repo_car` with `atproto#5975` pruned-tree invariants), STAR + BLAKE3-XOF LtHash + HPKE-MAC verifier (`keytog-core::star`, `SM-47`, OD-4), local durability (`SM-25`), and full zone CRUD CLI. | An isolated source-loss drill restores an exact durable generation with the original identity, independent recovery evidence, all record/blob CIDs, and protected sample checks; failure injection covers crashes, races, rollback, private output, and post-shred replication; `verify_repo_car` verifies v3 commits and pruned strictly ordered MSTs; `keytog-core::star` verifies STAR archives, LtHash digests, HPKE P-256 exported secrets, and RFC 9421 signatures/MACs; OAuth 2.1 / DPoP handles `4xx` `use_dpop_nonce` and rejects missing `DPoP-Nonce` headers; each remote adapter demonstrates its actual auth, placement, snapshot, and publication guarantees before use. |
+| **Phase 6** | `plans/PHASE-6.md`, `plans/PHASE-6-SPLIT.md` | Adversarial test harness (SPEC §17 in CI, split across Seam 1 `analyze_view` and Seam 2 `simulate_deployment`), fuzz/chaos hardening (including STAR/RFC 9421 parsers) with deterministic stable-CI corpus replay, production hardening (`S3ReplicaAdapter` over `reqwest` + AWS SigV4 with conditional-PUT journal + CAS, `pk_recovery` re-split with fresh `RootSeed` and mandatory epoch rotation to `e + 1`, Space-preferred default with `SpaceCompatStatus` staleness check pinned to the 2026-12-01 Spaces Public Beta PDS release, live/adversarial OAuth hardening), and documentation + usability validation + `--allow-placeholder-namespace` release gate. | `AdversaryReport` shows 0 plaintext bytes / 0 exact sizes / 0 equality classes / 0 MIME label leaks / 0 non-power-of-two object chunk counts / 0 plaintext private timestamps for Castle/Keep and flips each metric under single-countermeasure ablation; fuzz corpora replay in `cargo test --workspace --locked`; S3 conditional-PUT journal + `sync_replica`, live OAuth/DPoP hardening, and `pk_recovery` re-split (`e -> e + 1`) pass; Space-preferred `vault init` selects `space` on `Supported`, fails closed on `StaleMatrix`, and warns on `UnsupportedHost`; docs and runbooks answer "who can read this?" and "what happens if a phone is stolen?" without code. **Implemented 2026-11-26; residual live-profile items #101–#107.** |
+
+The [isolated AT Protocol test lab](ATPROTO-TEST-LAB.md) tracks the reference
+PDS, Spaces preview, CLI scenarios and independent PDS checks for Phase 6.
+
+## Account access prototype
+
+Use the [three-column sketch](../docs/prototypes/containment/account-levels.svg)
+as the working design. Reading across a person's row answers which levels they
+can enter. Reading down a column answers who has access. Town has public
+readership, including people outside the displayed roster.
+
+| Account on the shared tablet | Town | Castle | Keep |
+| --- | --- | --- | --- |
+| @river.example | Public entry | Member | Principal, subject to Keep checks |
+| @ash.example | Public entry | Member | No ordinary access |
+
+**Castle sharing.** When River shares an item with the whole Castle, Ash's view
+of who can read it includes both River and Ash, along with every other active
+member. Show River even though River shared the item and also has Keep access.
+For an item with a narrower grant, show its actual access scope separately from
+the Castle roster. A person viewing the list should be able to tell whether it
+describes the group or the item.
+
+**Revocation and recovery.** In the planned ordinary flow, revoking River's Castle
+membership blocks ordinary Keep entry. Keep offers a separate recovery route
+using three of five shares. Successful Keep recovery leaves River's Castle
+membership revoked.
+
+This milestone covers SVG prototypes. Enforcing the Castle prerequisite across
+clients and binding displayed handles to verified member identities are future
+implementation work.
 
 ## Metadata and security gates
 

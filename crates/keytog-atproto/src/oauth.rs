@@ -1,0 +1,1335 @@
+//! OAuth 2.1 sessions with RFC 9449 DPoP (SM-33).
+//!
+//! This module implements the client half of the ATProto OAuth profile used by
+//! `com.atproto.space.*`: authorization-code login with PKCE `S256`, DPoP-bound
+//! access tokens, and a single-use `use_dpop_nonce` retry. Access tokens are
+//! treated as opaque strings; no token is ever decoded as a JWT.
+//!
+//! # DPoP proof format
+//!
+//! A proof is a compact JWS over `base64url(header) || "." || base64url(claims)`
+//! signed with ES256:
+//!
+//! ```json
+//! {"typ":"dpop+jwt","alg":"ES256","jwk":{"kty":"EC","crv":"P-256","x":"...","y":"..."}}
+//! {"jti":"...","htm":"GET","htu":"https://pds.example/xrpc/...","iat":0,
+//!  "ath":"...","nonce":"..."}
+//! ```
+//!
+//! `jwk` contains only `kty`, `crv`, `x`, and `y`. `htu` is normalized to
+//! scheme, host, optional non-default port, and path (no query or fragment).
+//! `ath` is `base64url_nopad(SHA-256(access_token))` and is present only on
+//! resource requests. `nonce` is present when that origin supplied one.
+//!
+//! # Nonce and refresh rules
+//!
+//! Every response to a request that carried a DPoP proof must include a
+//! non-empty `DPoP-Nonce` header (case-insensitive); a missing header is an
+//! authentication failure. Any `4xx` whose body contains `use_dpop_nonce`
+//! refreshes the cached nonce for that origin and retries the exchange exactly
+//! once. Nonce retries never mark the session dead and never advance
+//! `server_generation`. A non-nonce `401` on an idempotent read refreshes the
+//! access token once at `token_endpoint`; the refresh response's `sub` must
+//! equal the configured DID. `400`, `401`, and `403` refresh failures mark the
+//! session dead, while `429` and `5xx` leave it active. There is no downgrade
+//! to Bearer or app-password auth.
+//!
+//! # Secret handling
+//!
+//! Signing keys are `ZeroizeOnDrop`; access, refresh, and authorization-code
+//! values live in [`Zeroizing`] buffers. `reqwest` takes one copy of each
+//! request body for the transport, which cannot be zeroized after `send`; the
+//! caller's buffers are still cleared on drop. Error text is redacted for known
+//! tokens, stripped of control characters, and bounded.
+
+use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use data_encoding::BASE64URL_NOPAD;
+use getrandom::fill as fill_random;
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::{Signature, SigningKey};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::{Method, Url};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
+
+use crate::pds::{
+    PdsTimeouts, ResponseLimits, parse_xrpc_error, read_bounded, redact, validate_base_url,
+    validate_endpoint,
+};
+use crate::storage::{StorageError, validate_collection, validate_repository_did, validate_rkey};
+
+const PAR_PATH: &str = "/oauth/par";
+const TOKEN_PATH: &str = "/oauth/token";
+const DPOP_NONCE: &str = "DPoP-Nonce";
+const USE_DPOP_NONCE: &str = "use_dpop_nonce";
+const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
+const BLOB_SCOPE: &str = "blob:application/octet-stream";
+
+/// A zeroizing P-256 signing key with its public ES256 JWK.
+///
+/// `Debug` and `Display` never render private material. The key is used both
+/// for DPoP proofs and, by the Space adapter, as an ephemeral credential key.
+pub struct DpopKey {
+    signing: SigningKey,
+    jwk: Value,
+}
+
+impl DpopKey {
+    /// Generates a fresh P-256 key from the operating-system CSPRNG.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] when system entropy is unavailable.
+    pub fn generate() -> Result<Self, StorageError> {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        fill_random(seed.as_mut_slice())
+            .map_err(|_| StorageError::Config("operating-system entropy is unavailable"))?;
+        Self::from_seed(&seed)
+    }
+
+    /// Creates a deterministic key from a 32-byte P-256 scalar.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] when the scalar is invalid.
+    pub fn from_seed(seed: &[u8; 32]) -> Result<Self, StorageError> {
+        let signing =
+            SigningKey::from_slice(seed).map_err(|_| StorageError::Config("invalid P-256 key"))?;
+        let point = signing.verifying_key().to_sec1_point(false);
+        let bytes = point.as_bytes();
+        if bytes.len() != 65 || bytes[0] != 0x04 {
+            return Err(StorageError::Config("invalid P-256 public key"));
+        }
+        let x = bytes
+            .get(1..33)
+            .ok_or(StorageError::Config("invalid P-256 public key"))?;
+        let y = bytes
+            .get(33..65)
+            .ok_or(StorageError::Config("invalid P-256 public key"))?;
+        let jwk = json!({
+            "kty": "EC",
+            "crv": "P-256",
+            "x": BASE64URL_NOPAD.encode(x),
+            "y": BASE64URL_NOPAD.encode(y),
+        });
+        Ok(Self { signing, jwk })
+    }
+
+    /// Returns the public ES256 JWK (`kty`, `crv`, `x`, `y` only).
+    #[must_use]
+    pub fn public_jwk(&self) -> &Value {
+        &self.jwk
+    }
+
+    /// Returns the compressed P-256 public key as an uncompressed-multicodec
+    /// `did:key`.
+    ///
+    /// The multicodec is `p256-pub` (`0x1200`), multibase-encoded as base58btc.
+    #[must_use]
+    pub fn did_key(&self) -> String {
+        let point = self.signing.verifying_key().to_sec1_point(true);
+        let mut bytes = Vec::with_capacity(35);
+        // Unsigned varint for the 0x1200 p256-pub multicodec.
+        bytes.extend_from_slice(&[0x80, 0x24]);
+        bytes.extend_from_slice(point.as_bytes());
+        format!(
+            "did:key:{}",
+            multibase::encode(multibase::Base::Base58Btc, bytes)
+        )
+    }
+
+    /// Signs a message with ES256 and returns the low-S `r || s` encoding.
+    ///
+    /// P-256 signatures use SHA-256 as the hash. RFC 9421 verifiers for
+    /// `ecdsa-p256-sha256` must accept both low-S and high-S encodings even
+    /// though this client always produces low-S.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] if the signature cannot be encoded.
+    pub fn sign_es256(&self, message: &[u8]) -> Result<[u8; 64], StorageError> {
+        let signature: Signature = self.signing.sign(message);
+        let bytes = signature.normalize_s().to_bytes();
+        bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| StorageError::Config("invalid P-256 signature encoding"))
+    }
+}
+
+impl fmt::Debug for DpopKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DpopKey")
+            .field("public_jwk", &self.jwk)
+            .field("signing", &"[redacted]")
+            .finish()
+    }
+}
+
+impl fmt::Display for DpopKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("[REDACTED]")
+    }
+}
+
+impl ZeroizeOnDrop for DpopKey {}
+
+/// Authentication configured for a PDS session.
+///
+/// App-password auth remains available for public-repository adapters. Space
+/// operations require [`PdsAuth::OAuthDpop`] because `com.atproto.space.*`
+/// enforces `ACCESS_FULL`, which excludes app passwords.
+// The variant shape mirrors PHASE-5.md exactly; boxing `OAuthDpop` would change
+// the public constructor surface for a small stack-size win.
+#[allow(clippy::large_enum_variant)]
+pub enum PdsAuth {
+    /// App-password login (`com.atproto.server.createSession`).
+    AppPassword {
+        /// Account handle, e-mail, or DID.
+        identifier: String,
+        /// App password.
+        app_password: Zeroizing<String>,
+    },
+    /// OAuth 2.1 with a DPoP-bound access token.
+    OAuthDpop {
+        /// OAuth client ID.
+        client_id: String,
+        /// Absolute token endpoint URL.
+        token_endpoint: String,
+        /// DPoP signing key.
+        dpop_key: DpopKey,
+        /// Current opaque access token.
+        initial_access_token: Zeroizing<String>,
+        /// Current refresh token.
+        initial_refresh_token: Zeroizing<String>,
+        /// Cached nonce for the token endpoint origin.
+        as_nonce: Option<String>,
+        /// Cached nonce for the PDS origin.
+        pds_nonce: Option<String>,
+    },
+}
+
+impl fmt::Debug for PdsAuth {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AppPassword {
+                identifier,
+                app_password: _,
+            } => formatter
+                .debug_struct("PdsAuth::AppPassword")
+                .field("identifier", identifier)
+                .field("app_password", &"[redacted]")
+                .finish(),
+            Self::OAuthDpop {
+                client_id,
+                token_endpoint,
+                dpop_key,
+                initial_access_token: _,
+                initial_refresh_token: _,
+                as_nonce,
+                pds_nonce,
+            } => formatter
+                .debug_struct("PdsAuth::OAuthDpop")
+                .field("client_id", client_id)
+                .field("token_endpoint", token_endpoint)
+                .field("dpop_key", dpop_key)
+                .field("initial_access_token", &"[redacted]")
+                .field("initial_refresh_token", &"[redacted]")
+                .field("as_nonce", as_nonce)
+                .field("pds_nonce", pds_nonce)
+                .finish(),
+        }
+    }
+}
+
+/// The lifecycle state of an OAuth DPoP session.
+// The variant shape mirrors PHASE-5.md exactly; boxing `ActiveDpop` would change
+// the public field type.
+#[allow(clippy::large_enum_variant)]
+pub enum SessionV2 {
+    /// A Phase 2 app-password Bearer session.
+    ActiveBearer {
+        /// Access JWT.
+        access_jwt: Zeroizing<String>,
+        /// Refresh JWT.
+        refresh_jwt: Zeroizing<String>,
+        /// Number of successful refreshes observed by this session.
+        server_generation: u64,
+    },
+    /// An OAuth 2.1 DPoP session.
+    ActiveDpop {
+        /// Opaque access token.
+        access_token: Zeroizing<String>,
+        /// Refresh token.
+        refresh_token: Zeroizing<String>,
+        /// Absolute OAuth token endpoint.
+        token_endpoint: String,
+        /// DPoP signing key.
+        dpop_key: DpopKey,
+        /// Cached nonce for the token endpoint origin.
+        as_nonce: Option<String>,
+        /// Cached nonce for the PDS origin.
+        pds_nonce: Option<String>,
+        /// Number of successful refreshes observed by this session.
+        server_generation: u64,
+    },
+    /// The session cannot authenticate again.
+    Dead,
+}
+
+impl fmt::Debug for SessionV2 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ActiveBearer {
+                access_jwt: _,
+                refresh_jwt: _,
+                server_generation,
+            } => formatter
+                .debug_struct("SessionV2::ActiveBearer")
+                .field("access_jwt", &"[redacted]")
+                .field("refresh_jwt", &"[redacted]")
+                .field("server_generation", server_generation)
+                .finish(),
+            Self::ActiveDpop {
+                access_token: _,
+                refresh_token: _,
+                token_endpoint,
+                dpop_key,
+                as_nonce,
+                pds_nonce,
+                server_generation,
+            } => formatter
+                .debug_struct("SessionV2::ActiveDpop")
+                .field("access_token", &"[redacted]")
+                .field("refresh_token", &"[redacted]")
+                .field("token_endpoint", token_endpoint)
+                .field("dpop_key", dpop_key)
+                .field("as_nonce", as_nonce)
+                .field("pds_nonce", pds_nonce)
+                .field("server_generation", server_generation)
+                .finish(),
+            Self::Dead => formatter.write_str("SessionV2::Dead"),
+        }
+    }
+}
+
+/// A redacted snapshot of [`SessionV2`] for diagnostics and tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionStatus {
+    /// The session is active with the given server generation.
+    ActiveDpop {
+        /// Number of successful token refreshes.
+        server_generation: u64,
+    },
+    /// The session is dead.
+    Dead,
+}
+
+/// An OAuth 2.1 DPoP session bound to one PDS origin and DID.
+///
+/// The dedicated `reqwest` client never follows redirects and applies the
+/// configured connect and request timeouts. All requests carry
+/// `Authorization: DPoP <opaque token>` and a fresh ES256 `DPoP` proof.
+pub struct DpopSession {
+    client: reqwest::Client,
+    base_url: String,
+    expected_did: String,
+    state: Mutex<SessionV2>,
+    refresh_lock: Mutex<()>,
+    limits: ResponseLimits,
+}
+
+impl fmt::Debug for DpopSession {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DpopSession")
+            .field("client", &"[reqwest::Client]")
+            .field("base_url", &self.base_url)
+            .field("expected_did", &self.expected_did)
+            .field("state", &"[redacted]")
+            .field("refresh_lock", &"[tokio::sync::Mutex]")
+            .field("limits", &self.limits)
+            .finish()
+    }
+}
+
+impl DpopSession {
+    /// Creates a session from OAuth DPoP auth.
+    ///
+    /// The PDS base URL must use HTTPS outside loopback and must not contain
+    /// credentials, a query, or a path. The token endpoint must be absolute and
+    /// use HTTPS outside loopback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] for invalid URLs, limits, DID, or auth,
+    /// and for [`PdsAuth::AppPassword`] (which must use
+    /// [`crate::pds::PublicPdsAdapter`]).
+    pub fn open(
+        base_url: &str,
+        expected_did: &str,
+        auth: PdsAuth,
+        response_limits: ResponseLimits,
+        timeouts: PdsTimeouts,
+    ) -> Result<Self, StorageError> {
+        validate_base_url(base_url)?;
+        validate_repository_did(expected_did)?;
+        response_limits.validate()?;
+        let (token_endpoint, dpop_key, access, refresh, as_nonce, pds_nonce) = match auth {
+            PdsAuth::AppPassword { .. } => {
+                return Err(StorageError::Config(
+                    "app-password auth does not create a DPoP session",
+                ));
+            }
+            PdsAuth::OAuthDpop {
+                client_id,
+                token_endpoint,
+                dpop_key,
+                initial_access_token,
+                initial_refresh_token,
+                as_nonce,
+                pds_nonce,
+            } => {
+                if client_id.is_empty() || client_id.len() > 1024 {
+                    return Err(StorageError::Config("invalid OAuth client ID"));
+                }
+                let endpoint = Url::parse(&token_endpoint)
+                    .map_err(|_| StorageError::Config("invalid token endpoint"))?;
+                validate_endpoint(&endpoint, true)?;
+                if initial_access_token.is_empty() || initial_refresh_token.is_empty() {
+                    return Err(StorageError::Auth);
+                }
+                if as_nonce.as_deref() == Some("") || pds_nonce.as_deref() == Some("") {
+                    return Err(StorageError::Config("DPoP nonces must not be empty"));
+                }
+                (
+                    token_endpoint,
+                    dpop_key,
+                    initial_access_token,
+                    initial_refresh_token,
+                    as_nonce,
+                    pds_nonce,
+                )
+            }
+        };
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(timeouts.connect())
+            .timeout(timeouts.request())
+            .build()
+            .map_err(|_| StorageError::Http)?;
+        Ok(Self {
+            client,
+            base_url: base_url.trim_end_matches('/').to_string(),
+            expected_did: expected_did.to_string(),
+            state: Mutex::new(SessionV2::ActiveDpop {
+                access_token: access,
+                refresh_token: refresh,
+                token_endpoint,
+                dpop_key,
+                as_nonce,
+                pds_nonce,
+                server_generation: 0,
+            }),
+            refresh_lock: Mutex::new(()),
+            limits: response_limits,
+        })
+    }
+
+    /// Returns a redacted status snapshot.
+    pub async fn status(&self) -> SessionStatus {
+        match &*self.state.lock().await {
+            SessionV2::ActiveDpop {
+                server_generation, ..
+            } => SessionStatus::ActiveDpop {
+                server_generation: *server_generation,
+            },
+            _ => SessionStatus::Dead,
+        }
+    }
+
+    /// Returns the number of successful token refreshes, or `0` when dead.
+    pub async fn server_generation(&self) -> u64 {
+        match self.status().await {
+            SessionStatus::ActiveDpop { server_generation } => server_generation,
+            SessionStatus::Dead => 0,
+        }
+    }
+
+    /// Reports whether the session is dead.
+    pub async fn is_dead(&self) -> bool {
+        matches!(self.status().await, SessionStatus::Dead)
+    }
+
+    /// Performs an idempotent DPoP GET and returns the body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Auth`] for a dead session or a DPoP response
+    /// missing `DPoP-Nonce`; XRPC and transport errors otherwise.
+    pub async fn get(
+        &self,
+        xrpc: &str,
+        query: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, StorageError> {
+        self.get_with_headers(xrpc, query, max_bytes)
+            .await
+            .map(|(body, _)| body)
+    }
+
+    /// Performs an idempotent DPoP GET and returns the body and response headers.
+    ///
+    /// The header map is returned for MAC-bearing responses; callers must not
+    /// treat its contents as trusted until the relevant MAC is verified.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Auth`] for a dead session or a DPoP response
+    /// missing `DPoP-Nonce`; XRPC and transport errors otherwise.
+    pub async fn get_with_headers(
+        &self,
+        xrpc: &str,
+        query: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, HeaderMap), StorageError> {
+        let url = self.xrpc_url(xrpc, query)?;
+        let reply = self
+            .send_authed(Method::GET, url, None, None, max_bytes, true)
+            .await?;
+        Ok((reply.body, reply.headers))
+    }
+
+    /// Performs a non-idempotent DPoP JSON POST and returns the body.
+    ///
+    /// The request is never retried after a non-nonce `401`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Auth`] for a dead session or a DPoP response
+    /// missing `DPoP-Nonce`; XRPC and transport errors otherwise.
+    pub async fn post_json(&self, xrpc: &str, body: &Value) -> Result<Vec<u8>, StorageError> {
+        let url = self.xrpc_url(xrpc, &[])?;
+        let body = serde_json::to_vec(body)?;
+        let reply = self
+            .send_authed(
+                Method::POST,
+                url,
+                Some(&body),
+                Some("application/json"),
+                self.limits.max_json_bytes,
+                false,
+            )
+            .await?;
+        Ok(reply.body)
+    }
+
+    /// Performs a non-idempotent DPoP byte POST and returns the body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Auth`] for a dead session or a DPoP response
+    /// missing `DPoP-Nonce`; XRPC and transport errors otherwise.
+    pub async fn post_bytes(
+        &self,
+        xrpc: &str,
+        content_type: &str,
+        bytes: &[u8],
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, StorageError> {
+        let url = self.xrpc_url(xrpc, &[])?;
+        let reply = self
+            .send_authed(
+                Method::POST,
+                url,
+                Some(bytes),
+                Some(content_type),
+                max_bytes,
+                false,
+            )
+            .await?;
+        Ok(reply.body)
+    }
+
+    fn xrpc_url(&self, xrpc: &str, query: &[(&str, &str)]) -> Result<Url, StorageError> {
+        if xrpc.is_empty()
+            || xrpc
+                .bytes()
+                .any(|byte| matches!(byte, b'?' | b'#' | b' ' | b'\n' | b'\r'))
+        {
+            return Err(StorageError::Config("invalid XRPC method"));
+        }
+        let mut url = Url::parse(&format!("{}/xrpc/{xrpc}", self.base_url))
+            .map_err(|_| StorageError::Config("invalid base URL"))?;
+        if !query.is_empty() {
+            let mut pairs = url.query_pairs_mut();
+            for (key, value) in query {
+                pairs.append_pair(key, value);
+            }
+        }
+        Ok(url)
+    }
+
+    async fn send_authed(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<&[u8]>,
+        content_type: Option<&str>,
+        max_bytes: usize,
+        retry_on_401: bool,
+    ) -> Result<DpopReply, StorageError> {
+        let mut nonce_retried = false;
+        let mut auth_retried = false;
+        loop {
+            let (access, proof) = self.proof_for(&method, &url, true).await?;
+            let reply = self
+                .send_once(
+                    method.clone(),
+                    url.clone(),
+                    body,
+                    content_type,
+                    &access,
+                    &proof,
+                    max_bytes,
+                )
+                .await?;
+            let nonce = required_nonce(&reply.headers)?;
+            self.update_pds_nonce(&nonce).await;
+            if reply.status.is_success() {
+                return Ok(reply);
+            }
+            if reply.status.is_client_error() && contains_nonce_error(&reply.body) && !nonce_retried
+            {
+                nonce_retried = true;
+                continue;
+            }
+            if reply.status == reqwest::StatusCode::UNAUTHORIZED && retry_on_401 && !auth_retried {
+                self.refresh_if_needed(access.as_str()).await?;
+                auth_retried = true;
+                continue;
+            }
+            return Err(sanitize_xrpc(
+                xrpc_error(reply.status, &reply.body),
+                &[access.as_str()],
+            ));
+        }
+    }
+
+    async fn proof_for(
+        &self,
+        method: &Method,
+        url: &Url,
+        resource: bool,
+    ) -> Result<(Zeroizing<String>, String), StorageError> {
+        let state = self.state.lock().await;
+        let SessionV2::ActiveDpop {
+            access_token,
+            dpop_key,
+            pds_nonce,
+            ..
+        } = &*state
+        else {
+            return Err(StorageError::Auth);
+        };
+        let proof = dpop_proof(
+            dpop_key,
+            method.as_str(),
+            url,
+            resource.then_some(access_token.as_str()),
+            pds_nonce.as_deref(),
+        )?;
+        Ok((access_token.clone(), proof))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_once(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<&[u8]>,
+        content_type: Option<&str>,
+        access: &str,
+        proof: &str,
+        max_bytes: usize,
+    ) -> Result<DpopReply, StorageError> {
+        let mut authorization =
+            HeaderValue::from_str(&format!("DPoP {access}")).map_err(|_| StorageError::Auth)?;
+        authorization.set_sensitive(true);
+        let proof = HeaderValue::from_str(proof).map_err(|_| StorageError::Auth)?;
+        let mut request = self
+            .client
+            .request(method, url)
+            .header(AUTHORIZATION, authorization)
+            .header("DPoP", proof);
+        if let Some(content_type) = content_type {
+            request = request.header(CONTENT_TYPE, content_type);
+        }
+        if let Some(body) = body {
+            request = request.body(body.to_vec());
+        }
+        let response = request.send().await.map_err(|_| StorageError::Http)?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = read_bounded(response, max_bytes).await?;
+        Ok(DpopReply {
+            status,
+            headers,
+            body,
+        })
+    }
+
+    async fn update_pds_nonce(&self, nonce: &str) {
+        let mut state = self.state.lock().await;
+        if let SessionV2::ActiveDpop { pds_nonce, .. } = &mut *state {
+            *pds_nonce = Some(nonce.to_string());
+        }
+    }
+
+    async fn update_as_nonce(&self, nonce: &str) {
+        let mut state = self.state.lock().await;
+        if let SessionV2::ActiveDpop { as_nonce, .. } = &mut *state {
+            *as_nonce = Some(nonce.to_string());
+        }
+    }
+
+    async fn mark_dead(&self) {
+        *self.state.lock().await = SessionV2::Dead;
+    }
+
+    async fn refresh_if_needed(&self, used_access: &str) -> Result<(), StorageError> {
+        let _guard = self.refresh_lock.lock().await;
+        let unchanged = {
+            let state = self.state.lock().await;
+            match &*state {
+                SessionV2::ActiveDpop { access_token, .. } => access_token.as_str() == used_access,
+                _ => return Err(StorageError::Auth),
+            }
+        };
+        if !unchanged {
+            return Ok(());
+        }
+
+        let token_endpoint = {
+            let state = self.state.lock().await;
+            match &*state {
+                SessionV2::ActiveDpop { token_endpoint, .. } => token_endpoint.clone(),
+                _ => return Err(StorageError::Auth),
+            }
+        };
+        let url = Url::parse(&token_endpoint)
+            .map_err(|_| StorageError::Config("invalid token endpoint"))?;
+        let mut nonce_retried = false;
+        loop {
+            let (refresh, proof) = {
+                let state = self.state.lock().await;
+                let SessionV2::ActiveDpop {
+                    refresh_token,
+                    dpop_key,
+                    as_nonce,
+                    ..
+                } = &*state
+                else {
+                    return Err(StorageError::Auth);
+                };
+                let proof = dpop_proof(
+                    dpop_key,
+                    Method::POST.as_str(),
+                    &url,
+                    None,
+                    as_nonce.as_deref(),
+                )?;
+                (refresh_token.clone(), proof)
+            };
+            let form = Zeroizing::new(form_encode(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh.as_str()),
+            ]));
+            let response = self
+                .client
+                .post(url.clone())
+                .header(CONTENT_TYPE, FORM_CONTENT_TYPE)
+                .header("DPoP", proof)
+                .body(form.as_bytes().to_vec())
+                .send()
+                .await
+                .map_err(|_| StorageError::Http)?;
+            let status = response.status();
+            let headers = response.headers().clone();
+            let body = Zeroizing::new(
+                match read_bounded(response, self.limits.max_json_bytes).await {
+                    Ok(body) => body,
+                    Err(error) => return Err(error),
+                },
+            );
+            let Some(nonce) = nonce_header(&headers) else {
+                self.mark_dead().await;
+                return Err(StorageError::Auth);
+            };
+            self.update_as_nonce(&nonce).await;
+            if status.is_success() {
+                return self.install_refresh(body.as_slice()).await;
+            }
+            if status.is_client_error() && contains_nonce_error(&body) && !nonce_retried {
+                nonce_retried = true;
+                continue;
+            }
+            if matches!(status.as_u16(), 400 | 401 | 403) {
+                self.mark_dead().await;
+                return Err(StorageError::Auth);
+            }
+            return Err(sanitize_xrpc(
+                xrpc_error(status, &body),
+                &[refresh.as_str()],
+            ));
+        }
+    }
+
+    async fn install_refresh(&self, body: &[u8]) -> Result<(), StorageError> {
+        let tokens: TokenResponse = match serde_json::from_slice(body) {
+            Ok(tokens) => tokens,
+            Err(_) => {
+                self.mark_dead().await;
+                return Err(StorageError::Auth);
+            }
+        };
+        if tokens.access_token.is_empty()
+            || !tokens.token_type.eq_ignore_ascii_case("DPoP")
+            || tokens.sub != self.expected_did
+            || tokens.refresh_token.as_deref() == Some("")
+        {
+            self.mark_dead().await;
+            return Err(StorageError::Auth);
+        }
+        let mut state = self.state.lock().await;
+        let SessionV2::ActiveDpop {
+            access_token,
+            refresh_token,
+            server_generation,
+            ..
+        } = &mut *state
+        else {
+            return Err(StorageError::Auth);
+        };
+        *access_token = Zeroizing::new(tokens.access_token);
+        if let Some(refresh) = tokens.refresh_token {
+            *refresh_token = Zeroizing::new(refresh);
+        }
+        *server_generation = server_generation.saturating_add(1);
+        Ok(())
+    }
+}
+
+struct DpopReply {
+    status: reqwest::StatusCode,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
+/// Configuration for the offline OAuth login helper.
+///
+/// The caller supplies the authorization code that the browser leg would have
+/// delivered. `Debug` redacts the code.
+pub struct OAuthLoginConfig {
+    auth_server_url: String,
+    client_id: String,
+    redirect_uri: String,
+    authorization_code: Zeroizing<String>,
+    expected_did: String,
+    space_scope: String,
+    timeouts: PdsTimeouts,
+}
+
+impl OAuthLoginConfig {
+    /// Creates a login configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] for an invalid auth-server URL, an
+    /// empty client ID, redirect URI, code, DID, or space scope, or
+    /// [`StorageError::InvalidPath`] for a malformed DID.
+    pub fn new(
+        auth_server_url: &str,
+        client_id: &str,
+        redirect_uri: &str,
+        authorization_code: impl Into<String>,
+        expected_did: &str,
+        space_scope: impl Into<String>,
+    ) -> Result<Self, StorageError> {
+        validate_base_url(auth_server_url)?;
+        validate_repository_did(expected_did)?;
+        let space_scope: String = space_scope.into();
+        if client_id.is_empty()
+            || client_id.len() > 1024
+            || redirect_uri.is_empty()
+            || redirect_uri.len() > 2048
+            || space_scope.is_empty()
+        {
+            return Err(StorageError::Config("invalid OAuth login configuration"));
+        }
+        let config = Self {
+            auth_server_url: auth_server_url.trim_end_matches('/').to_string(),
+            client_id: client_id.to_string(),
+            redirect_uri: redirect_uri.to_string(),
+            authorization_code: Zeroizing::new(authorization_code.into()),
+            expected_did: expected_did.to_string(),
+            space_scope,
+            timeouts: PdsTimeouts::default(),
+        };
+        if config.authorization_code.is_empty() {
+            return Err(StorageError::Config("invalid OAuth login configuration"));
+        }
+        Ok(config)
+    }
+
+    /// Sets custom connect and request timeouts.
+    #[must_use]
+    pub fn with_timeouts(mut self, timeouts: PdsTimeouts) -> Self {
+        self.timeouts = timeouts;
+        self
+    }
+}
+
+impl fmt::Debug for OAuthLoginConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OAuthLoginConfig")
+            .field("auth_server_url", &self.auth_server_url)
+            .field("client_id", &self.client_id)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("authorization_code", &"[redacted]")
+            .field("expected_did", &self.expected_did)
+            .field("space_scope", &self.space_scope)
+            .field("timeouts", &self.timeouts)
+            .finish()
+    }
+}
+
+/// Runs the test-helper OAuth flow: `/oauth/par` with PKCE `S256`, then
+/// `/oauth/token` with `authorization_code` and the code verifier.
+///
+/// Both requests carry a DPoP proof. The requested scopes are `space_scope`
+/// followed by the standalone `blob:application/octet-stream` scope. The token
+/// response must have `token_type` `DPoP` and `sub` equal to the expected DID.
+///
+/// # Errors
+///
+/// Returns [`StorageError::Config`] for invalid URLs, [`StorageError::Auth`]
+/// for a missing `DPoP-Nonce`, a wrong `sub`, or a non-DPoP token type, and
+/// XRPC/transport errors otherwise.
+pub async fn oauth_login(
+    config: OAuthLoginConfig,
+    dpop_key: DpopKey,
+) -> Result<PdsAuth, StorageError> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(config.timeouts.connect())
+        .timeout(config.timeouts.request())
+        .build()
+        .map_err(|_| StorageError::Http)?;
+    let par_url = Url::parse(&format!("{}{PAR_PATH}", config.auth_server_url))
+        .map_err(|_| StorageError::Config("invalid authorization server URL"))?;
+    let token_url = Url::parse(&format!("{}{TOKEN_PATH}", config.auth_server_url))
+        .map_err(|_| StorageError::Config("invalid authorization server URL"))?;
+
+    let verifier = Zeroizing::new(random_b64url(32)?);
+    let challenge = BASE64URL_NOPAD.encode(&Sha256::digest(verifier.as_bytes()));
+    let state = random_b64url(16)?;
+    let scope = format!("{} {BLOB_SCOPE}", config.space_scope);
+    let par_form = [
+        ("client_id", config.client_id.as_str()),
+        ("response_type", "code"),
+        ("redirect_uri", config.redirect_uri.as_str()),
+        ("scope", scope.as_str()),
+        ("code_challenge", challenge.as_str()),
+        ("code_challenge_method", "S256"),
+        ("state", state.as_str()),
+    ];
+    let mut as_nonce = None;
+    let par_body = as_form_request(
+        &client,
+        &dpop_key,
+        &par_url,
+        &par_form,
+        &mut as_nonce,
+        &[config.authorization_code.as_str()],
+    )
+    .await?;
+    let par: ParResponse = serde_json::from_slice(&par_body).map_err(|_| StorageError::Auth)?;
+    if par.request_uri.is_empty() {
+        return Err(StorageError::Auth);
+    }
+
+    let token_form = [
+        ("grant_type", "authorization_code"),
+        ("code", config.authorization_code.as_str()),
+        ("redirect_uri", config.redirect_uri.as_str()),
+        ("client_id", config.client_id.as_str()),
+        ("code_verifier", verifier.as_str()),
+    ];
+    let token_body = as_form_request(
+        &client,
+        &dpop_key,
+        &token_url,
+        &token_form,
+        &mut as_nonce,
+        &[config.authorization_code.as_str(), verifier.as_str()],
+    )
+    .await?;
+    let tokens: TokenResponse =
+        serde_json::from_slice(&token_body).map_err(|_| StorageError::Auth)?;
+    if tokens.access_token.is_empty()
+        || !tokens.token_type.eq_ignore_ascii_case("DPoP")
+        || tokens.sub != config.expected_did
+    {
+        return Err(StorageError::Auth);
+    }
+    let refresh_token = tokens.refresh_token.ok_or(StorageError::Auth)?;
+    if refresh_token.is_empty() {
+        return Err(StorageError::Auth);
+    }
+    Ok(PdsAuth::OAuthDpop {
+        client_id: config.client_id,
+        token_endpoint: token_url.to_string(),
+        dpop_key,
+        initial_access_token: Zeroizing::new(tokens.access_token),
+        initial_refresh_token: Zeroizing::new(refresh_token),
+        as_nonce,
+        pds_nonce: None,
+    })
+}
+
+/// Builds an ATProto `space:` OAuth scope.
+///
+/// The scope always names `authority` and `skey`; `collections`, `actions`, and
+/// `manage` are emitted as repeated parameters when non-empty. The caller
+/// requests the standalone `blob:application/octet-stream` scope separately
+/// because `blob:` scopes are disallowed inside permission sets.
+///
+/// # Errors
+///
+/// Returns [`StorageError::Config`] for an invalid authority, space type,
+/// record key, collection, action, or manage value.
+pub fn space_scope(
+    space_type: &str,
+    authority: &str,
+    skey: &str,
+    collections: &[&str],
+    actions: &[&str],
+    manage: &[&str],
+) -> Result<String, StorageError> {
+    validate_collection(space_type).map_err(|_| StorageError::Config("invalid space type"))?;
+    let authority_ok =
+        authority == "self" || authority == "*" || validate_repository_did(authority).is_ok();
+    if !authority_ok {
+        return Err(StorageError::Config("invalid space authority"));
+    }
+    if skey != "*" && validate_rkey(skey).is_err() {
+        return Err(StorageError::Config("invalid space key"));
+    }
+    for action in actions {
+        if !matches!(
+            *action,
+            "read_self" | "read" | "create" | "update" | "delete"
+        ) {
+            return Err(StorageError::Config("invalid space action"));
+        }
+    }
+    for manage in manage {
+        if !matches!(*manage, "create" | "update" | "delete") {
+            return Err(StorageError::Config("invalid space manage value"));
+        }
+    }
+    let mut scope = format!("space:{space_type}?authority={authority}&skey={skey}");
+    for collection in collections {
+        validate_collection(collection)
+            .map_err(|_| StorageError::Config("invalid space collection"))?;
+        scope.push_str("&collection=");
+        scope.push_str(collection);
+    }
+    for action in actions {
+        scope.push_str("&action=");
+        scope.push_str(action);
+    }
+    for manage in manage {
+        scope.push_str("&manage=");
+        scope.push_str(manage);
+    }
+    Ok(scope)
+}
+
+#[derive(Deserialize)]
+struct ParResponse {
+    request_uri: String,
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    token_type: String,
+    sub: String,
+}
+
+async fn as_form_request(
+    client: &reqwest::Client,
+    dpop_key: &DpopKey,
+    url: &Url,
+    form: &[(&str, &str)],
+    nonce: &mut Option<String>,
+    secrets: &[&str],
+) -> Result<Vec<u8>, StorageError> {
+    let body = Zeroizing::new(form_encode(form));
+    let mut nonce_retried = false;
+    loop {
+        let proof = dpop_proof(dpop_key, Method::POST.as_str(), url, None, nonce.as_deref())?;
+        let response = client
+            .post(url.clone())
+            .header(CONTENT_TYPE, FORM_CONTENT_TYPE)
+            .header("DPoP", proof)
+            .body(body.as_bytes().to_vec())
+            .send()
+            .await
+            .map_err(|_| StorageError::Http)?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = read_bounded(response, 64 * 1024).await?;
+        let Some(header_nonce) = nonce_header(&headers) else {
+            return Err(StorageError::Auth);
+        };
+        *nonce = Some(header_nonce);
+        if status.is_success() {
+            return Ok(bytes);
+        }
+        if status.is_client_error() && contains_nonce_error(&bytes) && !nonce_retried {
+            nonce_retried = true;
+            continue;
+        }
+        return Err(sanitize_xrpc(xrpc_error(status, &bytes), secrets));
+    }
+}
+
+fn dpop_proof(
+    dpop_key: &DpopKey,
+    method: &str,
+    url: &Url,
+    access_token: Option<&str>,
+    nonce: Option<&str>,
+) -> Result<String, StorageError> {
+    let header = json!({
+        "typ": "dpop+jwt",
+        "alg": "ES256",
+        "jwk": dpop_key.public_jwk(),
+    });
+    let mut claims = json!({
+        "jti": random_b64url(16)?,
+        "htm": method,
+        "htu": normalized_htu(url),
+        "iat": unix_now(),
+    });
+    if let Some(access_token) = access_token {
+        claims["ath"] = json!(BASE64URL_NOPAD.encode(&Sha256::digest(access_token.as_bytes())));
+    }
+    if let Some(nonce) = nonce {
+        claims["nonce"] = json!(nonce);
+    }
+    let header = BASE64URL_NOPAD.encode(&serde_json::to_vec(&header)?);
+    let claims = BASE64URL_NOPAD.encode(&serde_json::to_vec(&claims)?);
+    let signing_input = format!("{header}.{claims}");
+    let signature = dpop_key.sign_es256(signing_input.as_bytes())?;
+    Ok(format!(
+        "{signing_input}.{}",
+        BASE64URL_NOPAD.encode(&signature)
+    ))
+}
+
+fn normalized_htu(url: &Url) -> String {
+    let origin = url.origin().ascii_serialization();
+    format!("{origin}{}", url.path())
+}
+
+fn required_nonce(headers: &HeaderMap) -> Result<String, StorageError> {
+    nonce_header(headers).ok_or(StorageError::Auth)
+}
+
+fn nonce_header(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(DPOP_NONCE)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn contains_nonce_error(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|text| text.contains(USE_DPOP_NONCE))
+}
+
+fn xrpc_error(status: reqwest::StatusCode, bytes: &[u8]) -> StorageError {
+    let (code, message) = parse_xrpc_error(bytes);
+    StorageError::Xrpc {
+        status: status.as_u16(),
+        code,
+        message,
+    }
+}
+
+fn sanitize_xrpc(error: StorageError, secrets: &[&str]) -> StorageError {
+    match error {
+        StorageError::Xrpc {
+            status,
+            code,
+            message,
+        } => StorageError::Xrpc {
+            status,
+            code: sanitize(&code, secrets),
+            message: sanitize(&message, secrets),
+        },
+        other => other,
+    }
+}
+
+fn sanitize(value: &str, secrets: &[&str]) -> String {
+    redact(value, secrets)
+}
+
+fn form_encode(pairs: &[(&str, &str)]) -> String {
+    let mut encoded = String::new();
+    for (index, (key, value)) in pairs.iter().enumerate() {
+        if index > 0 {
+            encoded.push('&');
+        }
+        percent_encode_into(key, &mut encoded);
+        encoded.push('=');
+        percent_encode_into(value, &mut encoded);
+    }
+    encoded
+}
+
+fn percent_encode_into(value: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+}
+
+fn random_b64url(bytes: usize) -> Result<String, StorageError> {
+    let mut buffer = Zeroizing::new(vec![0u8; bytes]);
+    fill_random(buffer.as_mut_slice())
+        .map_err(|_| StorageError::Config("operating-system entropy is unavailable"))?;
+    Ok(BASE64URL_NOPAD.encode(&buffer))
+}
+
+pub(crate) fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn form_encoding_escapes_reserved_characters() {
+        assert_eq!(
+            form_encode(&[("scope", "space:x?authority=self&skey=*")]),
+            "scope=space%3Ax%3Fauthority%3Dself%26skey%3D%2A"
+        );
+    }
+
+    #[test]
+    fn htu_strips_query_and_fragment_and_keeps_non_default_port() {
+        let url = Url::parse("https://pds.example:8443/xrpc/a.b?x=1#f").expect("url");
+        assert_eq!(normalized_htu(&url), "https://pds.example:8443/xrpc/a.b");
+        let url = Url::parse("https://pds.example/xrpc/a.b?x=1").expect("url");
+        assert_eq!(normalized_htu(&url), "https://pds.example/xrpc/a.b");
+    }
+
+    #[test]
+    fn space_scope_uses_repeated_parameters() {
+        let scope = space_scope(
+            "dev.keytog.castleSpace",
+            "self",
+            "*",
+            &["dev.keytog.citem", "dev.keytog.grant"],
+            &["read", "create"],
+            &["create", "update"],
+        )
+        .expect("scope");
+        assert_eq!(
+            scope,
+            "space:dev.keytog.castleSpace?authority=self&skey=*\
+             &collection=dev.keytog.citem&collection=dev.keytog.grant\
+             &action=read&action=create&manage=create&manage=update"
+        );
+        assert!(space_scope("dev.keytog.castleSpace", "nobody", "*", &[], &[], &[]).is_err());
+        assert!(space_scope("dev.keytog.castleSpace", "self", "*", &[], &["bogus"], &[]).is_err());
+    }
+
+    #[test]
+    fn dpop_jwk_has_only_public_coordinates() {
+        let key = DpopKey::from_seed(&[7u8; 32]).expect("key");
+        let jwk = key.public_jwk();
+        let object = jwk.as_object().expect("jwk object");
+        let mut names: Vec<&str> = object.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["crv", "kty", "x", "y"]);
+        assert_eq!(jwk["kty"], "EC");
+        assert_eq!(jwk["crv"], "P-256");
+        assert!(key.did_key().starts_with("did:key:z"));
+        assert!(format!("{key:?}").contains("[redacted]"));
+        assert_eq!(format!("{key}"), "[REDACTED]");
+    }
+
+    #[test]
+    fn proofs_are_compact_es256_jwts() {
+        let key = DpopKey::from_seed(&[9u8; 32]).expect("key");
+        let url =
+            Url::parse("https://pds.example/xrpc/com.atproto.space.getSpace?x=1").expect("url");
+        let proof = dpop_proof(&key, "GET", &url, Some("opaque"), Some("n-1")).expect("proof");
+        let mut parts = proof.split('.');
+        let header = parts.next().expect("header");
+        let claims = parts.next().expect("claims");
+        let signature = parts.next().expect("signature");
+        assert!(parts.next().is_none());
+        let header: Value =
+            serde_json::from_slice(&BASE64URL_NOPAD.decode(header.as_bytes()).expect("b64"))
+                .expect("json");
+        assert_eq!(header["typ"], "dpop+jwt");
+        assert_eq!(header["alg"], "ES256");
+        let claims: Value =
+            serde_json::from_slice(&BASE64URL_NOPAD.decode(claims.as_bytes()).expect("b64"))
+                .expect("json");
+        assert_eq!(claims["htm"], "GET");
+        assert_eq!(
+            claims["htu"],
+            "https://pds.example/xrpc/com.atproto.space.getSpace"
+        );
+        assert_eq!(claims["nonce"], "n-1");
+        assert_eq!(
+            claims["ath"],
+            BASE64URL_NOPAD.encode(&Sha256::digest(b"opaque"))
+        );
+        assert_eq!(
+            BASE64URL_NOPAD
+                .decode(signature.as_bytes())
+                .expect("sig")
+                .len(),
+            64
+        );
+    }
+}
