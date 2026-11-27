@@ -55,8 +55,9 @@ Owns:
 - `crates/keytog-atproto/src/chaos.rs` (new: `TestDeployment`,
   `simulate_deployment`, `ChaosPlan`, `ChaosReport`, `run_chaos`)
 - `crates/keytog-atproto/src/lib.rs` (`pub mod chaos`)
-- `crates/keytog-atproto/tests/chaos.rs`, `fuzz_corpus.rs` (new: Seam 2
-  deployment ablations, chaos runs, §17.4 resilience drills, and deterministic
+- `crates/keytog-atproto/tests/chaos.rs`, `tests/support/car.rs`,
+  `fuzz_corpus.rs` (new: Seam 2 deployment ablations, mock-PDS full-CAR scan,
+  orphaned private blobs, chaos runs, §17.4 resilience drills, and deterministic
   Seam 2 corpus replay)
 - `fuzz/` (new standalone crate: `fuzz/Cargo.toml`, `fuzz/fuzz_targets/*.rs`,
   `fuzz/corpus/*`, `fuzz/regressions/*`)
@@ -215,7 +216,18 @@ pub fn analyze_view(
 // keytog-atproto::chaos (Seam 2 — deployment simulation, ablations, chaos & §17.4 resilience)
 pub struct TestDeployment { /* seeded Town + Castle + Keep across R-1/R-2/R-3 adapters */ }
 pub struct ChaosPlan { /* sequence of HostileMutation + resilience faults */ }
-pub struct ChaosReport { /* per-step detection and recovery outcomes */ }
+pub struct ChaosStepReport {
+    pub step: ChaosStep,
+    pub detected: bool,
+    pub honest_copy_readable: bool,
+    pub backup_restored: bool,
+}
+pub struct ChaosReport { /* per-step detection, honest-read, and restore outcomes */ }
+
+impl TestDeployment {
+    pub fn with_full_repo_car(self, archive: RepoArchive) -> Result<Self, StorageError>;
+    pub async fn inject_private_orphan_blob(&mut self, bytes: Vec<u8>) -> Result<String, StorageError>;
+}
 
 pub async fn simulate_deployment(
     seed: u64,

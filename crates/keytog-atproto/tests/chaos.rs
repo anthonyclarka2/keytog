@@ -7,6 +7,8 @@
 //! check relies on distinct 24-byte nonces, whose collision probability is
 //! negligible.
 
+mod support;
+
 use async_trait::async_trait;
 use keytog_atproto::backup::{
     CastleRestoreVerify, KeepRestoreVerify, RestoreVerifyContext, backup_vault, restore_vault,
@@ -15,14 +17,18 @@ use keytog_atproto::chaos::{
     ChaosFault, ChaosPlan, ChaosStep, TestDeployment, run_chaos, simulate_deployment,
 };
 use keytog_atproto::{
-    BlobRef, FileAnchorPublisher, HostileMutation, HostilePdsAdapter, MemoryAdapter, RecordPage,
-    RecordPath, RecordRef, RecordWrite, StorageAdapter, StorageError, StoreRevision, StoredRecord,
+    BlobRef, FileAnchorPublisher, HostileMutation, HostilePdsAdapter, MemoryAdapter, PdsConfig,
+    PublicPdsAdapter, RecordPage, RecordPath, RecordRef, RecordWrite, RepoFormat, ResponseLimits,
+    StorageAdapter, StorageError, StoreRevision, StoredRecord,
 };
-use keytog_core::adversary::Countermeasures;
+use keytog_core::adversary::{Countermeasures, analyze_view};
 use keytog_core::backup::BackupLimits;
+use keytog_core::car::{CarLimits, RepoVerifyingKey, verify_repo_car};
 use keytog_core::castle::JitterPolicy;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const SEED: u64 = 0x006B_6579_746F_6701;
 
@@ -248,7 +254,9 @@ async fn chaos_plan_detects_every_planned_step() {
 
     assert_eq!(report.steps().len(), 9);
     assert!(report.all_detected(), "{:?}", report.steps());
-    assert!(report.all_recovered(), "{:?}", report.steps());
+    assert!(report.all_honest_copies_readable(), "{:?}", report.steps());
+    assert!(!report.all_backups_restored());
+    assert!(report.steps().iter().all(|step| !step.backup_restored));
 }
 
 #[tokio::test]
@@ -270,6 +278,19 @@ async fn delete_a_record_then_restore_from_r2() {
     .expect("backup to R-2");
 
     let keep_rkey = deployment.keep_item_rkeys()[0].clone();
+    let mut chaos = run_chaos(
+        deployment.adapter(),
+        ChaosPlan::new(vec![ChaosStep::Fault(ChaosFault::Unavailable {
+            probe: RecordPath::new("dev.keytog.kitem", keep_rkey.as_str()),
+        })]),
+    )
+    .await
+    .expect("chaos outage");
+    assert!(chaos.steps()[0].detected);
+    assert!(chaos.steps()[0].honest_copy_readable);
+    assert!(!chaos.steps()[0].backup_restored);
+    assert!(!chaos.all_backups_restored());
+
     let blob_cid = deployment
         .first_keep_blob_cid()
         .expect("first Keep blob")
@@ -352,6 +373,8 @@ async fn delete_a_record_then_restore_from_r2() {
             .expect("restored read")
             .is_some()
     );
+    assert!(chaos.mark_backup_restored(0));
+    assert!(chaos.all_backups_restored());
     let object = deployment
         .load_keep_object_from(&restored, &keep_rkey)
         .await
@@ -533,6 +556,143 @@ async fn attacker_view_reports_a_persisted_local_anchor() {
 }
 
 #[tokio::test]
+async fn full_pds_car_is_verified_and_scanned() {
+    let car = support::car::full_repo_car();
+    let verified = verify_repo_car(
+        &car.bytes,
+        car.did,
+        &RepoVerifyingKey::P256(car.verifying_key),
+        &CarLimits::default(),
+    )
+    .expect("full repository CAR");
+    assert_eq!(verified.rev, car.rev);
+    assert_eq!(verified.records.len(), 1);
+    assert_eq!(
+        format!(
+            "{}/{}",
+            verified.records[0].collection, verified.records[0].rkey
+        ),
+        car.record_key
+    );
+    assert_eq!(verified.records[0].cid, car.record_cid);
+    assert_eq!(verified.records[0].value, car.record_bytes.as_slice());
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.server.createSession"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "accessJwt": "access-token",
+            "refreshJwt": "refresh-token",
+            "did": car.did,
+            "handle": "alice.example",
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.sync.getRepo"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(car.bytes.clone(), "application/vnd.ipld.car"),
+        )
+        .mount(&server)
+        .await;
+
+    let adapter = PublicPdsAdapter::login(
+        PdsConfig::new(
+            &server.uri(),
+            "alice.example",
+            "app-password",
+            car.did,
+            ResponseLimits::new(64 * 1024, 64 * 1024, 1024 * 1024).expect("limits"),
+            false,
+        )
+        .expect("config"),
+    )
+    .await
+    .expect("login");
+    let archive = adapter.export_repo().await.expect("full CAR export");
+    assert_eq!(archive.format, RepoFormat::AtprotoRepoCarV1);
+    assert_eq!(archive.bytes, car.bytes);
+
+    let deployment = TestDeployment::build(SEED + 9, baseline())
+        .await
+        .expect("deployment");
+    assert!(!deployment.repo_car_is_full_repo());
+    let deployment = deployment
+        .with_full_repo_car(archive)
+        .expect("full CAR injection");
+    assert!(deployment.repo_car_is_full_repo());
+    let view = deployment.attacker_view();
+    assert_eq!(view.repo_car_bytes, Some(car.bytes.as_slice()));
+    assert!(!view.records.iter().any(|record| {
+        serde_json::to_vec(record)
+            .expect("record JSON")
+            .windows(support::car::FULL_CAR_MARKER.len())
+            .any(|window| window == support::car::FULL_CAR_MARKER)
+    }));
+
+    let report = analyze_view(&view, &[support::car::FULL_CAR_MARKER]).expect("analysis");
+    assert_eq!(
+        report.plaintext_bytes_recovered,
+        support::car::FULL_CAR_MARKER.len() as u64
+    );
+
+    let baseline = TestDeployment::build(SEED + 10, baseline())
+        .await
+        .expect("baseline deployment");
+    assert!(
+        verify_repo_car(
+            baseline.repo_car_bytes(),
+            car.did,
+            &RepoVerifyingKey::P256(car.verifying_key),
+            &CarLimits::default(),
+        )
+        .is_err(),
+        "the default deployment must not claim a full PDS CAR"
+    );
+    let baseline_view = baseline.attacker_view();
+    let baseline_report =
+        analyze_view(&baseline_view, &[support::car::FULL_CAR_MARKER]).expect("baseline analysis");
+    assert_eq!(
+        baseline_report.plaintext_bytes_recovered, 0,
+        "the default record-only CAR must not contain the commit marker"
+    );
+}
+
+#[tokio::test]
+async fn orphaned_private_blob_timestamp_is_detected() {
+    let mut deployment = TestDeployment::build(SEED + 8, baseline())
+        .await
+        .expect("deployment");
+    let orphan = b"2026-11-27T12:34:56Z orphaned private ciphertext".to_vec();
+    let cid = deployment
+        .inject_private_orphan_blob(orphan)
+        .await
+        .expect("orphan upload");
+    let view = deployment.attacker_view();
+
+    let referenced = view.records.iter().any(|record| {
+        record
+            .get("blobs")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|blobs| {
+                blobs.iter().any(|blob| {
+                    blob.get("ref")
+                        .and_then(|reference| reference.get("$link"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some(cid.as_str())
+                })
+            })
+    });
+    assert!(!referenced, "orphan must not be referenced by a record");
+
+    let report = analyze_view(&view, &[]).expect("analysis");
+    assert!(
+        report.plaintext_private_timestamps >= 1,
+        "orphaned private timestamp was missed"
+    );
+}
+
+#[tokio::test]
 async fn mime_override_is_not_recovered_when_the_honest_path_leaks() {
     let adapter = WrongMimeAdapter(
         MemoryAdapter::new(keytog_atproto::chaos::HARNESS_REPOSITORY).expect("memory"),
@@ -548,10 +708,12 @@ async fn mime_override_is_not_recovered_when_the_honest_path_leaks() {
         "the override is indistinguishable from the honest leak"
     );
     assert!(
-        !step.recovered,
+        !step.honest_copy_readable,
         "the honest path did not return generic MIME"
     );
-    assert!(!report.all_recovered());
+    assert!(!step.backup_restored);
+    assert!(!report.all_honest_copies_readable());
+    assert!(!report.all_backups_restored());
 }
 
 /// An adapter whose honest upload path already reports a non-generic label.

@@ -66,6 +66,13 @@ pub struct BlobInput<'a> {
     /// only as an analyzer-sensitivity input; it is not a deployment
     /// behavior of the signed record format.
     pub declared_plaintext_len: Option<u64>,
+    /// Whether this blob belongs to a private Castle/Keep zone.
+    ///
+    /// Seam 2 labels every blob copied from a Castle/Keep record, including
+    /// blobs the harness injects without a referencing record. The analyzer
+    /// does not infer this from record paths, so an unreferenced private blob
+    /// can still be marked and scanned.
+    pub private: bool,
 }
 
 impl<'a> BlobInput<'a> {
@@ -77,6 +84,7 @@ impl<'a> BlobInput<'a> {
             cid,
             declared_mime: None,
             declared_plaintext_len: None,
+            private: false,
         }
     }
 
@@ -91,6 +99,13 @@ impl<'a> BlobInput<'a> {
     #[must_use]
     pub const fn with_declared_plaintext_len(mut self, len: u64) -> Self {
         self.declared_plaintext_len = Some(len);
+        self
+    }
+
+    /// Marks the blob as belonging to a private Castle/Keep zone.
+    #[must_use]
+    pub const fn with_private(mut self) -> Self {
+        self.private = true;
         self
     }
 }
@@ -365,12 +380,14 @@ pub struct AttackerView<'a> {
     /// timestamped commit log. The real [`crate::castle::JitterPolicy`] path is
     /// exercised by its own tests and by the session executors.
     pub firehose_commit_times_ms: Vec<u64>,
-    /// Record-archive CAR bytes when the attacker can export them.
+    /// Repository CAR bytes when the attacker can export them.
     ///
-    /// Seam 2 supplies a `LocalRecordArchiveV1` record-only CAR;
-    /// `keytog-core` cannot name the adapter type. This is not a full ATProto
-    /// repository CAR with an MST and signed commit. Full PDS CAR export is
-    /// tracked as issue #105.
+    /// Seam 2 can supply either its default `LocalRecordArchiveV1` record-only
+    /// CAR or a full `com.atproto.sync.getRepo` CAR with an MST and signed
+    /// commit. Tests use [`crate::car::verify_repo_car`] before injecting a
+    /// full export, so the "attacker has the full CAR" claim is exercised.
+    /// `keytog-core` names only the byte view, not the adapter that produced
+    /// it.
     pub repo_car_bytes: Option<&'a [u8]>,
     /// The repository DID document.
     pub did_document: Option<Value>,
@@ -448,9 +465,11 @@ pub struct AdversaryReport {
     /// Plaintext timestamp fields visible to the attacker.
     ///
     /// Counts `createdAt`/`issuedAt` keys in Castle/Keep records plus any
-    /// RFC 3339-shaped string in a Castle/Keep record and in a blob referenced
-    /// by a Castle/Keep record. Town timestamps and Town blobs are public by
-    /// design and are not counted.
+    /// RFC 3339-shaped string in a Castle/Keep record and in a private-zone
+    /// blob. Blobs labeled [`BlobInput::private`] are scanned even when no
+    /// Castle/Keep record references them, so an orphaned private blob cannot
+    /// hide a timestamp. Town timestamps and Town blobs are public by design
+    /// and are not counted.
     pub plaintext_private_timestamps: u64,
     /// Whether the commit transcript has at least two differing, non-zero
     /// consecutive gaps.
@@ -619,7 +638,7 @@ fn count_private_timestamps(view: &AttackerView<'_>) -> u64 {
         }
     }
     for blob in &view.blobs {
-        if private_blobs.contains(blob.cid) {
+        if blob.private || private_blobs.contains(blob.cid) {
             total = total.saturating_add(count_rfc3339_prefixes(blob.bytes));
         }
     }

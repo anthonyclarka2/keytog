@@ -153,6 +153,15 @@ fn known_plaintext_in_a_blob_and_the_repo_car_is_counted() {
 }
 
 #[test]
+fn orphaned_private_blob_timestamp_is_counted_even_without_a_record() {
+    let orphan = b"2026-11-27T12:34:56Z orphaned private ciphertext";
+    let view = base_view(vec![BlobInput::new(orphan, "bafkreiorphan").with_private()]);
+    let report = analyze_view(&view, &[]).expect("analysis");
+
+    assert_eq!(report.plaintext_private_timestamps, 1);
+}
+
+#[test]
 fn duplicate_blobs_report_one_equality_class() {
     let same = b"identical ciphertext fixture";
     let different = b"different ciphertext fixture";

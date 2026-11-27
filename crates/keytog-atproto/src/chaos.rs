@@ -50,15 +50,17 @@ use keytog_core::adversary::{
 };
 use keytog_core::backup::BackupLimits;
 use keytog_core::castle::{
-    CastleDevice, CastleHead, CastleId, CastleMember, CastlePayloadHeader, Cenvelope, Citem,
-    DeviceSigningKey, DeviceWrapKey, Puk,
+    CASTLE_EPOCH_LINK_TYPE, CASTLE_HEAD_TYPE, CENVELOPE_TYPE, CITEM_TYPE, CastleDevice, CastleHead,
+    CastleId, CastleMember, CastlePayloadHeader, Cenvelope, Citem, DEVICE_ENVELOPE_TYPE,
+    DeviceSigningKey, DeviceWrapKey, GRANT_TYPE, PUK_ROTATION_TYPE, Puk,
 };
 use keytog_core::container::{
     CHUNK_PLAINTEXT_LEN, CHUNK_TOTAL_LEN, FIRST_CHUNK_PAYLOAD_LEN, ObjectContext, ObjectId,
     VaultId, ZoneId, chunk_count_for_len, padded_chunk_count, seal_object,
 };
 use keytog_core::keep::{
-    KeepDevice, KeepHead, KeepId, KeepIndex, KeepIndexEntry, KeepIndexPayloadV1, KeepPayloadHeader,
+    KEEP_EPOCH_LINK_TYPE, KEEP_HEAD_TYPE, KEEP_INDEX_TYPE, KENVELOPE_TYPE, KITEM_TYPE, KeepDevice,
+    KeepHead, KeepId, KeepIndex, KeepIndexEntry, KeepIndexPayloadV1, KeepPayloadHeader,
     KeepTrustPin, Kenvelope, Kitem,
 };
 use keytog_core::keys::{EpochKey, ObjectDek, RootSeed, XWingPrivateKey};
@@ -77,7 +79,7 @@ use crate::castle_repo::{CastleKeySource, CastleLoadLimits, CastleRepository};
 use crate::hostile::{HostileMutation, HostilePdsAdapter, RecordPath};
 use crate::keep_checkpoint::{KeepHeadStore, KeepIndexStore, StoredKeepHead, StoredKeepIndex};
 use crate::keep_repo::{KeepLoadLimits, KeepObject, KeepRepository};
-use crate::local::{LocalRecordArchiveLimits, LocalReplicaAdapter};
+use crate::local::{LocalRecordArchiveLimits, LocalReplicaAdapter, RepoArchive, RepoFormat};
 use crate::storage::{
     MemoryAdapter, RecordPage, RecordRef, RecordWrite, StorageAdapter, StorageError, StoredRecord,
 };
@@ -250,6 +252,7 @@ struct BlobRecord {
     cid: String,
     declared_mime: String,
     declared_plaintext_len: Option<u64>,
+    private: bool,
 }
 
 /// A deterministic Town/Castle/Keep deployment across R-1 (in-memory PDS) and
@@ -284,6 +287,7 @@ pub struct TestDeployment {
     records: Vec<Value>,
     firehose_times: Vec<u64>,
     repo_car_bytes: Vec<u8>,
+    repo_car_is_full_repo: bool,
     did_document: Value,
     local_anchors_present: bool,
     anchor_path: PathBuf,
@@ -652,6 +656,7 @@ impl TestDeployment {
             records,
             firehose_times,
             repo_car_bytes: archive.bytes,
+            repo_car_is_full_repo: false,
             did_document,
             local_anchors_present,
             anchor_path,
@@ -775,6 +780,38 @@ impl TestDeployment {
         }
     }
 
+    /// Replaces the default record-only archive with a full repository CAR.
+    ///
+    /// The caller must obtain the bytes from a full `com.atproto.sync.getRepo`
+    /// export and verify them with
+    /// [`keytog_core::car::verify_repo_car`] before calling this method.
+    /// `TestDeployment` only checks the format tag.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] when `archive` is not a full
+    /// [`RepoFormat::AtprotoRepoCarV1`] archive.
+    pub fn with_full_repo_car(mut self, archive: RepoArchive) -> Result<Self, StorageError> {
+        if archive.format != RepoFormat::AtprotoRepoCarV1 {
+            return Err(StorageError::Config("full repository CAR required"));
+        }
+        self.repo_car_bytes = archive.bytes;
+        self.repo_car_is_full_repo = true;
+        Ok(self)
+    }
+
+    /// Returns whether the current attacker CAR is a full repository CAR.
+    #[must_use]
+    pub fn repo_car_is_full_repo(&self) -> bool {
+        self.repo_car_is_full_repo
+    }
+
+    /// Returns the current attacker CAR bytes.
+    #[must_use]
+    pub fn repo_car_bytes(&self) -> &[u8] {
+        &self.repo_car_bytes
+    }
+
     /// Returns the attacker's complete snapshot of this deployment.
     #[must_use]
     pub fn attacker_view(&self) -> AttackerView<'_> {
@@ -782,8 +819,11 @@ impl TestDeployment {
             .blobs
             .iter()
             .map(|blob| {
-                let input =
+                let mut input =
                     BlobInput::new(&blob.bytes, &blob.cid).with_declared_mime(&blob.declared_mime);
+                if blob.private {
+                    input = input.with_private();
+                }
                 match blob.declared_plaintext_len {
                     Some(len) => input.with_declared_plaintext_len(len),
                     None => input,
@@ -798,6 +838,35 @@ impl TestDeployment {
             did_document: Some(self.did_document.clone()),
             local_anchors_present: self.local_anchors_present,
         }
+    }
+
+    /// Uploads a private-zone blob with no referencing record and adds it to
+    /// the attacker view.
+    ///
+    /// This models an orphan left in storage after its referencing record was
+    /// deleted or a partial upload. The returned CID is the raw blob CID the
+    /// adapter assigned. Only the R-1 store receives the blob.
+    ///
+    /// # Errors
+    ///
+    /// Returns the adapter's upload or validation error.
+    pub async fn inject_private_orphan_blob(
+        &mut self,
+        bytes: Vec<u8>,
+    ) -> Result<String, StorageError> {
+        let blob = self
+            .adapter
+            .upload_blob(&bytes, crate::mime::GENERIC_MIME)
+            .await?;
+        let cid = blob.cid.clone();
+        self.blobs.push(BlobRecord {
+            bytes,
+            cid: cid.clone(),
+            declared_mime: blob.mime_type,
+            declared_plaintext_len: None,
+            private: true,
+        });
+        Ok(cid)
     }
 
     /// Returns the private known-plaintext probes for this deployment.
@@ -977,6 +1046,7 @@ impl TestDeployment {
         }
         let archive = exporter.export_records(&record_archive_limits()?).await?;
         self.repo_car_bytes = archive.bytes;
+        self.repo_car_is_full_repo = false;
         Ok(())
     }
 
@@ -1131,8 +1201,19 @@ pub struct ChaosStepReport {
     pub step: ChaosStep,
     /// Whether the hostile behavior was observable.
     pub detected: bool,
-    /// Whether the honest copy or destination remained readable.
-    pub recovered: bool,
+    /// Whether the honest adapter still served the expected record, blob, or
+    /// generic MIME label after the hostile read.
+    ///
+    /// This does **not** mean a backup was restored. [`Self::backup_restored`]
+    /// records that separate fact.
+    pub honest_copy_readable: bool,
+    /// Whether a real backup restore was performed and verified for this step.
+    ///
+    /// [`run_chaos`] never restores a backup, so it always leaves this `false`.
+    /// A caller that actually runs `restore_vault` (or
+    /// `verify_restored_vault`) may set it with
+    /// [`ChaosReport::mark_backup_restored`] only after that succeeds.
+    pub backup_restored: bool,
 }
 
 /// Per-step chaos outcomes.
@@ -1155,9 +1236,34 @@ impl ChaosReport {
     }
 
     /// Returns true when every planned step left an honest copy readable.
+    ///
+    /// This is the old `all_recovered` meaning; it does not claim a backup was
+    /// restored.
     #[must_use]
-    pub fn all_recovered(&self) -> bool {
-        self.steps.iter().all(|step| step.recovered)
+    pub fn all_honest_copies_readable(&self) -> bool {
+        self.steps.iter().all(|step| step.honest_copy_readable)
+    }
+
+    /// Returns true when every planned step's backup was actually restored and
+    /// verified.
+    #[must_use]
+    pub fn all_backups_restored(&self) -> bool {
+        self.steps.iter().all(|step| step.backup_restored)
+    }
+
+    /// Marks one step's backup as restored and verified.
+    ///
+    /// Callers must invoke this only after a real restore path (for example
+    /// [`crate::backup::restore_vault`]) has succeeded and been verified. The
+    /// harness cannot infer this from an honest-copy read.
+    ///
+    /// Returns `false` when `index` is out of range.
+    pub fn mark_backup_restored(&mut self, index: usize) -> bool {
+        let Some(step) = self.steps.get_mut(index) else {
+            return false;
+        };
+        step.backup_restored = true;
+        true
     }
 }
 
@@ -1165,9 +1271,10 @@ impl ChaosReport {
 ///
 /// Every planned step is applied through a fresh hostile wrapper. Detection is
 /// a comparison with the unwrapped adapter: a changed value, a corrupted blob,
-/// a replaced MIME label, or an unavailable read. Recovery means the unwrapped
-/// adapter still exposes the honest record or a blob whose bytes hash to the
-/// requested CID.
+/// a replaced MIME label, or an unavailable read. `honest_copy_readable` means
+/// the unwrapped adapter still exposes the honest record or a blob whose bytes
+/// hash to the requested CID. It is not a backup-restore claim; `run_chaos`
+/// always leaves `backup_restored` false.
 ///
 /// # Errors
 ///
@@ -1191,11 +1298,13 @@ pub async fn run_chaos<A: StorageAdapter>(
                         _ => {}
                     }
                 }
-                let (detected, recovered) = detect_mutation(&hostile, adapter, &mutation).await?;
+                let (detected, honest_copy_readable) =
+                    detect_mutation(&hostile, adapter, &mutation).await?;
                 ChaosStepReport {
                     step: ChaosStep::Mutation(mutation),
                     detected,
-                    recovered,
+                    honest_copy_readable,
+                    backup_restored: false,
                 }
             }
             ChaosStep::Fault(ChaosFault::Unavailable { probe }) => {
@@ -1204,14 +1313,15 @@ pub async fn run_chaos<A: StorageAdapter>(
                     .get_record(&probe.collection, &probe.rkey)
                     .await
                     .is_err();
-                let recovered = adapter
+                let honest_copy_readable = adapter
                     .get_record(&probe.collection, &probe.rkey)
                     .await
                     .is_ok();
                 ChaosStepReport {
                     step: ChaosStep::Fault(ChaosFault::Unavailable { probe }),
                     detected,
-                    recovered,
+                    honest_copy_readable,
+                    backup_restored: false,
                 }
             }
         };
@@ -1700,6 +1810,27 @@ async fn collect_records<A: StorageAdapter>(adapter: &A) -> Result<Vec<Value>, S
         .collect())
 }
 
+/// Returns whether a record belongs to a Castle or Keep private zone.
+fn is_private_zone_value(value: &Value) -> bool {
+    matches!(
+        value.get("$type").and_then(Value::as_str),
+        Some(
+            CASTLE_HEAD_TYPE
+                | CENVELOPE_TYPE
+                | DEVICE_ENVELOPE_TYPE
+                | PUK_ROTATION_TYPE
+                | CASTLE_EPOCH_LINK_TYPE
+                | CITEM_TYPE
+                | GRANT_TYPE
+                | KEEP_HEAD_TYPE
+                | KENVELOPE_TYPE
+                | KEEP_EPOCH_LINK_TYPE
+                | KITEM_TYPE
+                | KEEP_INDEX_TYPE
+        )
+    )
+}
+
 /// Collects one blob record per published object chunk reference.
 async fn collect_blobs<A: StorageAdapter>(
     records: &[Value],
@@ -1734,6 +1865,7 @@ async fn collect_blobs<A: StorageAdapter>(
                 cid: cid.to_string(),
                 declared_mime,
                 declared_plaintext_len,
+                private: is_private_zone_value(record),
             });
         }
     }
