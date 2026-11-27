@@ -6,7 +6,8 @@ live-profile drills still open; Phase 6 is implemented (2026-11-26: adversarial
 harness, fuzz-corpus replay, OAuth/DPoP hardening, `S3ReplicaAdapter`,
 `pk_recovery` re-split, Space-preferred default, seven-task usability suite,
 and release gate). Residual live-profile and follow-up items are tracked by
-issues #101–#107. Phase 0 built the scaffold
+issues #101–#105 and #107; issue #106 is addressed by the bounded production
+token-response parser and fuzz-corpus replay. Phase 0 built the scaffold
 and KAT harness; Phase 1 added
 `tck-frame/v1` and the adversary inspector; Phase 2 added the storage seam, MIME
 gate, Town gate, local anchor log, and `TownRepository`; Phase 3 completed
