@@ -38,7 +38,11 @@ pub const BACKUP_MANIFEST_LIMIT: usize = 64 * 1024 * 1024;
 /// Default cap for callers that do not supply a format-specific limit.
 const DEFAULT_OWNER_ONLY_LIMIT: usize = VAULT_FILE_LIMIT;
 
-/// Storage placement recorded by `vault init`.
+/// Intended ATProto placement metadata recorded by `vault init`.
+///
+/// Zone data operations always use the local replica in this release; the
+/// placement is reported by `doctor`/`status` and reserved for a future
+/// PDS-backed zone-data session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StoragePlacement {

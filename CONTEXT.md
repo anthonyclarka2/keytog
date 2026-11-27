@@ -346,6 +346,18 @@ chunked authenticated containers).
   the pinned window is not observable unless the adapter's revision moves, and
   a destination that consistently returns altered bytes with a matching
   revision is indistinguishable from an honest one.
+- Phase 5 CLI placement and auth (#96): zone data operations (Town, Castle,
+  Keep, backup/restore/sync, and checkpoints) always use the local
+  `replicaPath` recorded in the vault config. `vault init --storage
+  public|space` records intended ATProto placement metadata for
+  `doctor`/`status` and Space planning; it does not select a PDS-backed
+  zone-data backend. Space management is the only PDS-backed CLI path and uses
+  the OAuth/DPoP protected inputs plus an explicit `--space-authority`, with a
+  local `space.lock` under the replica path. The CLI no longer exposes
+  `--app-password-file`; `PublicPdsAdapter` and `PdsAuth::AppPassword` remain
+  library/test seams for a future zone-data backend. Residual: a vault may
+  record `storage: "space"` while zone data still lives locally, and Space
+  management does not move zone records into the Space.
 - Phase 5 read-only dry runs (#47): dry-run dispatch opens the local replica,
   anchor log, Castle head, Keep head, and Keep index through read-only
   constructors. Those constructors never create, repair, chmod, lock, or append;

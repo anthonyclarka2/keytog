@@ -8,6 +8,15 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 pub const EXIT_HELP: &str = "\
+Placement and auth:
+  Zone data operations read and write the local replica configured by
+  `replicaPath` in the vault file.
+  Space management uses the OAuth/DPoP protected inputs (--oauth-access-token-file,
+  --oauth-refresh-token-file, --dpop-key-file, --token-endpoint, --issuer,
+  --client-id, --session-store) and --space-authority.
+  Public PDS app-password auth is not supported by this CLI until a PDS-backed
+  zone-data session is wired.
+
 Exit codes:
   0  success (operation completed and verified)
   1  usage (bad argv, missing flag, conflicting --zone, non-TTY prompt)
@@ -20,12 +29,15 @@ Exit codes:
   8  transport (XRPC, HTTP, or timeout)
   9  internal (invariant, canonicalization, or unknown)";
 
-/// Storage placement requested at `vault init`.
+/// Intended ATProto placement metadata requested at `vault init`.
+///
+/// The CLI records this for `doctor`/`status` and future Space planning. Zone
+/// data operations always use the local replica path in this release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum StorageArg {
-    /// Access-controlled ATProto Space. The Space host can still read bytes.
+    /// Access-controlled ATProto Space metadata. The Space host can still read bytes.
     Space,
-    /// Public ATProto repository.
+    /// Public ATProto repository metadata.
     Public,
 }
 
@@ -61,9 +73,6 @@ pub struct Cli {
     /// `<signer-file>.authority.json` beside the signer file.
     #[arg(long, global = true, value_name = "PATH")]
     pub authority_file: Option<PathBuf>,
-    /// Protected app-password file used only for public PDS sessions.
-    #[arg(long, global = true, value_name = "PATH")]
-    pub app_password_file: Option<PathBuf>,
     /// Protected OAuth access-token file (opaque token, never argv).
     #[arg(long, global = true, value_name = "PATH")]
     pub oauth_access_token_file: Option<PathBuf>,
@@ -229,18 +238,19 @@ pub struct VaultInitArgs {
     /// PDS base URL.
     #[arg(long)]
     pub pds_url: String,
-    /// Optional Space DID for Space-hosted Keep/Castle.
+    /// Optional Space DID recorded for Space management and placement metadata.
+    /// Zone data operations still use the local replica in this CLI.
     #[arg(long)]
     pub space_did: Option<String>,
-    /// Storage placement. Omitted: the pinned Space matrix selects Space on a
-    /// supported host, fails closed on a stale matrix, and falls back to public
-    /// on an unsupported host.
+    /// Record intended ATProto placement metadata for `doctor`/`status` and
+    /// future Space planning. Zone data operations in this CLI always use
+    /// `--replica-path`; this flag does not select a PDS-backed zone session.
     #[arg(long, value_enum)]
     pub storage: Option<StorageArg>,
     /// Record namespace.
     #[arg(long, default_value = crate::vault::PLACEHOLDER_NAMESPACE)]
     pub namespace: String,
-    /// Local replica root.
+    /// Local replica root used by every zone data operation.
     #[arg(long)]
     pub replica_path: PathBuf,
     /// Protected recovery-share output directory.
