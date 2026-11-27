@@ -245,7 +245,7 @@ impl FileKeepHeadStore {
         max_bytes: u64,
     ) -> Result<Self, StorageError> {
         append_log::ensure_parent(path).await?;
-        let file_lock = FileLock::acquire(&lock_path_for(path))?;
+        let file_lock = FileLock::acquire(&lock_path_for(path)?)?;
         append_log::open_or_create(path).await?;
         Ok(Self {
             path: path.to_path_buf(),
@@ -600,7 +600,7 @@ impl FileKeepIndexStore {
         max_bytes: u64,
     ) -> Result<Self, StorageError> {
         append_log::ensure_parent(path).await?;
-        let file_lock = FileLock::acquire(&lock_path_for(path))?;
+        let file_lock = FileLock::acquire(&lock_path_for(path)?)?;
         append_log::open_or_create(path).await?;
         Ok(Self {
             path: path.to_path_buf(),
