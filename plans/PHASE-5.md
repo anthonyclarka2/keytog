@@ -486,13 +486,12 @@ impl SpacePdsAdapter {
     pub async fn remove_members(&self, member_dids: &[String]) -> Result<(), StorageError>;
     pub async fn delete_space(&self) -> Result<(), StorageError>;
     pub async fn authorize_space_sync(&self) -> Result<SpaceCredential, StorageError>;
-    pub async fn export_repo(&self) -> Result<(Vec<u8>, SpaceCommitMacHeaders), StorageError>;
-    pub async fn export_repo_verified<'a>(
+    pub async fn export_repo(&self, author_kem: &KemVerifyingKey) -> Result<(Vec<u8>, SpaceCommitMacHeaders, SpaceMacContext), StorageError>;
+    pub fn export_repo_verified<'a>(
         &self,
         bytes: &'a [u8],
         mac_headers: &SpaceCommitMacHeaders,
-        author_kem_key: &KemVerifyingKey,
-        ephemeral_secret: &Zeroizing<[u8; 32]>,
+        context: &SpaceMacContext,
         limits: &StarLimits,
     ) -> Result<VerifiedSpaceStar<'a>, StorageError>;
     pub async fn export_space_meta(&self) -> Result<Vec<u8>, StorageError>;
@@ -813,12 +812,14 @@ verified readback against the expected CID.
 **Test (Red):**
 
 - `PublicPdsAdapter::export_repo_verified` returns `VerifiedRepoCar` for genuine P-256-signed CAR bytes, uses `extract_atproto_repo_key(did_document, expected_did)` to bind the independently resolved repository DID to the DID document ID and verification method controller, accepts relative and matching fully-qualified method IDs, and fails closed for every hostile mutation (flipped byte, forged/high-S commit, swapped MST root, non-pruned MST, non-canonical prefix, out-of-order MST key, truncated CAR, or `UnsupportedRepoKeyCurve`).
-- `SpacePdsAdapter::export_repo_verified` returns `VerifiedSpaceStar` for genuine `atproto-space-repo` STAR bytes with valid Commit MAC and LtHash digest, uses `extract_atproto_kem_key(did_document, expected_author_did)` to require the independently authenticated author DID to match the DID document ID and the method controller, and fails closed on bad STAR framing, MAC mismatch, out-of-order keys, or LtHash mismatch.
+- `SpacePdsAdapter::export_repo` takes the independently resolved author `#atproto_kem` key, derives a fresh `SpaceMacContext` (ephemeral P-256 key share plus zeroizing HPKE-exported 32-byte secret), and sends `Accept-Signature: mac=("atproto-space-commit";sf);keyid="did:key:...";tag="atproto-space-commit"` on the existing credential/DPoP `getRepo` path. The context binds the repository DID, Space ref, and commit profile, and redacts its secret from `Debug`.
+- `SpacePdsAdapter::export_repo_verified` returns `VerifiedSpaceStar` for genuine `atproto-space-repo` STAR bytes with valid Commit MAC and LtHash digest, takes the `SpaceMacContext` instead of a caller-supplied secret or unused author key, accepts a missing optional response `keyid`, and maps a present-but-different `keyid` to `InvalidSpaceMac`. It uses `extract_atproto_kem_key(did_document, expected_author_did)` to require the independently authenticated author DID to match the DID document ID and the method controller, and fails closed on bad STAR framing, MAC mismatch, context/path mismatch, out-of-order keys, or LtHash mismatch.
 - Plain `export_repo` docs state that its raw bytes are unverified.
+- Residual risks: the author KEM key is trusted only as far as its independent DID resolution; the response `keyid` is optional in the reference implementation, so a host that omits it is accepted; and the owner PDS/Space host remains trusted for the bytes it serves.
 
 **Implementation (Green):**
 
-- `export_repo_verified`, `extract_atproto_repo_key`, and `extract_atproto_kem_key` in `pds.rs` and `space.rs` (for the CAR and Q2-verified STAR/LtHash/HPKE-MAC profiles).
+- `export_repo_verified`, `SpaceMacContext`, `extract_atproto_repo_key`, and `extract_atproto_kem_key` in `pds.rs` and `space.rs` (for the CAR and Q2-verified STAR/LtHash/HPKE-MAC profiles), plus core `format_space_mac_request`, `verify_hmac_sha256_with_key_id`, and `verify_space_repo_star_with_key_id` seams in `star.rs`; the unkeyed core functions delegate with no expected key id.
 
 ### Slice 5.B6 — Restore-drill harness + live tests
 

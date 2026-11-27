@@ -170,6 +170,9 @@ pub enum StarError {
     /// The HMAC over the RFC 9421 signature base does not match.
     #[error("Space MAC verification failed")]
     MacMismatch,
+    /// A signature's optional `keyid` differs from the expected request key.
+    #[error("Space MAC key identifier does not match the request")]
+    KeyIdMismatch,
     /// The recomputed LtHash digest does not match the commit `data`.
     #[error("STAR LtHash digest mismatch")]
     LtHashMismatch,
@@ -718,6 +721,38 @@ pub fn verify_space_repo_star<'a>(
     shared_secret: &Zeroizing<[u8; 32]>,
     limits: &StarLimits,
 ) -> Result<VerifiedSpaceStar<'a>, StarError> {
+    verify_space_repo_star_with_key_id(
+        bytes,
+        expected_repo,
+        expected_space,
+        commit_mac_headers,
+        shared_secret,
+        None,
+        limits,
+    )
+}
+
+/// Verifies an `atproto-space-repo` STAR archive and its Commit MAC, requiring
+/// an optional signature `keyid` to match the request key share when present.
+///
+/// The commit MAC is checked first against the canonical DRISL metadata, then
+/// every record is validated and folded into the LtHash. The commit `data` is
+/// trusted only after the digest matches.
+///
+/// # Errors
+///
+/// Returns [`StarError`] for invalid limits, framing, DRISL, ordering, MAC,
+/// repo/Space mismatch, [`StarError::KeyIdMismatch`] for a mismatched signature
+/// key identifier, or LtHash mismatch. Any error rejects the whole archive.
+pub fn verify_space_repo_star_with_key_id<'a>(
+    bytes: &'a [u8],
+    expected_repo: &str,
+    expected_space: &str,
+    commit_mac_headers: &SpaceCommitMacHeaders,
+    shared_secret: &Zeroizing<[u8; 32]>,
+    expected_key_id: Option<&str>,
+    limits: &StarLimits,
+) -> Result<VerifiedSpaceStar<'a>, StarError> {
     limits.validate()?;
     if bytes.len() > limits.max_star_bytes {
         return Err(StarError::ArchiveTooLarge);
@@ -742,6 +777,7 @@ pub fn verify_space_repo_star<'a>(
     verify_commit_header(
         commit_mac_headers,
         shared_secret,
+        expected_key_id,
         &CommitHeader {
             ver: 1,
             repo: repo.clone(),
@@ -879,6 +915,37 @@ impl MacProfile {
     }
 }
 
+/// Formats the `Accept-Signature` request for one Space MAC profile.
+///
+/// The value is exactly `mac=("atproto-space-commit";sf);keyid="did:key:...";tag="atproto-space-commit"`
+/// (or the record profile equivalent). `key_id` is the ephemeral P-256
+/// `did:key` whose HPKE export keys the response MAC.
+///
+/// # Errors
+///
+/// Returns [`StarError::InvalidDidKey`] for a malformed key share and
+/// [`StarError::InvalidSignatureInput`] when the structured field cannot be
+/// serialized.
+pub fn format_space_mac_request(profile: MacProfile, key_id: &str) -> Result<String, StarError> {
+    didkey::decode(key_id).map_err(|_| StarError::InvalidDidKey)?;
+    let items = vec![sf::Item {
+        bare: sf::BareItem::String(profile.header_name().to_string()),
+        params: vec![("sf".to_string(), sf::BareItem::Boolean(true))],
+    }];
+    let parameters = vec![
+        (
+            "keyid".to_string(),
+            sf::BareItem::String(key_id.to_string()),
+        ),
+        (
+            "tag".to_string(),
+            sf::BareItem::String(profile.tag().to_string()),
+        ),
+    ];
+    let member = sf::Member::InnerList(items, parameters);
+    Ok(format!("mac={}", sf::serialize_member(&member)))
+}
+
 /// Signs an `hmac-sha256` RFC 9421 MAC over a `;sf`-normalized Space header.
 ///
 /// Returns `(Signature-Input, Signature)` header field values. `key_id` is the
@@ -944,6 +1011,35 @@ pub fn verify_hmac_sha256(
     header_value: &str,
     shared_secret: &[u8; 32],
 ) -> Result<(), StarError> {
+    verify_hmac_sha256_with_key_id(
+        profile,
+        signature_input,
+        signature,
+        header_value,
+        shared_secret,
+        None,
+    )
+}
+
+/// Verifies an `hmac-sha256` MAC and, when `expected_key_id` is present, an
+/// optional signature `keyid` parameter.
+///
+/// A missing `keyid` is accepted for compatibility with hosts that omit the
+/// optional identifier. A present `keyid` must equal `expected_key_id`;
+/// otherwise [`StarError::KeyIdMismatch`] is returned.
+///
+/// # Errors
+///
+/// Returns the [`verify_hmac_sha256`] errors plus
+/// [`StarError::KeyIdMismatch`] for a mismatched key identifier.
+pub fn verify_hmac_sha256_with_key_id(
+    profile: MacProfile,
+    signature_input: &str,
+    signature: &str,
+    header_value: &str,
+    shared_secret: &[u8; 32],
+    expected_key_id: Option<&str>,
+) -> Result<(), StarError> {
     let input = sf::parse_dictionary(signature_input.as_bytes())?;
     let (label, member) = select_signature(&input, profile.tag())?;
     let sf::Member::InnerList(items, parameters) = member else {
@@ -953,6 +1049,12 @@ pub fn verify_hmac_sha256(
         return Err(StarError::WrongComponents);
     }
     validate_signature_parameters(parameters, profile.tag(), "hmac-sha256", false)?;
+    if let Some(expected_key_id) = expected_key_id
+        && let Some(actual) = parameter_string(parameters, "keyid")
+        && actual != expected_key_id
+    {
+        return Err(StarError::KeyIdMismatch);
+    }
     let base = mac_signature_base(profile, member, header_value)?;
     let signatures = sf::parse_dictionary(signature.as_bytes())?;
     let tag = signature_bytes(&signatures, label)?;
@@ -1558,6 +1660,7 @@ fn parse_record_header(value: &str) -> Result<RecordHeader, StarError> {
 fn verify_commit_header(
     headers: &SpaceCommitMacHeaders,
     shared_secret: &[u8; 32],
+    expected_key_id: Option<&str>,
     expected: &CommitHeader,
 ) -> Result<(), StarError> {
     let value = headers
@@ -1568,12 +1671,13 @@ fn verify_commit_header(
     if &header != expected {
         return Err(StarError::CommitMismatch);
     }
-    verify_hmac_sha256(
+    verify_hmac_sha256_with_key_id(
         MacProfile::Commit,
         &headers.signature_input,
         &headers.signature,
         value,
         shared_secret,
+        expected_key_id,
     )
 }
 

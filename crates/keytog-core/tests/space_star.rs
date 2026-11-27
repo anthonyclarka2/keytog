@@ -8,9 +8,10 @@ use keytog_core::datamodel::drisl_bytes;
 use keytog_core::star::{
     EMPTY_LT_HASH_DIGEST, KemPrivateKey, MacProfile, SpaceCommitMacHeaders,
     SpaceCredentialSigningKey, StarError, StarLimits, compute_lt_hash, derive_space_mac_secret,
-    derive_space_mac_secret_receive, extract_atproto_kem_key, lt_hash_digest, sign_hmac_sha256,
-    sign_space_credential, verify_hmac_sha256, verify_space_credential, verify_space_meta_star,
-    verify_space_record_mac, verify_space_repo_star,
+    derive_space_mac_secret_receive, extract_atproto_kem_key, format_space_mac_request,
+    lt_hash_digest, sign_hmac_sha256, sign_space_credential, verify_hmac_sha256,
+    verify_hmac_sha256_with_key_id, verify_space_credential, verify_space_meta_star,
+    verify_space_record_mac, verify_space_repo_star, verify_space_repo_star_with_key_id,
 };
 use p256::ecdsa::Signature;
 use p256::elliptic_curve::PrimeField;
@@ -1060,5 +1061,139 @@ fn star_limits_reject_zero_and_excessive_values() {
     assert!(matches!(
         excessive.validate(),
         Err(StarError::InvalidLimits)
+    ));
+}
+
+#[test]
+fn space_mac_request_format_and_optional_key_id_binding() {
+    assert_eq!(
+        format_space_mac_request(MacProfile::Commit, EPHEMERAL_KEY).expect("request"),
+        format!(
+            "mac=(\"atproto-space-commit\";sf);keyid=\"{EPHEMERAL_KEY}\";tag=\"atproto-space-commit\""
+        )
+    );
+    assert!(matches!(
+        format_space_mac_request(MacProfile::Commit, "not-a-did-key"),
+        Err(StarError::InvalidDidKey)
+    ));
+
+    let secret = [0x42u8; 32];
+    let header = commit_header([0u8; 32], REPO, SPACE, REV);
+    let (input, signature) = sign_hmac_sha256(
+        MacProfile::Commit,
+        &header,
+        &secret,
+        Some(EPHEMERAL_KEY),
+        "mac",
+    )
+    .expect("sign");
+    verify_hmac_sha256_with_key_id(
+        MacProfile::Commit,
+        &input,
+        &signature,
+        &header,
+        &secret,
+        Some(EPHEMERAL_KEY),
+    )
+    .expect("matching keyid");
+    assert!(matches!(
+        verify_hmac_sha256_with_key_id(
+            MacProfile::Commit,
+            &input,
+            &signature,
+            &header,
+            &secret,
+            Some("did:key:zDnaerDaTF5BXEavCrfRZEk316dpbLsfPDZ3WJ5hRTPFU2168"),
+        ),
+        Err(StarError::KeyIdMismatch)
+    ));
+    verify_hmac_sha256_with_key_id(
+        MacProfile::Commit,
+        &input,
+        &signature,
+        &header,
+        &secret,
+        None,
+    )
+    .expect("no expected keyid");
+
+    let (input_without, signature_without) =
+        sign_hmac_sha256(MacProfile::Commit, &header, &secret, None, "mac").expect("sign");
+    verify_hmac_sha256_with_key_id(
+        MacProfile::Commit,
+        &input_without,
+        &signature_without,
+        &header,
+        &secret,
+        Some(EPHEMERAL_KEY),
+    )
+    .expect("absent optional keyid");
+
+    let malformed_keyid = r#"mac=("atproto-space-commit";sf);keyid=42;tag="atproto-space-commit""#;
+    assert!(matches!(
+        verify_hmac_sha256_with_key_id(
+            MacProfile::Commit,
+            malformed_keyid,
+            &signature,
+            &header,
+            &secret,
+            Some(EPHEMERAL_KEY),
+        ),
+        Err(StarError::InvalidSignatureParameters)
+    ));
+}
+
+#[test]
+fn repo_star_verification_binds_the_optional_key_id() {
+    let secret = Zeroizing::new([0x19u8; 32]);
+    let (bytes, data) = build_repo(&records(), None, REPO, SPACE, REV);
+    let header = commit_header(data, REPO, SPACE, REV);
+    let headers = signed_headers(&header, &secret, Some(EPHEMERAL_KEY));
+
+    verify_space_repo_star_with_key_id(
+        &bytes,
+        REPO,
+        SPACE,
+        &headers,
+        &secret,
+        Some(EPHEMERAL_KEY),
+        &StarLimits::default(),
+    )
+    .expect("matching keyid");
+    assert!(matches!(
+        verify_space_repo_star_with_key_id(
+            &bytes,
+            REPO,
+            SPACE,
+            &headers,
+            &secret,
+            Some("did:key:zDnaerDaTF5BXEavCrfRZEk316dpbLsfPDZ3WJ5hRTPFU2168"),
+            &StarLimits::default(),
+        ),
+        Err(StarError::KeyIdMismatch)
+    ));
+
+    let headers_without = signed_headers(&header, &secret, None);
+    verify_space_repo_star_with_key_id(
+        &bytes,
+        REPO,
+        SPACE,
+        &headers_without,
+        &secret,
+        Some(EPHEMERAL_KEY),
+        &StarLimits::default(),
+    )
+    .expect("absent optional keyid");
+    assert!(matches!(
+        verify_space_repo_star_with_key_id(
+            &bytes,
+            REPO,
+            SPACE,
+            &headers,
+            &Zeroizing::new([0x20u8; 32]),
+            Some(EPHEMERAL_KEY),
+            &StarLimits::default(),
+        ),
+        Err(StarError::MacMismatch)
     ));
 }

@@ -68,6 +68,10 @@ use crate::storage::{
     StoredRecord, parse_raw_cid, validate_collection, validate_limit, validate_mime_type,
     validate_path, validate_repository_did, validate_rkey,
 };
+use keytog_core::star::{
+    KemVerifyingKey, MacProfile, StarError, StarLimits, VerifiedSpaceStar, derive_space_mac_secret,
+    format_space_mac_request, verify_space_repo_star_with_key_id,
+};
 
 /// Keep's Space type NSID.
 pub const KEEP_SPACE_TYPE: &str = "dev.keytog.keepSpace";
@@ -554,6 +558,92 @@ impl fmt::Debug for SpaceConfig {
     }
 }
 
+/// A per-export Space commit MAC context.
+///
+/// Holds the ephemeral P-256 key share and HPKE secret derived from the
+/// independently resolved author `#atproto_kem` key. The secret is zeroizing
+/// and never rendered by `Debug`; the key share may be shown. A context is
+/// bound to one repository, Space reference, and the
+/// `atproto-space-commit` profile, so it cannot verify a different export.
+pub struct SpaceMacContext {
+    key_id: String,
+    secret: Zeroizing<[u8; 32]>,
+    repository_did: String,
+    space_ref: String,
+    profile: MacProfile,
+}
+
+impl SpaceMacContext {
+    /// Derives a fresh MAC secret for one `getRepo` export.
+    ///
+    /// `author_kem` must be resolved independently from the author's DID
+    /// document; it must not be taken from the export response.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidPath`] for a malformed repository DID or
+    /// Space reference, and [`StorageError::Star`] for an unusable author key or
+    /// HPKE failure.
+    pub fn derive(
+        author_kem: &KemVerifyingKey,
+        repository_did: &str,
+        space_ref: &str,
+    ) -> Result<Self, StorageError> {
+        validate_repository_did(repository_did)?;
+        let space = SpaceRef::parse(space_ref)?;
+        let (key_id, secret) = derive_space_mac_secret(author_kem).map_err(StorageError::from)?;
+        Ok(Self {
+            key_id,
+            secret,
+            repository_did: repository_did.to_string(),
+            space_ref: space.as_string(),
+            profile: MacProfile::Commit,
+        })
+    }
+
+    /// Returns the ephemeral key share sent as `Accept-Signature` `keyid`.
+    #[must_use]
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    /// Returns the request's `Accept-Signature` value.
+    fn accept_signature(&self) -> Result<String, StorageError> {
+        if self.profile != MacProfile::Commit {
+            return Err(StorageError::Config(
+                "Space MAC context is not a commit profile",
+            ));
+        }
+        format_space_mac_request(self.profile, &self.key_id).map_err(StorageError::from)
+    }
+
+    fn ensure_bound(&self, repository_did: &str, space_ref: &str) -> Result<(), StorageError> {
+        if self.repository_did != repository_did || self.space_ref != space_ref {
+            return Err(StorageError::Config(
+                "Space MAC context is bound to a different repository or Space",
+            ));
+        }
+        Ok(())
+    }
+
+    fn secret(&self) -> &Zeroizing<[u8; 32]> {
+        &self.secret
+    }
+}
+
+impl fmt::Debug for SpaceMacContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SpaceMacContext")
+            .field("key_id", &self.key_id)
+            .field("secret", &"[redacted]")
+            .field("repository_did", &self.repository_did)
+            .field("space_ref", &self.space_ref)
+            .field("profile", &self.profile)
+            .finish()
+    }
+}
+
 /// A `StorageAdapter` for one Space repository.
 ///
 /// `connect` takes an exclusive [`FileLock`] for the adapter's lifetime, refuses
@@ -957,52 +1047,75 @@ impl SpacePdsAdapter {
         Ok(credential)
     }
 
-    /// Exports the raw `atproto-space-repo` STAR archive and MAC headers.
+    /// Derives a per-request MAC context and exports the raw
+    /// `atproto-space-repo` STAR archive.
     ///
-    /// The bytes and headers are **unverified**. They must be checked by
-    /// `keytog-core::star` against the author's `#atproto_kem` key before they
-    /// can support a verified restore. This method does not parse the archive.
+    /// `author_kem` must be independently resolved from the author's DID
+    /// document. The method sends the matching `Accept-Signature` key share and
+    /// returns the response bytes, MAC headers, and context for
+    /// [`Self::export_repo_verified`]. The bytes and headers are **unverified**
+    /// until that call succeeds.
     ///
     /// # Errors
     ///
     /// Returns [`StorageError::InvalidSpaceMac`] when the host rejects the
     /// requested MAC, [`StorageError::Auth`] when a stored credential expired,
     /// and XRPC or transport errors otherwise.
-    pub async fn export_repo(&self) -> Result<(Vec<u8>, SpaceCommitMacHeaders), StorageError> {
+    pub async fn export_repo(
+        &self,
+        author_kem: &KemVerifyingKey,
+    ) -> Result<(Vec<u8>, SpaceCommitMacHeaders, SpaceMacContext), StorageError> {
         self.ensure_not_deleted()?;
+        let context = SpaceMacContext::derive(author_kem, &self.repository_did, &self.space_ref)?;
+        let accept_signature = context.accept_signature()?;
+        let mut extra_headers = HeaderMap::new();
+        extra_headers.insert(
+            "accept-signature",
+            HeaderValue::from_str(&accept_signature)
+                .map_err(|_| StorageError::Config("invalid Accept-Signature value"))?,
+        );
         let query = [
             ("space", self.space_ref.as_str()),
             ("repo", self.repository_did.as_str()),
         ];
         let (bytes, headers) = self
-            .read_with_credential_or_dpop(GET_REPO, &query, self.limits.max_repo_car_bytes)
+            .read_with_credential_or_dpop_extra(
+                GET_REPO,
+                &query,
+                self.limits.max_repo_car_bytes,
+                &extra_headers,
+            )
             .await
             .map_err(map_space_error)?;
-        Ok((bytes, SpaceCommitMacHeaders::from_headers(&headers)))
+        Ok((
+            bytes,
+            SpaceCommitMacHeaders::from_headers(&headers),
+            context,
+        ))
     }
 
-    /// Verifies raw `getRepo` STAR bytes against the supplied commit MAC and
-    /// LtHash evidence.
+    /// Verifies raw `getRepo` STAR bytes against the per-request MAC context,
+    /// response headers, and LtHash evidence.
     ///
-    /// The caller must derive `shared_secret` from the Space host's
-    /// `#atproto_kem` key (or the reader's receiver key) and supply the exact
-    /// `Atproto-Space-Commit`/`Signature-Input`/`Signature` headers returned by
-    /// the host. `author_kem` is bound for future key-id checks; the secret is
-    /// the verification input.
+    /// The context must have been created by this adapter's [`Self::export_repo`]
+    /// for the same repository and Space. An optional response `keyid` must
+    /// equal the context's ephemeral key share; a missing `keyid` remains
+    /// acceptable.
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::InvalidSpaceMac`] for missing MAC headers and
-    /// [`StorageError::Star`] for framing, MAC, LtHash, or metadata failures.
+    /// Returns [`StorageError::Config`] when the context belongs to another
+    /// repository or Space, [`StorageError::InvalidSpaceMac`] for a mismatched
+    /// `keyid` or missing MAC headers, and [`StorageError::Star`] for framing,
+    /// MAC, LtHash, or metadata failures.
     pub fn export_repo_verified<'a>(
         &self,
         bytes: &'a [u8],
         mac_headers: &SpaceCommitMacHeaders,
-        author_kem: &keytog_core::star::KemVerifyingKey,
-        shared_secret: &zeroize::Zeroizing<[u8; 32]>,
-        limits: &keytog_core::star::StarLimits,
-    ) -> Result<keytog_core::star::VerifiedSpaceStar<'a>, StorageError> {
-        let _ = author_kem;
+        context: &SpaceMacContext,
+        limits: &StarLimits,
+    ) -> Result<VerifiedSpaceStar<'a>, StorageError> {
+        context.ensure_bound(&self.repository_did, &self.space_ref)?;
         let signature_input = mac_headers
             .signature_input
             .clone()
@@ -1017,15 +1130,19 @@ impl SpacePdsAdapter {
             atproto_space_commit: mac_headers.atproto_space_commit.clone(),
             atproto_space_record: None,
         };
-        keytog_core::star::verify_space_repo_star(
+        verify_space_repo_star_with_key_id(
             bytes,
             &self.repository_did,
             &self.space_ref,
             &headers,
-            shared_secret,
+            context.secret(),
+            Some(context.key_id()),
             limits,
         )
-        .map_err(StorageError::from)
+        .map_err(|error| match error {
+            StarError::KeyIdMismatch => StorageError::InvalidSpaceMac,
+            other => StorageError::from(other),
+        })
     }
 
     /// Exports the raw `atproto-space-meta` STAR archive.
@@ -1181,14 +1298,29 @@ impl SpacePdsAdapter {
         query: &[(&str, &str)],
         max_bytes: usize,
     ) -> Result<(Vec<u8>, HeaderMap), StorageError> {
+        self.read_with_credential_or_dpop_extra(xrpc, query, max_bytes, &HeaderMap::new())
+            .await
+    }
+
+    async fn read_with_credential_or_dpop_extra(
+        &self,
+        xrpc: &str,
+        query: &[(&str, &str)],
+        max_bytes: usize,
+        extra_headers: &HeaderMap,
+    ) -> Result<(Vec<u8>, HeaderMap), StorageError> {
         let credential = self.credential.lock().await.clone();
         match credential {
             Some(credential) if !credential.is_expired() => {
-                self.credential_request(&credential, xrpc, query, max_bytes)
+                self.credential_request(&credential, xrpc, query, max_bytes, extra_headers)
                     .await
             }
             Some(_) => Err(StorageError::Auth),
-            None => self.session.get_with_headers(xrpc, query, max_bytes).await,
+            None => {
+                self.session
+                    .get_with_headers_and(xrpc, query, max_bytes, extra_headers)
+                    .await
+            }
         }
     }
 
@@ -1198,6 +1330,7 @@ impl SpacePdsAdapter {
         xrpc: &str,
         query: &[(&str, &str)],
         max_bytes: usize,
+        extra_headers: &HeaderMap,
     ) -> Result<(Vec<u8>, HeaderMap), StorageError> {
         let mut url = Url::parse(&format!("{}/xrpc/{xrpc}", self.pds_url))
             .map_err(|_| StorageError::Config("invalid base URL"))?;
@@ -1215,6 +1348,7 @@ impl SpacePdsAdapter {
             .header("Atproto-Space-Audience", headers.audience)
             .header("Signature-Input", headers.signature_input)
             .header("Signature", headers.signature)
+            .headers(extra_headers.clone())
             .send()
             .await
             .map_err(|_| StorageError::Http)?;

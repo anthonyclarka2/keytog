@@ -1122,9 +1122,29 @@ impl DpopSession {
         query: &[(&str, &str)],
         max_bytes: usize,
     ) -> Result<(Vec<u8>, HeaderMap), StorageError> {
+        self.get_with_headers_and(xrpc, query, max_bytes, &HeaderMap::new())
+            .await
+    }
+
+    /// Performs an idempotent DPoP GET with caller-supplied request headers.
+    ///
+    /// The extra headers are applied to every nonce/auth retry and never
+    /// replace the DPoP authorization or proof headers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Auth`] for a dead session or a DPoP response
+    /// missing `DPoP-Nonce`; XRPC and transport errors otherwise.
+    pub async fn get_with_headers_and(
+        &self,
+        xrpc: &str,
+        query: &[(&str, &str)],
+        max_bytes: usize,
+        extra_headers: &HeaderMap,
+    ) -> Result<(Vec<u8>, HeaderMap), StorageError> {
         let url = self.xrpc_url(xrpc, query)?;
         let reply = self
-            .send_authed(Method::GET, url, None, None, max_bytes, true)
+            .send_authed(Method::GET, url, None, None, max_bytes, true, extra_headers)
             .await?;
         Ok((reply.body, reply.headers))
     }
@@ -1148,6 +1168,7 @@ impl DpopSession {
                 Some("application/json"),
                 self.limits.max_json_bytes,
                 false,
+                &HeaderMap::new(),
             )
             .await?;
         Ok(reply.body)
@@ -1175,6 +1196,7 @@ impl DpopSession {
                 Some(content_type),
                 max_bytes,
                 false,
+                &HeaderMap::new(),
             )
             .await?;
         Ok(reply.body)
@@ -1199,6 +1221,7 @@ impl DpopSession {
         Ok(url)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_authed(
         &self,
         method: Method,
@@ -1207,6 +1230,7 @@ impl DpopSession {
         content_type: Option<&str>,
         max_bytes: usize,
         retry_on_401: bool,
+        extra_headers: &HeaderMap,
     ) -> Result<DpopReply, StorageError> {
         let mut nonce_retried = false;
         let mut auth_retried = false;
@@ -1221,6 +1245,7 @@ impl DpopSession {
                     &access,
                     &proof,
                     max_bytes,
+                    extra_headers,
                 )
                 .await?;
             let nonce = required_nonce(&reply.headers)?;
@@ -1286,6 +1311,7 @@ impl DpopSession {
         access: &str,
         proof: &str,
         max_bytes: usize,
+        extra_headers: &HeaderMap,
     ) -> Result<DpopReply, StorageError> {
         let mut authorization =
             HeaderValue::from_str(&format!("DPoP {access}")).map_err(|_| StorageError::Auth)?;
@@ -1295,7 +1321,8 @@ impl DpopSession {
             .client
             .request(method, url)
             .header(AUTHORIZATION, authorization)
-            .header("DPoP", proof);
+            .header("DPoP", proof)
+            .headers(extra_headers.clone());
         if let Some(content_type) = content_type {
             request = request.header(CONTENT_TYPE, content_type);
         }
