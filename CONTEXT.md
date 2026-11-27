@@ -214,6 +214,19 @@ chunked authenticated containers).
   local replicas, Public PDS via `swapCommit`, and S3 under its per-prefix
   lease plus journal claim provide it. A Space destination fails closed on this
   path because its write endpoint has no atomic revision guard.
+- Phase 6 S3 transfer batch chunking (#104): `StorageAdapter` exposes
+  optional `max_batch_writes`/`max_batch_bytes` capabilities; `MemoryAdapter`
+  and local replicas leave them unbounded, while S3 reports its configured
+  `max_batch_writes` and `max_json_bytes`. Restore and sync preflight the
+  exact write set, reject an individual write above the byte cap before
+  staging blobs, and publish bounded chunks through a destination fence that
+  advances to the new revision after each successful atomic chunk. Rule B1 and
+  post-publish readback are unchanged. Sync is idempotently resumable after a
+  mid-chunk failure; a failed restore leaves prior chunks visible unless the
+  CLI's #58 staging generation is discarded. Residual: chunk publication is
+  not one whole-vault CAS, S3 journal pre-images can make a replacement chunk
+  larger than the serialized write estimate, and S3's single-writer lease is
+  required throughout a multi-chunk transfer.
 - Phase 6 S3 lease and fencing (#107): `S3ReplicaAdapter` writes a bounded
   `lease.json` before any journal claim. The default policy is a 30-second TTL
   and 5-second maximum skew, with an injectable clock for deterministic tests;

@@ -40,7 +40,7 @@ where
     limits.validate()?;
     check_identity(source, verify_ctx)?;
     check_identity(dest, verify_ctx)?;
-    let destination = DestinationFence::pin(dest).await?;
+    let mut destination = DestinationFence::pin(dest).await?;
     reject_terminal_keep(dest).await?;
 
     let source = PinnedSource::capture(source, verify_ctx, limits, &[]).await?;
@@ -78,7 +78,7 @@ where
         castle: castle_policy,
         keep: keep_policy,
     };
-    let outcome = transfer_missing(&mut source, &destination, limits, &policy).await?;
+    let outcome = transfer_missing(&mut source, &mut destination, limits, &policy).await?;
     read_back_sync(dest, &outcome, verify_ctx).await?;
     Ok(SyncReport {
         records_synced: outcome.records_synced,

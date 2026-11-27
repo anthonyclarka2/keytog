@@ -414,11 +414,72 @@ impl<'a, A: StorageAdapter> DestinationFence<'a, A> {
         require_current_revision(self.adapter, &self.revision).await
     }
 
-    async fn publish(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
+    async fn publish(&mut self, writes: &[RecordWrite]) -> Result<(), StorageError> {
         self.adapter
             .apply_writes_at(Some(&self.revision), writes)
-            .await
+            .await?;
+        self.revision = self
+            .adapter
+            .repo_revision()
+            .await?
+            .ok_or(StorageError::Config("destination revision is required"))?;
+        Ok(())
     }
+}
+
+fn write_batch_ranges<A: StorageAdapter>(
+    adapter: &A,
+    writes: &[RecordWrite],
+    max_records: usize,
+) -> Result<Vec<std::ops::Range<usize>>, StorageError> {
+    if writes.len() > max_records {
+        return Err(StorageError::ResourceLimit);
+    }
+    if writes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let max_writes = adapter.max_batch_writes().unwrap_or(usize::MAX);
+    let max_bytes = adapter.max_batch_bytes().unwrap_or(usize::MAX);
+    if max_writes == 0 || max_bytes == 0 {
+        return Err(StorageError::ResourceLimit);
+    }
+
+    let mut sizes = Vec::with_capacity(writes.len());
+    for write in writes {
+        let size = serde_json::to_vec(write)?.len();
+        if size > max_bytes {
+            return Err(StorageError::ResourceLimit);
+        }
+        sizes.push(size);
+    }
+
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let mut bytes = 0usize;
+    let mut count = 0usize;
+    for (index, size) in sizes.into_iter().enumerate() {
+        if count > 0 && (count == max_writes || bytes.saturating_add(size) > max_bytes) {
+            ranges.push(start..index);
+            start = index;
+            bytes = 0;
+            count = 0;
+        }
+        bytes = bytes.saturating_add(size);
+        count += 1;
+    }
+    ranges.push(start..writes.len());
+    Ok(ranges)
+}
+
+async fn publish_write_chunks<B: StorageAdapter>(
+    destination: &mut DestinationFence<'_, B>,
+    writes: &[RecordWrite],
+    ranges: &[std::ops::Range<usize>],
+) -> Result<(), StorageError> {
+    for range in ranges {
+        destination.publish(&writes[range.clone()]).await?;
+    }
+    Ok(())
 }
 
 /// Copies one verified source view into an empty destination.
@@ -466,7 +527,7 @@ where
     limits.validate()?;
     check_identity(source, verify_ctx)?;
     check_identity(dest, verify_ctx)?;
-    let destination = DestinationFence::pin(dest).await?;
+    let mut destination = DestinationFence::pin(dest).await?;
     ensure_empty(dest).await?;
     let mut source = PinnedSource::capture(source, verify_ctx, limits, keep_chain).await?;
     source
@@ -474,7 +535,7 @@ where
         .attach_keep_chain(manifest_keep_chain(keep_chain), limits)?;
     let manifest = source.view.manifest.clone();
     let mut source = source.prepare(verify_ctx).await?;
-    import_view(&mut source, &destination, limits).await?;
+    import_view(&mut source, &mut destination, limits).await?;
     verify_destination(dest, &manifest, verify_ctx, limits, keep_chain).await?;
     Ok(manifest)
 }
@@ -568,13 +629,13 @@ where
     check_identity(source, &verify_ctx.transfer)?;
     check_identity(dest, &verify_ctx.transfer)?;
     let keep_chain = manifest_keep_head_store(manifest, &verify_ctx.transfer, limits)?;
-    let destination = DestinationFence::pin(dest).await?;
+    let mut destination = DestinationFence::pin(dest).await?;
     ensure_empty(dest).await?;
     let source = PinnedSource::capture(source, &verify_ctx.transfer, limits, &keep_chain).await?;
     source.check_manifest(manifest)?;
     let mut source = source.prepare(&verify_ctx.transfer).await?;
     require_populated_zone_samples(manifest, verify_ctx)?;
-    import_view(&mut source, &destination, limits).await?;
+    import_view(&mut source, &mut destination, limits).await?;
     verify_restored_destination(dest, manifest, verify_ctx, limits, &keep_chain).await
 }
 
@@ -918,12 +979,26 @@ async fn capture_view<A: StorageAdapter>(
 
 async fn import_view<B: StorageAdapter>(
     source: &mut PreparedSource,
-    destination: &DestinationFence<'_, B>,
+    destination: &mut DestinationFence<'_, B>,
     limits: &BackupLimits,
 ) -> Result<(), StorageError> {
     let dest = destination.adapter;
     let view = &source.view;
     destination.check().await?;
+    let mut writes = Vec::with_capacity(view.records.len());
+    let mut ordered: Vec<&(String, String, Value)> = view.records.iter().collect();
+    ordered.sort_by_key(|(collection, rkey, _)| {
+        (is_singleton(collection), collection.clone(), rkey.clone())
+    });
+    for (collection, rkey, value) in ordered {
+        writes.push(RecordWrite::Create {
+            collection: collection.clone(),
+            rkey: rkey.clone(),
+            value: value.clone(),
+        });
+    }
+    let ranges = write_batch_ranges(dest, &writes, limits.max_records)?;
+
     // Rule B1: every blob is copied and verified before any record names it.
     for (cid, size) in &view.blobs {
         let bytes = read_spooled_blob(&mut source.spool, cid, *size).await?;
@@ -941,22 +1016,7 @@ async fn import_view<B: StorageAdapter>(
         check_uploaded_blob(&reference, &bytes)?;
     }
 
-    let mut writes = Vec::with_capacity(view.records.len());
-    let mut ordered: Vec<&(String, String, Value)> = view.records.iter().collect();
-    ordered.sort_by_key(|(collection, rkey, _)| {
-        (is_singleton(collection), collection.clone(), rkey.clone())
-    });
-    for (collection, rkey, value) in ordered {
-        writes.push(RecordWrite::Create {
-            collection: collection.clone(),
-            rkey: rkey.clone(),
-            value: value.clone(),
-        });
-    }
-    if writes.len() > limits.max_records {
-        return Err(StorageError::ResourceLimit);
-    }
-    destination.publish(&writes).await
+    publish_write_chunks(destination, &writes, &ranges).await
 }
 
 /// Proven head relation for one private zone.
@@ -1019,7 +1079,7 @@ pub(crate) struct TransferOutcome {
 
 pub(crate) async fn transfer_missing<B: StorageAdapter>(
     source: &mut PreparedSource,
-    destination: &DestinationFence<'_, B>,
+    destination: &mut DestinationFence<'_, B>,
     limits: &BackupLimits,
     policy: &ReplacePolicy,
 ) -> Result<TransferOutcome, StorageError> {
@@ -1131,6 +1191,7 @@ pub(crate) async fn transfer_missing<B: StorageAdapter>(
         }
     }
     destination.check().await?;
+    let ranges = write_batch_ranges(dest, &writes, limits.max_records)?;
     let mut blobs_synced = 0usize;
     let mut readback_blobs = BTreeMap::new();
     for (cid, size) in &view.blobs {
@@ -1166,7 +1227,7 @@ pub(crate) async fn transfer_missing<B: StorageAdapter>(
     if writes.is_empty() {
         destination.check().await?;
     } else {
-        destination.publish(&writes).await?;
+        publish_write_chunks(destination, &writes, &ranges).await?;
     }
     Ok(TransferOutcome {
         records_synced,

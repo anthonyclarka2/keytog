@@ -312,7 +312,13 @@ pub async fn replicas_match<A: StorageAdapter, B: StorageAdapter>(
    not-found codes outside the normalized set still fail closed.
 5. **Publish behind one commit boundary.** Fence the destination revision
    before checking emptiness or planning updates. A fresh restore uses an
-   operation-owned isolated destination. On a live replica only new,
+   operation-owned isolated destination. Before staging blobs, preflight the
+   exact write set against optional adapter batch limits and `BackupLimits`;
+   refuse a single oversized write. Publish bounded chunks with the destination
+   fence advancing after each atomic chunk, so large S3 transfers do not exceed
+   the journal/write caps. Chunk publication is not one whole-vault CAS: sync is
+   idempotently resumable and restore relies on #58 staging to discard an
+   incomplete generation. On a live replica only new,
    unreachable immutable dependencies may be staged separately. If staging
    changes the revision, carry forward the exact result of the operation's
    guarded batch and reconcile uncertain acknowledgements before continuing.

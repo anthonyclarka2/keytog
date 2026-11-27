@@ -356,6 +356,22 @@ pub trait StorageAdapter: Send + Sync {
         Ok(None)
     }
 
+    /// Maximum record writes accepted in one atomic batch, when bounded.
+    ///
+    /// `None` means the adapter has no adapter-specific write-count bound.
+    /// Transfer code chunks larger write sets so each publish remains within
+    /// this bound and the caller's [`keytog_core::backup::BackupLimits`] caps.
+    fn max_batch_writes(&self) -> Option<usize> {
+        None
+    }
+
+    /// Maximum serialized bytes accepted in one atomic batch, when bounded.
+    ///
+    /// `None` means the adapter has no adapter-specific byte bound.
+    fn max_batch_bytes(&self) -> Option<usize> {
+        None
+    }
+
     /// Whether [`Self::apply_writes_at`] checks the revision and applies the
     /// records as one atomic operation.
     ///
@@ -1072,6 +1088,13 @@ mod tests {
                 .expect("get")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn unbounded_adapters_report_no_batch_caps() {
+        let adapter = MemoryAdapter::new(REPOSITORY).expect("memory");
+        assert_eq!(adapter.max_batch_writes(), None);
+        assert_eq!(adapter.max_batch_bytes(), None);
     }
 
     #[test]
