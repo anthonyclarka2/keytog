@@ -898,6 +898,7 @@ fn restore_and_sync_reports_carry_redacted_evidence() {
     let report = keytog_core::backup::RestoreReport {
         records_restored: 3,
         blobs_restored: 2,
+        generation_equivalent: true,
         town_rollback_checked: Some(true),
         castle_rollback_checked: Some(false),
         keep_rollback_checked: None,
@@ -905,6 +906,7 @@ fn restore_and_sync_reports_carry_redacted_evidence() {
         missing_blobs: vec![raw_cid(9)],
     };
     assert_eq!(report.records_restored, 3);
+    assert!(report.generation_equivalent);
     assert_eq!(report.town_rollback_checked, Some(true));
     assert_eq!(report.castle_rollback_checked, Some(false));
     assert_eq!(report.keep_rollback_checked, None);

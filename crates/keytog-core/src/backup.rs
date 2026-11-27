@@ -992,12 +992,19 @@ pub struct RestoreReport {
     pub records_restored: usize,
     /// Blobs written to the destination.
     pub blobs_restored: usize,
-    /// Whether Town rollback was checked, or `None` when no check was possible.
+    /// Whether the restored inventory reproduces the manifest generation.
+    ///
+    /// This is byte/CID equivalence with the supplied manifest, not
+    /// independently witnessed freshness.
+    pub generation_equivalent: bool,
+    /// Whether Town rollback was checked against a protected independent
+    /// checkpoint, or `None` when no independent check was possible.
     pub town_rollback_checked: Option<bool>,
-    /// Whether Castle rollback was checked, or `None` when no check was
-    /// possible.
+    /// Whether Castle rollback was checked against a protected independent
+    /// checkpoint, or `None` when no independent check was possible.
     pub castle_rollback_checked: Option<bool>,
-    /// Whether Keep rollback was checked, or `None` when no check was possible.
+    /// Whether Keep rollback was checked against a protected independent
+    /// checkpoint, or `None` when no independent check was possible.
     pub keep_rollback_checked: Option<bool>,
     /// Decrypted objects that matched independently captured samples.
     pub verified_samples: Vec<VerifiedSample>,

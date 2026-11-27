@@ -1313,10 +1313,10 @@ fn isolated_restore_drill_reproduces_cids_and_samples() {
     assert!(report.contains("recordsRestored"));
     assert!(report.contains("\"zone\": \"castle\""));
     assert!(report.contains("\"zone\": \"keep\""));
-    assert!(
-        report.contains("\"rollbackChecked\": true")
-            || report.contains("\"castleRollbackChecked\": true")
-    );
+    assert!(report.contains("\"generationEquivalent\": true"));
+    assert!(report.contains("\"townRollbackChecked\": null"));
+    assert!(report.contains("\"castleRollbackChecked\": null"));
+    assert!(report.contains("\"keepRollbackChecked\": null"));
     assert!(!report.contains("plaintext"));
 }
 

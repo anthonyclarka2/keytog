@@ -325,6 +325,11 @@ chunked authenticated containers).
   the DEK before the batch, and reports the written DEK path if the batch
   fails, so a commit failure cannot leave an item without a grant and a DEK
   failure cannot leave a committed item.
+- Phase 5 restore report semantics (#50): `RestoreReport.generation_equivalent`
+  records that the destination reproduces the manifest generation by records,
+  blobs, and signed heads. The Town/Castle/Keep rollback fields are `None`
+  unless protected independent checkpoint evidence is supplied; they never
+  report manifest equivalence as freshness.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key
