@@ -14,7 +14,10 @@
 //! the lock file, truncate-and-replace it, or rename another file over it:
 //! doing so leaves the old inode locked while a second process locks a
 //! different inode at the same path. The lock file is never removed by this
-//! module.
+//! module. Resource lock paths are derived from a canonicalized resource, so
+//! symlinked names and symlinked parent directories share one lock identity.
+//! A symlinked or hard-linked resource alias is rejected before any lock is
+//! taken; direct lock paths canonicalize through their parent directory.
 //!
 //! # Read-only inspection
 //!
@@ -57,6 +60,7 @@ impl FileLock {
     /// file owned by another effective user, or a file with group/other
     /// permission bits, and [`StorageError::Io`] for other open or lock errors.
     pub fn acquire(path: &Path) -> Result<Self, StorageError> {
+        let canonical = canonical_lock_path(path)?;
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true);
         #[cfg(unix)]
@@ -64,7 +68,7 @@ impl FileLock {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        let file = options.open(path).map_err(map_open_error)?;
+        let file = options.open(&canonical).map_err(map_open_error)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(StorageError::InvalidPath);
@@ -99,10 +103,65 @@ impl std::fmt::Debug for FileLock {
 }
 
 /// Returns the sibling lock path for a resource file: `<path>.lock`.
-pub(crate) fn lock_path_for(path: &Path) -> PathBuf {
-    let mut candidate = path.as_os_str().to_os_string();
+///
+/// The resource is resolved to its canonical path first, so symlinked names
+/// and symlinked parent directories share one lock identity. A hard-linked
+/// regular resource is rejected as an ambiguous alias.
+pub(crate) fn lock_path_for(path: &Path) -> Result<PathBuf, StorageError> {
+    let resource = canonical_resource(path)?;
+    let mut candidate = resource.into_os_string();
     candidate.push(".lock");
-    PathBuf::from(candidate)
+    Ok(PathBuf::from(candidate))
+}
+
+/// Resolves a resource path for lock identity.
+///
+/// A missing resource uses the canonical parent plus its file name so a first
+/// writer and a later writer derive the same lock. Symlinks to anything,
+/// including dangling targets and hard-linked regular files, are aliases and
+/// are rejected before a lock is taken.
+fn canonical_resource(path: &Path) -> Result<PathBuf, StorageError> {
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => {
+            let metadata = std::fs::metadata(&canonical)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.is_file() && metadata.nlink() > 1 {
+                    return Err(StorageError::InvalidPath);
+                }
+            }
+            Ok(canonical)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(metadata) = std::fs::symlink_metadata(path)
+                && metadata.file_type().is_symlink()
+            {
+                return Err(StorageError::InvalidPath);
+            }
+            let name = path.file_name().ok_or(StorageError::InvalidPath)?;
+            let parent = parent_or_current(path);
+            let parent = std::fs::canonicalize(parent).map_err(StorageError::Io)?;
+            Ok(parent.join(name))
+        }
+        Err(error) => Err(StorageError::Io(error)),
+    }
+}
+
+/// Resolves the parent directory for a lock path without requiring the lock
+/// file itself to exist.
+fn canonical_lock_path(path: &Path) -> Result<PathBuf, StorageError> {
+    let name = path.file_name().ok_or(StorageError::InvalidPath)?;
+    let parent = parent_or_current(path);
+    let parent = std::fs::canonicalize(parent).map_err(StorageError::Io)?;
+    Ok(parent.join(name))
+}
+
+fn parent_or_current(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
 }
 
 fn map_open_error(error: std::io::Error) -> StorageError {
@@ -155,10 +214,88 @@ mod tests {
 
     #[test]
     fn lock_path_for_appends_a_suffix_to_the_whole_name() {
-        assert_eq!(
-            lock_path_for(Path::new("/tmp/anchors.jsonl")),
-            PathBuf::from("/tmp/anchors.jsonl.lock")
-        );
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).expect("dir");
+        let resource = dir.0.join("anchors.jsonl");
+        std::fs::write(&resource, b"{}\n").expect("resource");
+        let expected = std::fs::canonicalize(&dir.0)
+            .expect("canonical dir")
+            .join("anchors.jsonl.lock");
+        assert_eq!(lock_path_for(&resource).expect("lock path"), expected);
+    }
+
+    #[test]
+    fn missing_resource_uses_the_canonical_parent() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).expect("dir");
+        let resource = dir.0.join("missing.jsonl");
+        let expected = std::fs::canonicalize(&dir.0)
+            .expect("canonical dir")
+            .join("missing.jsonl.lock");
+        assert_eq!(lock_path_for(&resource).expect("lock path"), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_resource_and_target_share_one_lock_identity() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).expect("dir");
+        let target = dir.0.join("target.jsonl");
+        std::fs::write(&target, b"{}\n").expect("target");
+        let alias = dir.0.join("alias.jsonl");
+        std::os::unix::fs::symlink(&target, &alias).expect("symlink");
+
+        let target_lock = lock_path_for(&target).expect("target lock");
+        let alias_lock = lock_path_for(&alias).expect("alias lock");
+        assert_eq!(target_lock, alias_lock);
+        let _first = FileLock::acquire(&target_lock).expect("first lock");
+        assert!(matches!(
+            FileLock::acquire(&alias_lock),
+            Err(StorageError::Conflict)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_resource_symlink_is_rejected() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).expect("dir");
+        let alias = dir.0.join("alias.jsonl");
+        std::os::unix::fs::symlink(dir.0.join("missing.jsonl"), &alias).expect("symlink");
+        assert!(matches!(
+            lock_path_for(&alias),
+            Err(StorageError::InvalidPath)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_linked_resource_is_rejected_as_an_alias() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).expect("dir");
+        let first = dir.0.join("first.jsonl");
+        std::fs::write(&first, b"{}\n").expect("first");
+        std::fs::hard_link(&first, dir.0.join("second.jsonl")).expect("hard link");
+        assert!(matches!(
+            lock_path_for(&first),
+            Err(StorageError::InvalidPath)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_lock_parent_uses_one_identity() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).expect("dir");
+        let alias = dir.0.join("alias");
+        std::os::unix::fs::symlink(&dir.0, &alias).expect("symlink");
+        let direct = dir.0.join("resource.lock");
+        let through_alias = alias.join("resource.lock");
+        let _first = FileLock::acquire(&direct).expect("direct lock");
+        assert!(matches!(
+            FileLock::acquire(&through_alias),
+            Err(StorageError::Conflict)
+        ));
     }
 
     #[test]

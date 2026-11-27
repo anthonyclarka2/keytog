@@ -509,7 +509,7 @@ pub fn verify_repo_car<'a>(
 
 Because OS file locks (`flock`) are per open file description rather than per PID, and checkpoint files in `VaultConfig` may live outside `replicaPath`, each local store acquires and holds its own `FileLock` for the lifetime of the struct:
 - `LocalReplicaAdapter::open(root, ...)` acquires `<root>/.keytog-lock` **before** reading/writing `replica.json` or running `recover_journal()`.
-- `FileAnchorPublisher::open(path)`, `FileCastleHeadStore::open(path, ...)`, `FileKeepHeadStore::open(path, ...)`, and `FileKeepIndexStore::open(path, ...)` each acquire `<path>.lock` in `open()` **before** any read, `repair_partial_line`, or append.
+- `FileAnchorPublisher::open(path)`, `FileCastleHeadStore::open(path, ...)`, `FileKeepHeadStore::open(path, ...)`, and `FileKeepIndexStore::open(path, ...)` each acquire the canonical resource's `<path>.lock` in `open()` **before** any read, `repair_partial_line`, or append. The resource is canonicalized first: symlinked names and symlinked parents share one lock identity, while a symlinked or hard-linked resource alias is rejected with `InvalidPath`.
 
 Use a stable lock inode in a trusted, owner-controlled directory. Validate
 the opened descriptor for regular-file type, ownership and permissions, and
