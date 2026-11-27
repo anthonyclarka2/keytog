@@ -290,10 +290,19 @@ pub fn open_vault(path: &Path) -> Result<VaultConfig, CliError> {
     Ok(config)
 }
 
+/// Returns the destination directory, treating an empty parent as the current
+/// directory so a bare relative file name works.
+pub(crate) fn parent_directory(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
 /// Writes a new vault file atomically without clobbering an existing path.
 ///
-/// The file is created owner-only (`0600`), fully written and `fsync`ed, then
-/// its parent directory is `fsync`ed. An existing path is never replaced.
+/// The file is staged owner-only (`0600`), fully written and `fsync`ed, then
+/// published by hard link. An existing path is never replaced.
 ///
 /// # Errors
 ///
@@ -301,9 +310,7 @@ pub fn open_vault(path: &Path) -> Result<VaultConfig, CliError> {
 /// `internal` for I/O failures.
 pub fn write_new_vault(path: &Path, config: &VaultConfig) -> Result<(), CliError> {
     config.validate()?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| CliError::config("vault path has no parent"))?;
+    let parent = parent_directory(path);
     if !parent.is_dir() {
         return Err(CliError::config("vault parent directory is missing"));
     }
@@ -366,9 +373,7 @@ impl Drop for StagedVault {
 /// unsafe target and `internal` for an I/O failure.
 pub fn stage_vault_replace(path: &Path, config: &VaultConfig) -> Result<StagedVault, CliError> {
     config.validate()?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| CliError::config("vault path has no parent"))?;
+    let parent = parent_directory(path);
     if !parent.is_dir() {
         return Err(CliError::config("vault parent directory is missing"));
     }
@@ -463,32 +468,133 @@ pub(crate) fn read_bounded(
     Ok(bytes)
 }
 
-/// Writes a new owner-only file atomically without clobbering an existing path.
+/// A protected file staged beside its destination.
+///
+/// Dropping an unpublished value removes the temporary file. [`publish`]
+/// hard-links the staged file onto the destination, which refuses to replace an
+/// existing name.
+///
+/// [`publish`]: StagedFile::publish
+pub(crate) struct StagedFile {
+    temp: PathBuf,
+    target: PathBuf,
+    label: String,
+    published: bool,
+}
+
+impl StagedFile {
+    /// Publishes the staged file without replacing an existing path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] with exit code `conflict` when the target exists
+    /// and `internal` for an I/O failure. The temporary file is removed on
+    /// failure.
+    pub(crate) fn publish(mut self) -> Result<(), CliError> {
+        match std::fs::hard_link(&self.temp, &self.target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(CliError::conflict(format!("{} already exists", self.label)));
+            }
+            Err(error) => {
+                return Err(CliError::internal(format!(
+                    "cannot publish {}: {error}",
+                    self.label
+                )));
+            }
+        }
+        std::fs::remove_file(&self.temp).map_err(|error| {
+            CliError::internal(format!("cannot remove staged {}: {error}", self.label))
+        })?;
+        self.published = true;
+        sync_parent(&self.target)
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = std::fs::remove_file(&self.temp);
+        }
+    }
+}
+
+/// Stages `bytes` in an owner-only temporary file beside `path`.
+///
+/// The file is fully written and `fsync`ed before return. The target is not
+/// created or replaced until [`StagedFile::publish`].
 ///
 /// # Errors
 ///
-/// Returns [`CliError`] with exit code `conflict` when the path exists and
-/// `internal` for I/O failures.
+/// Returns [`CliError`] with exit code `config` for a missing parent or file
+/// name and `internal` for an I/O failure.
+pub(crate) fn stage_owner_only(
+    path: &Path,
+    bytes: &[u8],
+    label: &str,
+) -> Result<StagedFile, CliError> {
+    let parent = parent_directory(path);
+    if !parent.is_dir() {
+        return Err(CliError::config(format!(
+            "{label} parent directory is missing"
+        )));
+    }
+    if path.file_name().is_none() {
+        return Err(CliError::config(format!("{label} path has no file name")));
+    }
+    for _ in 0..16u32 {
+        // Random names keep a shared destination directory from predicting the
+        // staged path that `hard_link` later publishes.
+        let mut suffix = [0u8; 16];
+        getrandom::fill(&mut suffix)
+            .map_err(|_| CliError::internal(format!("cannot generate staged {label} name")))?;
+        let temp = parent.join(format!(
+            ".keytog-staged-{}.tmp",
+            data_encoding::HEXLOWER.encode(&suffix)
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = match options.open(&temp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(CliError::internal(format!(
+                    "cannot create {label}: {error}"
+                )));
+            }
+        };
+        let staged = StagedFile {
+            temp,
+            target: path.to_path_buf(),
+            label: label.to_string(),
+            published: false,
+        };
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|error| CliError::internal(format!("cannot write {label}: {error}")))?;
+        drop(file);
+        return Ok(staged);
+    }
+    Err(CliError::internal(format!("cannot stage {label}")))
+}
+
+/// Writes a new owner-only file atomically without clobbering an existing path.
+///
+/// The bytes are staged owner-only (`0600`), written and `fsync`ed, then
+/// published by hard link. An existing path is never replaced.
+///
+/// # Errors
+///
+/// Returns [`CliError`] with exit code `conflict` when the path exists,
+/// `config` for an unsafe destination, and `internal` for I/O failures.
 pub fn write_new_owner_only(path: &Path, bytes: &[u8], label: &str) -> Result<(), CliError> {
-    if path.exists() {
-        return Err(CliError::conflict(format!("{label} already exists")));
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = options
-        .open(path)
-        .map_err(|error| CliError::internal(format!("cannot create {label}: {error}")))?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|error| CliError::internal(format!("cannot write {label}: {error}")))?;
-    sync_parent(path)?;
-    Ok(())
+    stage_owner_only(path, bytes, label)?.publish()
 }
 
 /// Opens a regular file without following symlinks or blocking on a FIFO.
@@ -647,9 +753,7 @@ pub fn encode_base64(bytes: &[u8]) -> String {
 }
 
 fn sync_parent(path: &Path) -> Result<(), CliError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| CliError::config("path has no parent"))?;
+    let parent = parent_directory(path);
     #[cfg(unix)]
     {
         let directory = std::fs::File::open(parent)
@@ -700,6 +804,21 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         fs::write(path, bytes).expect("write test file");
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("test file mode");
+    }
+
+    fn directory_names(path: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(path)
+            .expect("read test directory")
+            .map(|entry| {
+                entry
+                    .expect("directory entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
     }
 
     fn sample() -> VaultConfig {
@@ -906,5 +1025,63 @@ mod tests {
         write_with_mode(&path, &[b'a'; SECRET_TEXT_LIMIT + 1], 0o600);
         let error = read_secret_text(&path, "secret text").expect_err("oversize secret");
         assert_eq!(error.code(), crate::error::ExitCode::ResourceLimit);
+    }
+
+    #[test]
+    fn staged_owner_only_file_dropped_before_publish_leaves_no_paths() {
+        let dir = TempDir::new();
+        let target = dir.path().join("out.json");
+        let staged = stage_owner_only(&target, b"secret", "private output").expect("stage");
+        assert!(!target.exists());
+        let names = directory_names(dir.path());
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(
+            names[0].starts_with(".keytog-staged-"),
+            "unexpected temp name {names:?}"
+        );
+
+        drop(staged);
+
+        assert!(!target.exists());
+        assert!(directory_names(dir.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publishing_over_an_existing_path_is_conflict_and_preserves_bytes() {
+        let dir = TempDir::new();
+        let target = dir.path().join("out.json");
+        write_with_mode(&target, b"original", 0o600);
+        let error = write_new_owner_only(&target, b"replacement", "private output")
+            .expect_err("existing path");
+        assert_eq!(error.code(), crate::error::ExitCode::Conflict);
+        assert_eq!(fs::read(&target).expect("original bytes"), b"original");
+        assert_eq!(directory_names(dir.path()), vec!["out.json"]);
+
+        // A race after staging must still fail at the atomic publish and clean
+        // the temporary file.
+        let staged = stage_owner_only(&target, b"replacement", "private output").expect("stage");
+        let error = staged.publish().expect_err("existing path");
+        assert_eq!(error.code(), crate::error::ExitCode::Conflict);
+        assert_eq!(fs::read(&target).expect("original bytes"), b"original");
+        assert_eq!(directory_names(dir.path()), vec!["out.json"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_new_owner_only_writes_owner_only_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new();
+        let target = dir.path().join("out.json");
+        write_new_owner_only(&target, b"secret", "private output").expect("write");
+        assert_eq!(fs::read(&target).expect("bytes"), b"secret");
+        let mode = fs::metadata(&target)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(directory_names(dir.path()), vec!["out.json"]);
     }
 }

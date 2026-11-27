@@ -93,6 +93,11 @@ and read through a `limit + 1` take so oversize input returns `resource-limit`
 instead of exhausting memory. Private Castle/Keep payloads use the same gate;
 public Town payloads keep the regular-file contract.
 
+Protected outputs (#65) stage complete bytes in an owner-only temporary file,
+`fsync` the file, and publish with `hard_link` so an existing final path is
+never replaced. A failed or abandoned stage removes its temporary file, and
+bare relative names resolve to the current directory.
+
 ## Account access prototype
 
 Use the [three-column sketch](../docs/prototypes/containment/account-levels.svg)
