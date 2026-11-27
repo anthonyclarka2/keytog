@@ -1660,9 +1660,7 @@ impl StorageAdapter for SpacePdsAdapter {
             .await
         {
             Ok((bytes, _)) => bytes,
-            Err(StorageError::Xrpc { code, .. }) if code == "BlobNotFound" => {
-                return Err(StorageError::NotFound);
-            }
+            Err(error) if error.is_blob_not_found() => return Err(StorageError::NotFound),
             Err(error) => return Err(map_space_error(error)),
         };
         if atproto_dasl::compute_raw_cid(&bytes).to_string() != cid {

@@ -298,9 +298,18 @@ pub async fn replicas_match<A: StorageAdapter, B: StorageAdapter>(
    per readback pass. Abort on any gap.
 4. **Stage verified blobs.** Check declared size, generic MIME and raw CID
    against the retained snapshot, then upload before referencing records
-   (Rule B1). Use bounded processing and test the backend's upload retention
-   and association behaviour. An upload acknowledgement alone proves no
-   durability. Verify referenced blobs by reading back after record association.
+   (Rule B1). After upload, verify only the returned blob reference's raw CID,
+   exact size, and generic MIME; do not fetch the blob while the PDS still has
+   it in temporary storage. Publish the records that reference it, then use the
+   post-publish readback as the first download point. Treat `NotFound`,
+   `BlobNotFound`, and documented PDS `BlobNotFound`/`RepoNotFound`/`NotFound`
+   responses as a missing blob that needs upload; an existing blob with wrong
+   bytes is still a CID mismatch, and unrelated XRPC errors still fail. Use
+   bounded processing and test the backend's upload retention and association
+   behaviour. An upload acknowledgement alone proves no durability. Verify
+   referenced blobs by reading back after record association. Residual:
+   association visibility can lag on a remote PDS, and provider-specific
+   not-found codes outside the normalized set still fail closed.
 5. **Publish behind one commit boundary.** Fence the destination revision
    before checking emptiness or planning updates. A fresh restore uses an
    operation-owned isolated destination. On a live replica only new,
