@@ -442,6 +442,7 @@ impl SpaceCommitMacHeaders {
 /// `Debug` redacts authentication material.
 pub struct SpaceConfig {
     pds_url: String,
+    space_authority_url: String,
     expected_did: String,
     space_ref: String,
     vault_id: Option<String>,
@@ -453,11 +454,15 @@ pub struct SpaceConfig {
 }
 
 impl SpaceConfig {
-    /// Creates a configuration bound to one PDS origin and Space reference.
+    /// Creates a configuration bound to separate owner-PDS and Space-authority
+    /// origins plus one Space reference.
     ///
-    /// The Space type in `space_ref` must be [`KEEP_SPACE_TYPE`] or
-    /// [`CASTLE_SPACE_TYPE`]. HTTPS is required outside loopback. The lock
-    /// file's parent directory must already exist when
+    /// `pds_url` serves account-authenticated queries and record/blob reads.
+    /// `space_authority_url` is the explicitly pinned Space host used for
+    /// [`SpacePdsAdapter::authorize_space_sync`]; it must not silently fall back
+    /// to the PDS. The Space type in `space_ref` must be [`KEEP_SPACE_TYPE`] or
+    /// [`CASTLE_SPACE_TYPE`]. Both origins require HTTPS outside loopback. The
+    /// lock file's parent directory must already exist when
     /// [`SpacePdsAdapter::connect`] runs.
     ///
     /// # Errors
@@ -466,6 +471,7 @@ impl SpaceConfig {
     /// reference, Space type, lock path, vault ID, or response limits.
     pub fn new(
         pds_url: &str,
+        space_authority_url: &str,
         expected_did: &str,
         space_ref: &str,
         auth: PdsAuth,
@@ -473,6 +479,7 @@ impl SpaceConfig {
         limits: ResponseLimits,
     ) -> Result<Self, StorageError> {
         crate::pds::validate_base_url(pds_url)?;
+        crate::pds::validate_base_url(space_authority_url)?;
         validate_repository_did(expected_did)?;
         let parsed = SpaceRef::parse(space_ref)?;
         if parsed.space_type != KEEP_SPACE_TYPE && parsed.space_type != CASTLE_SPACE_TYPE {
@@ -485,6 +492,7 @@ impl SpaceConfig {
         }
         Ok(Self {
             pds_url: pds_url.trim_end_matches('/').to_string(),
+            space_authority_url: space_authority_url.trim_end_matches('/').to_string(),
             expected_did: expected_did.to_string(),
             space_ref: parsed.as_string(),
             vault_id: None,
@@ -530,6 +538,7 @@ impl fmt::Debug for SpaceConfig {
         formatter
             .debug_struct("SpaceConfig")
             .field("pds_url", &self.pds_url)
+            .field("space_authority_url", &self.space_authority_url)
             .field("expected_did", &self.expected_did)
             .field("space_ref", &self.space_ref)
             .field("vault_id", &self.vault_id)
@@ -552,6 +561,7 @@ impl fmt::Debug for SpaceConfig {
 /// read with `getSpace` before the first private write.
 pub struct SpacePdsAdapter {
     pds_url: String,
+    space_authority_url: String,
     repository_did: String,
     space_ref: String,
     space_did: String,
@@ -571,6 +581,7 @@ impl fmt::Debug for SpacePdsAdapter {
         formatter
             .debug_struct("SpacePdsAdapter")
             .field("pds_url", &self.pds_url)
+            .field("space_authority_url", &self.space_authority_url)
             .field("repository_did", &self.repository_did)
             .field("space_ref", &self.space_ref)
             .field("space_did", &self.space_did)
@@ -620,6 +631,7 @@ impl SpacePdsAdapter {
             .map_err(|_| StorageError::Http)?;
         Ok(Self {
             pds_url: config.pds_url,
+            space_authority_url: config.space_authority_url,
             repository_did: config.expected_did,
             space_ref: parsed.as_string(),
             space_did: parsed.did,
@@ -910,7 +922,7 @@ impl SpacePdsAdapter {
             "delegationToken": delegation_token.as_str(),
         });
         let bytes = self
-            .send_json(AUTHORIZE_SPACE_SYNC, &body)
+            .post_authority_json(AUTHORIZE_SPACE_SYNC, &body, &[delegation_token.as_str()])
             .await
             .map_err(map_space_error)?;
         let response: CredentialResponse =
@@ -964,7 +976,8 @@ impl SpacePdsAdapter {
         ];
         let (bytes, headers) = self
             .read_with_credential_or_dpop(GET_REPO, &query, self.limits.max_repo_car_bytes)
-            .await?;
+            .await
+            .map_err(map_space_error)?;
         Ok((bytes, SpaceCommitMacHeaders::from_headers(&headers)))
     }
 
@@ -1028,6 +1041,7 @@ impl SpacePdsAdapter {
         self.read_with_credential_or_dpop(EXPORT_SPACE_META, &query, self.limits.max_json_bytes)
             .await
             .map(|(bytes, _)| bytes)
+            .map_err(map_space_error)
     }
 
     /// Deletes all non-policy records in this adapter's Space repo.
@@ -1095,6 +1109,39 @@ impl SpacePdsAdapter {
             .map_err(map_space_error)
     }
 
+    /// Sends one unauthenticated JSON request to the explicitly pinned Space
+    /// authority. The owner PDS access token is never sent to this origin; the
+    /// delegation token in the body authorizes the exchange.
+    async fn post_authority_json(
+        &self,
+        xrpc: &str,
+        body: &Value,
+        secrets: &[&str],
+    ) -> Result<Vec<u8>, StorageError> {
+        let url = Url::parse(&format!("{}/xrpc/{xrpc}", self.space_authority_url))
+            .map_err(|_| StorageError::Config("invalid Space authority URL"))?;
+        let body = serde_json::to_vec(body)?;
+        let response = self
+            .credential_client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| StorageError::Http)?;
+        let status = response.status();
+        let bytes = read_bounded(response, self.limits.max_json_bytes).await?;
+        if status.is_success() {
+            return Ok(bytes);
+        }
+        let (code, message) = parse_xrpc_error(&bytes);
+        Err(StorageError::Xrpc {
+            status: status.as_u16(),
+            code: crate::pds::redact(&code, secrets),
+            message: crate::pds::redact(&message, secrets),
+        })
+    }
+
     async fn ensure_policy(&self) -> Result<(), StorageError> {
         // Re-read the effective policy before each mutation. A host-side policy
         // change therefore invalidates the next write; there is no indefinite
@@ -1141,11 +1188,7 @@ impl SpacePdsAdapter {
                     .await
             }
             Some(_) => Err(StorageError::Auth),
-            None => self
-                .session
-                .get_with_headers(xrpc, query, max_bytes)
-                .await
-                .map_err(map_space_error),
+            None => self.session.get_with_headers(xrpc, query, max_bytes).await,
         }
     }
 
@@ -1187,7 +1230,7 @@ impl SpacePdsAdapter {
             code: crate::pds::redact(&code, &[credential.credential.as_str()]),
             message: crate::pds::redact(&message, &[credential.credential.as_str()]),
         };
-        Err(map_space_error(error))
+        Err(error)
     }
 
     async fn put_record_inner(
@@ -1298,11 +1341,10 @@ impl StorageAdapter for SpacePdsAdapter {
             ("rkey", rkey),
         ];
         match self
-            .session
-            .get(GET_RECORD, &query, self.limits.max_json_bytes)
+            .read_with_credential_or_dpop(GET_RECORD, &query, self.limits.max_json_bytes)
             .await
         {
-            Ok(bytes) => {
+            Ok((bytes, _)) => {
                 let response: RecordResponse =
                     serde_json::from_slice(&bytes).map_err(|_| StorageError::InvalidRecord)?;
                 let expected = self.expected_record_uri(collection, rkey);
@@ -1342,9 +1384,9 @@ impl StorageAdapter for SpacePdsAdapter {
             query.push(("cursor", cursor));
         }
         let bytes = self
-            .session
-            .get(LIST_RECORDS, &query, self.limits.max_json_bytes)
+            .read_with_credential_or_dpop(LIST_RECORDS, &query, self.limits.max_json_bytes)
             .await
+            .map(|(bytes, _)| bytes)
             .map_err(map_space_error)?;
         let page: ListRecordsResponse =
             serde_json::from_slice(&bytes).map_err(|_| StorageError::InvalidRecord)?;
@@ -1479,11 +1521,16 @@ impl StorageAdapter for SpacePdsAdapter {
             ("repo", self.repository_did.as_str()),
             ("cid", cid),
         ];
-        let bytes = self
-            .session
-            .get(GET_BLOB, &query, self.limits.max_blob_bytes)
+        let bytes = match self
+            .read_with_credential_or_dpop(GET_BLOB, &query, self.limits.max_blob_bytes)
             .await
-            .map_err(map_space_error)?;
+        {
+            Ok((bytes, _)) => bytes,
+            Err(StorageError::Xrpc { code, .. }) if code == "BlobNotFound" => {
+                return Err(StorageError::NotFound);
+            }
+            Err(error) => return Err(map_space_error(error)),
+        };
         if atproto_dasl::compute_raw_cid(&bytes).to_string() != cid {
             return Err(StorageError::CidMismatch);
         }

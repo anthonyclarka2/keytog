@@ -3238,6 +3238,8 @@ async fn space_oauth_session_store_rotates_across_two_invocations() {
             .arg(&token_endpoint)
             .arg("--client-id")
             .arg("cli-client")
+            .arg("--space-authority")
+            .arg(&issuer)
             .arg("--session-store")
             .arg(&store)
             .arg("--dry-run")
@@ -3404,4 +3406,47 @@ fn restore_seeds_a_fresh_keep_head_checkpoint() {
         fs::read(&output).expect("output"),
         fs::read(&payload).expect("payload")
     );
+}
+
+#[test]
+fn space_oauth_requires_an_explicit_authority_endpoint() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let access = dir.path().join("access-token");
+    let refresh = dir.path().join("refresh-token");
+    let dpop = dir.path().join("dpop-key");
+    write_private_payload(&access, b"old-access-token");
+    write_private_payload(&refresh, b"old-refresh-token");
+    let seed = data_encoding::BASE64.encode(&[7u8; 32]);
+    write_private_payload(&dpop, seed.as_bytes());
+    let output = keytog()
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&signer)
+        .arg("--oauth-access-token-file")
+        .arg(&access)
+        .arg("--oauth-refresh-token-file")
+        .arg(&refresh)
+        .arg("--dpop-key-file")
+        .arg(&dpop)
+        .arg("--issuer")
+        .arg("https://example.invalid")
+        .arg("--token-endpoint")
+        .arg("https://example.invalid/oauth/token")
+        .arg("--client-id")
+        .arg("cli-client")
+        .arg("--dry-run")
+        .args([
+            "space",
+            "policy",
+            "--zone",
+            "castle",
+            "--space-ref",
+            "at://did:plc:abcdefghijklmnopqrstuvwx/space/dev.keytog.castleSpace/self",
+        ])
+        .output()
+        .expect("run space policy");
+    assert_eq!(code(&output), 1, "{}", stderr(&output));
+    assert!(stderr(&output).contains("--space-authority"));
 }

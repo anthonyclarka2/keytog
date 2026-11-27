@@ -691,6 +691,7 @@ impl Drop for TempDir {
 fn space_adapter_config(server: &MockServer, lock: &Path) -> SpaceConfig {
     SpaceConfig::new(
         &server.uri(),
+        &server.uri(),
         DID,
         SPACE_REF,
         PdsAuth::OAuthDpop {

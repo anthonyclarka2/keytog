@@ -75,6 +75,9 @@ pub struct Cli {
     /// OAuth authorization-server issuer URL pinned for this session.
     #[arg(long, global = true, value_name = "URL")]
     pub issuer: Option<String>,
+    /// Explicit Space authority host used for `authorizeSpaceSync`.
+    #[arg(long, global = true, value_name = "URL")]
+    pub space_authority: Option<String>,
     /// Protected OAuth session store updated after token refresh.
     #[arg(long, global = true, value_name = "PATH")]
     pub session_store: Option<PathBuf>,
