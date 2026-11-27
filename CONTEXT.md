@@ -232,6 +232,15 @@ chunked authenticated containers).
   nothing and refuses mutating adapter calls. Its revision is a constant
   sentinel, so the comparison is a point-in-time read and does not fence out a
   concurrent writer.
+- Phase 5 local journal durability (#79): a local replica batch writes its
+  rollback journal, applies creates/puts/deletes, fsyncs every collection
+  directory whose unlink it records (once per directory), and only then
+  durably removes the journal. Recovery repeats the rollback and directory
+  flushes before retirement. A directory flush failure propagates and keeps the
+  journal for the next open; unsupported directory fsync is no longer
+  suppressed. A crash before journal removal therefore converges to the
+  journal's pre-batch state, and a crash after removal finds the deletions
+  already durable.
 - Phase 5 trusted zone inventory (#56): `PinnedSource::verify` requires each
   zone either to be absent from both the caller's pins and the source or to be
   present in both. A zone head without its pin is `StorageError::Config`; an

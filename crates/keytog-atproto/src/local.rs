@@ -13,6 +13,18 @@
 //! The archive is a CAR v1 whose root is a
 //! `dev.keytog.localReplicaIndex` block. It is record-only, excludes blob
 //! bytes, and is not an ATProto repository CAR.
+//!
+//! # Batch durability
+//!
+//! A batch writes `journal.json` with every pre-write value before touching a
+//! record. Creates and puts are written through an fsynced atomic rename.
+//! Deletions unlink the record files, then every affected collection directory
+//! is fsynced once before the journal is durably removed. Recovery repeats the
+//! rollback and the same directory flushes before retiring the journal. A
+//! directory flush failure is an error that leaves the journal in place, so the
+//! next open converges to the journal's pre-batch state instead of
+//! acknowledging an unrecorded deletion. Directory flush support is not
+//! optional.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -23,7 +35,7 @@ use atproto_dasl::{CarBlock, CarHeader, Cid, Ipld};
 use keytog_core::datamodel;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::fs::{File, OpenOptions};
+use tokio::fs::OpenOptions;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
@@ -50,6 +62,23 @@ const JOURNAL_FILE: &str = "journal.json";
 const LOCK_FILE: &str = ".keytog-lock";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+type SyncHook = Box<dyn FnMut(&Path) -> Result<(), StorageError>>;
+
+#[cfg(test)]
+thread_local! {
+    static SYNC_HOOK: std::cell::RefCell<Option<SyncHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_sync_hook(path: &Path) -> Result<(), StorageError> {
+    SYNC_HOOK.with(|hook| match hook.borrow_mut().as_mut() {
+        Some(hook) => hook(path),
+        None => Ok(()),
+    })
+}
 
 /// Format tag for a full ATProto repository CAR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -636,6 +665,7 @@ impl LocalReplicaAdapter {
         if journal.version != REPLICA_FORMAT_VERSION {
             return Err(StorageError::MalformedArchive);
         }
+        let mut deleted_directories = BTreeSet::new();
         for operation in journal.operations {
             validate_path(&operation.collection, &operation.rkey)?;
             let path = self.record_path(&operation.collection, &operation.rkey);
@@ -644,18 +674,26 @@ impl LocalReplicaAdapter {
                     let bytes = serde_json::to_vec(&old)?;
                     write_atomic(&path, &bytes).await?;
                 }
-                None => match tokio::fs::remove_file(&path).await {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                },
+                None => {
+                    deleted_directories.insert(parent_directory(&path)?);
+                    match tokio::fs::remove_file(&path).await {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
             }
         }
+        // The journal is the rollback record. Sync every directory whose
+        // unlink it records before removing it, so a crash after retirement
+        // cannot resurrect a deleted record.
+        sync_directories(&deleted_directories).await?;
         remove_file_durable(&path).await?;
         Ok(())
     }
 
     async fn rollback(&self, operations: &[JournalOperation]) -> Result<(), StorageError> {
+        let mut deleted_directories = BTreeSet::new();
         for operation in operations {
             validate_path(&operation.collection, &operation.rkey)?;
             let path = self.record_path(&operation.collection, &operation.rkey);
@@ -664,14 +702,17 @@ impl LocalReplicaAdapter {
                     let bytes = serde_json::to_vec(old)?;
                     write_atomic(&path, &bytes).await?;
                 }
-                None => match tokio::fs::remove_file(&path).await {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                },
+                None => {
+                    deleted_directories.insert(parent_directory(&path)?);
+                    match tokio::fs::remove_file(&path).await {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
             }
         }
-        Ok(())
+        sync_directories(&deleted_directories).await
     }
 
     async fn write_blob(&self, cid: &str, bytes: &[u8]) -> Result<(), StorageError> {
@@ -796,6 +837,7 @@ impl LocalReplicaAdapter {
         let journal_bytes = serde_json::to_vec(&journal)?;
         write_atomic(&self.journal_path(), &journal_bytes).await?;
 
+        let mut deleted_directories = BTreeSet::new();
         for write in writes {
             let path = self.record_path(write.collection(), write.rkey());
             match write {
@@ -812,6 +854,7 @@ impl LocalReplicaAdapter {
                     }
                 }
                 RecordWrite::Delete { .. } => {
+                    deleted_directories.insert(parent_directory(&path)?);
                     if let Err(error) = tokio::fs::remove_file(&path).await
                         && error.kind() != std::io::ErrorKind::NotFound
                     {
@@ -822,6 +865,9 @@ impl LocalReplicaAdapter {
                 }
             }
         }
+        // Make every deletion durable before retiring the rollback journal. A
+        // failed sync keeps the journal, so the next open rolls the batch back.
+        sync_directories(&deleted_directories).await?;
         remove_file_durable(&self.journal_path()).await?;
         self.revision.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -1108,22 +1154,24 @@ async fn remove_file_durable(path: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-async fn sync_directory(path: &Path) -> Result<(), StorageError> {
-    let directory = File::open(path).await?;
-    match directory.sync_all().await {
-        Ok(()) => Ok(()),
-        // Some platforms do not support fsync on a directory. The file itself
-        // was synced; only the platform limitation is ignored.
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
-            ) =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(error.into()),
+fn parent_directory(path: &Path) -> Result<PathBuf, StorageError> {
+    path.parent()
+        .map(Path::to_path_buf)
+        .ok_or(StorageError::InvalidPath)
+}
+
+/// Syncs each distinct directory once, in path order.
+async fn sync_directories(directories: &BTreeSet<PathBuf>) -> Result<(), StorageError> {
+    for directory in directories {
+        sync_directory(directory).await?;
     }
+    Ok(())
+}
+
+async fn sync_directory(path: &Path) -> Result<(), StorageError> {
+    #[cfg(test)]
+    run_sync_hook(path)?;
+    crate::anchor_store::sync_directory(path).await
 }
 
 #[cfg(unix)]
@@ -1218,6 +1266,18 @@ mod tests {
         LocalReplicaAdapter::open(&dir.0, REPOSITORY, VAULT)
             .await
             .expect("open")
+    }
+
+    fn install_sync_hook(hook: SyncHook) {
+        SYNC_HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
+    }
+
+    fn clear_sync_hook() {
+        SYNC_HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    fn collection_directory(dir: &TestDir, collection: &str) -> PathBuf {
+        dir.0.join(RECORDS_DIR).join(collection)
     }
 
     #[tokio::test]
@@ -1500,6 +1560,248 @@ mod tests {
                 .expect("present")
                 .value,
             json!({"seq": 1})
+        );
+        assert!(!dir.0.join(JOURNAL_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn batch_deletions_sync_each_affected_collection_directory_before_journal_removal() {
+        let dir = TestDir::new("delete-sync");
+        let other_collection = "dev.keytog.cenvelope";
+        let adapter = open_adapter(&dir).await;
+        adapter
+            .create_record(COLLECTION, "000000000001", &json!({"seq": 1}))
+            .await
+            .expect("create");
+        adapter
+            .create_record(COLLECTION, "000000000002", &json!({"seq": 2}))
+            .await
+            .expect("create");
+        adapter
+            .create_record(other_collection, "000000000001", &json!({"seq": 3}))
+            .await
+            .expect("create");
+
+        let syncs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let journal = dir.0.join(JOURNAL_FILE);
+        let recorded = Arc::clone(&syncs);
+        install_sync_hook(Box::new(move |path| {
+            recorded
+                .lock()
+                .expect("sync log")
+                .push((path.to_path_buf(), journal.exists()));
+            Ok(())
+        }));
+        adapter
+            .apply_writes(&[
+                RecordWrite::Delete {
+                    collection: COLLECTION.to_string(),
+                    rkey: "000000000001".to_string(),
+                },
+                RecordWrite::Delete {
+                    collection: COLLECTION.to_string(),
+                    rkey: "000000000002".to_string(),
+                },
+                RecordWrite::Delete {
+                    collection: other_collection.to_string(),
+                    rkey: "000000000001".to_string(),
+                },
+            ])
+            .await
+            .expect("batch");
+        clear_sync_hook();
+
+        assert!(
+            !dir.0.join(JOURNAL_FILE).exists(),
+            "journal was not retired"
+        );
+        let syncs = syncs.lock().expect("sync log");
+        for collection in [COLLECTION, other_collection] {
+            let directory = collection_directory(&dir, collection);
+            let matches: Vec<_> = syncs
+                .iter()
+                .filter(|(path, _)| path == &directory)
+                .collect();
+            assert_eq!(matches.len(), 1, "{collection} synced {matches:?}");
+            assert!(
+                matches[0].1,
+                "journal was gone before the {collection} directory sync"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn journal_recovery_syncs_a_deleted_collection_directory_before_journal_removal() {
+        let dir = TestDir::new("recover-delete-sync");
+        let adapter = open_adapter(&dir).await;
+        adapter
+            .create_record(COLLECTION, "000000000001", &json!({"seq": 1}))
+            .await
+            .expect("create");
+        adapter
+            .create_record(COLLECTION, "000000000002", &json!({"seq": 2}))
+            .await
+            .expect("create");
+        drop(adapter);
+
+        let journal = Journal {
+            version: REPLICA_FORMAT_VERSION,
+            operations: vec![JournalOperation {
+                collection: COLLECTION.to_string(),
+                rkey: "000000000002".to_string(),
+                old: None,
+            }],
+        };
+        tokio::fs::write(
+            dir.0.join(JOURNAL_FILE),
+            serde_json::to_vec(&journal).expect("json"),
+        )
+        .await
+        .expect("write journal");
+
+        let syncs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let journal_path = dir.0.join(JOURNAL_FILE);
+        let recorded = Arc::clone(&syncs);
+        install_sync_hook(Box::new(move |path| {
+            recorded
+                .lock()
+                .expect("sync log")
+                .push((path.to_path_buf(), journal_path.exists()));
+            Ok(())
+        }));
+        let adapter = open_adapter(&dir).await;
+        clear_sync_hook();
+
+        assert!(
+            adapter
+                .get_record(COLLECTION, "000000000002")
+                .await
+                .expect("get")
+                .is_none()
+        );
+        assert!(
+            !dir.0.join(JOURNAL_FILE).exists(),
+            "journal was not retired"
+        );
+        let syncs = syncs.lock().expect("sync log");
+        let matches: Vec<_> = syncs
+            .iter()
+            .filter(|(path, _)| path == &collection_directory(&dir, COLLECTION))
+            .collect();
+        assert!(!matches.is_empty(), "collection directory was never synced");
+        assert!(
+            matches.iter().any(|(_, journal_present)| *journal_present),
+            "journal was gone before the collection directory sync"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_deletion_directory_sync_keeps_the_journal_for_recovery() {
+        let dir = TestDir::new("delete-sync-fail");
+        let adapter = open_adapter(&dir).await;
+        adapter
+            .create_record(COLLECTION, "000000000001", &json!({"seq": 1}))
+            .await
+            .expect("create");
+
+        let failing = collection_directory(&dir, COLLECTION);
+        install_sync_hook(Box::new(move |path| {
+            if path == failing {
+                return Err(StorageError::Io(std::io::Error::other(
+                    "forced directory sync failure",
+                )));
+            }
+            Ok(())
+        }));
+        let error = adapter
+            .apply_writes(&[RecordWrite::Delete {
+                collection: COLLECTION.to_string(),
+                rkey: "000000000001".to_string(),
+            }])
+            .await
+            .expect_err("sync failure");
+        clear_sync_hook();
+        assert!(matches!(error, StorageError::Io(_)));
+        assert!(
+            dir.0.join(JOURNAL_FILE).is_file(),
+            "journal was retired after a failed sync"
+        );
+        assert!(
+            adapter
+                .get_record(COLLECTION, "000000000001")
+                .await
+                .expect("get")
+                .is_none()
+        );
+
+        drop(adapter);
+        let recovered = open_adapter(&dir).await;
+        assert!(
+            recovered
+                .get_record(COLLECTION, "000000000001")
+                .await
+                .expect("get")
+                .is_some(),
+            "recovery did not roll the deletion back"
+        );
+        assert!(!dir.0.join(JOURNAL_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn failed_recovery_directory_sync_keeps_the_journal() {
+        let dir = TestDir::new("recover-sync-fail");
+        let adapter = open_adapter(&dir).await;
+        adapter
+            .create_record(COLLECTION, "000000000001", &json!({"seq": 1}))
+            .await
+            .expect("create");
+        adapter
+            .create_record(COLLECTION, "000000000002", &json!({"seq": 2}))
+            .await
+            .expect("create");
+        drop(adapter);
+
+        let journal = Journal {
+            version: REPLICA_FORMAT_VERSION,
+            operations: vec![JournalOperation {
+                collection: COLLECTION.to_string(),
+                rkey: "000000000002".to_string(),
+                old: None,
+            }],
+        };
+        tokio::fs::write(
+            dir.0.join(JOURNAL_FILE),
+            serde_json::to_vec(&journal).expect("json"),
+        )
+        .await
+        .expect("write journal");
+
+        let failing = collection_directory(&dir, COLLECTION);
+        install_sync_hook(Box::new(move |path| {
+            if path == failing {
+                return Err(StorageError::Io(std::io::Error::other(
+                    "forced directory sync failure",
+                )));
+            }
+            Ok(())
+        }));
+        let error = LocalReplicaAdapter::open(&dir.0, REPOSITORY, VAULT)
+            .await
+            .expect_err("sync failure");
+        clear_sync_hook();
+        assert!(matches!(error, StorageError::Io(_)));
+        assert!(
+            dir.0.join(JOURNAL_FILE).is_file(),
+            "journal was retired after a failed recovery sync"
+        );
+
+        let adapter = open_adapter(&dir).await;
+        assert!(
+            adapter
+                .get_record(COLLECTION, "000000000002")
+                .await
+                .expect("get")
+                .is_none()
         );
         assert!(!dir.0.join(JOURNAL_FILE).exists());
     }
