@@ -251,6 +251,11 @@ chunked authenticated containers).
   personalspace rejects a member list, and a memberspace reports the created
   reference plus the delete command if initial member publication fails after
   creation.
+- Phase 5 secret buffer hygiene (#67): signer seed fields are
+  `Zeroizing<String>` (serde-enabled); generation arrays and serialized signer
+  or share JSON are zeroized on drop; base64 decode/encode buffers for signer
+  seeds, Castle object DEKs, DPoP seeds, and recovery shares are zeroizing.
+  Signer `Debug` remains redacted.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key

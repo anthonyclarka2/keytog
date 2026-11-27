@@ -13,7 +13,7 @@ use keytog_core::keep::{
 use keytog_core::keys::{EpochKey, ObjectDek, RootSeed};
 use keytog_core::shamir::Share;
 use serde::Serialize;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::cli::{
     KeepCommand, KeepDeviceArgs, KeepRecoverArgs, KeepResplitArgs, KeepRevokeArgs, KeepRotateArgs,
@@ -783,10 +783,12 @@ fn read_share_files(
             .get("share")
             .and_then(|value| value.as_str())
             .ok_or_else(|| CliError::config("recovery share is missing its payload"))?;
-        let decoded = data_encoding::BASE64
-            .decode(text.as_bytes())
-            .map_err(|_| CliError::config("recovery share is not base64"))?;
-        let share = Share::decode(&decoded)?;
+        let decoded = Zeroizing::new(
+            data_encoding::BASE64
+                .decode(text.as_bytes())
+                .map_err(|_| CliError::config("recovery share is not base64"))?,
+        );
+        let share = Share::decode(decoded.as_slice())?;
         let id = share.id();
         if shares.contains_key(&id) {
             return Err(CliError::config(format!(
@@ -830,23 +832,28 @@ fn jitter() -> Result<JitterPolicy, CliError> {
     Ok(JitterPolicy::new(1, 5)?)
 }
 
-fn read_seed_bytes(path: &std::path::Path, label: &str) -> Result<[u8; 32], CliError> {
+fn read_seed_bytes(path: &std::path::Path, label: &str) -> Result<Zeroizing<[u8; 32]>, CliError> {
     let text = crate::vault::read_secret_text(path, label)?;
-    let decoded = data_encoding::BASE64
-        .decode(text.as_bytes())
-        .map_err(|_| CliError::config(format!("{label} is not base64")))?;
-    decoded
-        .try_into()
-        .map_err(|_| CliError::config(format!("{label} must be 32 bytes")))
+    let decoded = Zeroizing::new(
+        data_encoding::BASE64
+            .decode(text.as_bytes())
+            .map_err(|_| CliError::config(format!("{label} is not base64")))?,
+    );
+    if decoded.len() != 32 {
+        return Err(CliError::config(format!("{label} must be 32 bytes")));
+    }
+    let mut seed = Zeroizing::new([0u8; 32]);
+    seed.copy_from_slice(&decoded);
+    Ok(seed)
 }
 
 fn read_signing_key(path: &std::path::Path) -> Result<DeviceSigningKey, CliError> {
-    DeviceSigningKey::from_seed(&read_seed_bytes(path, "device signing key")?)
+    DeviceSigningKey::from_seed(&*read_seed_bytes(path, "device signing key")?)
         .map_err(|_| CliError::config("invalid device signing key"))
 }
 
 fn read_wrap_key(path: &std::path::Path) -> Result<DeviceWrapKey, CliError> {
-    Ok(DeviceWrapKey::from_seed(&read_seed_bytes(
+    Ok(DeviceWrapKey::from_seed(&*read_seed_bytes(
         path,
         "device wrap key",
     )?))

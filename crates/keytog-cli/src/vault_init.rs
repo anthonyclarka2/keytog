@@ -23,6 +23,7 @@ use keytog_core::town::{
     PublisherDelegation, TownHead, TownManifest, TownTrustPin, vault_id_to_string,
 };
 use serde::Serialize;
+use zeroize::Zeroizing;
 
 use crate::cli::{StorageArg, VaultInitArgs};
 use crate::error::CliError;
@@ -457,6 +458,7 @@ fn write_share_files(
             .unwrap_or_else(|| format!("share-{}", share.id()));
         let file = directory.join(format!("share-{}.json", share.id()));
         let encoded = share.encode();
+        let share_text = Zeroizing::new(BASE64.encode(encoded.as_slice()));
         let document = ShareFile {
             version: 1,
             id: share.id(),
@@ -464,11 +466,11 @@ fn write_share_files(
             threshold: share.threshold(),
             count: share.count(),
             holder: &label,
-            share: BASE64.encode(encoded.as_slice()),
+            share: share_text.as_str(),
         };
-        let mut bytes = serde_json::to_vec_pretty(&document)?;
+        let mut bytes = Zeroizing::new(serde_json::to_vec_pretty(&document)?);
         bytes.push(b'\n');
-        write_new_owner_only(&file, &bytes, "recovery share")?;
+        write_new_owner_only(&file, bytes.as_slice(), "recovery share")?;
     }
     Ok(())
 }
@@ -486,7 +488,7 @@ struct ShareFile<'a> {
     threshold: u8,
     count: u8,
     holder: &'a str,
-    share: String,
+    share: &'a str,
 }
 
 fn create_owner_only_dir(directory: &Path) -> Result<(), CliError> {
