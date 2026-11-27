@@ -9,8 +9,8 @@
 use keytog_core::backup::{BackupLimits, SyncReport};
 
 use crate::backup::{
-    DestinationFence, PinnedSource, ReplacePolicy, TransferVerifyContext, transfer_missing,
-    verify_castle, verify_keep,
+    DestinationFence, PinnedSource, ReplacePolicy, TransferVerifyContext, plan_backup,
+    transfer_missing, verify_castle, verify_keep,
 };
 use crate::storage::{StorageAdapter, StorageError};
 
@@ -60,6 +60,37 @@ where
         records_synced,
         blobs_synced,
     })
+}
+
+/// Compares two replicas symmetrically without writing to either.
+///
+/// Both sides are captured through [`plan_backup`], which bounds the inventory
+/// with `limits`, verifies record and blob CIDs, and runs the pinned zone
+/// verifiers. The replicas match only when every record CID and every
+/// referenced blob CID and size is identical in both directions, so a
+/// destination-only record is a difference even though [`sync_replica`] would
+/// leave it in place.
+///
+/// # Errors
+///
+/// Returns identity, inventory, missing-blob, or verification errors from
+/// either side.
+pub async fn replicas_match<A, B>(
+    source: &A,
+    dest: &B,
+    verify_ctx: &TransferVerifyContext<'_>,
+    limits: &BackupLimits,
+) -> Result<bool, StorageError>
+where
+    A: StorageAdapter,
+    B: StorageAdapter,
+{
+    limits.validate()?;
+    check_identity(source, verify_ctx)?;
+    check_identity(dest, verify_ctx)?;
+    let source = plan_backup(source, verify_ctx, limits).await?;
+    let dest = plan_backup(dest, verify_ctx, limits).await?;
+    Ok(source.records == dest.records && source.blobs == dest.blobs)
 }
 
 fn check_identity<A: StorageAdapter>(

@@ -118,6 +118,22 @@ fn code(output: &Output) -> i32 {
     output.status.code().expect("process exit code")
 }
 
+fn backup_create(vault: &Path, signer: &Path, dest: &Path, manifest: &Path) {
+    let output = run(
+        vault,
+        signer,
+        &[
+            "backup",
+            "create",
+            "--dest",
+            dest.to_str().expect("dest path"),
+            "--manifest",
+            manifest.to_str().expect("manifest path"),
+        ],
+    );
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+}
+
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut files = BTreeMap::new();
     walk(root, &mut files);
@@ -636,6 +652,124 @@ fn backup_create_reports_records_and_blobs_with_a_truthful_consequence() {
         serde_json::from_str::<serde_json::Value>(&stdout(&verified)).expect("verify")["verified"],
         true
     );
+}
+
+#[test]
+fn sync_noop_leaves_identical_replicas_unchanged() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let source = dir.path().join("replica");
+    let dest = dir.path().join("backup-identical");
+    backup_create(
+        &vault,
+        &signer,
+        &dest,
+        &dir.path().join("identical.manifest.json"),
+    );
+
+    let source_before = snapshot(&source);
+    let dest_before = snapshot(&dest);
+    let output = run(
+        &vault,
+        &signer,
+        &[
+            "sync",
+            "--source",
+            source.to_str().expect("path"),
+            "--dest",
+            dest.to_str().expect("path"),
+            "--noop",
+        ],
+    );
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("sync report");
+    assert_eq!(report["recordsSynced"], 0);
+    assert_eq!(report["blobsSynced"], 0);
+    assert_eq!(snapshot(&source), source_before, "source must not change");
+    assert_eq!(snapshot(&dest), dest_before, "destination must not change");
+}
+
+#[test]
+fn sync_noop_rejects_a_destination_only_record_without_writing() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let old = dir.path().join("backup-old");
+    let new = dir.path().join("backup-new");
+    backup_create(&vault, &signer, &old, &dir.path().join("old.manifest.json"));
+
+    let payload = dir.path().join("payload.json");
+    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"castle"}"#).expect("payload");
+    let castle = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--whole-castle",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&castle), 0, "{}", stderr(&castle));
+    backup_create(&vault, &signer, &new, &dir.path().join("new.manifest.json"));
+
+    let dest_before = snapshot(&new);
+    let output = run(
+        &vault,
+        &signer,
+        &[
+            "sync",
+            "--source",
+            old.to_str().expect("path"),
+            "--dest",
+            new.to_str().expect("path"),
+            "--noop",
+        ],
+    );
+    assert_eq!(code(&output), 5, "{}", stderr(&output));
+    assert!(stderr(&output).contains("replicas differed"));
+    assert_eq!(snapshot(&new), dest_before, "destination must not change");
+}
+
+#[test]
+fn sync_noop_rejects_a_differing_record_cid_without_writing() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let old = dir.path().join("backup-old");
+    let new = dir.path().join("backup-new");
+    backup_create(&vault, &signer, &old, &dir.path().join("old.manifest.json"));
+
+    let payload = dir.path().join("payload.json");
+    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"keep"}"#).expect("payload");
+    let keep = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&keep), 0, "{}", stderr(&keep));
+    backup_create(&vault, &signer, &new, &dir.path().join("new.manifest.json"));
+
+    let dest_before = snapshot(&old);
+    let output = run(
+        &vault,
+        &signer,
+        &[
+            "sync",
+            "--source",
+            new.to_str().expect("path"),
+            "--dest",
+            old.to_str().expect("path"),
+            "--noop",
+        ],
+    );
+    assert_eq!(code(&output), 5, "{}", stderr(&output));
+    assert!(stderr(&output).contains("replicas differed"));
+    assert_eq!(snapshot(&old), dest_before, "destination must not change");
 }
 
 #[test]

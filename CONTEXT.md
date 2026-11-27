@@ -223,6 +223,15 @@ chunked authenticated containers).
   owner-only scratch storage with automatic handle cleanup and avoids holding
   the full blob set in memory. Revision fencing assumes the adapter reports
   changes accurately.
+- Phase 5 no-op sync comparison (#52): `sync --noop` captures both replicas
+  through `plan_backup`, compares the record and referenced-blob inventories
+  symmetrically, and returns `conflict` (exit `5`) on any source-only,
+  destination-only, or differing-CID entry before the destination is opened
+  for writes. Local replicas are read through
+  `LocalReplicaAdapter::open_read_only`, which creates, repairs, and locks
+  nothing and refuses mutating adapter calls. Its revision is a constant
+  sentinel, so the comparison is a point-in-time read and does not fence out a
+  concurrent writer.
 - Phase 5 trusted zone inventory (#56): `PinnedSource::verify` requires each
   zone either to be absent from both the caller's pins and the source or to be
   present in both. A zone head without its pin is `StorageError::Config`; an

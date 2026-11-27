@@ -90,5 +90,5 @@ pub use storage::{
     parse_at_uri, parse_cid, parse_raw_cid, validate_collection, validate_limit,
     validate_mime_type, validate_path, validate_repository_did, validate_rkey,
 };
-pub use sync::sync_replica;
+pub use sync::{replicas_match, sync_replica};
 pub use town_repo::{TownLoadLimits, TownRepository};
