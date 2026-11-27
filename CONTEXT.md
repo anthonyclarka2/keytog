@@ -256,6 +256,25 @@ chunked authenticated containers).
   suppressed. A crash before journal removal therefore converges to the
   journal's pre-batch state, and a crash after removal finds the deletions
   already durable.
+- Phase 5 transfer budgets and inventory (#63): `capture_view` tracks the
+  encoded bytes of every retained record value and checks the sum with the
+  encoded manifest against `BackupLimits::max_record_bytes_total` before
+  retaining each record and again after encoding the manifest. That memory cap
+  defaults to 256 MiB and is distinct from the full-backup
+  `BackupLimits::max_total_bytes` cap, which continues to bound records,
+  manifest, and distinct blob sizes together. Over-budget inventories fail with
+  `ResourceLimit`; the core API reports `RecordBytesTotalTooLarge` separately
+  from `TotalTooLarge`. Sync builds one destination inventory index with a
+  single list pass per collection instead of fetching every source record path,
+  and readback uses distinct CID maps so each blob is read at most once per
+  pass. CLI manifest/evidence reads use bounded descriptor reads
+  (`take(limit + 1)`) before parsing. Residual: the source view remains
+  in-memory up to the configured memory cap (default 256 MiB; adapter limits
+  may be lower), while the aggregate backup cap still permits a 1 TiB transfer
+  when blobs dominate; the memory cap counts DRISL bytes, not the allocator
+  overhead of retained `serde_json::Value` trees; sync write/readback copies can
+  hold a small constant multiple of the affected values; decode/verification
+  scratch is not counted.
 - Phase 5 private-zone verify coverage (#75): `keep verify` decrypts every
   object named by the encrypted index and fails on a missing `kitem`, missing
   or altered blob, authentication failure, or indexed object-ID mismatch.

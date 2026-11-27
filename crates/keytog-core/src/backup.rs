@@ -60,6 +60,9 @@ pub const MAX_BACKUP_MANIFEST_BYTES: u64 = 1 << 30;
 /// Hard cap on the cumulative backup size in bytes (16 TiB).
 pub const MAX_BACKUP_TOTAL_BYTES: u64 = 1 << 44;
 
+/// Hard cap on retained record-value bytes plus the encoded manifest (1 TiB).
+pub const MAX_BACKUP_RECORD_BYTES_TOTAL: u64 = 1 << 40;
+
 /// Hard cap on source pages in one transfer.
 pub const MAX_BACKUP_PAGES: usize = 1_000_000;
 
@@ -78,7 +81,17 @@ pub struct BackupLimits {
     pub max_record_bytes: u64,
     /// Maximum encoded size of the manifest in bytes.
     pub max_manifest_bytes: u64,
-    /// Maximum sum of the manifest and blob sizes in bytes.
+    /// Maximum sum of encoded retained record values plus the encoded manifest.
+    ///
+    /// This bounds in-memory source views independently of the full backup
+    /// size. It must be at least [`Self::max_record_bytes`] and no greater than
+    /// [`Self::max_total_bytes`].
+    pub max_record_bytes_total: u64,
+    /// Maximum sum of encoded record values, manifest, and blob sizes in bytes.
+    ///
+    /// Record values are bounded separately by [`Self::max_record_bytes`] and
+    /// [`Self::max_record_bytes_total`]; this cap bounds the whole transfer,
+    /// including content-addressed blobs.
     pub max_total_bytes: u64,
     /// Maximum number of source pages read in one transfer.
     pub max_pages: usize,
@@ -86,12 +99,14 @@ pub struct BackupLimits {
 
 impl BackupLimits {
     /// Default limits: 100,000 records and blobs, 8 MiB per record, 64 MiB per
-    /// manifest, 1 TiB total, and 10,000 pages.
+    /// manifest, 256 MiB retained record values plus manifest, 1 TiB total,
+    /// and 10,000 pages.
     pub const DEFAULT: Self = Self {
         max_records: 100_000,
         max_blobs: 100_000,
         max_record_bytes: 8 * 1024 * 1024,
         max_manifest_bytes: 64 * 1024 * 1024,
+        max_record_bytes_total: 256 * 1024 * 1024,
         max_total_bytes: 1 << 40,
         max_pages: 10_000,
     };
@@ -121,6 +136,14 @@ impl BackupLimits {
                 field: "maxManifestBytes",
             });
         }
+        if self.max_record_bytes_total == 0
+            || self.max_record_bytes_total > MAX_BACKUP_RECORD_BYTES_TOTAL
+            || self.max_record_bytes_total < self.max_record_bytes
+        {
+            return Err(BackupError::InvalidLimit {
+                field: "maxRecordBytesTotal",
+            });
+        }
         if self.max_total_bytes == 0 || self.max_total_bytes > MAX_BACKUP_TOTAL_BYTES {
             return Err(BackupError::InvalidLimit {
                 field: "maxTotalBytes",
@@ -138,6 +161,7 @@ impl BackupLimits {
         }
         if self.max_record_bytes > self.max_total_bytes
             || self.max_manifest_bytes > self.max_total_bytes
+            || self.max_record_bytes_total > self.max_total_bytes
         {
             return Err(BackupError::InvalidLimit {
                 field: "maxTotalBytes",
@@ -199,6 +223,21 @@ impl BackupLimits {
                 rkey: rkey.to_string(),
                 size,
                 limit: self.max_record_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    /// Rejects a retained record-value total above the configured memory cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackupError::RecordBytesTotalTooLarge`].
+    pub fn check_record_bytes_total(&self, size: u64) -> Result<(), BackupError> {
+        if size > self.max_record_bytes_total {
+            return Err(BackupError::RecordBytesTotalTooLarge {
+                size,
+                limit: self.max_record_bytes_total,
             });
         }
         Ok(())
@@ -1265,6 +1304,14 @@ pub enum BackupError {
     /// The cumulative backup size overflowed `u64`.
     #[error("backup total size overflowed")]
     TotalOverflow,
+    /// Retained record values plus the manifest exceed the memory cap.
+    #[error("retained record values total {size} bytes, limit {limit}")]
+    RecordBytesTotalTooLarge {
+        /// Retained record-value bytes plus the encoded manifest.
+        size: u64,
+        /// Configured memory cap.
+        limit: u64,
+    },
     /// A backup limit is zero, oversized, or inconsistent.
     #[error("backup limit {field} is invalid")]
     InvalidLimit {

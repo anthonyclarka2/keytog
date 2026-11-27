@@ -5,9 +5,9 @@ use std::collections::BTreeSet;
 use keytog_core::backup::{
     BackupBlobEntry, BackupError, BackupLimits, BackupManifest, BackupRecordEntry, EvidenceKey,
     MAX_BACKUP_BLOBS, MAX_BACKUP_MANIFEST_BYTES, MAX_BACKUP_PAGES, MAX_BACKUP_RECORD_BYTES,
-    MAX_BACKUP_RECORDS, MAX_BACKUP_TOTAL_BYTES, SampleEvidence, VAULT_COLLECTIONS, VerifiedSample,
-    canonical_path, missing_blobs, referenced_blob_refs, referenced_blobs, require_blob_inventory,
-    verify_record_entry, verify_record_entry_with,
+    MAX_BACKUP_RECORD_BYTES_TOTAL, MAX_BACKUP_RECORDS, MAX_BACKUP_TOTAL_BYTES, SampleEvidence,
+    VAULT_COLLECTIONS, VerifiedSample, canonical_path, missing_blobs, referenced_blob_refs,
+    referenced_blobs, require_blob_inventory, verify_record_entry, verify_record_entry_with,
 };
 use keytog_core::container::ZoneId;
 use serde_json::{Value, json};
@@ -583,6 +583,7 @@ fn manifest_size_count_and_total_limits_are_enforced() {
         max_blobs: 10,
         max_record_bytes: 10,
         max_manifest_bytes: 32,
+        max_record_bytes_total: 1_000,
         max_total_bytes: 1_000,
         max_pages: 1,
     };
@@ -603,6 +604,7 @@ fn manifest_size_count_and_total_limits_are_enforced() {
         max_blobs: 10,
         max_record_bytes: 10,
         max_manifest_bytes: 1024,
+        max_record_bytes_total: 1024,
         max_total_bytes: 1024,
         max_pages: 1,
     };
@@ -650,6 +652,10 @@ fn limits_defaults_and_boundaries_are_enforced() {
             ..BackupLimits::DEFAULT
         },
         BackupLimits {
+            max_record_bytes_total: 0,
+            ..BackupLimits::DEFAULT
+        },
+        BackupLimits {
             max_total_bytes: 0,
             ..BackupLimits::DEFAULT
         },
@@ -669,6 +675,7 @@ fn limits_defaults_and_boundaries_are_enforced() {
         max_blobs: MAX_BACKUP_BLOBS,
         max_record_bytes: MAX_BACKUP_RECORD_BYTES,
         max_manifest_bytes: MAX_BACKUP_MANIFEST_BYTES,
+        max_record_bytes_total: MAX_BACKUP_RECORD_BYTES_TOTAL,
         max_total_bytes: MAX_BACKUP_TOTAL_BYTES,
         max_pages: MAX_BACKUP_PAGES,
     };
@@ -692,6 +699,10 @@ fn limits_defaults_and_boundaries_are_enforced() {
             ..BackupLimits::DEFAULT
         },
         BackupLimits {
+            max_record_bytes_total: MAX_BACKUP_RECORD_BYTES_TOTAL + 1,
+            ..BackupLimits::DEFAULT
+        },
+        BackupLimits {
             max_total_bytes: MAX_BACKUP_TOTAL_BYTES + 1,
             ..BackupLimits::DEFAULT
         },
@@ -705,6 +716,18 @@ fn limits_defaults_and_boundaries_are_enforced() {
             Err(BackupError::InvalidLimit { .. })
         ));
     }
+
+    let record_total_below_record = BackupLimits {
+        max_record_bytes: 1024,
+        max_record_bytes_total: 512,
+        ..BackupLimits::DEFAULT
+    };
+    assert!(matches!(
+        record_total_below_record.validate(),
+        Err(BackupError::InvalidLimit {
+            field: "maxRecordBytesTotal"
+        })
+    ));
 
     let inconsistent = BackupLimits {
         max_total_bytes: 1024,
@@ -725,6 +748,13 @@ fn limits_defaults_and_boundaries_are_enforced() {
     };
     limits.check_counts(2, 2).expect("at cap");
     limits.check_pages(2).expect("at cap");
+    limits
+        .check_record_bytes_total(BackupLimits::DEFAULT.max_record_bytes_total)
+        .expect("record byte cap");
+    assert!(matches!(
+        limits.check_record_bytes_total(BackupLimits::DEFAULT.max_record_bytes_total + 1),
+        Err(BackupError::RecordBytesTotalTooLarge { .. })
+    ));
     assert!(matches!(
         limits.check_counts(3, 0),
         Err(BackupError::TooManyRecords { .. })

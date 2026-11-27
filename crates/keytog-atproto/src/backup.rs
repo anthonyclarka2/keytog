@@ -119,6 +119,39 @@ struct SourceView {
     records: Vec<(String, String, Value)>,
     blobs: BTreeMap<String, u64>,
     manifest: BackupManifest,
+    record_bytes: u64,
+    blob_bytes: u64,
+}
+
+impl SourceView {
+    /// Attaches the carried Keep head chain and rechecks the retained-view
+    /// budgets, since the chain changes the final encoded manifest.
+    fn attach_keep_chain(
+        &mut self,
+        chain: Vec<BackupKeepHead>,
+        limits: &BackupLimits,
+    ) -> Result<(), StorageError> {
+        let manifest = self.manifest.clone().with_keep_head_chain(chain)?;
+        let manifest_bytes = u64::try_from(manifest.to_json_bytes()?.len())
+            .map_err(|_| StorageError::ResourceLimit)?;
+        limits
+            .check_record_bytes_total(
+                self.record_bytes
+                    .checked_add(manifest_bytes)
+                    .ok_or(StorageError::ResourceLimit)?,
+            )
+            .map_err(|_| StorageError::ResourceLimit)?;
+        limits
+            .check_total_bytes(
+                self.record_bytes
+                    .checked_add(self.blob_bytes)
+                    .and_then(|total| total.checked_add(manifest_bytes))
+                    .ok_or(StorageError::ResourceLimit)?,
+            )
+            .map_err(|_| StorageError::ResourceLimit)?;
+        self.manifest = manifest;
+        Ok(())
+    }
 }
 
 pub(crate) struct PinnedSource<'a, A> {
@@ -419,11 +452,9 @@ where
     let destination = DestinationFence::pin(dest).await?;
     ensure_empty(dest).await?;
     let mut source = PinnedSource::capture(source, verify_ctx, limits, keep_chain).await?;
-    source.view.manifest = source
+    source
         .view
-        .manifest
-        .clone()
-        .with_keep_head_chain(manifest_keep_chain(keep_chain))?;
+        .attach_keep_chain(manifest_keep_chain(keep_chain), limits)?;
     let manifest = source.view.manifest.clone();
     let mut source = source.prepare(verify_ctx).await?;
     import_view(&mut source, &destination, limits).await?;
@@ -464,14 +495,12 @@ pub async fn plan_backup_with_chain<A: StorageAdapter>(
 ) -> Result<BackupManifest, StorageError> {
     limits.validate()?;
     check_identity(source, verify_ctx)?;
-    let source = PinnedSource::capture(source, verify_ctx, limits, keep_chain).await?;
+    let mut source = PinnedSource::capture(source, verify_ctx, limits, keep_chain).await?;
     source.verify(verify_ctx, None).await?;
-    let manifest = source
+    source
         .view
-        .manifest
-        .clone()
-        .with_keep_head_chain(manifest_keep_chain(keep_chain))?;
-    Ok(manifest)
+        .attach_keep_chain(manifest_keep_chain(keep_chain), limits)?;
+    Ok(source.view.manifest)
 }
 
 /// Verifies one existing replica against a manifest without writing anything.
@@ -744,6 +773,8 @@ async fn capture_view<A: StorageAdapter>(
     let mut records = Vec::new();
     let mut entries = Vec::new();
     let mut blobs: BTreeMap<String, u64> = BTreeMap::new();
+    let mut record_bytes = 0u64;
+    let mut blob_bytes = 0u64;
     let mut pages = 0usize;
 
     for collection in keytog_core::backup::VAULT_COLLECTIONS {
@@ -770,6 +801,21 @@ async fn capture_view<A: StorageAdapter>(
                 let size = u64::try_from(datamodel::drisl_bytes(&record.value)?.len())
                     .map_err(|_| StorageError::ResourceLimit)?;
                 limits.check_record_size(collection, &rkey, size)?;
+                let next_record_bytes = record_bytes
+                    .checked_add(size)
+                    .ok_or(StorageError::ResourceLimit)?;
+                // Check before retaining the value in `records`. The manifest
+                // is added to this memory cap once it is encoded below.
+                limits
+                    .check_record_bytes_total(next_record_bytes)
+                    .map_err(|_| StorageError::ResourceLimit)?;
+                limits
+                    .check_total_bytes(
+                        next_record_bytes
+                            .checked_add(blob_bytes)
+                            .ok_or(StorageError::ResourceLimit)?,
+                    )
+                    .map_err(|_| StorageError::ResourceLimit)?;
                 let cid = datamodel::record_cid(&record.value)?.to_string();
                 if cid != record.cid {
                     return Err(StorageError::CidMismatch);
@@ -781,13 +827,26 @@ async fn capture_view<A: StorageAdapter>(
                         Some(previous) if previous != reference.size => {
                             return Err(StorageError::CidMismatch);
                         }
-                        _ => {}
+                        Some(_) => {}
+                        None => {
+                            blob_bytes = blob_bytes
+                                .checked_add(reference.size)
+                                .ok_or(StorageError::ResourceLimit)?;
+                        }
                     }
                 }
+                limits
+                    .check_total_bytes(
+                        next_record_bytes
+                            .checked_add(blob_bytes)
+                            .ok_or(StorageError::ResourceLimit)?,
+                    )
+                    .map_err(|_| StorageError::ResourceLimit)?;
                 entries.push(entry);
                 if entries.len() > limits.max_records {
                     return Err(StorageError::ResourceLimit);
                 }
+                record_bytes = next_record_bytes;
                 records.push((collection.to_string(), rkey, record.value));
             }
             match page.cursor {
@@ -814,10 +873,29 @@ async fn capture_view<A: StorageAdapter>(
         blob_entries,
         limits,
     )?;
+    let manifest_bytes =
+        u64::try_from(manifest.to_json_bytes()?.len()).map_err(|_| StorageError::ResourceLimit)?;
+    limits
+        .check_record_bytes_total(
+            record_bytes
+                .checked_add(manifest_bytes)
+                .ok_or(StorageError::ResourceLimit)?,
+        )
+        .map_err(|_| StorageError::ResourceLimit)?;
+    limits
+        .check_total_bytes(
+            record_bytes
+                .checked_add(blob_bytes)
+                .and_then(|total| total.checked_add(manifest_bytes))
+                .ok_or(StorageError::ResourceLimit)?,
+        )
+        .map_err(|_| StorageError::ResourceLimit)?;
     Ok(SourceView {
         records,
         blobs,
         manifest,
+        record_bytes,
+        blob_bytes,
     })
 }
 
@@ -901,16 +979,10 @@ pub(crate) async fn transfer_missing<B: StorageAdapter>(
 ) -> Result<TransferOutcome, StorageError> {
     let dest = destination.adapter;
     let view = &source.view;
-    let existing = capture_manifest_only(dest, view, limits).await?;
-    let existing: BTreeMap<(&str, &str), &str> = existing
-        .records
+    let index = capture_record_index(dest, &view.manifest.repository_did, limits).await?;
+    let existing: BTreeMap<(&str, &str), &str> = index
         .iter()
-        .map(|entry| {
-            (
-                (entry.collection.as_str(), entry.rkey.as_str()),
-                entry.record_cid.as_str(),
-            )
-        })
+        .map(|((collection, rkey), cid)| ((collection.as_str(), rkey.as_str()), cid.as_str()))
         .collect();
     let mut writes = Vec::new();
     let mut records_synced = 0usize;
@@ -1026,30 +1098,61 @@ pub(crate) async fn transfer_missing<B: StorageAdapter>(
     })
 }
 
-async fn capture_manifest_only<A: StorageAdapter>(
+/// Lists every vault collection once and returns `(collection, rkey) -> CID`.
+///
+/// The destination index is built for lookup only; record values are dropped
+/// after their CID is validated, so it does not retain a second vault view.
+async fn capture_record_index<A: StorageAdapter>(
     adapter: &A,
-    view: &SourceView,
+    repository_did: &str,
     limits: &BackupLimits,
-) -> Result<BackupManifest, StorageError> {
-    let mut entries = Vec::new();
-    let mut blobs = Vec::new();
-    for (collection, rkey, _) in &view.records {
-        if let Some(record) = adapter.get_record(collection, rkey).await? {
-            let cid = datamodel::record_cid(&record.value)?.to_string();
-            entries.push(BackupRecordEntry::new(collection, rkey.clone(), cid)?);
+) -> Result<BTreeMap<(String, String), String>, StorageError> {
+    let mut index = BTreeMap::new();
+    let mut pages = 0usize;
+    for collection in keytog_core::backup::VAULT_COLLECTIONS {
+        let mut cursor: Option<String> = None;
+        let mut seen = BTreeSet::new();
+        loop {
+            pages = pages.saturating_add(1);
+            limits.check_pages(pages)?;
+            let page = adapter
+                .list_records(collection, cursor.as_deref(), 100)
+                .await?;
+            if page.records.is_empty() {
+                if page.cursor.is_some() {
+                    return Err(StorageError::MalformedArchive);
+                }
+                break;
+            }
+            for record in page.records {
+                let (parsed_collection, rkey) = parse_at_uri(&record.uri, repository_did)?;
+                if parsed_collection != collection {
+                    return Err(StorageError::InvalidPath);
+                }
+                let size = u64::try_from(datamodel::drisl_bytes(&record.value)?.len())
+                    .map_err(|_| StorageError::ResourceLimit)?;
+                limits.check_record_size(collection, &rkey, size)?;
+                let cid = datamodel::record_cid(&record.value)?.to_string();
+                if cid != record.cid {
+                    return Err(StorageError::CidMismatch);
+                }
+                index.insert((collection.to_string(), rkey), cid);
+                if index.len() > limits.max_records {
+                    return Err(StorageError::ResourceLimit);
+                }
+            }
+            match page.cursor {
+                Some(next) => {
+                    if !seen.insert(next.clone()) {
+                        return Err(StorageError::MalformedArchive);
+                    }
+                    cursor = Some(next);
+                }
+                None => break,
+            }
         }
     }
-    for (cid, size) in &view.blobs {
-        blobs.push(BackupBlobEntry::new(cid.clone(), *size)?);
-    }
-    Ok(BackupManifest::new_with_limits(
-        view.manifest.vault_id.clone(),
-        view.manifest.repository_did.clone(),
-        view.manifest.namespace.clone(),
-        entries,
-        blobs,
-        limits,
-    )?)
+    Ok(index)
 }
 
 /// Reads one destination view back under a pinned revision and verifies the
