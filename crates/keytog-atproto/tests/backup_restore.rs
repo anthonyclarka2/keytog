@@ -18,6 +18,7 @@ use keytog_core::castle::{
     DeviceEnvelope, DeviceSigningKey, DeviceWrapKey, Puk,
 };
 use keytog_core::container::{ObjectContext, ObjectId, VaultId, ZoneId, seal_object};
+use keytog_core::datamodel::drisl_bytes;
 use keytog_core::keep::{
     KeepDevice, KeepGenesis, KeepId, KeepIndex, KeepIndexPayloadV1, KeepPayloadHeader,
     KeepTrustPin, Kitem,
@@ -1094,12 +1095,67 @@ async fn add_budget_records(adapter: &MemoryAdapter) {
     }
 }
 
+struct RetainedBytes {
+    records: u64,
+    manifest: u64,
+    largest_record: u64,
+}
+
+impl RetainedBytes {
+    fn total(&self) -> u64 {
+        self.records + self.manifest
+    }
+}
+
+async fn retained_bytes(source: &MemoryAdapter) -> RetainedBytes {
+    let manifest = keytog_atproto::plan_backup(source, &no_pin_transfer(), &BackupLimits::DEFAULT)
+        .await
+        .expect("budget manifest");
+    let manifest_bytes = u64::try_from(
+        manifest
+            .to_json_bytes()
+            .expect("budget manifest bytes")
+            .len(),
+    )
+    .expect("manifest size fits");
+    let (records, largest_record) = manifest_record_totals(source, &manifest).await;
+    RetainedBytes {
+        records,
+        manifest: manifest_bytes,
+        largest_record,
+    }
+}
+
+async fn manifest_record_totals(source: &MemoryAdapter, manifest: &BackupManifest) -> (u64, u64) {
+    let mut records = 0u64;
+    let mut largest_record = 0u64;
+    for entry in &manifest.records {
+        let record = source
+            .get_record(&entry.collection, &entry.rkey)
+            .await
+            .expect("manifest record")
+            .expect("manifest record present");
+        records += u64::try_from(drisl_bytes(&record.value).expect("manifest drisl").len())
+            .expect("record size fits");
+        // Per-record limits use JSON bytes, while the cumulative cap uses DRISL.
+        let json_size = u64::try_from(
+            serde_json::to_vec(&record.value)
+                .expect("manifest record json")
+                .len(),
+        )
+        .expect("record JSON size fits");
+        largest_record = largest_record.max(json_size);
+    }
+    (records, largest_record)
+}
+
 fn tight_record_budget() -> BackupLimits {
     BackupLimits {
         max_records: 10,
         max_blobs: 10,
         max_record_bytes: 1024,
         max_manifest_bytes: 2000,
+        max_record_bytes_total: 2000,
         max_total_bytes: 2000,
         max_pages: 100,
     }
@@ -1124,6 +1180,70 @@ async fn capture_enforces_cumulative_record_bytes_before_destination_writes() {
             "destination was touched"
         );
     }
+}
+
+#[tokio::test]
+async fn capture_enforces_retained_record_memory_before_destination_writes() {
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    add_budget_records(&source).await;
+    let totals = retained_bytes(&source).await;
+    assert!(totals.records > 0, "the fixture must have record bytes");
+    let limits = BackupLimits {
+        max_records: 10,
+        max_blobs: 10,
+        max_record_bytes: totals.largest_record,
+        max_manifest_bytes: totals.manifest,
+        max_record_bytes_total: totals.records - 1,
+        max_total_bytes: 1 << 20,
+        max_pages: 100,
+    };
+    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let error = backup_vault(&source, &dest, &no_pin_transfer(), &limits)
+        .await
+        .expect_err("record memory budget");
+    assert!(matches!(error, StorageError::ResourceLimit), "{error:?}");
+    for collection in keytog_core::backup::VAULT_COLLECTIONS {
+        assert!(
+            dest.list_records(collection, None, 10)
+                .await
+                .expect("list")
+                .records
+                .is_empty(),
+            "destination was touched"
+        );
+    }
+}
+
+#[tokio::test]
+async fn retained_records_and_manifest_fit_the_memory_cap_exactly() {
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    add_budget_records(&source).await;
+    let totals = retained_bytes(&source).await;
+    assert!(
+        totals.manifest > 1,
+        "the manifest must contribute to the memory cap"
+    );
+    let at_cap = BackupLimits {
+        max_records: 10,
+        max_blobs: 10,
+        max_record_bytes: totals.largest_record,
+        max_manifest_bytes: totals.manifest,
+        max_record_bytes_total: totals.total(),
+        max_total_bytes: totals.total(),
+        max_pages: 100,
+    };
+    keytog_atproto::plan_backup(&source, &no_pin_transfer(), &at_cap)
+        .await
+        .expect("exact memory cap");
+
+    let over = BackupLimits {
+        max_record_bytes_total: totals.total() - 1,
+        ..at_cap
+    };
+    let error = keytog_atproto::plan_backup(&source, &no_pin_transfer(), &over)
+        .await
+        .expect_err("one byte over the memory cap");
+    assert!(matches!(error, StorageError::ResourceLimit), "{error:?}");
 }
 
 #[tokio::test]
@@ -2346,6 +2466,55 @@ fn keep_transfer(pin: &KeepTrustPin) -> TransferVerifyContext<'_> {
         castle_pin: None,
         keep_pin: Some(pin),
     }
+}
+
+#[tokio::test]
+async fn keep_head_chain_bytes_count_toward_the_memory_cap() {
+    let fixture = later_signer_keep(VaultId::new([0x11; 16])).await;
+    let manifest = keytog_atproto::plan_backup_with_chain(
+        &fixture.source,
+        &keep_transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+        &fixture.chain,
+    )
+    .await
+    .expect("manifest with chain");
+    let mut base = manifest.clone();
+    base.keep_head_chain.clear();
+    let base_bytes = u64::try_from(base.to_json_bytes().expect("base manifest bytes").len())
+        .expect("base size fits");
+    let manifest_bytes = u64::try_from(
+        manifest
+            .to_json_bytes()
+            .expect("chained manifest bytes")
+            .len(),
+    )
+    .expect("manifest size fits");
+    assert!(
+        manifest_bytes > base_bytes,
+        "the chain must add manifest bytes"
+    );
+
+    let (record_bytes, largest_record) = manifest_record_totals(&fixture.source, &manifest).await;
+    let memory_cap = record_bytes + manifest_bytes - 1;
+    let limits = BackupLimits {
+        max_records: 100,
+        max_blobs: 100,
+        max_record_bytes: largest_record,
+        max_manifest_bytes: manifest_bytes,
+        max_record_bytes_total: memory_cap,
+        max_total_bytes: 16 << 20,
+        max_pages: 100,
+    };
+    let error = keytog_atproto::plan_backup_with_chain(
+        &fixture.source,
+        &keep_transfer(&fixture.pin),
+        &limits,
+        &fixture.chain,
+    )
+    .await
+    .expect_err("chain memory budget");
+    assert!(matches!(error, StorageError::ResourceLimit), "{error:?}");
 }
 
 #[tokio::test]

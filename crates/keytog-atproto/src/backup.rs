@@ -119,6 +119,39 @@ struct SourceView {
     records: Vec<(String, String, Value)>,
     blobs: BTreeMap<String, u64>,
     manifest: BackupManifest,
+    record_bytes: u64,
+    blob_bytes: u64,
+}
+
+impl SourceView {
+    /// Attaches the carried Keep head chain and rechecks the retained-view
+    /// budgets, since the chain changes the final encoded manifest.
+    fn attach_keep_chain(
+        &mut self,
+        chain: Vec<BackupKeepHead>,
+        limits: &BackupLimits,
+    ) -> Result<(), StorageError> {
+        let manifest = self.manifest.clone().with_keep_head_chain(chain)?;
+        let manifest_bytes = u64::try_from(manifest.to_json_bytes()?.len())
+            .map_err(|_| StorageError::ResourceLimit)?;
+        limits
+            .check_record_bytes_total(
+                self.record_bytes
+                    .checked_add(manifest_bytes)
+                    .ok_or(StorageError::ResourceLimit)?,
+            )
+            .map_err(|_| StorageError::ResourceLimit)?;
+        limits
+            .check_total_bytes(
+                self.record_bytes
+                    .checked_add(self.blob_bytes)
+                    .and_then(|total| total.checked_add(manifest_bytes))
+                    .ok_or(StorageError::ResourceLimit)?,
+            )
+            .map_err(|_| StorageError::ResourceLimit)?;
+        self.manifest = manifest;
+        Ok(())
+    }
 }
 
 pub(crate) struct PinnedSource<'a, A> {
@@ -419,11 +452,9 @@ where
     let destination = DestinationFence::pin(dest).await?;
     ensure_empty(dest).await?;
     let mut source = PinnedSource::capture(source, verify_ctx, limits, keep_chain).await?;
-    source.view.manifest = source
+    source
         .view
-        .manifest
-        .clone()
-        .with_keep_head_chain(manifest_keep_chain(keep_chain))?;
+        .attach_keep_chain(manifest_keep_chain(keep_chain), limits)?;
     let manifest = source.view.manifest.clone();
     let mut source = source.prepare(verify_ctx).await?;
     import_view(&mut source, &destination, limits).await?;
@@ -464,14 +495,12 @@ pub async fn plan_backup_with_chain<A: StorageAdapter>(
 ) -> Result<BackupManifest, StorageError> {
     limits.validate()?;
     check_identity(source, verify_ctx)?;
-    let source = PinnedSource::capture(source, verify_ctx, limits, keep_chain).await?;
+    let mut source = PinnedSource::capture(source, verify_ctx, limits, keep_chain).await?;
     source.verify(verify_ctx, None).await?;
-    let manifest = source
+    source
         .view
-        .manifest
-        .clone()
-        .with_keep_head_chain(manifest_keep_chain(keep_chain))?;
-    Ok(manifest)
+        .attach_keep_chain(manifest_keep_chain(keep_chain), limits)?;
+    Ok(source.view.manifest)
 }
 
 /// Verifies one existing replica against a manifest without writing anything.
@@ -775,8 +804,11 @@ async fn capture_view<A: StorageAdapter>(
                 let next_record_bytes = record_bytes
                     .checked_add(size)
                     .ok_or(StorageError::ResourceLimit)?;
-                // Check before retaining the value in `records`. Blobs found
-                // later in this record are checked again below.
+                // Check before retaining the value in `records`. The manifest
+                // is added to this memory cap once it is encoded below.
+                limits
+                    .check_record_bytes_total(next_record_bytes)
+                    .map_err(|_| StorageError::ResourceLimit)?;
                 limits
                     .check_total_bytes(
                         next_record_bytes
@@ -844,6 +876,13 @@ async fn capture_view<A: StorageAdapter>(
     let manifest_bytes =
         u64::try_from(manifest.to_json_bytes()?.len()).map_err(|_| StorageError::ResourceLimit)?;
     limits
+        .check_record_bytes_total(
+            record_bytes
+                .checked_add(manifest_bytes)
+                .ok_or(StorageError::ResourceLimit)?,
+        )
+        .map_err(|_| StorageError::ResourceLimit)?;
+    limits
         .check_total_bytes(
             record_bytes
                 .checked_add(blob_bytes)
@@ -855,6 +894,8 @@ async fn capture_view<A: StorageAdapter>(
         records,
         blobs,
         manifest,
+        record_bytes,
+        blob_bytes,
     })
 }
 
