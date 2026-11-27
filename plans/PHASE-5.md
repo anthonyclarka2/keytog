@@ -210,7 +210,13 @@ pub async fn sync_replica<A: StorageAdapter, B: StorageAdapter>(
    validated values; drift, missing revision support, incomplete pages, or
    cursor loops fail before destination mutation. Revision fencing detects
    concurrent writes on conforming adapters. PDS revision tokens and its
-   repo signature supply no independent freshness guarantee.
+   repo signature supply no independent freshness guarantee. The source
+   revision is read before paging, checked after inventory, and checked again
+   after the zone verifiers and every CID- and size-checked blob read.
+   Transfer retains exact captured records and spools the verified ciphertext
+   to one unnamed scratch file under the manifest byte budget. It performs no
+   source reads after preparation. Read-only backup planning and verification
+   check blob contents without retaining a scratch file.
 3. **Validate the transfer plan.** Treat the manifest as an inventory, not
    proof of completeness or a trust root. Validate version, identity, unique
    paths, collection and record type, signed record key and vault binding,

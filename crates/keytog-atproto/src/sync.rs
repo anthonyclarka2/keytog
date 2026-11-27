@@ -9,10 +9,9 @@
 use keytog_core::backup::{BackupLimits, SyncReport};
 
 use crate::backup::{
-    DestinationFence, ReplacePolicy, TransferVerifyContext, capture_view, transfer_missing,
+    DestinationFence, PinnedSource, ReplacePolicy, TransferVerifyContext, transfer_missing,
+    verify_castle, verify_keep,
 };
-use crate::castle_repo::{CastleLoadLimits, CastleRepository};
-use crate::keep_repo::{KeepLoadLimits, KeepRepository};
 use crate::storage::{StorageAdapter, StorageError};
 
 /// Converges `dest` toward one bounded source view.
@@ -39,13 +38,24 @@ where
     let destination = DestinationFence::pin(dest).await?;
     reject_terminal_keep(dest).await?;
 
-    let view = capture_view(source, verify_ctx, limits).await?;
+    let source = PinnedSource::capture(source, verify_ctx, limits).await?;
+    let mut source = source.prepare(verify_ctx).await?;
     let policy = ReplacePolicy {
-        castle_newer: castle_is_newer(source, dest, verify_ctx).await?,
-        keep_newer: keep_is_newer(source, dest, verify_ctx).await?,
+        castle_newer: match source.heads.castle {
+            Some(sequence) => verify_castle(dest, verify_ctx)
+                .await?
+                .is_none_or(|current| sequence > current),
+            None => false,
+        },
+        keep_newer: match source.heads.keep {
+            Some(sequence) => verify_keep(dest, verify_ctx)
+                .await?
+                .is_none_or(|current| sequence > current),
+            None => false,
+        },
     };
     let (records_synced, blobs_synced) =
-        transfer_missing(source, &destination, &view, limits, &policy).await?;
+        transfer_missing(&mut source, &destination, limits, &policy).await?;
     Ok(SyncReport {
         records_synced,
         blobs_synced,
@@ -76,134 +86,4 @@ async fn reject_terminal_keep<B: StorageAdapter>(dest: &B) -> Result<(), Storage
         return Err(StorageError::Conflict);
     }
     Ok(())
-}
-
-async fn castle_is_newer<A: StorageAdapter, B: StorageAdapter>(
-    source: &A,
-    dest: &B,
-    verify_ctx: &TransferVerifyContext<'_>,
-) -> Result<bool, StorageError> {
-    let Some(pin) = verify_ctx.castle_pin else {
-        return Ok(false);
-    };
-    let source_state =
-        match CastleRepository::load_state(source, pin, &NullCastle, &CastleLoadLimits::default())
-            .await
-        {
-            Ok(state) => state,
-            Err(StorageError::NotFound) => return Ok(false),
-            Err(error) => return Err(error),
-        };
-    let dest_state =
-        match CastleRepository::load_state(dest, pin, &NullCastle, &CastleLoadLimits::default())
-            .await
-        {
-            Ok(state) => state,
-            Err(StorageError::NotFound) => return Ok(true),
-            Err(error) => return Err(error),
-        };
-    Ok(source_state.head().head_seq() > dest_state.head().head_seq())
-}
-
-async fn keep_is_newer<A: StorageAdapter, B: StorageAdapter>(
-    source: &A,
-    dest: &B,
-    verify_ctx: &TransferVerifyContext<'_>,
-) -> Result<bool, StorageError> {
-    let Some(pin) = verify_ctx.keep_pin else {
-        return Ok(false);
-    };
-    let source_state = match KeepRepository::load_state(
-        source,
-        pin,
-        &NullKeepHead,
-        &NullKeepIndex,
-        &KeepLoadLimits::default(),
-    )
-    .await
-    {
-        Ok(state) => state,
-        Err(StorageError::NotFound) => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    let dest_state = match KeepRepository::load_state(
-        dest,
-        pin,
-        &NullKeepHead,
-        &NullKeepIndex,
-        &KeepLoadLimits::default(),
-    )
-    .await
-    {
-        Ok(state) => state,
-        Err(StorageError::NotFound) => return Ok(true),
-        Err(error) => return Err(error),
-    };
-    Ok(source_state.head().head_seq() > dest_state.head().head_seq())
-}
-
-struct NullCastle;
-
-#[async_trait::async_trait]
-impl crate::castle_checkpoint::CastleHeadStore for NullCastle {
-    async fn append(
-        &self,
-        _head: &crate::castle_checkpoint::StoredCastleHead,
-    ) -> Result<(), StorageError> {
-        Ok(())
-    }
-
-    async fn latest(
-        &self,
-        _vault_id: &str,
-    ) -> Result<Option<crate::castle_checkpoint::StoredCastleHead>, StorageError> {
-        Ok(None)
-    }
-}
-
-struct NullKeepHead;
-
-#[async_trait::async_trait]
-impl crate::keep_checkpoint::KeepHeadStore for NullKeepHead {
-    async fn append(
-        &self,
-        _head: &crate::keep_checkpoint::StoredKeepHead,
-    ) -> Result<(), StorageError> {
-        Ok(())
-    }
-
-    async fn latest(
-        &self,
-        _vault_id: &str,
-    ) -> Result<Option<crate::keep_checkpoint::StoredKeepHead>, StorageError> {
-        Ok(None)
-    }
-
-    async fn chain(
-        &self,
-        _vault_id: &str,
-    ) -> Result<Vec<crate::keep_checkpoint::StoredKeepHead>, StorageError> {
-        Ok(Vec::new())
-    }
-}
-
-struct NullKeepIndex;
-
-#[async_trait::async_trait]
-impl crate::keep_checkpoint::KeepIndexStore for NullKeepIndex {
-    async fn append(
-        &self,
-        _index: &crate::keep_checkpoint::StoredKeepIndex,
-        _head: &keytog_core::keep::VerifiedKeepHead<'_>,
-    ) -> Result<(), StorageError> {
-        Ok(())
-    }
-
-    async fn latest(
-        &self,
-        _vault_id: &str,
-        _head: &keytog_core::keep::VerifiedKeepHead<'_>,
-    ) -> Result<Option<crate::keep_checkpoint::StoredKeepIndex>, StorageError> {
-        Ok(None)
-    }
 }

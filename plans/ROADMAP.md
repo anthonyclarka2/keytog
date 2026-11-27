@@ -69,6 +69,10 @@ Phase 5 transfers pin the destination revision before preflight and publish
 records with that same atomic guard (#51). The Space record write API lacks
 this guard, so generic transfer publication to a Space remains disabled.
 
+Backup, restore, and sync bracket inventory, zone verification, and blob
+reads with one source revision. Publication uses the retained records and
+verified ciphertext from that capture (#55).
+
 ## Account access prototype
 
 Use the [three-column sketch](../docs/prototypes/containment/account-levels.svg)

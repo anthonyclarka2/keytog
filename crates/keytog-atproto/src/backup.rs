@@ -21,6 +21,8 @@ use keytog_core::keep::KeepTrustPin;
 use keytog_core::keys::EpochKey;
 use keytog_core::town::{TownAnchor, TownTrustPin};
 use serde_json::Value;
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::anchor_store::AnchorPublisher;
 use crate::castle_checkpoint::{CastleHeadStore, StoredCastleHead};
@@ -81,10 +83,137 @@ pub struct RestoreVerifyContext<'a> {
 }
 
 /// A captured source view with exact record bytes and blob sizes.
-pub(crate) struct SourceView {
-    pub(crate) records: Vec<(String, String, Value)>,
-    pub(crate) blobs: BTreeMap<String, u64>,
-    pub(crate) manifest: BackupManifest,
+struct SourceView {
+    records: Vec<(String, String, Value)>,
+    blobs: BTreeMap<String, u64>,
+    manifest: BackupManifest,
+}
+
+pub(crate) struct PinnedSource<'a, A> {
+    adapter: &'a A,
+    revision: StoreRevision,
+    view: SourceView,
+}
+
+pub(crate) struct ZoneHeadSequences {
+    pub(crate) castle: Option<u64>,
+    pub(crate) keep: Option<u64>,
+}
+
+pub(crate) struct PreparedSource {
+    view: SourceView,
+    spool: Option<File>,
+    pub(crate) heads: ZoneHeadSequences,
+}
+
+impl<'a, A: StorageAdapter> PinnedSource<'a, A> {
+    pub(crate) async fn capture(
+        adapter: &'a A,
+        verify_ctx: &TransferVerifyContext<'_>,
+        limits: &BackupLimits,
+    ) -> Result<Self, StorageError> {
+        let revision = adapter
+            .repo_revision()
+            .await?
+            .ok_or(StorageError::Config("source revision is required"))?;
+        let view = capture_view(adapter, verify_ctx, limits).await?;
+        require_current_revision(adapter, &revision).await?;
+        Ok(Self {
+            adapter,
+            revision,
+            view,
+        })
+    }
+
+    fn check_manifest(&self, expected: &BackupManifest) -> Result<(), StorageError> {
+        if self.view.manifest.records != expected.records
+            || self.view.manifest.blobs != expected.blobs
+        {
+            return Err(StorageError::CidMismatch);
+        }
+        Ok(())
+    }
+
+    async fn verify(
+        &self,
+        verify_ctx: &TransferVerifyContext<'_>,
+        mut spool: Option<&mut File>,
+    ) -> Result<ZoneHeadSequences, StorageError> {
+        verify_town(self.adapter, verify_ctx).await?;
+        let castle = verify_castle(self.adapter, verify_ctx).await?;
+        let keep = verify_keep(self.adapter, verify_ctx).await?;
+        for (cid, size) in &self.view.blobs {
+            let bytes = self.adapter.get_blob(cid).await?;
+            check_blob_bytes(&bytes, cid, *size)?;
+            if let Some(file) = spool.as_deref_mut() {
+                file.write_all(&bytes).await?;
+            }
+        }
+        require_current_revision(self.adapter, &self.revision).await?;
+        Ok(ZoneHeadSequences { castle, keep })
+    }
+
+    pub(crate) async fn prepare(
+        self,
+        verify_ctx: &TransferVerifyContext<'_>,
+    ) -> Result<PreparedSource, StorageError> {
+        // The manifest bounds the total encrypted bytes, but they need not fit
+        // in memory. The unnamed temporary file closes with this transfer.
+        let mut spool = if self.view.blobs.is_empty() {
+            None
+        } else {
+            let file = tokio::task::spawn_blocking(tempfile::tempfile)
+                .await
+                .map_err(std::io::Error::other)??;
+            Some(File::from_std(file))
+        };
+        let heads = self.verify(verify_ctx, spool.as_mut()).await?;
+        if let Some(file) = &mut spool {
+            file.flush().await?;
+            file.rewind().await?;
+        }
+        Ok(PreparedSource {
+            view: self.view,
+            spool,
+            heads,
+        })
+    }
+}
+
+async fn require_current_revision<A: StorageAdapter>(
+    adapter: &A,
+    expected: &StoreRevision,
+) -> Result<(), StorageError> {
+    if adapter.repo_revision().await?.as_ref() != Some(expected) {
+        return Err(StorageError::Conflict);
+    }
+    Ok(())
+}
+
+fn check_blob_bytes(bytes: &[u8], cid: &str, size: u64) -> Result<(), StorageError> {
+    if u64::try_from(bytes.len()).ok() != Some(size)
+        || atproto_dasl::compute_raw_cid(bytes).to_string() != cid
+    {
+        return Err(StorageError::CidMismatch);
+    }
+    Ok(())
+}
+
+async fn read_spooled_blob(
+    spool: &mut Option<File>,
+    cid: &str,
+    size: u64,
+) -> Result<Vec<u8>, StorageError> {
+    let file = spool.as_mut().ok_or(StorageError::NotFound)?;
+    let size_in_memory = usize::try_from(size).map_err(|_| StorageError::ResourceLimit)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size_in_memory)
+        .map_err(|_| StorageError::ResourceLimit)?;
+    bytes.resize(size_in_memory, 0);
+    file.read_exact(&mut bytes).await?;
+    check_blob_bytes(&bytes, cid, size)?;
+    Ok(bytes)
 }
 
 /// Pairs a transfer destination with the revision observed before preflight.
@@ -108,10 +237,7 @@ impl<'a, A: StorageAdapter> DestinationFence<'a, A> {
     }
 
     async fn check(&self) -> Result<(), StorageError> {
-        if self.adapter.repo_revision().await?.as_ref() != Some(&self.revision) {
-            return Err(StorageError::Conflict);
-        }
-        Ok(())
+        require_current_revision(self.adapter, &self.revision).await
     }
 
     async fn publish(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
@@ -144,10 +270,11 @@ where
     check_identity(dest, verify_ctx)?;
     let destination = DestinationFence::pin(dest).await?;
     ensure_empty(dest).await?;
-    let view = capture_view(source, verify_ctx, limits).await?;
-    import_view(source, &destination, &view, limits).await?;
-    verify_destination(dest, &view.manifest, verify_ctx, limits).await?;
-    Ok(view.manifest)
+    let source = PinnedSource::capture(source, verify_ctx, limits).await?;
+    let mut source = source.prepare(verify_ctx).await?;
+    import_view(&mut source, &destination, limits).await?;
+    verify_destination(dest, &source.view.manifest, verify_ctx, limits).await?;
+    Ok(source.view.manifest)
 }
 
 /// Plans a backup: validates the source view and returns its manifest without
@@ -163,11 +290,9 @@ pub async fn plan_backup<A: StorageAdapter>(
 ) -> Result<BackupManifest, StorageError> {
     limits.validate()?;
     check_identity(source, verify_ctx)?;
-    let view = capture_view(source, verify_ctx, limits).await?;
-    verify_town(source, verify_ctx).await?;
-    verify_castle(source, verify_ctx).await?;
-    verify_keep(source, verify_ctx).await?;
-    Ok(view.manifest)
+    let source = PinnedSource::capture(source, verify_ctx, limits).await?;
+    source.verify(verify_ctx, None).await?;
+    Ok(source.view.manifest)
 }
 
 /// Verifies one existing replica against a manifest without writing anything.
@@ -186,23 +311,9 @@ pub async fn verify_backup<A: StorageAdapter>(
     manifest.validate_with(limits)?;
     check_manifest_identity(manifest, verify_ctx)?;
     check_identity(adapter, verify_ctx)?;
-    let view = capture_view(adapter, verify_ctx, limits).await?;
-    if view.manifest.records != manifest.records || view.manifest.blobs != manifest.blobs {
-        return Err(StorageError::CidMismatch);
-    }
-    for (collection, _rkey, value) in &view.records {
-        let references = referenced_blob_refs(collection, value)?;
-        require_blob_inventory(&references, &manifest.blobs)?;
-        for reference in references {
-            let bytes = adapter.get_blob(&reference.blob_cid).await?;
-            if atproto_dasl::compute_raw_cid(&bytes).to_string() != reference.blob_cid {
-                return Err(StorageError::CidMismatch);
-            }
-        }
-    }
-    let _ = verify_town(adapter, verify_ctx).await?;
-    let _ = verify_castle(adapter, verify_ctx).await?;
-    let _ = verify_keep(adapter, verify_ctx).await?;
+    let source = PinnedSource::capture(adapter, verify_ctx, limits).await?;
+    source.check_manifest(manifest)?;
+    source.verify(verify_ctx, None).await?;
     Ok(())
 }
 
@@ -232,11 +343,10 @@ where
     check_identity(dest, &verify_ctx.transfer)?;
     let destination = DestinationFence::pin(dest).await?;
     ensure_empty(dest).await?;
-    let view = capture_view(source, &verify_ctx.transfer, limits).await?;
-    if view.manifest.records != manifest.records || view.manifest.blobs != manifest.blobs {
-        return Err(StorageError::CidMismatch);
-    }
-    import_view(source, &destination, &view, limits).await?;
+    let source = PinnedSource::capture(source, &verify_ctx.transfer, limits).await?;
+    source.check_manifest(manifest)?;
+    let mut source = source.prepare(&verify_ctx.transfer).await?;
+    import_view(&mut source, &destination, limits).await?;
     let destination = capture_view(dest, &verify_ctx.transfer, limits).await?;
     if destination.manifest.records != manifest.records
         || destination.manifest.blobs != manifest.blobs
@@ -384,7 +494,7 @@ where
 }
 
 /// Captures one bounded source view and returns its manifest.
-pub(crate) async fn capture_view<A: StorageAdapter>(
+async fn capture_view<A: StorageAdapter>(
     adapter: &A,
     verify_ctx: &TransferVerifyContext<'_>,
     limits: &BackupLimits,
@@ -469,28 +579,17 @@ pub(crate) async fn capture_view<A: StorageAdapter>(
     })
 }
 
-async fn import_view<A: StorageAdapter, B: StorageAdapter>(
-    source: &A,
+async fn import_view<B: StorageAdapter>(
+    source: &mut PreparedSource,
     destination: &DestinationFence<'_, B>,
-    view: &SourceView,
     limits: &BackupLimits,
 ) -> Result<(), StorageError> {
     let dest = destination.adapter;
+    let view = &source.view;
     destination.check().await?;
     // Rule B1: every blob is copied and verified before any record names it.
     for (cid, size) in &view.blobs {
-        let bytes = match source.get_blob(cid).await {
-            Ok(bytes) => bytes,
-            Err(StorageError::NotFound) => {
-                return Err(StorageError::NotFound);
-            }
-            Err(error) => return Err(error),
-        };
-        if u64::try_from(bytes.len()).ok() != Some(*size)
-            || atproto_dasl::compute_raw_cid(&bytes).to_string() != *cid
-        {
-            return Err(StorageError::CidMismatch);
-        }
+        let bytes = read_spooled_blob(&mut source.spool, cid, *size).await?;
         match dest.get_blob(cid).await {
             Ok(existing) => {
                 if existing != bytes {
@@ -536,14 +635,14 @@ pub(crate) struct ReplacePolicy {
     pub keep_newer: bool,
 }
 
-pub(crate) async fn transfer_missing<A: StorageAdapter, B: StorageAdapter>(
-    source: &A,
+pub(crate) async fn transfer_missing<B: StorageAdapter>(
+    source: &mut PreparedSource,
     destination: &DestinationFence<'_, B>,
-    view: &SourceView,
     limits: &BackupLimits,
     policy: &ReplacePolicy,
 ) -> Result<(usize, usize), StorageError> {
     let dest = destination.adapter;
+    let view = &source.view;
     let existing = capture_manifest_only(dest, view, limits).await?;
     let existing: BTreeMap<(&str, &str), &str> = existing
         .records
@@ -601,19 +700,14 @@ pub(crate) async fn transfer_missing<A: StorageAdapter, B: StorageAdapter>(
     destination.check().await?;
     let mut blobs_synced = 0usize;
     for (cid, size) in &view.blobs {
+        let bytes = read_spooled_blob(&mut source.spool, cid, *size).await?;
         match dest.get_blob(cid).await {
-            Ok(bytes) => {
-                if u64::try_from(bytes.len()).ok() != Some(*size)
-                    || atproto_dasl::compute_raw_cid(&bytes).to_string() != *cid
-                {
+            Ok(existing) => {
+                if existing != bytes {
                     return Err(StorageError::CidMismatch);
                 }
             }
             Err(StorageError::NotFound) => {
-                let bytes = source.get_blob(cid).await?;
-                if atproto_dasl::compute_raw_cid(&bytes).to_string() != *cid {
-                    return Err(StorageError::CidMismatch);
-                }
                 let reference = dest.upload_blob(&bytes, crate::mime::GENERIC_MIME).await?;
                 if reference.cid != *cid || reference.size != *size {
                     return Err(StorageError::CidMismatch);
@@ -710,10 +804,10 @@ async fn verify_town<A: StorageAdapter>(
     Ok(Some(summary.rollback_checked))
 }
 
-async fn verify_castle<A: StorageAdapter>(
+pub(crate) async fn verify_castle<A: StorageAdapter>(
     adapter: &A,
     verify_ctx: &TransferVerifyContext<'_>,
-) -> Result<Option<bool>, StorageError> {
+) -> Result<Option<u64>, StorageError> {
     let Some(pin) = verify_ctx.castle_pin else {
         return Ok(None);
     };
@@ -729,13 +823,13 @@ async fn verify_castle<A: StorageAdapter>(
         Err(StorageError::NotFound) => return Ok(None),
         Err(error) => return Err(error),
     };
-    Ok(Some(state.require_checked().is_ok()))
+    Ok(Some(state.head().head_seq()))
 }
 
-async fn verify_keep<A: StorageAdapter>(
+pub(crate) async fn verify_keep<A: StorageAdapter>(
     adapter: &A,
     verify_ctx: &TransferVerifyContext<'_>,
-) -> Result<Option<bool>, StorageError> {
+) -> Result<Option<u64>, StorageError> {
     let Some(pin) = verify_ctx.keep_pin else {
         return Ok(None);
     };
@@ -752,7 +846,7 @@ async fn verify_keep<A: StorageAdapter>(
         Err(StorageError::NotFound) => return Ok(None),
         Err(error) => return Err(error),
     };
-    Ok(Some(state.require_checked().is_ok()))
+    Ok(Some(state.head().head_seq()))
 }
 
 fn manifest_cid<'a>(manifest: &'a BackupManifest, collection: &str) -> Option<&'a str> {
