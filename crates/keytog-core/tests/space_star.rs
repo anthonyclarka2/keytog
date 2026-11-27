@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use data_encoding::BASE64;
+use hmac::{Hmac, KeyInit, Mac};
 use hpke::Deserializable;
 use keytog_core::datamodel::drisl_bytes;
 use keytog_core::star::{
@@ -13,10 +14,11 @@ use keytog_core::star::{
     verify_hmac_sha256_with_key_id, verify_space_credential, verify_space_meta_star,
     verify_space_record_mac, verify_space_repo_star, verify_space_repo_star_with_key_id,
 };
-use p256::ecdsa::Signature;
+use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 use p256::elliptic_curve::PrimeField;
 use p256::elliptic_curve::sec1::ToSec1Point;
 use serde_json::{Value, json};
+use sha2::Sha256;
 use zeroize::Zeroizing;
 
 const REPO: &str = "did:plc:alice00000000000000000";
@@ -162,6 +164,38 @@ fn signature_payload(header: &str) -> Vec<u8> {
     BASE64
         .decode(header.as_bytes()[start..end].as_ref())
         .expect("signature base64")
+}
+
+fn sign_credential_params(
+    signing_key: &SigningKey,
+    authorization: &str,
+    audience: &str,
+    params: &str,
+) -> (String, String) {
+    let base = format!(
+        "\"authorization\": {authorization}\n\"atproto-space-audience\": {audience}\n\"@signature-params\": {params}"
+    );
+    let signature: Signature = signing_key.sign(base.as_bytes());
+    (
+        format!("sig={params}"),
+        format!(
+            "sig=:{}:",
+            BASE64.encode(&signature.normalize_s().to_bytes())
+        ),
+    )
+}
+
+fn sign_mac_params(header: &str, secret: &[u8; 32], params: &str) -> (String, String) {
+    let base = format!(
+        "\"{}\";sf: {header}\n\"@signature-params\": {params}",
+        MacProfile::Commit.header_name()
+    );
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC key");
+    mac.update(base.as_bytes());
+    (
+        format!("mac={params}"),
+        format!("mac=:{}:", BASE64.encode(&mac.finalize().into_bytes())),
+    )
 }
 
 fn did_key_from_compressed(sec1: &[u8]) -> String {
@@ -794,6 +828,37 @@ fn rfc9421_hmac_sf_vector_and_rejections() {
 }
 
 #[test]
+fn commit_mac_accepts_pinned_uninterpreted_parameters() {
+    let secret = [0x51u8; 32];
+    let header = commit_header([0u8; 32], REPO, SPACE, REV);
+    let params = [
+        r#"("atproto-space-commit";sf);tag="atproto-space-commit";created=1700000000"#,
+        r#"("atproto-space-commit";sf);created=1700000000;keyid="did:key:zDnaerDaTF5BXEavCrfRZEk316dpbLsfPDZ3WJ5hRTPFU2169";tag="atproto-space-commit""#,
+        r#"("atproto-space-commit";sf);tag="atproto-space-commit";alg="hmac-sha256""#,
+        r#"("atproto-space-commit";sf);expires=1700000600;nonce="request-nonce";tag="atproto-space-commit";x-vendor="ignored""#,
+    ];
+    for params in params {
+        let (input, signature) = sign_mac_params(&header, &secret, params);
+        verify_hmac_sha256(MacProfile::Commit, &input, &signature, &header, &secret)
+            .unwrap_or_else(|error| panic!("{params}: {error}"));
+    }
+
+    let malformed_keyid = r#"("atproto-space-commit";sf);keyid=42;tag="atproto-space-commit""#;
+    let (malformed_input, malformed_signature) = sign_mac_params(&header, &secret, malformed_keyid);
+    assert!(matches!(
+        verify_hmac_sha256_with_key_id(
+            MacProfile::Commit,
+            &malformed_input,
+            &malformed_signature,
+            &header,
+            &secret,
+            Some(EPHEMERAL_KEY),
+        ),
+        Err(StarError::InvalidSignatureParameters)
+    ));
+}
+
+#[test]
 fn hmac_sign_verify_and_record_mac() {
     let secret = [0x31u8; 32];
     let header = commit_header([0u8; 32], REPO, SPACE, REV);
@@ -851,37 +916,166 @@ fn credential_signatures_accept_low_and_high_s() {
     let authorization = "Atproto-Space-Credential eyJhbGciOiJFUzI1NiJ9.e30.c2ln";
     let (input, signature) =
         sign_space_credential(authorization, REPO, &signer, "sig").expect("sign");
-    verify_space_credential(&input, &signature, authorization, REPO, &key).expect("verify");
+    verify_space_credential(&input, &signature, authorization, REPO, &key, None).expect("verify");
 
     let low = Signature::from_slice(&signature_payload(&signature)).expect("signature");
     let (r, s) = low.split_scalars();
     let high = Signature::from_scalars(r.to_repr(), (-*s).to_repr()).expect("high-S");
     let high_header = format!("sig=:{}:", BASE64.encode(&high.to_bytes()));
-    verify_space_credential(&input, &high_header, authorization, REPO, &key)
+    verify_space_credential(&input, &high_header, authorization, REPO, &key, None)
         .expect("high-S accepted");
 
     let other = "did:plc:bob000000000000000000000";
     assert!(matches!(
-        verify_space_credential(&input, &signature, authorization, other, &key),
+        verify_space_credential(&input, &signature, authorization, other, &key, None),
         Err(StarError::SignatureMismatch)
     ));
 
     let wrong_component = r#"sig=("authorization");tag="atproto-space-credential""#;
     assert!(matches!(
-        verify_space_credential(wrong_component, &signature, authorization, REPO, &key),
+        verify_space_credential(wrong_component, &signature, authorization, REPO, &key, None),
         Err(StarError::WrongComponents)
     ));
 
     let wrong_tag = r#"sig=("authorization" "atproto-space-audience");tag="atproto-space-commit""#;
     assert!(matches!(
-        verify_space_credential(wrong_tag, &signature, authorization, REPO, &key),
+        verify_space_credential(wrong_tag, &signature, authorization, REPO, &key, None),
         Err(StarError::MissingSignature)
     ));
 
     let wrong_alg = r#"sig=("authorization" "atproto-space-audience");alg="rsa-pss-sha512";tag="atproto-space-credential""#;
     assert!(matches!(
-        verify_space_credential(wrong_alg, &signature, authorization, REPO, &key),
+        verify_space_credential(wrong_alg, &signature, authorization, REPO, &key, None),
         Err(StarError::UnsupportedAlgorithm)
+    ));
+}
+
+#[test]
+fn credential_scheme_is_case_insensitive_and_token_bounded() {
+    let signing_key = SigningKey::from_slice(&[0x41u8; 32]).expect("fixed P-256 scalar");
+    let key = *signing_key.verifying_key();
+    let token = "eyJhbGciOiJFUzI1NiJ9.e30.c2ln";
+    let params = r#"("authorization" "atproto-space-audience");tag="atproto-space-credential""#;
+    let accepted = [
+        format!("Atproto-Space-Credential {token}"),
+        format!("atproto-space-credential {token}"),
+        format!("AtPrOtO-SpAcE-CrEdEnTiAl {token}"),
+        format!("Atproto-Space-Credential  {token}"),
+        format!("Atproto-Space-Credential\t{token}"),
+    ];
+    for authorization in accepted {
+        let (input, signature) = sign_credential_params(&signing_key, &authorization, REPO, params);
+        verify_space_credential(&input, &signature, &authorization, REPO, &key, None)
+            .unwrap_or_else(|error| panic!("{authorization}: {error}"));
+    }
+
+    let rejected = [
+        "Atproto-Space-Credential".to_string(),
+        "Atproto-Space-Credential ".to_string(),
+        format!("Atproto-Space-Credential {token} extra"),
+        format!("Atproto-Space-Credential {token}\nnext"),
+        "Atproto-Space-Credential \"quoted\"".to_string(),
+        format!("Bearer {token}"),
+        format!("Atproto-Space-Credential {token},"),
+        format!("Atproto-Space-Credential {token}\u{7f}"),
+    ];
+    for authorization in rejected {
+        let (input, signature) = sign_credential_params(&signing_key, &authorization, REPO, params);
+        assert!(
+            matches!(
+                verify_space_credential(&input, &signature, &authorization, REPO, &key, None),
+                Err(StarError::InvalidSignatureInput)
+            ),
+            "{authorization:?}"
+        );
+    }
+}
+
+#[test]
+fn credential_binds_optional_keyid_to_expected_key() {
+    let signing_key = SigningKey::from_slice(&[0x43u8; 32]).expect("fixed P-256 scalar");
+    let key = *signing_key.verifying_key();
+    let authorization = "Atproto-Space-Credential eyJhbGciOiJFUzI1NiJ9.e30.c2ln";
+    let with_keyid = format!(
+        r#"("authorization" "atproto-space-audience");keyid="{EPHEMERAL_KEY}";tag="atproto-space-credential""#
+    );
+    let (input, signature) = sign_credential_params(&signing_key, authorization, REPO, &with_keyid);
+    verify_space_credential(
+        &input,
+        &signature,
+        authorization,
+        REPO,
+        &key,
+        Some(EPHEMERAL_KEY),
+    )
+    .expect("matching keyid");
+    assert!(matches!(
+        verify_space_credential(
+            &input,
+            &signature,
+            authorization,
+            REPO,
+            &key,
+            Some("did:key:zDnaerDaTF5BXEavCrfRZEk316dpbLsfPDZ3WJ5hRTPFU2168"),
+        ),
+        Err(StarError::KeyIdMismatch)
+    ));
+    verify_space_credential(&input, &signature, authorization, REPO, &key, None)
+        .expect("unbound verification");
+
+    let params = r#"("authorization" "atproto-space-audience");tag="atproto-space-credential""#;
+    let (input, signature) = sign_credential_params(&signing_key, authorization, REPO, params);
+    verify_space_credential(
+        &input,
+        &signature,
+        authorization,
+        REPO,
+        &key,
+        Some(EPHEMERAL_KEY),
+    )
+    .expect("absent optional keyid");
+
+    let malformed_keyid =
+        r#"("authorization" "atproto-space-audience");keyid=42;tag="atproto-space-credential""#;
+    let (input, signature) =
+        sign_credential_params(&signing_key, authorization, REPO, malformed_keyid);
+    assert!(matches!(
+        verify_space_credential(
+            &input,
+            &signature,
+            authorization,
+            REPO,
+            &key,
+            Some(EPHEMERAL_KEY),
+        ),
+        Err(StarError::InvalidSignatureParameters)
+    ));
+}
+
+#[test]
+fn credential_ignores_uninterpreted_signature_parameters() {
+    let signing_key = SigningKey::from_slice(&[0x42u8; 32]).expect("fixed P-256 scalar");
+    let key = *signing_key.verifying_key();
+    let authorization = "Atproto-Space-Credential eyJhbGciOiJFUzI1NiJ9.e30.c2ln";
+    let params = [
+        r#"("authorization" "atproto-space-audience");tag="atproto-space-credential";created=1700000000"#,
+        r#"("authorization" "atproto-space-audience");created=1700000000;expires=1700000600;nonce="n";tag="atproto-space-credential""#,
+        r#"("authorization" "atproto-space-audience");tag="atproto-space-credential";x-vendor="ignored""#,
+        r#"("authorization" "atproto-space-audience");alg="ecdsa-p256-sha256";tag="atproto-space-credential";unknown-token=abc"#,
+    ];
+    for params in params {
+        let (input, signature) = sign_credential_params(&signing_key, authorization, REPO, params);
+        verify_space_credential(&input, &signature, authorization, REPO, &key, None)
+            .unwrap_or_else(|error| panic!("{params}: {error}"));
+    }
+
+    let malformed_alg =
+        r#"("authorization" "atproto-space-audience");alg=42;tag="atproto-space-credential""#;
+    let (input, signature) =
+        sign_credential_params(&signing_key, authorization, REPO, malformed_alg);
+    assert!(matches!(
+        verify_space_credential(&input, &signature, authorization, REPO, &key, None),
+        Err(StarError::InvalidSignatureParameters)
     ));
 }
 

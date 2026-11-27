@@ -997,7 +997,9 @@ pub fn sign_hmac_sha256(
 ///
 /// Requires exactly one signature with the profile's tag, covering exactly the
 /// profile's header with `;sf`, and an `alg` parameter of `hmac-sha256` when
-/// present. HMAC comparison is constant time.
+/// present. Other signature parameters, including `created`, `expires`, and
+/// `nonce`, are covered by the MAC but ignored. HMAC comparison is constant
+/// time.
 ///
 /// # Errors
 ///
@@ -1048,7 +1050,7 @@ pub fn verify_hmac_sha256_with_key_id(
     if items.len() != 1 {
         return Err(StarError::WrongComponents);
     }
-    validate_signature_parameters(parameters, profile.tag(), "hmac-sha256", false)?;
+    validate_signature_parameters(parameters, profile.tag(), "hmac-sha256")?;
     if let Some(expected_key_id) = expected_key_id
         && let Some(actual) = parameter_string(parameters, "keyid")
         && actual != expected_key_id
@@ -1133,8 +1135,8 @@ pub fn verify_space_record_mac(
 /// # Errors
 ///
 /// Returns [`StarError::InvalidSignatureInput`] for an invalid label, a value
-/// that is not an `Atproto-Space-Credential` authorization, or a non-DID
-/// audience.
+/// that is not an `Atproto-Space-Credential` authorization (the scheme is
+/// matched case-insensitively), or a non-DID audience.
 pub fn sign_space_credential(
     authorization: &str,
     audience: &str,
@@ -1157,7 +1159,15 @@ pub fn sign_space_credential(
 /// Requires the exact covered components `("authorization"
 /// "atproto-space-audience")`, `tag="atproto-space-credential"`, and an `alg`
 /// parameter of `ecdsa-p256-sha256` when present. Both low-S and high-S ECDSA
-/// signatures are accepted, as the Space spec requires.
+/// signatures are accepted, as the Space spec requires. The authorization
+/// scheme is matched case-insensitively and must carry exactly one `token68`
+/// credential. Signature parameters the profile does not interpret are ignored,
+/// matching the proposal and the pinned upstream verifier.
+///
+/// When `expected_key_id` is present, a signature `keyid` must equal it; a
+/// missing optional `keyid` is accepted. When `expected_key_id` is absent, a
+/// present `keyid` is syntactically checked but not bound. Callers should pass
+/// the credential's `cnf.kid` here.
 ///
 /// This checks the HTTP signature only. The caller remains responsible for
 /// validating the credential JWT's issuer, subject, `cnf`, expiry, and
@@ -1167,13 +1177,15 @@ pub fn sign_space_credential(
 ///
 /// Returns [`StarError::MissingSignature`], [`StarError::WrongComponents`],
 /// [`StarError::UnsupportedAlgorithm`], [`StarError::InvalidSignatureParameters`],
-/// [`StarError::InvalidSignatureInput`], or [`StarError::SignatureMismatch`].
+/// [`StarError::InvalidSignatureInput`], [`StarError::KeyIdMismatch`], or
+/// [`StarError::SignatureMismatch`].
 pub fn verify_space_credential(
     signature_input: &str,
     signature: &str,
     authorization: &str,
     audience: &str,
     verifying_key: &VerifyingKey,
+    expected_key_id: Option<&str>,
 ) -> Result<(), StarError> {
     validate_credential_inputs(authorization, audience)?;
     let input = sf::parse_dictionary(signature_input.as_bytes())?;
@@ -1184,12 +1196,13 @@ pub fn verify_space_credential(
     if items.len() != 2 {
         return Err(StarError::WrongComponents);
     }
-    validate_signature_parameters(
-        parameters,
-        "atproto-space-credential",
-        "ecdsa-p256-sha256",
-        true,
-    )?;
+    validate_signature_parameters(parameters, "atproto-space-credential", "ecdsa-p256-sha256")?;
+    if let Some(expected_key_id) = expected_key_id
+        && let Some(actual) = parameter_string(parameters, "keyid")
+        && actual != expected_key_id
+    {
+        return Err(StarError::KeyIdMismatch);
+    }
     let base = credential_signature_base(member, authorization, audience)?;
     let signatures = sf::parse_dictionary(signature.as_bytes())?;
     let bytes = signature_bytes(&signatures, label)?;
@@ -1755,8 +1768,10 @@ fn select_signature<'a>(
 ) -> Result<(&'a str, &'a sf::Member), StarError> {
     let mut selected = None;
     for (label, member) in &dictionary.members {
+        // RFC 9421 signatures are inner lists. Other dictionary members are
+        // unrelated fields and are ignored, matching the pinned verifier.
         let sf::Member::InnerList(_, parameters) = member else {
-            return Err(StarError::InvalidSignatureInput);
+            continue;
         };
         if parameter_string(parameters, "tag") == Some(tag) {
             if selected.is_some() {
@@ -1785,12 +1800,16 @@ fn signature_bytes<'a>(dictionary: &'a sf::Dictionary, label: &str) -> Result<&'
     Err(StarError::MissingSignature)
 }
 
-/// Validates signature parameters for a profile.
+/// Validates the interpreted signature parameters for a profile.
+///
+/// RFC 9421 parameters that the profile does not interpret, such as `created`,
+/// `expires`, `nonce`, and vendor extensions, are covered by the signature but
+/// ignored here. The pinned verifier does the same; a caller must not attach
+/// security meaning to them.
 fn validate_signature_parameters(
     parameters: &[(String, sf::BareItem)],
     tag: &str,
     algorithm: &str,
-    allow_credential_parameters: bool,
 ) -> Result<(), StarError> {
     for (name, value) in parameters {
         match name.as_str() {
@@ -1808,22 +1827,10 @@ fn validate_signature_parameters(
                     return Err(StarError::UnsupportedAlgorithm);
                 }
             }
-            "keyid" => {
-                if value.as_string().is_none() {
-                    return Err(StarError::InvalidSignatureParameters);
-                }
+            "keyid" if value.as_string().is_none() => {
+                return Err(StarError::InvalidSignatureParameters);
             }
-            "nonce" if allow_credential_parameters => {
-                if value.as_string().is_none() {
-                    return Err(StarError::InvalidSignatureParameters);
-                }
-            }
-            "created" | "expires" if allow_credential_parameters => {
-                if value.as_integer().is_none() {
-                    return Err(StarError::InvalidSignatureParameters);
-                }
-            }
-            _ => return Err(StarError::InvalidSignatureParameters),
+            _ => {}
         }
     }
     Ok(())
@@ -1845,14 +1852,47 @@ fn has_only_sf_parameter(item: &sf::Item) -> bool {
 }
 
 /// Validates an `Atproto-Space-Credential` authorization and DID audience.
+///
+/// The scheme is compared case-insensitively as RFC 9110 requires, and the
+/// credentials are exactly one `token68` value. The signed `Authorization`
+/// field value is not normalized; the caller passes the exact received value to
+/// the signature base.
 fn validate_credential_inputs(authorization: &str, audience: &str) -> Result<(), StarError> {
-    let token = authorization
-        .strip_prefix("Atproto-Space-Credential ")
+    if !is_valid_did(audience) {
+        return Err(StarError::InvalidSignatureInput);
+    }
+    if authorization
+        .bytes()
+        .any(|byte| (byte.is_ascii_control() && byte != b'\t') || byte >= 0x7F)
+    {
+        return Err(StarError::InvalidSignatureInput);
+    }
+    let trimmed = authorization.trim_matches([' ', '\t']);
+    let (scheme, credentials) = trimmed
+        .split_once([' ', '\t'])
         .ok_or(StarError::InvalidSignatureInput)?;
-    if token.is_empty() || !is_valid_did(audience) {
+    if !scheme.eq_ignore_ascii_case("Atproto-Space-Credential") {
+        return Err(StarError::InvalidSignatureInput);
+    }
+    let token = credentials.trim_matches([' ', '\t']);
+    if !is_token68(token) {
         return Err(StarError::InvalidSignatureInput);
     }
     Ok(())
+}
+
+/// Returns true for an RFC 7235 `token68` value.
+fn is_token68(value: &str) -> bool {
+    let body = value.trim_end_matches('=');
+    if body.is_empty() {
+        return false;
+    }
+    if !body.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+    }) {
+        return false;
+    }
+    value[body.len()..].bytes().all(|byte| byte == b'=')
 }
 
 /// Trims OWS and rejects control or non-ASCII bytes in a field value.
