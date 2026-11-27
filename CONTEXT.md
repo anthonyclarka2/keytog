@@ -304,6 +304,12 @@ chunked authenticated containers).
   and the vault config is written last. A later adapter, record, or config
   failure leaves no active config but preserves usable device keys and recovery
   shares instead of stranding records without keys.
+- Phase 5 Space policy readback (#82): `createSpace` is treated as a
+  reference-only acknowledgement; creation then reads `getSpace` and validates
+  the applied private profile before returning success. Every mutating Space
+  operation re-reads and validates the effective policy, so a host-side policy
+  change invalidates the next write; there is no indefinite authorization
+  cache.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key

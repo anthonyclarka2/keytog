@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use data_encoding::{BASE64, BASE64URL_NOPAD};
 use keytog_atproto::{
-    DpopKey, KEEP_SPACE_TYPE, MemoryAdapter, PdsAuth, ResponseLimits, SpaceConfig, SpaceMember,
-    SpacePdsAdapter, SpacePolicy, StorageAdapter, StorageError, StoreRevision,
-    TransferVerifyContext, sync_replica,
+    CASTLE_SPACE_TYPE, DpopKey, KEEP_SPACE_TYPE, MemoryAdapter, PdsAuth, ResponseLimits,
+    SpaceConfig, SpaceMember, SpacePdsAdapter, SpacePolicy, StorageAdapter, StorageError,
+    StoreRevision, TransferVerifyContext, sync_replica,
 };
 use keytog_core::backup::BackupLimits;
 use p256::ecdsa::signature::Verifier;
@@ -193,6 +193,16 @@ async fn create_space_sends_the_personalspace_policy() {
             "policy": {"$type": "com.atproto.personalspace.policy"},
         })))
         .respond_with(ok(json!({"space": KEEP_REF})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.space.getSpace"))
+        .and(query_param("space", KEEP_REF))
+        .respond_with(ok(json!({
+            "space": KEEP_REF,
+            "policy": {"$type": "com.atproto.personalspace.policy"},
+        })))
         .expect(1)
         .mount(&server)
         .await;
@@ -1093,4 +1103,80 @@ async fn live_space_probe() {
     let info = adapter.get_space().await.expect("get space");
     assert_eq!(info.space, space_ref);
     let _ = std::fs::remove_file(&lock);
+}
+
+#[tokio::test]
+async fn create_space_rejects_a_different_effective_policy() {
+    let server = MockServer::start().await;
+    let temp = TempDir::new();
+    let adapter = adapter(&server, SPACE_REF, &temp.lock_path()).await;
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.space.createSpace"))
+        .respond_with(ok(json!({"space": SPACE_REF})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.space.getSpace"))
+        .and(query_param("space", SPACE_REF))
+        .respond_with(ok(json!({
+            "space": SPACE_REF,
+            "policy": {
+                "$type": "com.atproto.memberspace.policy",
+                "publicRead": true,
+                "publicWrite": false,
+                "publishPolicy": false,
+                "publishMembers": false,
+            },
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let error = adapter
+        .create_space(CASTLE_SPACE_TYPE, Some("self"), &SpacePolicy::castle())
+        .await
+        .expect_err("the effective policy is public");
+    assert!(matches!(error, StorageError::UnsupportedPolicy));
+}
+
+#[tokio::test]
+async fn a_policy_change_invalidates_the_next_write() {
+    let server = MockServer::start().await;
+    let temp = TempDir::new();
+    let adapter = adapter(&server, SPACE_REF, &temp.lock_path()).await;
+    mount_members_policy(&server, SPACE_REF).await;
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.space.clearRecords"))
+        .respond_with(ok(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    adapter
+        .clear_records()
+        .await
+        .expect("private policy permits writes");
+
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.space.getSpace"))
+        .and(query_param("space", SPACE_REF))
+        .respond_with(ok(json!({
+            "space": SPACE_REF,
+            "policy": {
+                "$type": "com.atproto.memberspace.policy",
+                "publicRead": true,
+                "publicWrite": false,
+                "publishPolicy": false,
+                "publishMembers": false,
+            },
+        })))
+        .mount(&server)
+        .await;
+
+    let error = adapter
+        .clear_records()
+        .await
+        .expect_err("a host-side policy change must invalidate the next write");
+    assert!(matches!(error, StorageError::UnsupportedPolicy));
 }
