@@ -15,7 +15,7 @@ CLI reads and writes a local replica for Town, Castle, and Keep; PDS and Space
 publication paths exist in `keytog-atproto` but are not wired through those zone
 commands. Known-answer tests (KATs) show format compatibility with the named
 references; they do not prove the absence of implementation flaws. Live-profile
-and follow-up gaps are tracked in issues #101–#107.
+and follow-up gaps are tracked in issues #101–#105; #106 and #107 are addressed.
 
 ## Production readiness
 
@@ -167,6 +167,21 @@ bounty.
   `K-256` (`0xe7`) repository key returns `UnsupportedRepoKeyCurve` while
   `k256 0.13` remains blocked by RUSTSEC-2026-0387; those exports stay
   unverified.
+- `S3ReplicaAdapter` coordinates writers with a bounded `lease.json` before any
+  journal claim. The default lease TTL is 30 seconds and the maximum clock skew
+  is 5 seconds; a lease is active until `expiresAt + max_skew`. An active lease
+  makes `open()` and mutations fail `Conflict` without rolling back or deleting
+  anything. An absent or expired lease is taken over with a strictly higher
+  fencing token, persisted in `replica.json` so its ETag changes. Commit and
+  rollback revalidate the owner, expiry, and token; long batches refresh by
+  conditional `If-Match` and abort before the next record write if refresh
+  fails. Recovery rewrites the journal under the takeover token and deletes it
+  conditionally, so a stale writer cannot commit, roll back, or delete the new
+  journal. S3 has no cross-object transaction: a non-cooperating process that
+  ignores the lease can still race the interval between a lease check and the
+  following conditional write. The lease owner token is random and redacted from
+  `Debug`; it is not a secret and grants no authority without the S3
+  credentials.
 - Backup and restore write only to an empty destination and stage blobs before
   records. A manifest is an inventory, not a completeness or freshness proof:
   the caller must pin the vault, repository, namespace, trust pins, and sample
@@ -252,9 +267,6 @@ choices.
   #105.
 - **OAuth fuzz seam.** Only Space policy/member JSON is fuzzed; the private
   token-response parser has no public seam for the fuzz target. See #106.
-- **S3 open-versus-writer lease.** A second process that calls `open()` while
-  another process is mid-batch cannot distinguish a live journal from a crashed
-  one. The contract is single-writer per prefix. See #107.
 
 ## Dependency policy
 

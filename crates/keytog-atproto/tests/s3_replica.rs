@@ -8,11 +8,14 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use keytog_atproto::local::LocalReplicaAdapter;
-use keytog_atproto::s3::{S3Limits, S3ReplicaAdapter, S3ReplicaConfig, S3Timeouts};
+use keytog_atproto::s3::{
+    S3Clock, S3LeasePolicy, S3Limits, S3ReplicaAdapter, S3ReplicaConfig, S3Timeouts,
+};
 use keytog_atproto::{
     BlobRef, MemoryAdapter, StorageAdapter, StorageError, TransferVerifyContext, sync_replica,
 };
@@ -72,6 +75,29 @@ impl Drop for TestDir {
     }
 }
 
+#[derive(Debug)]
+struct ManualClock {
+    now: AtomicI64,
+}
+
+impl ManualClock {
+    fn new(now: i64) -> Self {
+        Self {
+            now: AtomicI64::new(now),
+        }
+    }
+
+    fn advance(&self, seconds: i64) {
+        self.now.fetch_add(seconds, Ordering::SeqCst);
+    }
+}
+
+impl S3Clock for ManualClock {
+    fn unix_seconds(&self) -> i64 {
+        self.now.load(Ordering::SeqCst)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct MockObject {
     body: Vec<u8>,
@@ -92,10 +118,14 @@ struct MockState {
     etag_counter: u64,
     log: Vec<LogEntry>,
     record_put_count: usize,
+    lease_put_count: usize,
     fail_record_put_at: Option<usize>,
+    fail_next_lease_put: bool,
     race_record_put_at: Option<usize>,
     race_next_record_put: bool,
     race_next_replica_put: bool,
+    advance_clock_at_record_put: Option<(usize, Arc<ManualClock>, i64, bool)>,
+    takeover_at_record_put: Option<(usize, Arc<ManualClock>, bool)>,
 }
 
 impl MockState {
@@ -176,6 +206,23 @@ impl MockS3 {
         self.lock().race_next_replica_put = true;
     }
 
+    fn advance_clock_at_record_put(
+        &self,
+        index: usize,
+        clock: Arc<ManualClock>,
+        seconds: i64,
+        fail_refresh: bool,
+    ) {
+        let mut state = self.lock();
+        state.advance_clock_at_record_put =
+            Some((state.record_put_count + index, clock, seconds, fail_refresh));
+    }
+
+    fn takeover_at_record_put(&self, index: usize, clock: Arc<ManualClock>, fail_put: bool) {
+        let mut state = self.lock();
+        state.takeover_at_record_put = Some((state.record_put_count + index, clock, fail_put));
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, MockState> {
         self.state.lock().expect("mock state")
     }
@@ -232,8 +279,38 @@ impl Respond for MockS3 {
                     state.put(key.to_string(), replica_body(99));
                     return s3_error(412, "PreconditionFailed");
                 }
+                if key.ends_with("/lease.json") {
+                    state.lease_put_count += 1;
+                    if state.fail_next_lease_put {
+                        state.fail_next_lease_put = false;
+                        return s3_error(500, "InternalError");
+                    }
+                }
                 if key.contains("/records/") {
                     state.record_put_count += 1;
+                    if let Some((index, clock, seconds, fail_refresh)) =
+                        state.advance_clock_at_record_put.take()
+                    {
+                        if index == state.record_put_count {
+                            clock.advance(seconds);
+                            if fail_refresh {
+                                state.fail_next_lease_put = true;
+                            }
+                        } else {
+                            state.advance_clock_at_record_put =
+                                Some((index, clock, seconds, fail_refresh));
+                        }
+                    }
+                    if let Some((index, clock, fail_put)) = state.takeover_at_record_put.take() {
+                        if index == state.record_put_count {
+                            simulate_takeover(&mut state, &clock);
+                            if fail_put {
+                                return s3_error(500, "InternalError");
+                            }
+                        } else {
+                            state.takeover_at_record_put = Some((index, clock, fail_put));
+                        }
+                    }
                     if state.race_record_put_at == Some(state.record_put_count) {
                         state.race_record_put_at = None;
                         state.put(
@@ -265,6 +342,28 @@ impl Respond for MockS3 {
             }
             _ => s3_error(405, "MethodNotAllowed"),
         }
+    }
+}
+
+fn simulate_takeover(state: &mut MockState, clock: &ManualClock) {
+    let now = clock.unix_seconds();
+    state.put(lease_key(), lease_body("other-owner", now + 60, 999));
+    if let Some(object) = state.objects.get(&replica_key()) {
+        let mut metadata: Value = serde_json::from_slice(&object.body).expect("replica json");
+        metadata["fencingToken"] = json!(999);
+        state.put(
+            replica_key(),
+            serde_json::to_vec(&metadata).expect("replica json"),
+        );
+    }
+    if let Some(object) = state.objects.get(&journal_key()) {
+        let mut journal: Value = serde_json::from_slice(&object.body).expect("journal json");
+        journal["leaseOwner"] = json!("other-owner");
+        journal["fencingToken"] = json!(999);
+        state.put(
+            journal_key(),
+            serde_json::to_vec(&journal).expect("journal json"),
+        );
     }
 }
 
@@ -386,6 +485,24 @@ fn config(server: &MockServer, dir: &TestDir) -> S3ReplicaConfig {
     .expect("config")
 }
 
+fn lease_config(server: &MockServer, dir: &TestDir, clock: Arc<ManualClock>) -> S3ReplicaConfig {
+    config(server, dir).with_lease_policy(
+        S3LeasePolicy::new(Duration::from_secs(30), Duration::from_secs(5))
+            .expect("lease policy")
+            .with_clock(clock),
+    )
+}
+
+async fn open_with_clock(
+    server: &MockServer,
+    dir: &TestDir,
+    clock: Arc<ManualClock>,
+) -> S3ReplicaAdapter {
+    S3ReplicaAdapter::open(lease_config(server, dir, clock))
+        .await
+        .expect("open")
+}
+
 async fn open(server: &MockServer, dir: &TestDir) -> S3ReplicaAdapter {
     S3ReplicaAdapter::open(config(server, dir))
         .await
@@ -398,6 +515,29 @@ fn replica_key() -> String {
 
 fn journal_key() -> String {
     format!("{PREFIX}/journal.json")
+}
+
+fn lease_key() -> String {
+    format!("{PREFIX}/lease.json")
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_secs()
+        .try_into()
+        .expect("unix seconds fit i64")
+}
+
+fn lease_body(owner: &str, expires_at: i64, fencing_token: u64) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "version": 1,
+        "owner": owner,
+        "expiresAt": expires_at,
+        "fencingToken": fencing_token,
+    }))
+    .expect("lease json")
 }
 
 fn record_key(collection: &str, rkey: &str) -> String {
@@ -430,12 +570,27 @@ fn record_body(value: &Value) -> Vec<u8> {
 }
 
 fn journal_body(base_revision: u64, operations: &[Value]) -> Vec<u8> {
-    serde_json::to_vec(&json!({
+    journal_body_with_lease(base_revision, operations, None, None)
+}
+
+fn journal_body_with_lease(
+    base_revision: u64,
+    operations: &[Value],
+    lease_owner: Option<&str>,
+    fencing_token: Option<u64>,
+) -> Vec<u8> {
+    let mut journal = json!({
         "version": 1,
         "baseRevision": base_revision,
         "operations": operations,
-    }))
-    .expect("journal json")
+    });
+    if let Some(owner) = lease_owner {
+        journal["leaseOwner"] = json!(owner);
+    }
+    if let Some(token) = fencing_token {
+        journal["fencingToken"] = json!(token);
+    }
+    serde_json::to_vec(&journal).expect("journal json")
 }
 
 fn journal_operation(
@@ -743,6 +898,429 @@ async fn open_rolls_back_batch_record_writes_before_the_replica_commit() {
 }
 
 #[tokio::test]
+async fn active_lease_blocks_open_recovery_and_leaves_the_journal_untouched() {
+    let (server, mock, dir) = setup().await;
+    let old = json!({"$type": COLLECTION, "value": "old"});
+    let new = json!({"$type": COLLECTION, "value": "new"});
+    mock.seed(&replica_key(), replica_body(0));
+    mock.seed(&record_key(COLLECTION, "item"), record_body(&new));
+    mock.seed(
+        &journal_key(),
+        journal_body(
+            0,
+            &[journal_operation(
+                COLLECTION,
+                "item",
+                Some(&old),
+                Some(&new),
+            )],
+        ),
+    );
+    mock.seed(&lease_key(), lease_body("active-owner", unix_now() + 60, 1));
+
+    let error = S3ReplicaAdapter::open(config(&server, &dir))
+        .await
+        .expect_err("active lease blocks recovery");
+    assert!(matches!(error, StorageError::Conflict));
+    assert!(mock.exists(&journal_key()), "journal must survive");
+    let stored: Value = serde_json::from_slice(
+        &mock
+            .body(&record_key(COLLECTION, "item"))
+            .expect("record survives"),
+    )
+    .expect("json");
+    assert_eq!(stored["value"], new);
+    let metadata: Value =
+        serde_json::from_slice(&mock.body(&replica_key()).expect("metadata")).expect("json");
+    assert_eq!(metadata["revision"], 0);
+    assert!(
+        mock.log()
+            .iter()
+            .all(|entry| entry.method == "GET" || entry.method == "HEAD"),
+        "an active lease must not trigger a write"
+    );
+}
+
+#[tokio::test]
+async fn active_lease_blocks_mutations_before_journal_or_record_writes() {
+    let (server, mock, dir) = setup().await;
+    let adapter = open(&server, &dir).await;
+    mock.seed(&lease_key(), lease_body("active-owner", unix_now() + 60, 9));
+    mock.clear_log();
+
+    let error = adapter
+        .create_record(COLLECTION, "blocked", &json!({"$type": COLLECTION}))
+        .await
+        .expect_err("active lease blocks mutation");
+    assert!(matches!(error, StorageError::Conflict));
+    assert!(!mock.exists(&journal_key()));
+    assert!(!mock.exists(&record_key(COLLECTION, "blocked")));
+    assert!(
+        mock.log()
+            .iter()
+            .all(|entry| entry.method == "GET" || entry.method == "HEAD"),
+        "the losing writer must not mutate before the lease check"
+    );
+}
+
+#[tokio::test]
+async fn expired_lease_allows_takeover_and_journal_recovery() {
+    let (server, mock, dir) = setup().await;
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let old = json!({"$type": COLLECTION, "value": "old"});
+    let new = json!({"$type": COLLECTION, "value": "new"});
+    mock.seed(&replica_key(), replica_body(0));
+    mock.seed(&record_key(COLLECTION, "item"), record_body(&new));
+    mock.seed(
+        &journal_key(),
+        journal_body(
+            0,
+            &[journal_operation(
+                COLLECTION,
+                "item",
+                Some(&old),
+                Some(&new),
+            )],
+        ),
+    );
+    mock.seed(&lease_key(), lease_body("expired-owner", 1_000_000 - 10, 7));
+
+    let adapter = open_with_clock(&server, &dir, Arc::clone(&clock)).await;
+    assert_eq!(
+        adapter
+            .get_record(COLLECTION, "item")
+            .await
+            .expect("get")
+            .expect("restored")
+            .value,
+        old
+    );
+    assert!(!mock.exists(&journal_key()));
+    assert!(!mock.exists(&lease_key()));
+    let metadata: Value =
+        serde_json::from_slice(&mock.body(&replica_key()).expect("metadata")).expect("json");
+    assert_eq!(metadata["revision"], 0);
+    assert_eq!(metadata["fencingToken"], 8);
+}
+
+#[tokio::test]
+async fn lease_clock_skew_boundary_is_deterministic() {
+    let clock = Arc::new(ManualClock::new(1_000_000));
+
+    // Active until expiresAt + 5s; one second inside the boundary still blocks.
+    let (server, mock, dir) = setup().await;
+    let old = json!({"$type": COLLECTION, "value": "old"});
+    let new = json!({"$type": COLLECTION, "value": "new"});
+    mock.seed(&replica_key(), replica_body(0));
+    mock.seed(&record_key(COLLECTION, "item"), record_body(&new));
+    mock.seed(
+        &journal_key(),
+        journal_body(
+            0,
+            &[journal_operation(
+                COLLECTION,
+                "item",
+                Some(&old),
+                Some(&new),
+            )],
+        ),
+    );
+    mock.seed(&lease_key(), lease_body("inside-skew", 999_996, 1));
+    assert!(matches!(
+        S3ReplicaAdapter::open(lease_config(&server, &dir, Arc::clone(&clock))).await,
+        Err(StorageError::Conflict)
+    ));
+    assert!(mock.exists(&journal_key()));
+
+    // At exactly expiresAt + skew the lease is expired and recovery is allowed.
+    let (server, mock, dir) = setup().await;
+    mock.seed(&replica_key(), replica_body(0));
+    mock.seed(&record_key(COLLECTION, "item"), record_body(&new));
+    mock.seed(
+        &journal_key(),
+        journal_body(
+            0,
+            &[journal_operation(
+                COLLECTION,
+                "item",
+                Some(&old),
+                Some(&new),
+            )],
+        ),
+    );
+    mock.seed(&lease_key(), lease_body("at-skew", 999_995, 1));
+    open_with_clock(&server, &dir, Arc::clone(&clock)).await;
+    assert!(!mock.exists(&journal_key()));
+    assert!(!mock.exists(&lease_key()));
+}
+
+#[tokio::test]
+async fn malformed_lease_objects_fail_closed_without_recovery() {
+    let (server, mock, dir) = setup().await;
+    let old = json!({"$type": COLLECTION, "value": "old"});
+    let new = json!({"$type": COLLECTION, "value": "new"});
+    mock.seed(&replica_key(), replica_body(0));
+    mock.seed(&record_key(COLLECTION, "item"), record_body(&new));
+    mock.seed(
+        &journal_key(),
+        journal_body(
+            0,
+            &[journal_operation(
+                COLLECTION,
+                "item",
+                Some(&old),
+                Some(&new),
+            )],
+        ),
+    );
+    let now = unix_now();
+    for body in [
+        b"{not-json".to_vec(),
+        lease_body("", now + 60, 1),
+        lease_body("owner", now + 60, 0),
+        lease_body("owner", 0, 1),
+    ] {
+        mock.seed(&lease_key(), body);
+        assert!(matches!(
+            S3ReplicaAdapter::open(config(&server, &dir)).await,
+            Err(StorageError::MalformedArchive)
+        ));
+        assert!(mock.exists(&journal_key()));
+        let stored: Value = serde_json::from_slice(
+            &mock
+                .body(&record_key(COLLECTION, "item"))
+                .expect("record survives"),
+        )
+        .expect("json");
+        assert_eq!(stored["value"], new);
+    }
+}
+
+#[tokio::test]
+async fn journal_fencing_token_newer_than_the_lease_fails_closed() {
+    let (server, mock, dir) = setup().await;
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let old = json!({"$type": COLLECTION, "value": "old"});
+    let new = json!({"$type": COLLECTION, "value": "new"});
+    mock.seed(&replica_key(), replica_body(0));
+    mock.seed(&record_key(COLLECTION, "item"), record_body(&new));
+    mock.seed(
+        &journal_key(),
+        journal_body_with_lease(
+            0,
+            &[journal_operation(
+                COLLECTION,
+                "item",
+                Some(&old),
+                Some(&new),
+            )],
+            Some("newer-writer"),
+            Some(100),
+        ),
+    );
+    mock.seed(&lease_key(), lease_body("expired-owner", 999_000, 5));
+
+    assert!(matches!(
+        S3ReplicaAdapter::open(lease_config(&server, &dir, clock)).await,
+        Err(StorageError::MalformedArchive)
+    ));
+    assert!(mock.exists(&journal_key()));
+    let stored: Value = serde_json::from_slice(
+        &mock
+            .body(&record_key(COLLECTION, "item"))
+            .expect("record survives"),
+    )
+    .expect("json");
+    assert_eq!(stored["value"], new);
+}
+
+#[tokio::test]
+async fn lease_is_released_after_success_and_a_rolled_back_failure() {
+    let (server, mock, dir) = setup().await;
+    let adapter = open(&server, &dir).await;
+    adapter
+        .create_record(COLLECTION, "seed", &json!({"$type": COLLECTION}))
+        .await
+        .expect("create");
+    assert!(!mock.exists(&lease_key()), "success releases the lease");
+    let revision = revision_number(
+        &adapter
+            .repo_revision()
+            .await
+            .expect("revision")
+            .expect("supported"),
+    );
+
+    mock.fail_record_put_at(1);
+    let error = adapter
+        .apply_writes(&[keytog_atproto::RecordWrite::Create {
+            collection: COLLECTION.to_string(),
+            rkey: "failed".to_string(),
+            value: json!({"$type": COLLECTION}),
+        }])
+        .await
+        .expect_err("injected failure");
+    assert!(matches!(error, StorageError::Xrpc { status: 500, .. }));
+    assert!(!mock.exists(&lease_key()), "rollback releases the lease");
+    assert!(!mock.exists(&journal_key()));
+    assert_eq!(
+        revision_number(
+            &adapter
+                .repo_revision()
+                .await
+                .expect("revision")
+                .expect("supported")
+        ),
+        revision
+    );
+
+    let next = open(&server, &dir).await;
+    next.create_record(COLLECTION, "after", &json!({"$type": COLLECTION}))
+        .await
+        .expect("released lease does not block the next writer");
+}
+
+#[tokio::test]
+async fn refreshed_lease_allows_a_long_batch_to_complete() {
+    let (server, mock, dir) = setup().await;
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let adapter = open_with_clock(&server, &dir, Arc::clone(&clock)).await;
+    mock.advance_clock_at_record_put(1, Arc::clone(&clock), 25, false);
+
+    adapter
+        .apply_writes(&[
+            keytog_atproto::RecordWrite::Create {
+                collection: COLLECTION.to_string(),
+                rkey: "first".to_string(),
+                value: json!({"$type": COLLECTION, "value": "first"}),
+            },
+            keytog_atproto::RecordWrite::Create {
+                collection: COLLECTION.to_string(),
+                rkey: "second".to_string(),
+                value: json!({"$type": COLLECTION, "value": "second"}),
+            },
+        ])
+        .await
+        .expect("refreshed batch");
+
+    assert!(!mock.exists(&journal_key()));
+    assert!(!mock.exists(&lease_key()));
+    let refreshed = mock
+        .log()
+        .into_iter()
+        .find(|entry| {
+            entry.method == "PUT" && entry.path.ends_with("/lease.json") && entry.if_match.is_some()
+        })
+        .expect("lease refresh used a conditional write");
+    assert!(refreshed.if_match.is_some());
+    assert_eq!(clock.unix_seconds(), 1_000_025);
+}
+
+#[tokio::test]
+async fn failed_lease_refresh_aborts_before_commit_and_leaves_the_journal() {
+    let (server, mock, dir) = setup().await;
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let adapter = open_with_clock(&server, &dir, Arc::clone(&clock)).await;
+    mock.advance_clock_at_record_put(1, Arc::clone(&clock), 25, true);
+
+    let error = adapter
+        .apply_writes(&[
+            keytog_atproto::RecordWrite::Create {
+                collection: COLLECTION.to_string(),
+                rkey: "first".to_string(),
+                value: json!({"$type": COLLECTION, "value": "first"}),
+            },
+            keytog_atproto::RecordWrite::Create {
+                collection: COLLECTION.to_string(),
+                rkey: "second".to_string(),
+                value: json!({"$type": COLLECTION, "value": "second"}),
+            },
+        ])
+        .await
+        .expect_err("refresh failure");
+    assert!(matches!(error, StorageError::Xrpc { status: 500, .. }));
+    assert!(mock.exists(&journal_key()), "journal remains for recovery");
+    assert!(
+        !mock.exists(&lease_key()),
+        "failed refresh releases the lease"
+    );
+    let metadata: Value =
+        serde_json::from_slice(&mock.body(&replica_key()).expect("metadata")).expect("json");
+    assert_eq!(metadata["revision"], 0);
+    assert!(
+        mock.exists(&record_key(COLLECTION, "first")),
+        "first record write landed before the failed refresh"
+    );
+    assert!(!mock.exists(&record_key(COLLECTION, "second")));
+
+    let recovered = open_with_clock(&server, &dir, Arc::clone(&clock)).await;
+    assert!(
+        recovered
+            .get_record(COLLECTION, "first")
+            .await
+            .expect("get")
+            .is_none()
+    );
+    assert!(!mock.exists(&journal_key()));
+}
+
+#[tokio::test]
+async fn takeover_fences_a_stale_commit() {
+    let (server, mock, dir) = setup().await;
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let adapter = open_with_clock(&server, &dir, Arc::clone(&clock)).await;
+    mock.takeover_at_record_put(1, Arc::clone(&clock), false);
+
+    let error = adapter
+        .apply_writes(&[keytog_atproto::RecordWrite::Create {
+            collection: COLLECTION.to_string(),
+            rkey: "stale".to_string(),
+            value: json!({"$type": COLLECTION, "value": "stale"}),
+        }])
+        .await
+        .expect_err("takeover fences the commit");
+    assert!(matches!(error, StorageError::Conflict));
+    assert!(mock.exists(&journal_key()), "new journal survives");
+    let journal: Value =
+        serde_json::from_slice(&mock.body(&journal_key()).expect("journal")).expect("json");
+    assert_eq!(journal["leaseOwner"], "other-owner");
+    assert_eq!(journal["fencingToken"], 999);
+    let metadata: Value =
+        serde_json::from_slice(&mock.body(&replica_key()).expect("metadata")).expect("json");
+    assert_eq!(metadata["revision"], 0, "stale commit must not advance");
+    assert_eq!(metadata["fencingToken"], 999);
+}
+
+#[tokio::test]
+async fn takeover_fences_a_stale_rollback() {
+    let (server, mock, dir) = setup().await;
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let adapter = open_with_clock(&server, &dir, Arc::clone(&clock)).await;
+    mock.takeover_at_record_put(1, Arc::clone(&clock), true);
+
+    let error = adapter
+        .apply_writes(&[keytog_atproto::RecordWrite::Create {
+            collection: COLLECTION.to_string(),
+            rkey: "stale".to_string(),
+            value: json!({"$type": COLLECTION, "value": "stale"}),
+        }])
+        .await
+        .expect_err("takeover fences the rollback");
+    assert!(matches!(error, StorageError::Conflict));
+    assert!(
+        mock.exists(&journal_key()),
+        "stale rollback keeps the journal"
+    );
+    let journal: Value =
+        serde_json::from_slice(&mock.body(&journal_key()).expect("journal")).expect("json");
+    assert_eq!(journal["leaseOwner"], "other-owner");
+    assert_eq!(journal["fencingToken"], 999);
+    let metadata: Value =
+        serde_json::from_slice(&mock.body(&replica_key()).expect("metadata")).expect("json");
+    assert_eq!(metadata["revision"], 0);
+}
+
+#[tokio::test]
 async fn open_keeps_a_committed_batch_with_a_surviving_journal() {
     let (server, mock, dir) = setup().await;
     let old = json!({"$type": COLLECTION, "value": "old"});
@@ -917,6 +1495,10 @@ async fn rollback_stops_when_another_writer_commits_the_record() {
         S3ReplicaAdapter::open(config(&server, &dir)).await,
         Err(StorageError::Conflict)
     ));
+    assert!(
+        !mock.exists(&lease_key()),
+        "failed recovery releases its lease"
+    );
     let still_committed: Value = serde_json::from_slice(
         &mock
             .body(&record_key(COLLECTION, "keep"))

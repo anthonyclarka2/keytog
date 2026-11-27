@@ -4,7 +4,8 @@
 //! conditional-write recovery journal under `s3://<bucket>/<prefix>/`:
 //!
 //! ```text
-//! <prefix>/replica.json                       # {"formatVersion":1,...,"revision":N}
+//! <prefix>/replica.json                       # {"formatVersion":1,...,"revision":N,"fencingToken":T}
+//! <prefix>/lease.json                         # only while a writer owns the prefix
 //! <prefix>/journal.json                       # only while a batch is in flight
 //! <prefix>/records/<nsid>/<rkey>.json         # {"cid":"...","value":{...}}
 //! <prefix>/blobs/<raw-cid>                    # raw ciphertext bytes
@@ -17,14 +18,14 @@
 //! journal's operation publish, record updates/deletes, and `replica.json`
 //! commits.
 //!
-//! A mutation claims an empty journal, re-reads `replica.json` to reject a
-//! stale base, publishes its operations with `If-Match`, applies conditional
-//! record writes, commits `replica.json`, and deletes the journal. The journal
-//! records each operation's pre-image (`old` plus `oldEtag`) and the CID it
-//! wrote (`newCid`), so rollback and open recovery only restore or delete an
-//! object that is still the version the operation produced; anything else
-//! belongs to another writer and fails with [`StorageError::Conflict`] while
-//! leaving the journal in place.
+//! A mutation acquires `lease.json`, re-reads `replica.json` to reject a stale
+//! base, claims an empty journal, publishes its operations with `If-Match`,
+//! applies conditional record writes, commits `replica.json`, deletes the
+//! journal, and releases the lease. The journal records each operation's
+//! pre-image (`old` plus `oldEtag`) and the CID it wrote (`newCid`), so rollback
+//! and open recovery only restore or delete an object that is still the version
+//! the operation produced; anything else belongs to another writer and fails
+//! with [`StorageError::Conflict`] while leaving the journal in place.
 //!
 //! # Pagination contract
 //!
@@ -37,33 +38,54 @@
 //! [`StorageError::ResourceLimit`]. Only `<Key>`, `<IsTruncated>`, and
 //! `<NextContinuationToken>` are parsed; the body is bounded before scanning.
 //!
-//! # Concurrency
+//! # Concurrency and fencing
 //!
 //! Every mutation — single-record create/put/delete and multi-record batches —
-//! first claims `journal.json` with `If-None-Match: "*"`, then writes its
-//! operations with `If-Match` before touching any record. A concurrent writer
-//! loses the claim and receives [`StorageError::Conflict`] before mutating
-//! anything. `replica.json` advances only as the commit step of the claimed
+//! first acquires `lease.json`. An absent or expired lease is taken over with a
+//! strictly higher fencing token; an active lease (`now < expiresAt + max_skew`)
+//! returns [`StorageError::Conflict`] before any mutation. The token is
+//! persisted in `replica.json`, so its ETag changes at takeover. The writer then
+//! claims `journal.json` with `If-None-Match: "*"` and publishes operations with
+//! `If-Match` before touching any record. A concurrent writer loses the lease or
+//! the claim and receives [`StorageError::Conflict`] before mutating anything.
+//!
+//! The default [`S3LeasePolicy`] uses a 30-second TTL and 5-second maximum
+//! clock skew. A lease is active until `expiresAt + max_skew`; a long batch
+//! refreshes it by conditional `If-Match` once a third of the TTL remains, so a
+//! failed refresh aborts before the next record write and leaves the journal
+//! for recovery. `replica.json` advances only as the commit step of the claimed
 //! journal, so `revision == baseRevision + 1` on recovery means that journal
 //! committed; any other surviving journal is rolled back.
 //!
-//! Reads (`get_record`, `list_records`, `repo_revision`) fail with
-//! [`StorageError::Conflict`] while a journal exists, checked before and after
-//! the data read, so a partially applied batch is never served as committed
-//! state. A surviving journal is reconciled at [`S3ReplicaAdapter::open`]
-//! before that instance serves reads or writes.
+//! A writer validates the lease owner, expiry, and persisted fencing token
+//! before commit, before rollback, and before each batch phase. A takeover
+//! changes the replica ETag, so a stale commit fails its `If-Match`; recovery
+//! also rewrites the journal under the takeover token, so a stale journal delete
+//! fails its `If-Match`. A stale writer therefore cannot commit, roll back, or
+//! delete a newer owner's journal. Reads (`get_record`, `list_records`,
+//! `repo_revision`) fail with [`StorageError::Conflict`] while a journal exists,
+//! checked before and after the data read, so a partially applied batch is
+//! never served as committed state.
 //!
-//! Opening a replica while another process is actively mid-mutation is outside
-//! the single-writer contract: recovery cannot distinguish a live claim from a
-//! crashed one. Run recovery only when no other writer is active. The
-//! conditional journal closes writer-versus-writer races, not
-//! recovery-versus-active-writer races.
+//! [`S3ReplicaAdapter::open`] acquires a recovery lease before rolling back a
+//! surviving journal. An active lease returns [`StorageError::Conflict`] without
+//! touching the journal or records; an expired or absent lease allows takeover.
+//! The recovery lease is released afterwards. Legacy `replica.json` objects
+//! without `fencingToken` and legacy journals without `leaseOwner`/`fencingToken`
+//! remain readable; missing tokens default to zero and are upgraded by the next
+//! takeover.
+//!
+//! S3 has no cross-object transaction. A non-cooperating process that ignores
+//! the lease can still race the interval between a lease check and the following
+//! conditional write; the lease closes races among cooperating adapters, not
+//! arbitrary clients. Live-provider behavior remains gated by issue #103.
 //!
 //! [`LocalReplicaAdapter`]: crate::local::LocalReplicaAdapter
 
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -91,6 +113,19 @@ pub const S3_REPLICA_FORMAT_VERSION: u64 = 1;
 
 /// Current S3 journal format version.
 pub const S3_JOURNAL_VERSION: u64 = 1;
+
+/// Current S3 lease format version.
+pub const S3_LEASE_FORMAT_VERSION: u64 = 1;
+
+/// Default lease lifetime used by [`S3LeasePolicy`].
+pub const S3_LEASE_TTL: Duration = Duration::from_secs(30);
+
+/// Default clock skew applied before a lease is considered expired.
+pub const S3_LEASE_MAX_SKEW: Duration = Duration::from_secs(5);
+
+/// Largest accepted lease owner token or lease body.
+const MAX_LEASE_OWNER_CHARS: usize = 128;
+const MAX_LEASE_BYTES: usize = 4 * 1024;
 
 /// Largest batch accepted by [`S3Limits`].
 ///
@@ -238,6 +273,128 @@ impl Default for S3Timeouts {
     }
 }
 
+/// Injectable clock for S3 lease expiry decisions.
+///
+/// Production code uses the system clock. Tests install a manual clock through
+/// [`S3LeasePolicy::with_clock`] so expiry and refresh boundaries are
+/// deterministic and never depend on sleeping.
+pub trait S3Clock: fmt::Debug + Send + Sync {
+    /// Returns the current Unix time in whole seconds.
+    fn unix_seconds(&self) -> i64;
+}
+
+#[derive(Debug, Default)]
+struct SystemClock;
+
+impl S3Clock for SystemClock {
+    fn unix_seconds(&self) -> i64 {
+        OffsetDateTime::now_utc().unix_timestamp()
+    }
+}
+
+/// Lease lifetime and clock-skew policy for [`S3ReplicaAdapter`].
+///
+/// A lease is active until `expiresAt + max_skew`; a takeover is allowed once
+/// the current clock reaches that boundary. The refresh margin is one third of
+/// the TTL, so a long batch renews the lease before it approaches expiry.
+#[derive(Clone)]
+pub struct S3LeasePolicy {
+    ttl: Duration,
+    max_skew: Duration,
+    clock: Arc<dyn S3Clock>,
+}
+
+impl S3LeasePolicy {
+    /// Smallest accepted lease TTL.
+    pub const MIN_TTL: Duration = Duration::from_secs(1);
+    /// Largest accepted lease TTL.
+    pub const MAX_TTL: Duration = Duration::from_secs(300);
+
+    /// Creates a lease policy using the system clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] when the TTL is outside one to 300
+    /// seconds, the skew exceeds the TTL, or either duration has sub-second
+    /// precision.
+    pub fn new(ttl: Duration, max_skew: Duration) -> Result<Self, StorageError> {
+        Self::validate(ttl, max_skew)?;
+        Ok(Self {
+            ttl,
+            max_skew,
+            clock: Arc::new(SystemClock),
+        })
+    }
+
+    /// Replaces the clock used for expiry decisions.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn S3Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Returns the lease lifetime.
+    #[must_use]
+    pub fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
+    /// Returns the maximum clock skew.
+    #[must_use]
+    pub fn max_skew(&self) -> Duration {
+        self.max_skew
+    }
+
+    fn validate(ttl: Duration, max_skew: Duration) -> Result<(), StorageError> {
+        if ttl < Self::MIN_TTL
+            || ttl > Self::MAX_TTL
+            || max_skew > ttl
+            || ttl.subsec_nanos() != 0
+            || max_skew.subsec_nanos() != 0
+        {
+            return Err(StorageError::Config("invalid S3 lease policy"));
+        }
+        Ok(())
+    }
+
+    fn ttl_seconds(&self) -> i64 {
+        i64::try_from(self.ttl.as_secs()).unwrap_or(i64::MAX)
+    }
+
+    fn skew_seconds(&self) -> i64 {
+        i64::try_from(self.max_skew.as_secs()).unwrap_or(i64::MAX)
+    }
+
+    fn refresh_margin_seconds(&self) -> i64 {
+        (self.ttl_seconds() / 3).max(1)
+    }
+
+    fn now(&self) -> i64 {
+        self.clock.unix_seconds()
+    }
+}
+
+impl Default for S3LeasePolicy {
+    fn default() -> Self {
+        Self {
+            ttl: S3_LEASE_TTL,
+            max_skew: S3_LEASE_MAX_SKEW,
+            clock: Arc::new(SystemClock),
+        }
+    }
+}
+
+impl fmt::Debug for S3LeasePolicy {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("S3LeasePolicy")
+            .field("ttl", &self.ttl)
+            .field("max_skew", &self.max_skew)
+            .field("clock", &self.clock)
+            .finish()
+    }
+}
+
 /// Configuration for one S3-compatible replica.
 ///
 /// `endpoint` is a scheme, host, and optional port with no path. Requests use
@@ -256,6 +413,7 @@ pub struct S3ReplicaConfig {
     vault_id: String,
     limits: S3Limits,
     timeouts: S3Timeouts,
+    lease: S3LeasePolicy,
 }
 
 impl S3ReplicaConfig {
@@ -295,6 +453,7 @@ impl S3ReplicaConfig {
             vault_id: vault_id.to_string(),
             limits: S3Limits::default(),
             timeouts: S3Timeouts::default(),
+            lease: S3LeasePolicy::default(),
         })
     }
 
@@ -309,6 +468,13 @@ impl S3ReplicaConfig {
     #[must_use]
     pub fn with_timeouts(mut self, timeouts: S3Timeouts) -> Self {
         self.timeouts = timeouts;
+        self
+    }
+
+    /// Sets the lease lifetime, clock-skew policy, and clock.
+    #[must_use]
+    pub fn with_lease_policy(mut self, lease: S3LeasePolicy) -> Self {
+        self.lease = lease;
         self
     }
 
@@ -364,6 +530,12 @@ impl S3ReplicaConfig {
     #[must_use]
     pub fn timeouts(&self) -> &S3Timeouts {
         &self.timeouts
+    }
+
+    /// Returns the lease policy.
+    #[must_use]
+    pub fn lease_policy(&self) -> &S3LeasePolicy {
+        &self.lease
     }
 }
 
@@ -583,6 +755,65 @@ struct ReplicaMetadata {
     #[serde(rename = "repositoryDid")]
     repository_did: String,
     revision: u64,
+    /// Last fencing token persisted by a lease owner. Older replicas omit it.
+    #[serde(rename = "fencingToken", default)]
+    fencing_token: u64,
+}
+
+/// A bounded lease object.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Lease {
+    version: u64,
+    owner: String,
+    #[serde(rename = "expiresAt")]
+    expires_at: i64,
+    #[serde(rename = "fencingToken")]
+    fencing_token: u64,
+    #[serde(
+        rename = "journalBaseRevision",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    journal_base_revision: Option<u64>,
+}
+
+impl Lease {
+    fn validate(&self) -> Result<(), StorageError> {
+        if self.version != S3_LEASE_FORMAT_VERSION
+            || !valid_lease_owner(&self.owner)
+            || self.expires_at <= 0
+            || self.fencing_token == 0
+        {
+            return Err(StorageError::MalformedArchive);
+        }
+        Ok(())
+    }
+
+    /// A lease is active until `expiresAt + max_skew`; equality is expired.
+    fn is_active(&self, now: i64, skew: i64) -> bool {
+        now < self.expires_at.saturating_add(skew)
+    }
+
+    fn is_expired(&self, now: i64, skew: i64) -> bool {
+        !self.is_active(now, skew)
+    }
+
+    fn needs_refresh(&self, now: i64, margin: i64) -> bool {
+        self.expires_at.saturating_sub(now) <= margin
+    }
+}
+
+impl fmt::Debug for Lease {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Lease")
+            .field("version", &self.version)
+            .field("owner", &"[redacted]")
+            .field("expires_at", &self.expires_at)
+            .field("fencing_token", &self.fencing_token)
+            .field("journal_base_revision", &self.journal_base_revision)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -603,6 +834,20 @@ struct Journal {
     #[serde(rename = "baseRevision")]
     base_revision: u64,
     operations: Vec<JournalOperation>,
+    /// Lease owner that published the operations. Absent in legacy journals.
+    #[serde(
+        rename = "leaseOwner",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    lease_owner: Option<String>,
+    /// Fencing token held by the publisher. Absent in legacy journals.
+    #[serde(
+        rename = "fencingToken",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    fencing_token: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -639,6 +884,19 @@ struct PreparedWrite {
 struct JournalSession {
     replica: ReplicaState,
     etag: String,
+    lease: LeaseSession,
+}
+
+/// One held lease and its current object ETag.
+struct LeaseSession {
+    lease: Lease,
+    etag: String,
+}
+
+impl LeaseSession {
+    fn token(&self) -> u64 {
+        self.lease.fencing_token
+    }
 }
 
 /// One parsed ListObjectsV2 page.
@@ -650,10 +908,12 @@ struct ListPage {
 
 /// An S3-compatible replica bound to one repository DID and vault.
 ///
-/// Opens with [`S3ReplicaAdapter::open`], which creates or validates
-/// `replica.json` and rolls back any surviving `journal.json` before serving
-/// reads or writes. One instance serializes its own operations; see the module
-/// documentation for the cross-process batch-writer constraint.
+/// Opens with [`S3ReplicaAdapter::open`], which takes a lease, creates or
+/// validates `replica.json`, and rolls back any surviving `journal.json` before
+/// serving reads or writes. One instance serializes its own operations; the
+/// per-prefix lease and fencing token coordinate cooperating cross-process
+/// writers. See the module documentation for the residual non-cooperating
+/// writer window.
 pub struct S3ReplicaAdapter {
     config: S3ReplicaConfig,
     client: reqwest::Client,
@@ -674,15 +934,21 @@ impl fmt::Debug for S3ReplicaAdapter {
 }
 
 impl S3ReplicaAdapter {
-    /// Opens or creates the replica and recovers any surviving journal.
+    /// Opens or creates the replica and recovers any surviving journal under a
+    /// lease.
+    ///
+    /// An active lease returns [`StorageError::Conflict`] without touching the
+    /// journal or records. An absent or expired lease is taken over with a
+    /// strictly higher fencing token.
     ///
     /// # Errors
     ///
     /// Returns [`StorageError::Config`] for a configuration or identity
     /// mismatch, [`StorageError::InvalidPath`] for an unsafe credentials file,
-    /// [`StorageError::MalformedArchive`] for malformed metadata or journal
-    /// JSON, and [`StorageError::Auth`] or [`StorageError::Http`] for a failed
-    /// S3 request.
+    /// [`StorageError::MalformedArchive`] for malformed metadata, lease, or
+    /// journal JSON, [`StorageError::Conflict`] for an active lease or a
+    /// conflicting recovery, and [`StorageError::Auth`] or
+    /// [`StorageError::Http`] for a failed S3 request.
     pub async fn open(config: S3ReplicaConfig) -> Result<Self, StorageError> {
         config.limits.validate()?;
         let credentials = read_credentials(&config.credentials_file).await?;
@@ -699,8 +965,15 @@ impl S3ReplicaAdapter {
             signer,
             lock: Mutex::new(()),
         };
-        adapter.ensure_metadata().await?;
-        adapter.recover_journal().await?;
+        let replica = adapter.read_replica_checked().await?;
+        let mut lease = adapter.acquire_lease(replica.as_ref()).await?;
+        let result = async {
+            adapter.ensure_metadata(lease.token()).await?;
+            adapter.recover_journal(&mut lease).await
+        }
+        .await;
+        let _ = adapter.release_lease(&lease).await;
+        result?;
         Ok(adapter)
     }
 
@@ -855,15 +1128,22 @@ impl S3ReplicaAdapter {
         Ok(())
     }
 
-    async fn ensure_metadata(&self) -> Result<(), StorageError> {
-        if self.read_replica_checked().await?.is_some() {
-            return Ok(());
+    async fn ensure_metadata(&self, fencing_token: u64) -> Result<(), StorageError> {
+        if let Some(state) = self.read_replica_checked().await? {
+            if state.metadata.fencing_token == fencing_token {
+                return Ok(());
+            }
+            if state.metadata.fencing_token > fencing_token {
+                return Err(StorageError::Conflict);
+            }
+            return self.persist_fence(&state, fencing_token).await;
         }
         let metadata = ReplicaMetadata {
             format_version: S3_REPLICA_FORMAT_VERSION,
             vault_id: self.config.vault_id.clone(),
             repository_did: self.config.repository_did.clone(),
             revision: 0,
+            fencing_token,
         };
         let body = serde_json::to_vec(&metadata)?;
         let response = self
@@ -879,17 +1159,227 @@ impl S3ReplicaAdapter {
             200..=299 => Ok(()),
             412 => {
                 // Another writer created the metadata between our read and
-                // conditional PUT; accept it only if it validates.
-                self.read_replica_checked()
+                // conditional PUT; accept it only under the same fence.
+                let state = self
+                    .read_replica_checked()
                     .await?
-                    .map(|_| ())
-                    .ok_or(StorageError::MalformedArchive)
+                    .ok_or(StorageError::MalformedArchive)?;
+                if state.metadata.fencing_token == fencing_token {
+                    Ok(())
+                } else if state.metadata.fencing_token < fencing_token {
+                    self.persist_fence(&state, fencing_token).await
+                } else {
+                    Err(StorageError::Conflict)
+                }
             }
             status => Err(status_error(status)),
         }
     }
 
-    async fn recover_journal(&self) -> Result<(), StorageError> {
+    async fn persist_fence(
+        &self,
+        state: &ReplicaState,
+        fencing_token: u64,
+    ) -> Result<(), StorageError> {
+        if state.metadata.fencing_token == fencing_token {
+            return Ok(());
+        }
+        let mut metadata = state.metadata.clone();
+        metadata.fencing_token = fencing_token;
+        self.write_replica(&metadata, &state.etag).await
+    }
+
+    async fn read_lease(&self) -> Result<Option<(Lease, String)>, StorageError> {
+        let response = self
+            .send(
+                Method::GET,
+                &self.key_path(&self.storage_key("lease.json")),
+                &[],
+                None,
+                &[],
+                MAX_LEASE_BYTES,
+            )
+            .await?;
+        match response.status {
+            200 => {
+                let etag = require_etag(&response)?;
+                let lease: Lease = serde_json::from_slice(&response.body)
+                    .map_err(|_| StorageError::MalformedArchive)?;
+                lease.validate()?;
+                Ok(Some((lease, etag)))
+            }
+            404 => Ok(None),
+            status => Err(status_error(status)),
+        }
+    }
+
+    /// Acquires a fresh lease, taking over only an absent or expired one.
+    ///
+    /// The new fencing token is strictly higher than both the previous lease
+    /// token and the token persisted in `replica.json`. Persisting it changes
+    /// the replica ETag, fencing a stale writer's commit from the takeover
+    /// point onward.
+    async fn acquire_lease(
+        &self,
+        replica: Option<&ReplicaState>,
+    ) -> Result<LeaseSession, StorageError> {
+        let now = self.config.lease.now();
+        if now <= 0 {
+            return Err(StorageError::Config("invalid S3 lease clock"));
+        }
+        let existing = self.read_lease().await?;
+        if let Some((lease, _)) = &existing
+            && lease.is_active(now, self.config.lease.skew_seconds())
+        {
+            return Err(StorageError::Conflict);
+        }
+        let previous = existing
+            .as_ref()
+            .map_or(0, |(lease, _)| lease.fencing_token)
+            .max(replica.map_or(0, |state| state.metadata.fencing_token));
+        let fencing_token = previous.checked_add(1).ok_or(StorageError::ResourceLimit)?;
+        let expires_at = now
+            .checked_add(self.config.lease.ttl_seconds())
+            .ok_or(StorageError::ResourceLimit)?;
+        let lease = Lease {
+            version: S3_LEASE_FORMAT_VERSION,
+            owner: random_lease_owner()?,
+            expires_at,
+            fencing_token,
+            journal_base_revision: replica.map(|state| state.metadata.revision),
+        };
+        let body = serde_json::to_vec(&lease)?;
+        if body.len() > MAX_LEASE_BYTES {
+            return Err(StorageError::ResourceLimit);
+        }
+        let condition = match existing.as_ref() {
+            Some((_, etag)) => Condition::IfMatch(etag),
+            None => Condition::IfNoneMatchStar,
+        };
+        let response = self
+            .object_response(
+                Method::PUT,
+                &self.storage_key("lease.json"),
+                Some(&body),
+                Some(condition),
+                Some(JSON_CONTENT_TYPE),
+            )
+            .await?;
+        let etag = match response.status {
+            200..=299 => require_etag(&response)?,
+            404 | 412 => return Err(StorageError::Conflict),
+            status => return Err(status_error(status)),
+        };
+        if let Some(replica) = replica
+            && let Err(error) = self.persist_fence(replica, fencing_token).await
+        {
+            let _ = self.release_lease_raw(&etag).await;
+            return Err(error);
+        }
+        Ok(LeaseSession { lease, etag })
+    }
+
+    /// Extends a held lease before it approaches expiry.
+    ///
+    /// The conditional PUT proves the session still owns the lease ETag. This
+    /// is a no-op until the refresh margin is reached, so ordinary batches do
+    /// not add a lease write per record.
+    async fn refresh_lease(&self, session: &mut LeaseSession) -> Result<(), StorageError> {
+        let now = self.config.lease.now();
+        if now <= 0 {
+            return Err(StorageError::Config("invalid S3 lease clock"));
+        }
+        if session
+            .lease
+            .is_expired(now, self.config.lease.skew_seconds())
+        {
+            return Err(StorageError::Conflict);
+        }
+        if !session
+            .lease
+            .needs_refresh(now, self.config.lease.refresh_margin_seconds())
+        {
+            return Ok(());
+        }
+        let mut renewed = session.lease.clone();
+        renewed.expires_at = now
+            .checked_add(self.config.lease.ttl_seconds())
+            .ok_or(StorageError::ResourceLimit)?;
+        let body = serde_json::to_vec(&renewed)?;
+        if body.len() > MAX_LEASE_BYTES {
+            return Err(StorageError::ResourceLimit);
+        }
+        let response = self
+            .object_response(
+                Method::PUT,
+                &self.storage_key("lease.json"),
+                Some(&body),
+                Some(Condition::IfMatch(&session.etag)),
+                Some(JSON_CONTENT_TYPE),
+            )
+            .await?;
+        match response.status {
+            200..=299 => {
+                session.etag = require_etag(&response)?;
+                session.lease = renewed;
+                Ok(())
+            }
+            404 | 412 => Err(StorageError::Conflict),
+            status => Err(status_error(status)),
+        }
+    }
+
+    /// Refreshes and fully revalidates lease ownership before commit or
+    /// rollback.
+    ///
+    /// In addition to the owner token and expiry, the persisted replica
+    /// fencing token must still match this session. A takeover changes both
+    /// the lease and the replica token, so a stale writer fails here.
+    async fn verify_lease(&self, session: &mut LeaseSession) -> Result<(), StorageError> {
+        self.refresh_lease(session).await?;
+        let Some((lease, etag)) = self.read_lease().await? else {
+            return Err(StorageError::Conflict);
+        };
+        if etag != session.etag
+            || lease.owner != session.lease.owner
+            || lease.fencing_token != session.lease.fencing_token
+            || lease.is_expired(self.config.lease.now(), self.config.lease.skew_seconds())
+        {
+            return Err(StorageError::Conflict);
+        }
+        let replica = self
+            .read_replica_checked()
+            .await?
+            .ok_or(StorageError::MalformedArchive)?;
+        if replica.metadata.fencing_token != session.lease.fencing_token {
+            return Err(StorageError::Conflict);
+        }
+        session.lease = lease;
+        session.etag = etag;
+        Ok(())
+    }
+
+    async fn release_lease(&self, session: &LeaseSession) -> Result<(), StorageError> {
+        self.release_lease_raw(&session.etag).await
+    }
+
+    async fn release_lease_raw(&self, etag: &str) -> Result<(), StorageError> {
+        let response = self
+            .object_response(
+                Method::DELETE,
+                &self.storage_key("lease.json"),
+                None,
+                Some(Condition::IfMatch(etag)),
+                None,
+            )
+            .await?;
+        match response.status {
+            200..=299 | 404 | 412 => Ok(()),
+            status => Err(status_error(status)),
+        }
+    }
+
+    async fn recover_journal(&self, lease: &mut LeaseSession) -> Result<(), StorageError> {
         let response = self
             .send(
                 Method::GET,
@@ -900,15 +1390,28 @@ impl S3ReplicaAdapter {
                 self.config.limits.max_json_bytes,
             )
             .await?;
-        let body = match response.status {
-            200 => response.body,
+        let (body, mut etag) = match response.status {
+            200 => {
+                let etag = require_etag(&response)?;
+                (response.body, etag)
+            }
             404 => return Ok(()),
             status => return Err(status_error(status)),
         };
-        let journal: Journal =
+        let mut journal: Journal =
             serde_json::from_slice(&body).map_err(|_| StorageError::MalformedArchive)?;
         if journal.version != S3_JOURNAL_VERSION
             || journal.operations.len() > self.config.limits.max_batch_writes
+        {
+            return Err(StorageError::MalformedArchive);
+        }
+        if let Some(owner) = &journal.lease_owner
+            && !valid_lease_owner(owner)
+        {
+            return Err(StorageError::MalformedArchive);
+        }
+        if let Some(token) = journal.fencing_token
+            && (token == 0 || token > lease.token())
         {
             return Err(StorageError::MalformedArchive);
         }
@@ -928,6 +1431,27 @@ impl S3ReplicaAdapter {
                 crate::storage::parse_cid(new_cid).map_err(|_| StorageError::MalformedArchive)?;
             }
         }
+        self.verify_lease(lease).await?;
+        // Re-publish the journal under the takeover fence before touching
+        // records. A stale writer's conditional journal delete or publish now
+        // sees a different ETag.
+        journal.lease_owner = Some(lease.lease.owner.clone());
+        journal.fencing_token = Some(lease.token());
+        let fence_body = serde_json::to_vec(&journal)?;
+        let response = self
+            .object_response(
+                Method::PUT,
+                &self.storage_key("journal.json"),
+                Some(&fence_body),
+                Some(Condition::IfMatch(&etag)),
+                Some(JSON_CONTENT_TYPE),
+            )
+            .await?;
+        etag = match response.status {
+            200..=299 => require_etag(&response)?,
+            404 | 412 => return Err(StorageError::Conflict),
+            status => return Err(status_error(status)),
+        };
         let Some(state) = self.read_replica_checked().await? else {
             return Err(StorageError::MalformedArchive);
         };
@@ -936,7 +1460,9 @@ impl S3ReplicaAdapter {
             .checked_add(1)
             .ok_or(StorageError::MalformedArchive)?;
         if state.metadata.revision == journal.base_revision {
+            self.verify_lease(lease).await?;
             for operation in journal.operations.iter().rev() {
+                self.refresh_lease(lease).await?;
                 self.restore_record_state(
                     &operation.collection,
                     &operation.rkey,
@@ -946,10 +1472,12 @@ impl S3ReplicaAdapter {
                 )
                 .await?;
             }
-            self.delete_journal().await?;
+            self.verify_lease(lease).await?;
+            self.delete_journal(&etag).await?;
         } else if state.metadata.revision == committed {
             // The revision commit succeeded; only the journal delete failed.
-            self.delete_journal().await?;
+            self.verify_lease(lease).await?;
+            self.delete_journal(&etag).await?;
         } else {
             return Err(StorageError::MalformedArchive);
         }
@@ -1051,18 +1579,19 @@ impl S3ReplicaAdapter {
         }
     }
 
-    async fn delete_journal(&self) -> Result<(), StorageError> {
+    async fn delete_journal(&self, etag: &str) -> Result<(), StorageError> {
         let response = self
             .object_response(
                 Method::DELETE,
                 &self.storage_key("journal.json"),
                 None,
-                None,
+                Some(Condition::IfMatch(etag)),
                 None,
             )
             .await?;
         match response.status {
             200..=299 | 404 => Ok(()),
+            412 => Err(StorageError::Conflict),
             status => Err(status_error(status)),
         }
     }
@@ -1149,18 +1678,51 @@ impl S3ReplicaAdapter {
         }
     }
 
-    /// Claims `journal.json` exclusively and returns the replica state read
-    /// under that claim. The empty journal is a lock: the caller must publish
-    /// operations before mutating any record, or release the claim.
-    async fn begin_journal(&self) -> Result<JournalSession, StorageError> {
+    /// Acquires a lease, claims `journal.json` exclusively, and returns the
+    /// replica state read under both. The empty journal is a lock: the caller
+    /// must publish operations before mutating any record, or release the
+    /// claim and lease.
+    ///
+    /// `expected` is compared with the replica state before the lease fence is
+    /// persisted, so a caller's `StoreRevision` remains meaningful even though
+    /// the fence changes the replica ETag.
+    async fn begin_journal(
+        &self,
+        expected: Option<(u64, &str)>,
+    ) -> Result<JournalSession, StorageError> {
         let replica = self
             .read_replica_checked()
             .await?
             .ok_or(StorageError::MalformedArchive)?;
+        if let Some((revision, etag)) = expected
+            && (revision != replica.metadata.revision || etag != replica.etag)
+        {
+            return Err(StorageError::Conflict);
+        }
+        let mut lease = self.acquire_lease(Some(&replica)).await?;
+        let current = match self.read_replica_checked().await {
+            Ok(Some(state)) => state,
+            Ok(None) => {
+                let _ = self.release_lease(&lease).await;
+                return Err(StorageError::MalformedArchive);
+            }
+            Err(error) => {
+                let _ = self.release_lease(&lease).await;
+                return Err(error);
+            }
+        };
+        if current.metadata.revision != replica.metadata.revision
+            || current.metadata.fencing_token != lease.token()
+        {
+            let _ = self.release_lease(&lease).await;
+            return Err(StorageError::Conflict);
+        }
         let claim = Journal {
             version: S3_JOURNAL_VERSION,
-            base_revision: replica.metadata.revision,
+            base_revision: current.metadata.revision,
             operations: Vec::new(),
+            lease_owner: Some(lease.lease.owner.clone()),
+            fencing_token: Some(lease.token()),
         };
         let body = serde_json::to_vec(&claim)?;
         let response = self
@@ -1174,28 +1736,53 @@ impl S3ReplicaAdapter {
             .await?;
         match response.status {
             200..=299 => {}
-            412 => return Err(StorageError::Conflict),
-            status => return Err(status_error(status)),
+            412 => {
+                let _ = self.release_lease(&lease).await;
+                return Err(StorageError::Conflict);
+            }
+            status => {
+                let _ = self.release_lease(&lease).await;
+                return Err(status_error(status));
+            }
         }
-        let etag = require_etag(&response)?;
-        let current = match self.read_replica_checked().await {
+        let etag = match require_etag(&response) {
+            Ok(etag) => etag,
+            Err(error) => {
+                let _ = self.release_lease(&lease).await;
+                return Err(error);
+            }
+        };
+        let after = match self.read_replica_checked().await {
             Ok(Some(state)) => state,
             Ok(None) => {
                 let _ = self.release_journal(&etag).await;
+                let _ = self.release_lease(&lease).await;
                 return Err(StorageError::MalformedArchive);
             }
             Err(error) => {
                 let _ = self.release_journal(&etag).await;
+                let _ = self.release_lease(&lease).await;
                 return Err(error);
             }
         };
-        if current.metadata.revision != replica.metadata.revision || current.etag != replica.etag {
+        if after.metadata.revision != current.metadata.revision
+            || after.etag != current.etag
+            || after.metadata.fencing_token != lease.token()
+        {
             let _ = self.release_journal(&etag).await;
+            let _ = self.release_lease(&lease).await;
             return Err(StorageError::Conflict);
         }
+        // Keep the refresh path live even for a short batch.
+        if let Err(error) = self.refresh_lease(&mut lease).await {
+            let _ = self.release_journal(&etag).await;
+            let _ = self.release_lease(&lease).await;
+            return Err(error);
+        }
         Ok(JournalSession {
-            replica: current,
+            replica: after,
             etag,
+            lease,
         })
     }
 
@@ -1205,10 +1792,13 @@ impl S3ReplicaAdapter {
         session: &mut JournalSession,
         operations: Vec<JournalOperation>,
     ) -> Result<(), StorageError> {
+        self.refresh_lease(&mut session.lease).await?;
         let journal = Journal {
             version: S3_JOURNAL_VERSION,
             base_revision: session.replica.metadata.revision,
             operations,
+            lease_owner: Some(session.lease.lease.owner.clone()),
+            fencing_token: Some(session.lease.token()),
         };
         let body = serde_json::to_vec(&journal)?;
         if body.len() > self.config.limits.max_json_bytes {
@@ -1257,6 +1847,7 @@ impl S3ReplicaAdapter {
         error: StorageError,
     ) -> Result<(), StorageError> {
         let _ = self.release_journal(&session.etag).await;
+        let _ = self.release_lease(&session.lease).await;
         Err(error)
     }
 
@@ -1318,10 +1909,18 @@ impl S3ReplicaAdapter {
 
     async fn apply_prepared_and_commit(
         &self,
-        session: &JournalSession,
+        session: &mut JournalSession,
         prepared: &[PreparedWrite],
     ) -> Result<(), StorageError> {
+        if let Err(error) = self.verify_lease(&mut session.lease).await {
+            let _ = self.release_lease(&session.lease).await;
+            return Err(error);
+        }
         for item in prepared {
+            if let Err(error) = self.refresh_lease(&mut session.lease).await {
+                let _ = self.release_lease(&session.lease).await;
+                return Err(error);
+            }
             let result = match &item.new {
                 Some(body) => {
                     let condition = match item.old_etag.as_deref() {
@@ -1358,15 +1957,25 @@ impl S3ReplicaAdapter {
                     }),
             };
             if let Err(error) = result {
-                return self.rollback_batch(prepared, error).await;
+                return self.rollback_batch(session, prepared, error).await;
             }
         }
 
+        if let Err(error) = self.verify_lease(&mut session.lease).await {
+            let _ = self.release_lease(&session.lease).await;
+            return Err(error);
+        }
         let commit = Self::bumped(&session.replica.metadata)?;
         if let Err(error) = self.write_replica(&commit, &session.replica.etag).await {
-            return self.rollback_batch(prepared, error).await;
+            if self.verify_lease(&mut session.lease).await.is_err() {
+                let _ = self.release_lease(&session.lease).await;
+                return Err(error);
+            }
+            return self.rollback_batch(session, prepared, error).await;
         }
-        self.delete_journal().await
+        let result = self.delete_journal(&session.etag).await;
+        let _ = self.release_lease(&session.lease).await;
+        result
     }
 
     /// Journalled single-record mutation. Preconditions are evaluated under the
@@ -1377,7 +1986,7 @@ impl S3ReplicaAdapter {
         write: RecordWrite,
         swap_cid: Option<&str>,
     ) -> Result<(), StorageError> {
-        let mut session = self.begin_journal().await?;
+        let mut session = self.begin_journal(None).await?;
         let current = match self
             .get_record_inner(write.collection(), write.rkey())
             .await
@@ -1439,9 +2048,11 @@ impl S3ReplicaAdapter {
         let operations = Self::journal_operations(&prepared);
         if let Err(error) = self.publish_journal(&mut session, operations).await {
             let _ = self.release_journal(&session.etag).await;
+            let _ = self.release_lease(&session.lease).await;
             return Err(error);
         }
-        self.apply_prepared_and_commit(&session, &prepared).await
+        self.apply_prepared_and_commit(&mut session, &prepared)
+            .await
     }
 
     async fn apply_writes_at_locked(
@@ -1462,12 +2073,13 @@ impl S3ReplicaAdapter {
             }
         }
         let expected = expected.map(parse_store_revision).transpose()?;
-        let mut session = self.begin_journal().await?;
-        if let Some((revision, etag)) = &expected
-            && (*revision != session.replica.metadata.revision || *etag != session.replica.etag)
-        {
-            return self.abort_claim(&session, StorageError::Conflict).await;
-        }
+        let mut session = self
+            .begin_journal(
+                expected
+                    .as_ref()
+                    .map(|(revision, etag)| (*revision, etag.as_str())),
+            )
+            .await?;
         let prepared = match self.prepare_writes(writes).await {
             Ok(prepared) => prepared,
             Err(error) => return self.abort_claim(&session, error).await,
@@ -1475,29 +2087,51 @@ impl S3ReplicaAdapter {
         let operations = Self::journal_operations(&prepared);
         if let Err(error) = self.publish_journal(&mut session, operations).await {
             let _ = self.release_journal(&session.etag).await;
+            let _ = self.release_lease(&session.lease).await;
             return Err(error);
         }
-        self.apply_prepared_and_commit(&session, &prepared).await
+        self.apply_prepared_and_commit(&mut session, &prepared)
+            .await
     }
 
     async fn rollback_batch(
         &self,
+        session: &mut JournalSession,
         prepared: &[PreparedWrite],
         original: StorageError,
     ) -> Result<(), StorageError> {
+        if let Err(error) = self.verify_lease(&mut session.lease).await {
+            let _ = self.release_lease(&session.lease).await;
+            return Err(error);
+        }
         for item in prepared.iter().rev() {
+            if let Err(error) = self.refresh_lease(&mut session.lease).await {
+                let _ = self.release_lease(&session.lease).await;
+                return Err(error);
+            }
             // On a conditional rollback failure the journal is left in place;
             // a later recovery retries instead of clobbering another writer.
-            self.restore_record_state(
-                &item.collection,
-                &item.rkey,
-                item.old.as_ref(),
-                item.old_etag.as_deref(),
-                item.new_cid.as_deref(),
-            )
-            .await?;
+            if let Err(error) = self
+                .restore_record_state(
+                    &item.collection,
+                    &item.rkey,
+                    item.old.as_ref(),
+                    item.old_etag.as_deref(),
+                    item.new_cid.as_deref(),
+                )
+                .await
+            {
+                let _ = self.release_lease(&session.lease).await;
+                return Err(error);
+            }
         }
-        self.delete_journal().await?;
+        if let Err(error) = self.verify_lease(&mut session.lease).await {
+            let _ = self.release_lease(&session.lease).await;
+            return Err(error);
+        }
+        let result = self.delete_journal(&session.etag).await;
+        let _ = self.release_lease(&session.lease).await;
+        result?;
         Err(original)
     }
 }
@@ -1739,7 +2373,8 @@ impl StorageAdapter for S3ReplicaAdapter {
     }
 
     fn supports_atomic_conditional_batch(&self) -> bool {
-        // The journal claim fences writers under the single-writer prefix contract.
+        // The lease plus journal claim fences cooperating writers under the
+        // per-prefix protocol; see the module documentation.
         true
     }
 
@@ -1895,6 +2530,21 @@ fn validate_etag_value(etag: &str) -> Result<(), StorageError> {
         return Err(StorageError::MalformedArchive);
     }
     Ok(())
+}
+
+fn valid_lease_owner(owner: &str) -> bool {
+    !owner.is_empty()
+        && owner.len() <= MAX_LEASE_OWNER_CHARS
+        && owner
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn random_lease_owner() -> Result<String, StorageError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| StorageError::Config("operating-system entropy is unavailable"))?;
+    Ok(data_encoding::HEXLOWER.encode(&bytes))
 }
 
 fn require_etag(response: &S3Response) -> Result<String, StorageError> {
@@ -2454,6 +3104,71 @@ mod tests {
         assert!(serde_json::from_slice::<Journal>(legacy).is_err());
         let current = br#"{"version":1,"baseRevision":0,"operations":[{"collection":"dev.keytog.entry","rkey":"a","old":null,"oldEtag":null,"newCid":null}]}"#;
         assert!(serde_json::from_slice::<Journal>(current).is_ok());
+    }
+
+    #[test]
+    fn legacy_metadata_and_journal_default_lease_fields() {
+        let metadata: ReplicaMetadata = serde_json::from_slice(
+            br#"{"formatVersion":1,"vaultId":"v","repositoryDid":"did:plc:abcdefghijklmnopqrstuvwx","revision":3}"#,
+        )
+        .expect("legacy metadata");
+        assert_eq!(metadata.fencing_token, 0);
+        let journal: Journal =
+            serde_json::from_slice(br#"{"version":1,"baseRevision":3,"operations":[]}"#)
+                .expect("legacy journal");
+        assert!(journal.lease_owner.is_none());
+        assert!(journal.fencing_token.is_none());
+    }
+
+    #[test]
+    fn lease_validation_and_debug_redact_the_owner() {
+        let lease = Lease {
+            version: S3_LEASE_FORMAT_VERSION,
+            owner: "owner-token-value".to_string(),
+            expires_at: 10,
+            fencing_token: 1,
+            journal_base_revision: Some(0),
+        };
+        lease.validate().expect("valid lease");
+        let debug = format!("{lease:?}");
+        assert!(!debug.contains("owner-token-value"));
+        assert!(debug.contains("[redacted]"));
+
+        let mut invalid = lease.clone();
+        invalid.version = 2;
+        assert!(invalid.validate().is_err());
+        let mut invalid = lease.clone();
+        invalid.owner.clear();
+        assert!(invalid.validate().is_err());
+        let mut invalid = lease.clone();
+        invalid.owner = "not/valid".to_string();
+        assert!(invalid.validate().is_err());
+        let mut invalid = lease.clone();
+        invalid.expires_at = 0;
+        assert!(invalid.validate().is_err());
+        let mut invalid = lease;
+        invalid.fencing_token = 0;
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn lease_policy_rejects_invalid_ttl_and_skew() {
+        assert!(S3LeasePolicy::new(Duration::ZERO, Duration::ZERO).is_err());
+        assert!(S3LeasePolicy::new(Duration::from_secs(1), Duration::from_secs(2)).is_err());
+        assert!(S3LeasePolicy::new(Duration::from_secs(301), Duration::from_secs(1)).is_err());
+        assert!(S3LeasePolicy::new(Duration::from_millis(1500), Duration::ZERO).is_err());
+        let policy = S3LeasePolicy::new(Duration::from_secs(30), Duration::from_secs(5))
+            .expect("valid policy");
+        assert_eq!(policy.ttl(), Duration::from_secs(30));
+        assert_eq!(policy.max_skew(), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn lease_owner_tokens_are_bounded_hex() {
+        let owner = random_lease_owner().expect("owner");
+        assert_eq!(owner.len(), 32);
+        assert!(valid_lease_owner(&owner));
+        assert_ne!(owner, random_lease_owner().expect("owner"));
     }
 
     #[test]

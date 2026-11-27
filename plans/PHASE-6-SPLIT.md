@@ -28,7 +28,7 @@ gate set passes on the integration branch: 927 passed, 3 ignored.
 | Track | Branch | Worktree | Owns |
 | --- | --- | --- | --- |
 | Adversarial harness + fuzz/chaos | `phase-6-harness` | `.worktrees/phase-6-harness` | `keytog-core::adversary` snapshot analyzer, `keytog-atproto::chaos` deployment simulator & chaos runner, `HostileMutation::CorruptBlob`, `fuzz/` targets & corpora, `.github/workflows/harness.yml` |
-| Production hardening | `phase-6-hardening` | `.worktrees/phase-6-hardening` | OAuth 2.1/DPoP (`SessionV2`), `S3ReplicaAdapter` (SigV4 + conditional-PUT journal), `pk_recovery` re-split (`SM-35`), `BACKUP-KEYS-RESEARCH.md`, `SpaceCompatStatus` & `--allow-placeholder-namespace` CLI guards |
+| Production hardening | `phase-6-hardening` | `.worktrees/phase-6-hardening` | OAuth 2.1/DPoP (`SessionV2`), `S3ReplicaAdapter` (SigV4 + leased conditional-PUT journal + fencing token), `pk_recovery` re-split (`SM-35`), `BACKUP-KEYS-RESEARCH.md`, `SpaceCompatStatus` & `--allow-placeholder-namespace` CLI guards |
 | Docs / usability / readiness | `phase-6-docs` | `.worktrees/phase-6-docs` | Zone-reference docs, leak-assumption docs, incident runbooks, 7 USER-MISTAKES usability task tests, `.github/workflows/release.yml` |
 
 Track A lands the Seam 1 and Seam 2 adversarial harness and `fuzz/` scaffolding
@@ -94,7 +94,8 @@ Owns:
 - `crates/keytog-atproto/src/space.rs` (`SpaceCompat`, `SpaceCompatStatus`,
   `space_compat_for`)
 - `crates/keytog-atproto/src/s3.rs` (new: `S3ReplicaAdapter`,
-  `S3ReplicaConfig`, AWS SigV4 signer + KATs, conditional-PUT journal + ETag
+  `S3ReplicaConfig`, `S3LeasePolicy`, AWS SigV4 signer + KATs, leased
+  conditional-PUT journal + fencing token + ETag
   CAS)
 - `crates/keytog-atproto/src/keep_repo.rs`, `keep_checkpoint.rs`
   (`KeepRepository::resplit_recovery`, resplit checkpoint continuity)
@@ -117,7 +118,8 @@ Implements slices 6.B1–6.B5:
    single retry on reads/writes/refresh, mock AS/PDS full write/read cycle,
    and `PdsAuth::AppPassword` compatibility.
 3. S3 R-2 (`SM-34`): `S3ReplicaAdapter` over `reqwest` + AWS SigV4 (with
-   official AWS SigV4 KAT vectors), conditional-PUT `journal.json` + ETag CAS
+   official AWS SigV4 KAT vectors), per-prefix lease + fencing token,
+   conditional-PUT `journal.json` + ETag CAS
    on `replica.json` and records, mock S3/MinIO tests, and `sync_replica`
    convergence (`Local` ↔ `S3` ↔ `Public`).
 4. `pk_recovery` re-split (`SM-35`): `SupersededRecoveryKey`, `ResplitPlan`,
@@ -285,7 +287,8 @@ pub enum SessionV2 {
 
 // keytog-atproto::s3 (new, SM-34)
 pub struct S3ReplicaConfig { /* endpoint, bucket, prefix, credentials_file, region,
-                                repository_did, vault_id, limits, timeouts */ }
+                                repository_did, vault_id, limits, timeouts, lease */ }
+pub struct S3LeasePolicy { /* ttl, max_skew, clock */ }
 pub struct S3ReplicaAdapter { /* private */ } // implements StorageAdapter
 
 // keytog-core::keep (extended for pk_recovery re-split, SM-35)
@@ -341,8 +344,9 @@ transitions. Phase 6 `6.B2` adds live Public Beta and adversarial OAuth/DPoP
 hardening tests. No automatic downgrade from `OAuthDpop` to Bearer is permitted.
 
 `S3ReplicaAdapter` implements `StorageAdapter` over `reqwest` + AWS SigV4 using
-conditional writes (`If-None-Match: "*"` on `journal.json` and `create_record`;
-`If-Match: "<etag>"` on `replica.json` and `put_record`).
+a per-prefix lease and fencing token plus conditional writes (`If-None-Match:
+"*"` on `journal.json` and `create_record`; `If-Match: "<etag>"` on
+`replica.json`, `put_record`, and journal deletes).
 
 `plan_resplit` requires an active principal device and `current_epoch_key`,
 takes a fresh `new_root_seed`, rotates the Keep epoch to `e + 1`, and appends

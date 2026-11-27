@@ -201,9 +201,9 @@ chunked authenticated containers).
   OAuth 2.1/DPoP hardening, `S3ReplicaAdapter`, `pk_recovery` re-split with
   `supersededPkRecovery`, the Space-preferred default, the seven-task usability
   suite, and the release gate are in place. Residual live-profile and follow-up
-  work is tracked by issues #101–#105 and #107 (Space host allowlist, OAuth
-  issuer binding, live S3 probe, full-vault S3 batch cap, full PDS CAR harness
-  fidelity, and S3 open-versus-writer lease). The bounded production token
+  work is tracked by issues #101–#105 (Space host allowlist, OAuth
+  issuer binding, live S3 probe, full-vault S3 batch cap, and full PDS CAR
+  harness fidelity). The bounded production token
   response parser and malformed-token corpus replay address issue #106. The
   `dev.keytog.*` namespace remains a hard-blocked placeholder: writes require
   `--allow-placeholder-namespace` at `vault init`, warn on every write, and
@@ -211,10 +211,25 @@ chunked authenticated containers).
 - Phase 5 transfer publication (#51): backup, restore, and sync pin the
   destination revision before preflight and use it for the guarded record
   batch. Generic transfers require an atomic conditional batch. Memory,
-  local replicas, Public PDS via `swapCommit`, and S3 under its single-writer
-  prefix contract provide it. A Space destination fails closed on this path
-  because its write endpoint has no atomic revision guard. S3 open/recovery
-  fencing remains tracked by #107.
+  local replicas, Public PDS via `swapCommit`, and S3 under its per-prefix
+  lease plus journal claim provide it. A Space destination fails closed on this
+  path because its write endpoint has no atomic revision guard.
+- Phase 6 S3 lease and fencing (#107): `S3ReplicaAdapter` writes a bounded
+  `lease.json` before any journal claim. The default policy is a 30-second TTL
+  and 5-second maximum skew, with an injectable clock for deterministic tests;
+  a lease is active until `expiresAt + max_skew`. An active lease makes
+  `open()` return `Conflict` without touching the journal or records. An absent
+  or expired lease is taken over with a fencing token strictly above both the
+  previous lease and `replica.json`, and the token is persisted in
+  `replica.json` so its ETag changes. Long batches refresh by conditional
+  `If-Match`; a failed refresh aborts before the next record write and leaves
+  the journal for recovery. Commit, rollback, and recovery revalidate the
+  owner/token, and recovery rewrites the journal under the takeover token before
+  deleting it conditionally. A stale writer therefore cannot commit, roll back,
+  or delete a newer owner's journal. Legacy replica and journal JSON without
+  lease fields remains readable. Residual risk: S3 has no cross-object
+  transaction, so a non-cooperating process can still race a check-then-write
+  window; live-provider behavior remains gated by #103.
 - Phase 5 source snapshots (#55): backup, restore, sync, and read-only
   backup checks pin the source revision before inventory and recheck it
   through zone-verifier and blob reads. Transfers retain the captured records
@@ -570,6 +585,7 @@ chunked authenticated containers).
 | Phase 5 Space endpoint separation and credential reads (#94) | `SpaceConfig::new` takes an explicit `space_authority_url` alongside the owner `pds_url`; both are validated as HTTPS origins outside loopback with no credentials, query, path, or fragment. There is no fallback to the owner PDS: the Space host is a pinned operator input and the credential `iss` must equal `space_did`. `authorizeSpaceSync` is a plain JSON POST to the authority and never carries the owner access token; `getDelegationToken`, `getRecord`, `listRecords`, `getBlob`, `getRepo`, and `exportSpaceMeta` remain owner-PDS calls per their Lexicons. Reads use the installed Space credential when present and fall back to DPoP when absent; `BlobNotFound` maps to `NotFound`, and record/blob CID checks remain. | The pinned Lexicons place only `authorizeSpaceSync` on the Space host; sending it to the PDS could not complete a real delegation and leaked the owner token to the wrong origin. Making the authority explicit avoids an ambiguous DID-document choice while keeping the owner and authority roles separately validated. Using the credential for the read Lexicons that explicitly accept it lets sync read Space data without owner credentials. |
 | Phase 5 Space per-request MAC context (#86) | `export_repo` requires the independently resolved author `#atproto_kem` key, derives a `SpaceMacContext` with a fresh ephemeral P-256 key share and zeroizing HPKE-exported secret, and sends `Accept-Signature: mac=("atproto-space-commit";sf);keyid="did:key:...";tag="atproto-space-commit"` through the existing credential/DPoP read path. The context binds repository DID, Space ref, and the commit profile; `Debug` redacts the secret. `export_repo_verified` uses that context, accepts a missing optional response `keyid`, and maps a mismatched `keyid` to `InvalidSpaceMac`. Core exposes `format_space_mac_request`, `verify_hmac_sha256_with_key_id`, and `verify_space_repo_star_with_key_id`; existing unkeyed functions remain thin wrappers. | A caller-supplied secret and an unused author key did not tie the response MAC to the key share requested for that export. Deriving per request and checking the optional key identifier prevents cross-export or cross-Space MAC reuse while retaining compatibility with hosts that omit the optional `keyid`. |
 | Phase 6 adversarial harness, S3, `pk_recovery` re-split, and release gate | The SPEC §17 adversarial harness is split across Seam 1 (`keytog-core::adversary::{AttackerView, Countermeasures, AdversaryReport, analyze_view}`) and Seam 2 (`keytog-atproto::chaos::{TestDeployment, simulate_deployment, ChaosPlan, run_chaos}`), with `AdversaryReport` tracking all five countermeasure-ablation axes. `fuzz/` is excluded from the root workspace (`exclude = ["fuzz"]`) while checked-in seed and regression corpora (including STAR and RFC 9421 parsers) replay deterministically in `cargo test --workspace --locked`. `S3ReplicaAdapter` uses `reqwest` + AWS SigV4 (verified by official AWS SigV4 KAT vectors) and conditional writes (`If-None-Match: "*"` on `journal.json` and `create_record`; `If-Match: "<etag>"` on `replica.json` and `put_record`). `plan_resplit` (`SM-35`) requires an active principal device holding `K_keep_e` (never requiring the old `RootSeed`), generates a fresh `new_root_seed`, rotates the Keep epoch to `e + 1`, deletes old `deviceId == None` recovery `kenvelope`s, and appends the old key to `keepHead.supersededPkRecovery`. `space_compat_for` returns `SpaceCompatStatus::{Supported, StaleMatrix, UnsupportedHost}` targeting the 2026-12-01 Spaces Public Beta PDS release (with optional `/xrpc/_health` `spacesMigration` probe) so an aged-out matrix fails closed (exit `2`). CLI writes to `dev.keytog.*` require explicit `--allow-placeholder-namespace` in Phase 6 (`6.C5`), and compromised-TAK recovery uses vault supersession (`vaultId'`). OAuth/DPoP (`SM-33`) landed in Phase 5 (`5.B2b`) and receives live/adversarial hardening in Phase 6. | `keytog-core` cannot run storage adapters or resilience drills, so Seam 1 analyzes views while Seam 2 runs deployments. Reusing `reqwest` + SigV4 avoids the 100+ crate `aws-sdk-s3` dependency tree. Rotating to `K_keep_{e+1}` on re-split ensures compromised old shares cannot decrypt future Keep epochs, and not requiring the old `RootSeed` allows an active device to re-split when $\ge 3$ shares are lost. Pinning `SpaceCompat` to Public Beta replaces the retired alpha PDS. |
+| Phase 6 S3 lease and fencing (#107) | `S3ReplicaAdapter` acquires a bounded `lease.json` before claiming `journal.json`. The lease stores a format version, random owner token, absolute `expiresAt`, and a monotonic `fencingToken`. Default TTL is 30 seconds and maximum clock skew 5 seconds; a lease is active until `expiresAt + max_skew`, and tests inject a manual `S3Clock` instead of sleeping. An active lease makes `open()` and mutations return `Conflict` before rollback or deletion. An absent or expired lease is taken over with `fencingToken = max(leaseToken, replicaToken) + 1`; the token is persisted in `replica.json`, changing its ETag. Writers refresh with `If-Match` when one third of the TTL remains. Commit and rollback revalidate the owner, expiry, and persisted token; recovery rewrites the journal under the takeover token and deletes it conditionally. A failed refresh aborts before the next record write and leaves the journal for recovery. Legacy `replica.json`/`journal.json` without lease fields defaults to token zero/absent. | A journal alone could not distinguish a live writer from a crashed one, so a second `open()` could roll back an in-flight batch. The lease makes liveness explicit, and the persisted fencing token plus conditional journal/replica writes make a stale commit, rollback, or journal delete fail after takeover. S3 lacks a cross-object transaction, so a non-cooperating process that ignores the lease can still race a check-then-write window; live-provider behavior remains gated by #103. |
 | Open-source release posture | Pre-alpha and unaudited. `SECURITY.md` states the threat model, known limitations, and private reporting path; `README.md` carries the same warning and links to it. Crates stay `publish = false`, and production Town writes stay blocked on the `dev.keytog.*` placeholder NSIDs. | Publishing source is not a production-readiness claim. A crypto tool needs a user-facing warning and a private disclosure channel before it invites use, and the placeholder namespace must not become a de facto production namespace. |
 | Security advisories | `p256` 0.14.0 is the minimum: it uses `crypto-bigint 0.7.10`, patched for RUSTSEC-2026-0387 (timing variability in `crypto-bigint < 0.7.6`). CI runs `cargo deny check advisories`. | `p256` verifies public-key signatures only, so the affected secret-integer paths were not reachable, but the dependency is removed rather than ignored. |
 | Frozen `tck-frame/v1` digest | `container::tests::sealed_bytes_match_the_frozen_digest` pins the SHA-256 of a seeded 3-chunk seal (padded to 4). No sibling implements `tck-frame/v1`, so this is a regression pin, not interop evidence. It changes only with a format version bump. `sha2` is a test-only dev-dependency, already in `Cargo.lock`. |
@@ -671,4 +687,5 @@ future implementation. See the [prototype plan](plans/ROADMAP.md#account-access-
     and documentation).~~ Implemented 2026-11-26 on the Phase 5 base: all
     six tracks merged, 927 workspace tests plus three ignored live-profile
     tests, the seven-task usability suite, and the release gate. Residual
-    live-profile and follow-up items are tracked by issues #101–#107.
+    live-profile and follow-up items are tracked by issues #101–#105; #106 and
+    #107 are addressed.
