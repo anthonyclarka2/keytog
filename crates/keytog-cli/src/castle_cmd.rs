@@ -14,6 +14,7 @@ use keytog_core::castle::{
 use keytog_core::container::{
     ObjectContext, ObjectId, ZoneId, chunk_count_for_len, padded_chunk_count, seal_object,
 };
+use keytog_core::enrollment::{EnrollmentBinding, EnrollmentZone};
 use keytog_core::keys::{EpochKey, ObjectDek};
 use serde::Serialize;
 use zeroize::Zeroizing;
@@ -23,6 +24,7 @@ use crate::commands::{
     bounded_payload, consequence, print_json, read_private_payload_bytes, require_list_limit,
     require_typed_confirmation, unix_now, write_protected_output,
 };
+use crate::enroll::{read_enrollment, verify_enrollment};
 use crate::error::CliError;
 use crate::session::VaultSession;
 
@@ -365,15 +367,27 @@ async fn add_device(
         .checked_add(1)
         .ok_or_else(|| CliError::verification("Castle sequence overflow"))?;
     let device_id = CastleId::from_text(&args.device)?;
-    let new_signer = read_seed_key(&args.device_signing_key_file)?;
-    let new_wrap = read_seed_wrap_key(&args.device_wrap_key_file)?;
-    let device = CastleDevice::new(
-        device_id,
-        member_id,
-        &new_signer.public_key(),
-        &new_wrap.public_key(),
-        next_seq,
-    );
+    let head_cid = state.head().record_cid()?.to_string();
+    let head_seq = state.head().head_seq();
+    let enrollment = read_enrollment(&args.enrollment_file)?;
+    verify_enrollment(
+        &enrollment,
+        &EnrollmentBinding {
+            vault_id: &session.config.vault_id,
+            zone: EnrollmentZone::Castle,
+            member_id: Some(&args.member),
+            device_id: &args.device,
+            head_cid: &head_cid,
+            head_seq,
+        },
+    )?;
+    let new_signer = enrollment
+        .signing_key()
+        .map_err(|error| CliError::verification(format!("invalid enrollment request: {error}")))?;
+    let new_wrap = enrollment
+        .wrap_key()
+        .map_err(|error| CliError::verification(format!("invalid enrollment request: {error}")))?;
+    let device = CastleDevice::new(device_id, member_id, &new_signer, &new_wrap, next_seq);
     let successor = state
         .head()
         .add_device(&session.town_pin, &session.tak()?, device)?;

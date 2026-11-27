@@ -4,8 +4,9 @@ use keytog_atproto::{
     KeepExistingObject, KeepKeySource, KeepRealObject, KeepRepository, KeepSessionExecutor,
     KeepUpdate, TokioSessionDelay,
 };
-use keytog_core::castle::{DeviceSigningKey, DeviceWrapKey, JitterPolicy};
+use keytog_core::castle::JitterPolicy;
 use keytog_core::container::{chunk_count_for_len, padded_chunk_count};
+use keytog_core::enrollment::{EnrollmentBinding, EnrollmentZone};
 use keytog_core::keep::{
     KEEP_HEAD_TYPE, KeepCadence, KeepDevice, KeepHead, KeepId, KeepIndexEntry, KeepIndexPayloadV1,
     KeepPayloadHeader, SINGLETON_RKEY, plan_resplit, recover_all_epochs,
@@ -23,6 +24,7 @@ use crate::commands::{
     bounded_payload, consequence, print_json, read_private_payload_bytes, require_list_limit,
     require_typed_confirmation, unix_now, write_protected_output,
 };
+use crate::enroll::{read_enrollment, verify_enrollment};
 use crate::error::CliError;
 use crate::session::{RecoverySession, VaultSession};
 use crate::vault::{RECOVERY_SHARE_LIMIT, VaultConfig, encode_base64};
@@ -191,18 +193,30 @@ async fn add_device(
     let epoch_key = session.keep_epoch_key(&state)?;
     let verified = state.verified_head(&session.keep_pin)?;
     let device_id = KeepId::from_text(&args.device)?;
-    let signer = read_signing_key(&args.device_signing_key_file)?;
-    let wrap = read_wrap_key(&args.device_wrap_key_file)?;
+    let head_cid = verified.record_cid()?.to_string();
+    let enrollment = read_enrollment(&args.enrollment_file)?;
+    verify_enrollment(
+        &enrollment,
+        &EnrollmentBinding {
+            vault_id: &session.config.vault_id,
+            zone: EnrollmentZone::Keep,
+            member_id: None,
+            device_id: &args.device,
+            head_cid: &head_cid,
+            head_seq: verified.head_seq(),
+        },
+    )?;
+    let signer = enrollment
+        .signing_key()
+        .map_err(|error| CliError::verification(format!("invalid enrollment request: {error}")))?;
+    let wrap = enrollment
+        .wrap_key()
+        .map_err(|error| CliError::verification(format!("invalid enrollment request: {error}")))?;
     let next_seq = verified
         .head_seq()
         .checked_add(1)
         .ok_or_else(|| CliError::verification("Keep sequence overflow"))?;
-    let device = KeepDevice::new(
-        device_id,
-        &signer.public_key(),
-        &wrap.public_key(),
-        next_seq,
-    );
+    let device = KeepDevice::new(device_id, &signer, &wrap, next_seq);
     let previous_cid = state.head().record_cid()?;
     let plan = verified.add_device(
         &session.keep_pin,
@@ -922,38 +936,11 @@ fn jitter() -> Result<JitterPolicy, CliError> {
     Ok(JitterPolicy::new(1, 5)?)
 }
 
-fn read_seed_bytes(path: &std::path::Path, label: &str) -> Result<Zeroizing<[u8; 32]>, CliError> {
-    let text = crate::vault::read_secret_text(path, label)?;
-    let decoded = Zeroizing::new(
-        data_encoding::BASE64
-            .decode(text.as_bytes())
-            .map_err(|_| CliError::config(format!("{label} is not base64")))?,
-    );
-    if decoded.len() != 32 {
-        return Err(CliError::config(format!("{label} must be 32 bytes")));
-    }
-    let mut seed = Zeroizing::new([0u8; 32]);
-    seed.copy_from_slice(&decoded);
-    Ok(seed)
-}
-
-fn read_signing_key(path: &std::path::Path) -> Result<DeviceSigningKey, CliError> {
-    DeviceSigningKey::from_seed(&*read_seed_bytes(path, "device signing key")?)
-        .map_err(|_| CliError::config("invalid device signing key"))
-}
-
-fn read_wrap_key(path: &std::path::Path) -> Result<DeviceWrapKey, CliError> {
-    Ok(DeviceWrapKey::from_seed(&*read_seed_bytes(
-        path,
-        "device wrap key",
-    )?))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use keytog_atproto::{MemoryAdapter, StorageAdapter};
-    use keytog_core::castle::DeviceWrapKey;
+    use keytog_core::castle::{DeviceSigningKey, DeviceWrapKey};
     use keytog_core::container::VaultId;
     use keytog_core::keep::{KeepDevice, KeepGenesis};
     use keytog_core::keys::{RootSeed, XWingPrivateKey, XWingPublicKey};

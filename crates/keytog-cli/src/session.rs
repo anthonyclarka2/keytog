@@ -237,11 +237,6 @@ impl VaultSession {
         }
         let signer = SignerFile::read(signer_path)?;
         let device = signer.device_signing()?;
-        if device.did_key() != config.principal_device_did_key {
-            return Err(CliError::config(
-                "signer device key does not match the vault pin",
-            ));
-        }
         let (town_pin, keep_pin) = pins(&config)?;
         let stores = open_stores(&config, &town_pin, &keep_pin).await?;
         let publisher = signer.publisher()?;
@@ -408,9 +403,19 @@ impl VaultSession {
         }
         let device = head
             .device(device_id)
-            .ok_or_else(|| CliError::verification("Castle principal device is missing"))?;
+            .ok_or_else(|| CliError::verification("Castle device is missing"))?;
         if !device.is_active_at(head.head_seq()) {
-            return Err(CliError::verification("Castle principal device is revoked"));
+            return Err(CliError::verification("Castle device is revoked"));
+        }
+        if device.signing_key() != self.device.did_key() {
+            return Err(CliError::verification(
+                "signer key is not the Castle device signing key",
+            ));
+        }
+        if device.member_id() != member_id {
+            return Err(CliError::verification(
+                "Castle device belongs to a different member",
+            ));
         }
         let envelope: &DeviceEnvelope = state
             .device_envelopes()
@@ -438,8 +443,19 @@ impl VaultSession {
     /// Returns [`CliError`] with exit code `verification` when no envelope
     /// covers this device at the current epoch.
     pub fn keep_epoch_key(&self, state: &KeepState) -> Result<EpochKey, CliError> {
-        let head = state.head().verified(&self.keep_pin)?;
+        let head = state.verified_head(&self.keep_pin)?;
         let device_id = self.signer.keep_device()?;
+        let device = head
+            .device(device_id)
+            .ok_or_else(|| CliError::verification("Keep device is not in the head"))?;
+        if !device.is_active_at(head.head_seq()) {
+            return Err(CliError::verification("Keep device is revoked"));
+        }
+        if device.signing_key() != self.device.did_key() {
+            return Err(CliError::verification(
+                "signer key is not the Keep device signing key",
+            ));
+        }
         let envelope: &Kenvelope = state
             .envelopes()
             .iter()
