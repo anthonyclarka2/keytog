@@ -293,6 +293,12 @@ chunked authenticated containers).
   names resolve their empty parent to the current directory, including the
   parent `fsync`. `write_protected_output` uses the same staged path, and
   `StagedVault` keeps its explicit rename replacement path for vault updates.
+- Phase 5 mandatory zone samples (#49): a restore requires at least one
+  independently captured `(rkey, SHA-256(content))` sample for every populated
+  Castle (`citem`) and Keep (`kitem`) zone before staging, and the check runs
+  after source preflight but before any destination write. Evidence capture now
+  fails closed when a populated zone's keys or objects cannot be sampled
+  instead of silently omitting that zone.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key

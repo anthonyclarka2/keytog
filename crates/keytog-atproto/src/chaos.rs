@@ -73,7 +73,7 @@ use sha2::{Digest, Sha256};
 use crate::anchor_store::AnchorPublisher;
 use crate::backup::TransferVerifyContext;
 use crate::castle_checkpoint::{CastleHeadStore, StoredCastleHead};
-use crate::castle_repo::{CastleLoadLimits, CastleRepository};
+use crate::castle_repo::{CastleKeySource, CastleLoadLimits, CastleRepository};
 use crate::hostile::{HostileMutation, HostilePdsAdapter, RecordPath};
 use crate::keep_checkpoint::{KeepHeadStore, KeepIndexStore, StoredKeepHead, StoredKeepIndex};
 use crate::keep_repo::{KeepLoadLimits, KeepObject, KeepRepository};
@@ -264,6 +264,9 @@ pub struct TestDeployment {
     town_pin: TownTrustPin,
     castle_pin: TownTrustPin,
     keep_pin: KeepTrustPin,
+    castle_epoch_key: EpochKey,
+    castle_member_id: CastleId,
+    castle_puk: Puk,
     keep_epoch_key: EpochKey,
     keep_head: KeepHead,
     castle_head: CastleHead,
@@ -628,6 +631,9 @@ impl TestDeployment {
             town_pin,
             castle_pin: TownTrustPin::new(HARNESS_REPOSITORY, vault_id, &tak.did_key())?,
             keep_pin,
+            castle_epoch_key,
+            castle_member_id: member_id,
+            castle_puk: puk,
             keep_epoch_key,
             keep_head,
             castle_head,
@@ -680,6 +686,24 @@ impl TestDeployment {
     #[must_use]
     pub fn castle_pin(&self) -> &TownTrustPin {
         &self.castle_pin
+    }
+
+    /// Returns the Castle epoch key used by the deployment.
+    #[must_use]
+    pub fn castle_epoch_key(&self) -> &EpochKey {
+        &self.castle_epoch_key
+    }
+
+    /// Returns the principal Castle member identifier.
+    #[must_use]
+    pub fn castle_member_id(&self) -> CastleId {
+        self.castle_member_id
+    }
+
+    /// Returns the principal Castle PUK.
+    #[must_use]
+    pub fn castle_puk(&self) -> &Puk {
+        &self.castle_puk
     }
 
     /// Returns the Keep trust pin.
@@ -778,6 +802,40 @@ impl TestDeployment {
     #[must_use]
     pub fn known_plaintexts(&self) -> Vec<&'static [u8]> {
         KEEP_PROBES.to_vec()
+    }
+
+    /// Loads and digests one Castle object from `adapter` for restore evidence.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Castle load, verification, or decryption error.
+    pub async fn castle_sample_from<A: StorageAdapter>(
+        &self,
+        adapter: &A,
+        rkey: &str,
+    ) -> Result<(String, [u8; 32]), StorageError> {
+        let state = CastleRepository::load_state(
+            adapter,
+            &self.castle_pin,
+            &self.castle_head_store,
+            &CastleLoadLimits::default(),
+        )
+        .await?;
+        let key_source = CastleKeySource {
+            epoch_key: &self.castle_epoch_key,
+            member_id: self.castle_member_id,
+            puk: &self.castle_puk,
+        };
+        let object = CastleRepository::load_object(
+            adapter,
+            &self.castle_pin,
+            &state,
+            rkey,
+            &key_source,
+            &CastleLoadLimits::default(),
+        )
+        .await?;
+        Ok((rkey.to_string(), Sha256::digest(object.content()).into()))
     }
 
     /// Loads and decrypts one Keep object from `adapter` using this

@@ -706,10 +706,17 @@ async fn backup_fences_the_destination_before_checking_emptiness() {
 async fn restore_fences_the_destination_before_checking_emptiness() {
     let fixture = fixture().await;
     let source = MemoryAdapter::new(REPOSITORY).expect("source");
-    seeded_source(&fixture, &source).await;
+    let (sample_rkey, digest) = seeded_source(&fixture, &source).await;
+    let samples = [(sample_rkey, digest)];
     let context = RestoreVerifyContext {
         transfer: transfer(&fixture.pin),
-        castle: None,
+        castle: Some(CastleRestoreVerify {
+            trust_pin: &fixture.pin,
+            epoch_key: &fixture.epoch_key,
+            member_id: fixture.member_id,
+            puk: &fixture.puk,
+            samples: &samples,
+        }),
         keep: None,
     };
     let manifest = keytog_atproto::plan_backup(&source, &context.transfer, &BackupLimits::DEFAULT)
@@ -1229,5 +1236,52 @@ async fn backup_rejects_a_castle_grant_with_missing_signatures() {
     let result = backup_vault(&source, &dest, &context, limits).await;
 
     assert!(matches!(result, Err(StorageError::Castle(_))), "{result:?}");
+    assert_destination_untouched(&dest, &manifest).await;
+}
+
+#[tokio::test]
+async fn restore_rejects_a_populated_castle_zone_without_samples() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    seeded_source(&fixture, &source).await;
+    let backup = MemoryAdapter::new(REPOSITORY).expect("backup");
+    let manifest = backup_vault(
+        &source,
+        &backup,
+        &transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect("backup");
+
+    let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+    let context = RestoreVerifyContext {
+        transfer: transfer(&fixture.pin),
+        castle: None,
+        keep: None,
+    };
+    let error = restore_vault(&backup, &dest, &manifest, &context, &BackupLimits::DEFAULT)
+        .await
+        .expect_err("populated castle requires a sample");
+    assert!(matches!(error, keytog_atproto::StorageError::Config(_)));
+    assert_destination_untouched(&dest, &manifest).await;
+
+    let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+    let empty: [(String, [u8; 32]); 0] = [];
+    let context = RestoreVerifyContext {
+        transfer: transfer(&fixture.pin),
+        castle: Some(CastleRestoreVerify {
+            trust_pin: &fixture.pin,
+            epoch_key: &fixture.epoch_key,
+            member_id: fixture.member_id,
+            puk: &fixture.puk,
+            samples: &empty,
+        }),
+        keep: None,
+    };
+    let error = restore_vault(&backup, &dest, &manifest, &context, &BackupLimits::DEFAULT)
+        .await
+        .expect_err("empty samples are not evidence");
+    assert!(matches!(error, keytog_atproto::StorageError::Config(_)));
     assert_destination_untouched(&dest, &manifest).await;
 }
