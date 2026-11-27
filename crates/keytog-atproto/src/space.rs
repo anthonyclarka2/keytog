@@ -551,8 +551,6 @@ pub struct SpacePdsAdapter {
     local_lock: FileLock,
     limits: ResponseLimits,
     deleted: AtomicBool,
-    policy_checked: AtomicBool,
-    policy_lock: Mutex<()>,
 }
 
 impl fmt::Debug for SpacePdsAdapter {
@@ -572,8 +570,6 @@ impl fmt::Debug for SpacePdsAdapter {
             .field("local_lock", &self.local_lock)
             .field("limits", &self.limits)
             .field("deleted", &self.deleted)
-            .field("policy_checked", &self.policy_checked)
-            .field("policy_lock", &"[tokio::sync::Mutex]")
             .finish()
     }
 }
@@ -621,8 +617,6 @@ impl SpacePdsAdapter {
             local_lock,
             limits: config.limits,
             deleted: AtomicBool::new(false),
-            policy_checked: AtomicBool::new(false),
-            policy_lock: Mutex::new(()),
         })
     }
 
@@ -682,13 +676,16 @@ impl SpacePdsAdapter {
                 "created space does not match the configured space reference",
             ));
         }
-        self.policy_checked.store(true, Ordering::SeqCst);
-        Ok(SpaceInfo {
-            space: response.space,
-            policy: Some(policy.clone()),
-            repo_rev: None,
-            space_rev: None,
-        })
+        // `createSpace` only confirms the reference. Read back the effective
+        // policy so writes are authorized by the host's applied profile, not
+        // by the request echo.
+        let info = self.get_space().await?;
+        let effective = info
+            .policy
+            .as_ref()
+            .ok_or(StorageError::UnsupportedPolicy)?;
+        effective.validate_for_type(&self.space_type)?;
+        Ok(info)
     }
 
     /// Fetches the configured Space and its effective policy.
@@ -723,7 +720,6 @@ impl SpacePdsAdapter {
             "policy": serde_json::to_value(policy)?,
         });
         self.send_json(UPDATE_SPACE, &body).await?;
-        self.policy_checked.store(false, Ordering::SeqCst);
         Ok(())
     }
 
@@ -1085,17 +1081,12 @@ impl SpacePdsAdapter {
     }
 
     async fn ensure_policy(&self) -> Result<(), StorageError> {
-        if self.policy_checked.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        let _guard = self.policy_lock.lock().await;
-        if self.policy_checked.load(Ordering::SeqCst) {
-            return Ok(());
-        }
+        // Re-read the effective policy before each mutation. A host-side policy
+        // change therefore invalidates the next write; there is no indefinite
+        // authorization cache.
         let info = self.get_space().await?;
         let policy = info.policy.ok_or(StorageError::UnsupportedPolicy)?;
         policy.validate_for_type(&self.space_type)?;
-        self.policy_checked.store(true, Ordering::SeqCst);
         Ok(())
     }
 
