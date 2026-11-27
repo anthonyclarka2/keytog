@@ -12,8 +12,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::Sha256;
 
 use crate::container::ZoneId;
 use crate::datamodel;
@@ -752,6 +754,69 @@ pub fn require_blob_inventory<'a>(
     Ok(())
 }
 
+/// Domain tag for restore-sample evidence.
+///
+/// The signer derives the evidence key with this info string, and every sample
+/// HMAC starts with it, so an evidence key cannot be confused with another
+/// TAK-derived key or a different evidence format.
+pub const EVIDENCE_DOMAIN: &[u8] = b"keytog/evidence/v1";
+
+/// Generation-bound HMAC-SHA-256 key for restore samples.
+///
+/// The key is derived from the signer TAK with HKDF-SHA-256. A sample HMAC
+/// binds this domain, the vault ID, the manifest CID, the zone, the record key,
+/// and the SHA-256 of the decrypted content, so a sample cannot be replayed
+/// across vaults or backup generations. `Debug` redacts the key.
+#[derive(Clone, Copy)]
+pub struct EvidenceKey<'a> {
+    key: &'a [u8; 32],
+    vault_id: &'a str,
+    manifest_cid: &'a str,
+}
+
+impl fmt::Debug for EvidenceKey<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("EvidenceKey")
+            .field("key", &"[REDACTED]")
+            .field("vault_id", &self.vault_id)
+            .field("manifest_cid", &self.manifest_cid)
+            .finish()
+    }
+}
+
+impl<'a> EvidenceKey<'a> {
+    /// Binds one evidence key to a vault and one manifest generation.
+    #[must_use]
+    pub const fn new(key: &'a [u8; 32], vault_id: &'a str, manifest_cid: &'a str) -> Self {
+        Self {
+            key,
+            vault_id,
+            manifest_cid,
+        }
+    }
+
+    /// Computes the sample HMAC for one decrypted private-zone object.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackupError::InvalidRecordKey`] for a bad record key or
+    /// [`BackupError::SampleDigest`] if the content digest cannot be computed.
+    pub fn hmac(&self, zone: ZoneId, rkey: &str, content: &[u8]) -> Result<[u8; 32], BackupError> {
+        validate_rkey(rkey)?;
+        let digest = sample_sha256(content)?;
+        let mac = evidence_mac(
+            self.key,
+            self.vault_id,
+            self.manifest_cid,
+            zone,
+            rkey,
+            &digest,
+        )?;
+        Ok(mac.finalize().into_bytes().into())
+    }
+}
+
 /// Evidence that one private-zone object decrypted to the expected sample.
 ///
 /// The comparison happens inside the constructor. Neither the expected digest
@@ -794,6 +859,49 @@ impl SampleEvidence {
         let actual = sample_sha256(plaintext)?;
         // Plain equality is deliberate and non-secret; see the rustdoc above.
         let matched = actual == *expected_sha256;
+        Ok(Self {
+            zone,
+            rkey,
+            object_id,
+            matched,
+        })
+    }
+
+    /// Verifies one sample against a generation-bound HMAC-SHA-256.
+    ///
+    /// The expected value is compared in constant time through the `hmac`
+    /// crate. A wrong key, vault, manifest generation, zone, record key, or
+    /// content produces a non-matching sample.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackupError::InvalidRecordKey`] for a bad record key,
+    /// [`BackupError::InvalidObjectId`] for a bad object identifier, or
+    /// [`BackupError::SampleDigest`] if the content digest cannot be computed.
+    pub fn verify_hmac(
+        zone: ZoneId,
+        rkey: impl Into<String>,
+        object_id: impl Into<String>,
+        plaintext: &[u8],
+        expected_hmac: &[u8; 32],
+        evidence: &EvidenceKey<'_>,
+    ) -> Result<Self, BackupError> {
+        let rkey = rkey.into();
+        validate_rkey(&rkey)?;
+        let object_id = object_id.into();
+        if !is_bounded_text(&object_id, 128) {
+            return Err(BackupError::InvalidObjectId);
+        }
+        let digest = sample_sha256(plaintext)?;
+        let mac = evidence_mac(
+            evidence.key,
+            evidence.vault_id,
+            evidence.manifest_cid,
+            zone,
+            &rkey,
+            &digest,
+        )?;
+        let matched = mac.verify_slice(expected_hmac).is_ok();
         Ok(Self {
             zone,
             rkey,
@@ -1326,6 +1434,37 @@ fn validate_blob_cid(cid: &str) -> Result<(), BackupError> {
 /// Returns true when `text` is non-empty, bounded, and ASCII graphic.
 fn is_bounded_text(text: &str, max: usize) -> bool {
     !text.is_empty() && text.len() <= max && text.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+}
+
+/// Builds the generation-bound sample MAC.
+fn evidence_mac(
+    key: &[u8; 32],
+    vault_id: &str,
+    manifest_cid: &str,
+    zone: ZoneId,
+    rkey: &str,
+    content_sha256: &[u8; 32],
+) -> Result<Hmac<Sha256>, BackupError> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| BackupError::SampleDigest)?;
+    mac.update(EVIDENCE_DOMAIN);
+    mac.update(&[0]);
+    update_len_prefixed(&mut mac, vault_id.as_bytes())?;
+    update_len_prefixed(&mut mac, manifest_cid.as_bytes())?;
+    mac.update(&[match zone {
+        ZoneId::Castle => 1,
+        ZoneId::Keep => 2,
+        ZoneId::Guild => 3,
+    }]);
+    update_len_prefixed(&mut mac, rkey.as_bytes())?;
+    mac.update(content_sha256);
+    Ok(mac)
+}
+
+fn update_len_prefixed(mac: &mut Hmac<Sha256>, bytes: &[u8]) -> Result<(), BackupError> {
+    let len = u32::try_from(bytes.len()).map_err(|_| BackupError::SampleDigest)?;
+    mac.update(&len.to_be_bytes());
+    mac.update(bytes);
+    Ok(())
 }
 
 /// Computes the SHA-256 digest of `plaintext` through the raw CID codec.

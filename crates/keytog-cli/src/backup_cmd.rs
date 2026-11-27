@@ -9,7 +9,7 @@ use keytog_atproto::{
     LocalReplicaAdapter, RestoreVerifyContext, StorageAdapter, TransferVerifyContext, backup_vault,
     plan_backup, restore_vault, verify_backup,
 };
-use keytog_core::backup::{BackupLimits, BackupManifest};
+use keytog_core::backup::{BackupLimits, BackupManifest, EvidenceKey};
 use keytog_core::container::ZoneId;
 use serde::{Deserialize, Serialize};
 
@@ -55,11 +55,19 @@ struct SampleView {
     object_id: String,
 }
 
+/// Evidence format version written by `backup create` and read by `restore`.
+const EVIDENCE_VERSION: u32 = 2;
+
 /// Evidence document written by `backup create` and read by `restore`.
+///
+/// Version 2 stores generation-bound HMAC-SHA-256 sample values instead of
+/// plaintext content digests.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EvidenceFile {
     version: u32,
+    vault_id: String,
+    manifest_cid: String,
     castle: Vec<EvidenceSample>,
     keep: Vec<EvidenceSample>,
 }
@@ -68,7 +76,18 @@ struct EvidenceFile {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EvidenceSample {
     rkey: String,
-    sha256: String,
+    hmac_sha256: String,
+}
+
+#[derive(Deserialize)]
+struct EvidenceVersion {
+    version: u32,
+}
+
+/// A parsed manifest plus the CID of the exact manifest file bytes.
+struct ParsedManifest {
+    manifest: BackupManifest,
+    cid: String,
 }
 
 pub async fn backup(
@@ -112,9 +131,10 @@ async fn create(
     let published = backup_vault(&session.adapter, &dest, &transfer, &limits).await?;
     let mut bytes = published.to_json_bytes()?;
     bytes.push(b'\n');
+    let manifest_cid = atproto_dasl::compute_raw_cid(&bytes).to_string();
     crate::vault::write_new_owner_only(&args.manifest, &bytes, "backup manifest")?;
     if let Some(evidence) = &args.evidence {
-        capture_evidence(session, evidence).await?;
+        capture_evidence(session, evidence, &manifest_cid).await?;
     }
     print_json(&BackupReport {
         records: published.records.len(),
@@ -133,11 +153,17 @@ async fn verify(session: &VaultSession, args: &BackupVerifyArgs) -> Result<(), C
         &session.config.vault_id,
     )
     .await?;
-    verify_backup(&replica, &manifest, &transfer, &BackupLimits::DEFAULT).await?;
+    verify_backup(
+        &replica,
+        &manifest.manifest,
+        &transfer,
+        &BackupLimits::DEFAULT,
+    )
+    .await?;
     print_json(&serde_json::json!({
         "verified": true,
-        "records": manifest.records.len(),
-        "blobs": manifest.blobs.len(),
+        "records": manifest.manifest.records.len(),
+        "blobs": manifest.manifest.blobs.len(),
     }))
 }
 
@@ -160,7 +186,7 @@ pub async fn restore(
             let dest = dest.ok_or_else(|| CliError::usage("--dest is required"))?;
             let evidence = evidence.ok_or_else(|| CliError::usage("--evidence is required"))?;
             let parsed = read_manifest(&manifest)?;
-            let evidence = read_evidence(&evidence)?;
+            let evidence = read_evidence(&evidence, &session.config.vault_id, &parsed.cid)?;
             require_typed_confirmation(
                 confirm.as_deref(),
                 &format!("restore {}", manifest.display()),
@@ -173,13 +199,21 @@ pub async fn restore(
                     &session.config.vault_id,
                 )
                 .await?;
-                run_restore(session, &source, &dest, &parsed, &evidence, dry_run).await
+                run_restore(
+                    session,
+                    &source,
+                    &dest,
+                    &parsed.manifest,
+                    &evidence,
+                    dry_run,
+                )
+                .await
             } else {
                 run_restore(
                     session,
                     &session.adapter,
                     &dest,
-                    &parsed,
+                    &parsed.manifest,
                     &evidence,
                     dry_run,
                 )
@@ -200,14 +234,22 @@ async fn drill(
         &format!("drill {}", args.manifest.display()),
     )?;
     let manifest = read_manifest(&args.manifest)?;
-    let evidence = read_evidence(&args.evidence)?;
+    let evidence = read_evidence(&args.evidence, &session.config.vault_id, &manifest.cid)?;
     let source = LocalReplicaAdapter::open(
         &args.source,
         &session.config.repository_did,
         &session.config.vault_id,
     )
     .await?;
-    run_restore(session, &source, &args.dest, &manifest, &evidence, dry_run).await
+    run_restore(
+        session,
+        &source,
+        &args.dest,
+        &manifest.manifest,
+        &evidence,
+        dry_run,
+    )
+    .await
 }
 
 async fn run_restore<A: StorageAdapter>(
@@ -240,8 +282,8 @@ async fn run_restore<A: StorageAdapter>(
     )
     .await?;
 
-    let castle_samples = evidence_digests(&evidence.castle)?;
-    let keep_samples = evidence_digests(&evidence.keep)?;
+    let castle_samples = evidence_hmacs(&evidence.castle)?;
+    let keep_samples = evidence_hmacs(&evidence.keep)?;
     let castle_state = if castle_samples.is_empty() {
         None
     } else {
@@ -260,6 +302,12 @@ async fn run_restore<A: StorageAdapter>(
         Some(state) => Some(session.keep_epoch_key(state)?),
         None => None,
     };
+    let evidence_key = session.signer.evidence_key()?;
+    let evidence_binding = EvidenceKey::new(
+        &evidence_key,
+        &session.config.vault_id,
+        &evidence.manifest_cid,
+    );
     let castle_context = match (&castle_keys, &castle_state) {
         (Some((puk, epoch_key)), Some(_)) => Some(CastleRestoreVerify {
             trust_pin: &session.town_pin,
@@ -267,6 +315,7 @@ async fn run_restore<A: StorageAdapter>(
             member_id: session.castle_member_id()?,
             puk,
             samples: &castle_samples,
+            evidence: Some(evidence_binding),
         }),
         _ => None,
     };
@@ -275,6 +324,7 @@ async fn run_restore<A: StorageAdapter>(
             trust_pin: &session.keep_pin,
             epoch_key,
             samples: &keep_samples,
+            evidence: Some(evidence_binding),
         }),
         _ => None,
     };
@@ -353,7 +403,7 @@ fn transfer_context(
     }
 }
 
-fn read_manifest(path: &Path) -> Result<BackupManifest, CliError> {
+fn read_manifest(path: &Path) -> Result<ParsedManifest, CliError> {
     let bytes = crate::vault::read_owner_only_bounded(
         path,
         "backup manifest",
@@ -364,22 +414,51 @@ fn read_manifest(path: &Path) -> Result<BackupManifest, CliError> {
     manifest
         .validate()
         .map_err(|error| CliError::verification(error.to_string()))?;
-    Ok(manifest)
+    let cid = atproto_dasl::compute_raw_cid(bytes.as_slice()).to_string();
+    Ok(ParsedManifest { manifest, cid })
 }
 
-fn read_evidence(path: &Path) -> Result<EvidenceFile, CliError> {
+fn read_evidence(
+    path: &Path,
+    vault_id: &str,
+    manifest_cid: &str,
+) -> Result<EvidenceFile, CliError> {
     let bytes = crate::vault::read_owner_only_bounded(path, "sample evidence", EVIDENCE_LIMIT)?;
+    let version: EvidenceVersion = serde_json::from_slice(bytes.as_slice())
+        .map_err(|_| CliError::config("malformed sample evidence"))?;
+    if version.version != EVIDENCE_VERSION {
+        return Err(CliError::config(format!(
+            "unsupported sample evidence version {}; version {EVIDENCE_VERSION} is required",
+            version.version
+        )));
+    }
     let evidence: EvidenceFile = serde_json::from_slice(bytes.as_slice())
         .map_err(|_| CliError::config("malformed sample evidence"))?;
-    if evidence.version != 1 {
-        return Err(CliError::config("unsupported sample evidence version"));
+    if evidence.vault_id != vault_id {
+        return Err(CliError::config(
+            "sample evidence is bound to a different vault",
+        ));
+    }
+    if evidence.manifest_cid != manifest_cid {
+        return Err(CliError::config(
+            "sample evidence is bound to a different backup generation",
+        ));
+    }
+    for sample in evidence.castle.iter().chain(&evidence.keep) {
+        decode_sample_hmac(sample)?;
     }
     Ok(evidence)
 }
 
-async fn capture_evidence(session: &VaultSession, path: &Path) -> Result<(), CliError> {
+async fn capture_evidence(
+    session: &VaultSession,
+    path: &Path,
+    manifest_cid: &str,
+) -> Result<(), CliError> {
     let mut castle = Vec::new();
     let mut keep = Vec::new();
+    let evidence_key = session.signer.evidence_key()?;
+    let binding = EvidenceKey::new(&evidence_key, &session.config.vault_id, manifest_cid);
     let rkeys = castle_rkeys(&session.adapter).await?;
     if !rkeys.is_empty() {
         let state = session.castle_state().await?;
@@ -403,13 +482,10 @@ async fn capture_evidence(session: &VaultSession, path: &Path) -> Result<(), Cli
             .await
             {
                 Ok(object) => {
+                    let hmac = binding.hmac(ZoneId::Castle, &rkey, object.content())?;
                     castle.push(EvidenceSample {
                         rkey,
-                        sha256: crate::vault::encode_base64(
-                            atproto_dasl::compute_raw_cid(object.content())
-                                .hash()
-                                .digest(),
-                        ),
+                        hmac_sha256: crate::vault::encode_base64(&hmac),
                     });
                     sampled = true;
                     break;
@@ -447,17 +523,16 @@ async fn capture_evidence(session: &VaultSession, path: &Path) -> Result<(), Cli
             &KeepLoadLimits::default(),
         )
         .await?;
+        let hmac = binding.hmac(ZoneId::Keep, &rkey, object.content())?;
         keep.push(EvidenceSample {
             rkey,
-            sha256: crate::vault::encode_base64(
-                atproto_dasl::compute_raw_cid(object.content())
-                    .hash()
-                    .digest(),
-            ),
+            hmac_sha256: crate::vault::encode_base64(&hmac),
         });
     }
     let evidence = EvidenceFile {
-        version: 1,
+        version: EVIDENCE_VERSION,
+        vault_id: session.config.vault_id.clone(),
+        manifest_cid: manifest_cid.to_string(),
         castle,
         keep,
     };
@@ -491,18 +566,20 @@ async fn castle_rkeys(adapter: &LocalReplicaAdapter) -> Result<Vec<String>, CliE
     Ok(rkeys)
 }
 
-fn evidence_digests(samples: &[EvidenceSample]) -> Result<Vec<(String, [u8; 32])>, CliError> {
-    let mut out = Vec::with_capacity(samples.len());
-    for sample in samples {
-        let bytes = data_encoding::BASE64
-            .decode(sample.sha256.as_bytes())
-            .map_err(|_| CliError::config("sample digest is not base64"))?;
-        let digest: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| CliError::config("sample digest must be 32 bytes"))?;
-        out.push((sample.rkey.clone(), digest));
-    }
-    Ok(out)
+fn evidence_hmacs(samples: &[EvidenceSample]) -> Result<Vec<(String, [u8; 32])>, CliError> {
+    samples
+        .iter()
+        .map(|sample| Ok((sample.rkey.clone(), decode_sample_hmac(sample)?)))
+        .collect()
+}
+
+fn decode_sample_hmac(sample: &EvidenceSample) -> Result<[u8; 32], CliError> {
+    let bytes = data_encoding::BASE64
+        .decode(sample.hmac_sha256.as_bytes())
+        .map_err(|_| CliError::config("sample HMAC is not base64"))?;
+    bytes
+        .try_into()
+        .map_err(|_| CliError::config("sample HMAC must be 32 bytes"))
 }
 
 fn ensure_empty_destination(path: &Path) -> Result<(), CliError> {

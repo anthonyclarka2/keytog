@@ -26,7 +26,7 @@ No new cryptographic primitive. One new dependency family: `clap` (CLI only).
 | Anchoring | **Local only.** Local anchor/head/index checkpoints stay the freshness source. Rekor/RFC 3161/witness repos are deferred; CLI must surface `rollback_checked` and the phrase `"Local checkpoint. Not an external witness."` A Town checkpoint replays the complete entry chain against the durable anchor before signing; the first baseline reports `rollbackChecked: false`. |
 | Tracks | **Two tracks** cleanly separated by crate boundaries: Track A = `keytog-core` (`car`, `backup`) + `keytog-cli`; Track B = `keytog-atproto` (`lock`, `space`, `backup`, `sync`, `restore_drill`). See `plans/PHASE-5-SPLIT.md`. |
 | Parser/config | **`clap` 4.6.7 derive + JSON vault file**, owner-only (`0600`, `O_NOFOLLOW`). Secrets only via protected file or stdin, never argv/env. |
-| Restore gate & Rule B1 | Restore refuses to overwrite a non-empty replica (`conflict`). It restores into a fresh destination by uploading and raw-CID-verifying all referenced **blobs first** (Rule B1), then importing records in dependency order (staged records before singleton heads/manifests/indexes), re-reading and recomputing every record CID and blob raw CID from `dest`, running Town/Castle/Keep verifiers and auditors via `RestoreVerifyContext`, verifying the CAR commit/MST when `export_repo` bytes are involved, and decrypting a sample per populated private zone to compare plaintext SHA-256 hashes. Every populated Castle (`citem`) and Keep (`kitem`) zone must supply at least one independent sample; evidence capture fails closed instead of skipping a populated zone. Only then does it report success. |
+| Restore gate & Rule B1 | Restore refuses to overwrite a non-empty replica (`conflict`). It restores into a fresh destination by uploading and raw-CID-verifying all referenced **blobs first** (Rule B1), then importing records in dependency order (staged records before singleton heads/manifests/indexes), re-reading and recomputing every record CID and blob raw CID from `dest`, running Town/Castle/Keep verifiers and auditors via `RestoreVerifyContext`, verifying the CAR commit/MST when `export_repo` bytes are involved, and decrypting a sample per populated private zone to compare generation-bound HMAC-SHA-256 evidence. The evidence key is derived from the signer TAK with HKDF-SHA-256 and `keytog/evidence/v1`; each HMAC binds the domain, vault ID, manifest CID, zone, rkey, and SHA-256(content). Raw SHA-256 comparison remains only for unit tests. Every populated Castle (`citem`) and Keep (`kitem`) zone must supply at least one independent sample; evidence capture fails closed instead of skipping a populated zone. Only then does it report success. |
 | Backup manifest | The backup carries a CID inventory (records `{collection, rkey, recordCid}` + blobs `{blobCid, size}`) plus the existing encrypted indexes (`CKP1`, `KBP1`, `KIP1`) as the catalog. The manifest file is owner-only locally, is **never** uploaded to a PDS as a record, and never contains plaintext hashes or filenames. No new backup passphrase KDF. Recovery also requires separately protected trust pins, freshness checkpoints, and usable key material. `backup verify --replica <path> --manifest <path>` verifies the named local generation through a read-only adapter and never reads the live vault. |
 | Interprocess locks | Per-resource safe lock files acquired via `std::fs::File::try_lock()` (`O_CREAT \| O_RDWR \| O_NOFOLLOW`, `0600` on Unix; zero `unsafe` code): `<replica_root>/.keytog-lock` acquired in `LocalReplicaAdapter::open` **before** reading metadata or running `recover_journal()`, and `<checkpoint_path>.lock` acquired in `open()` by `FileAnchorPublisher`, `FileCastleHeadStore`, `FileKeepHeadStore`, and `FileKeepIndexStore`. |
 
@@ -37,7 +37,7 @@ No new cryptographic primitive. One new dependency family: `clap` (CLI only).
 - **CLI foundation** (before the first user-facing flow): explicit zone routing (`town`/`castle`/`keep` subcommands with `--zone` validation; `--zone` required on cross-zone commands like `vault checkpoint`), `--dry-run` that runs all preflight (including signature/CID checks), typed-phrase confirmation for revoke/rotate/shred/restore (not `[y/N]`), stdout=data / stderr=diagnostics, no prompt when stdin is not a TTY, documented exit codes (below), error redaction (tokens redacted, control characters stripped, length-bounded), no secret in argv/env/logs/stdout.
 - **Protected reads**: `castle read` and `keep read` write raw decrypted content bytes to the protected `--output` path and emit only `{"rkey":"…"}` JSON on stdout. Do not emit decrypted headers, object IDs, or plaintext byte counts there; no metadata sidecar or bundle format is defined. Explicitly named Castle/Keep payload files are private inputs: descriptor-validated owner-only (`0600`) regular files read under the zone cap.
 - **Vault config**: owner-only JSON vault file (`O_NOFOLLOW | O_NONBLOCK`, `0600` on Unix, descriptor-validated, 64 KiB read cap); `doctor` and `status` (expected DID, PDS URL, namespace placeholder warning/block, vault ID, anchor/head/index age + `rollback_checked`, recovery set ID + threshold/count + holder list + last drill, backup last-verified + missing blobs, binary/format version, PDS-in-`rotationKeys` warning stub when a PLC query is available).
-- **`keytog-core`**: `VerifiedRepoCar` and `verify_repo_car` with `RepoVerifyingKey` (header → v3 commit map signature without mutating `"prev": null` → cycle-free, strictly ordered MST walk → record CIDs, fail closed), `BackupLimits`, `BackupManifest`, `RestoreReport`, `SyncReport`, and sample-hash helpers.
+- **`keytog-core`**: `VerifiedRepoCar` and `verify_repo_car` with `RepoVerifyingKey` (header → v3 commit map signature without mutating `"prev": null` → cycle-free, strictly ordered MST walk → record CIDs, fail closed), `BackupLimits`, `BackupManifest`, `RestoreReport`, `SyncReport`, and generation-bound HMAC sample-evidence helpers.
 - **`keytog-atproto`**: `StorageAdapter::{repository_did, vault_id}`, `SpacePdsAdapter` (full lifecycle), `backup_vault`, `restore_vault` (with `RestoreVerifyContext`), `sync_replica`, `export_repo_verified`, safe `FileLock` interprocess locks for replica + anchor/head/index stores, and the restore-drill harness.
 - **`keytog-cli`**: full CRUD wiring Town/Castle/Keep repositories and session executors (`CastleSessionExecutor`, `KeepSessionExecutor`), recovery ceremony, shred command, Space-vs-public choice prompt with the confidentiality caveat.
 
@@ -301,11 +301,12 @@ pub async fn replicas_match<A: StorageAdapter, B: StorageAdapter>(
    CIDs at a stable destination revision and run zone verifiers with
    read-only checkpoint views. Do not advance production checkpoints
    during staging, verification, failure or drill. A restore drill must match
-   independently captured expected sample hashes for each enrolled private
-   zone containing objects. Missing keys, samples, zone verification or
-   checkpoint evidence cannot silently downgrade a verified operation.
-   Sample results expose only coverage and match status. Keep fingerprints
-   in protected memory or an approved encrypted evidence store. Report
+   independently captured HMAC-SHA-256 sample evidence for each enrolled
+   private zone containing objects. The CLI evidence file binds its vault ID
+   and manifest CID and stores no plaintext content digest. Missing keys,
+   samples, zone verification or checkpoint evidence cannot silently downgrade
+   a verified operation. Sample results expose only coverage and match status.
+   Keep the evidence key in protected memory. Report
    inventory verification and successful restore-drill evidence separately,
    bound to the exact backup generation. Sample success says which objects
    were decrypted and leaves other ciphertext untested for decryptability.
@@ -547,7 +548,7 @@ All commands accept `--vault <path>` (required when stdin is not a TTY; interact
 | Town | `town publish --payload-file`, `town verify`, `town list` (cursor-capped) |
 | Castle | `castle write` (requires `--recipient <member_id>` for default mousehole or `--whole-castle`), `castle add-member`, `castle add-device`, `castle revoke-member`, `castle revoke-device`, `castle rotate`, `castle grant`, `castle verify`, `castle list`, `castle read` |
 | Keep | `keep write` (via `KeepSessionExecutor` / `put_index`), `keep add-device`, `keep revoke-device`, `keep rotate`, `keep verify`, `keep list`, `keep read`, `keep recover` (exact-`k` subset picker), `keep rebuild-index`, `keep shred` (typed phrase) |
-| Sync/backup | `backup create`, `backup verify`, `restore` (fresh dest only), `restore drill` (isolated source-loss simulation + restore + verifier + sample-hash compare), `space create`, `space policy`, `space members`, `space delete`, `sync` |
+| Sync/backup | `backup create`, `backup verify`, `restore` (fresh dest only), `restore drill` (isolated source-loss simulation + restore + verifier + generation-bound HMAC sample compare), `space create`, `space policy`, `space members`, `space delete`, `sync` |
 
 Before writing decrypted private content or secret material, require an explicit protected destination
 and validate the opened descriptor and directory. Write privately from creation,
@@ -746,7 +747,7 @@ verified readback against the expected CID.
 
 - `backup_vault` of a Town+Castle+Keep fixture copies every record and every referenced blob in blob-before-record order on `dest`; a records-only source missing a blob fails with `StorageError::NotFound` naming the `objectId`.
 - `restore_vault` into a non-empty `dest` fails with `StorageError::Conflict`; into a vault/DID-mismatched `dest` fails with `StorageError::Config` before any write.
-- `restore_vault` into a provisioned same-DID `PublicPdsAdapter` (`wiremock` enforcing Rule B1 that blobs must be uploaded before referencing records!) or `LocalReplicaAdapter` uploads blobs first, writes records in dependency order, recomputes every CID, runs Town/Castle/Keep verifiers and auditors, decrypts sample objects per zone, verifies plaintext SHA-256 digests, and populates a redacted `RestoreReport` only after full verification.
+- `restore_vault` into a provisioned same-DID `PublicPdsAdapter` (`wiremock` enforcing Rule B1 that blobs must be uploaded before referencing records!) or `LocalReplicaAdapter` uploads blobs first, writes records in dependency order, recomputes every CID, runs Town/Castle/Keep verifiers and auditors, decrypts sample objects per zone, verifies generation-bound HMAC-SHA-256 evidence, and populates a redacted `RestoreReport` only after full verification.
 - `sync_replica` from `LocalReplica` → `Public`, `LocalReplica` → `Space`, and `Public` → fresh `Local` on compatible same-identity fixtures converge to identical record/blob CID sets; interleaved conflicting writes on both sides fail with `StorageError::Conflict` (CAS), never silent overwrite.
 
 **Implementation (Green):**
@@ -769,7 +770,7 @@ verified readback against the expected CID.
 
 **Test (Red):**
 
-- Harness (`tests/restore_drill.rs`): seed Town+Castle+Keep fixture → capture expected sample SHA-256 hashes in protected memory → `backup_vault` to `LocalReplicaAdapter` → take source offline with original intact → `restore_vault` into clean `PublicPdsAdapter` (`wiremock`), `SpacePdsAdapter` (`wiremock`), and `LocalReplicaAdapter` on compatible same-identity fixtures → assert every record/blob CID + verified sample SHA-256 hashes + `rollback_checked`.
+- Harness (`tests/restore_drill.rs`): seed Town+Castle+Keep fixture → capture expected sample HMACs under a TAK-derived evidence key → `backup_vault` to `LocalReplicaAdapter` → take source offline with original intact → `restore_vault` into clean `PublicPdsAdapter` (`wiremock`), `SpacePdsAdapter` (`wiremock`), and `LocalReplicaAdapter` on compatible same-identity fixtures → assert every record/blob CID + verified HMAC samples + `rollback_checked`.
 - Ignored live tests (Public + Space) in `tests/live_pds.rs` run the non-destructive drill against an isolated fixture account and fresh destination with protected credential-file paths (handling `CarError::UnsupportedRepoKeyCurve` explicitly if the live PDS uses a `K-256` `#atproto` key); CI runs none of them.
 
 **Implementation (Green):**
@@ -780,7 +781,7 @@ verified readback against the expected CID.
 
 All of the following pass:
 
-1. Restore drill from `LocalReplicaAdapter` into fresh same-identity local and conforming remote targets uploads blobs before records (Rule B1), reproduces every record CID and blob raw CID, runs Town/Castle/Keep verifiers and auditors, and decrypts the sample per populated private zone to matching plaintext SHA-256 hashes. A successful drill attests to one exact backup generation. Separate integrity-only status from drill success.
+1. Restore drill from `LocalReplicaAdapter` into fresh same-identity local and conforming remote targets uploads blobs before records (Rule B1), reproduces every record CID and blob raw CID, runs Town/Castle/Keep verifiers and auditors, and decrypts the sample per populated private zone to matching generation-bound HMAC-SHA-256 evidence. A successful drill attests to one exact backup generation. Separate integrity-only status from drill success.
 2. `verify_repo_car` verifies the v3 commit signature against `RepoVerifyingKey` (preserving `"prev": null`), enforces a cycle-free strictly ordered MST walk, and rejects flipped payload bytes, forged commit signatures, MST-root swaps, and truncated CARs; no restore is called verified from unverified `export_repo` bytes.
 3. The CLI passes the non-TTY/stdout/stderr/zeroize suite: no secret in argv/env/logs/stdout, private reads emit only their public `rkey` on stdout while preserving raw protected output bytes, no prompt on non-TTY, `--dry-run` codes correct, exit codes match the frozen `0`..`9` table, `--yes` never skips verification, and all mutating commands print their consequence copy.
 4. `SpacePdsAdapter` full lifecycle works against offline `wiremock` suites and the ignored live test for the Q2-supported profile; when available, the Space-vs-public CLI choice prints `"Access control only. The Space host can still read the bytes."` and encryption-before-upload is mandatory.

@@ -135,6 +135,30 @@ fn backup_create(vault: &Path, signer: &Path, dest: &Path, manifest: &Path) {
     assert_eq!(code(&output), 0, "{}", stderr(&output));
 }
 
+fn backup_create_with_evidence(
+    vault: &Path,
+    signer: &Path,
+    dest: &Path,
+    manifest: &Path,
+    evidence: &Path,
+) {
+    let output = run(
+        vault,
+        signer,
+        &[
+            "backup",
+            "create",
+            "--dest",
+            dest.to_str().expect("dest path"),
+            "--manifest",
+            manifest.to_str().expect("manifest path"),
+            "--evidence",
+            evidence.to_str().expect("evidence path"),
+        ],
+    );
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+}
+
 /// Runs a command and fails the test instead of waiting forever for a blocked
 /// protected read.
 fn output_with_timeout(command: &mut Command, timeout: Duration) -> Output {
@@ -191,6 +215,10 @@ fn write_private_payload(path: &Path, bytes: &[u8]) {
     fs::write(path, bytes).expect("private payload");
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
         .expect("owner-only private payload");
+}
+
+fn write_private_json(path: &Path, value: &serde_json::Value) {
+    write_private_payload(path, &serde_json::to_vec_pretty(value).expect("json"));
 }
 
 fn staged_leftovers(dir: &Path) -> Vec<String> {
@@ -2215,6 +2243,174 @@ fn backup_evidence_includes_a_sample_for_a_populated_keep_zone() {
 }
 
 #[test]
+fn backup_evidence_is_generation_bound_hmac_without_content_digests() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let payload = dir.path().join("payload.json");
+    write_private_payload(
+        &payload,
+        br#"{"$type":"dev.keytog.note","text":"bound evidence"}"#,
+    );
+    let keep = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&keep), 0, "{}", stderr(&keep));
+
+    let manifest = dir.path().join("manifest.json");
+    let evidence = dir.path().join("evidence.json");
+    backup_create_with_evidence(
+        &vault,
+        &signer,
+        &dir.path().join("backup"),
+        &manifest,
+        &evidence,
+    );
+
+    let text = fs::read_to_string(&evidence).expect("evidence text");
+    assert!(!text.contains("sha256"), "{text}");
+    let value: serde_json::Value = serde_json::from_str(&text).expect("evidence json");
+    let vault_config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&vault).expect("vault")).expect("vault json");
+    assert_eq!(value["version"], 2);
+    assert_eq!(value["vaultId"], vault_config["vaultId"]);
+    let manifest_cid =
+        atproto_dasl::compute_raw_cid(&fs::read(&manifest).expect("manifest")).to_string();
+    assert_eq!(value["manifestCid"], manifest_cid);
+    let samples = value["keep"].as_array().expect("keep samples");
+    assert!(!samples.is_empty());
+    for sample in samples {
+        assert!(sample.get("sha256").is_none());
+        let hmac = sample["hmacSha256"].as_str().expect("sample hmac");
+        assert_eq!(
+            data_encoding::BASE64
+                .decode(hmac.as_bytes())
+                .expect("hmac base64")
+                .len(),
+            32
+        );
+    }
+}
+
+#[test]
+fn restore_rejects_stale_unbound_or_tampered_evidence() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let payload = dir.path().join("payload.json");
+    write_private_payload(
+        &payload,
+        br#"{"$type":"dev.keytog.note","text":"bound restore"}"#,
+    );
+    let keep = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&keep), 0, "{}", stderr(&keep));
+
+    let manifest = dir.path().join("manifest.json");
+    let evidence = dir.path().join("evidence.json");
+    backup_create_with_evidence(
+        &vault,
+        &signer,
+        &dir.path().join("backup"),
+        &manifest,
+        &evidence,
+    );
+    let value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&evidence).expect("evidence")).expect("evidence json");
+
+    let v1 = dir.path().join("v1-evidence.json");
+    write_private_json(
+        &v1,
+        &serde_json::json!({"version": 1, "castle": [], "keep": []}),
+    );
+
+    let mut wrong_vault = value.clone();
+    wrong_vault["vaultId"] = serde_json::json!("22222222-2222-2222-2222-222222222222");
+    let wrong_vault_path = dir.path().join("wrong-vault-evidence.json");
+    write_private_json(&wrong_vault_path, &wrong_vault);
+
+    let mut wrong_generation = value.clone();
+    wrong_generation["manifestCid"] =
+        serde_json::json!(atproto_dasl::compute_raw_cid(b"another generation").to_string());
+    let wrong_generation_path = dir.path().join("wrong-generation-evidence.json");
+    write_private_json(&wrong_generation_path, &wrong_generation);
+
+    let mut tampered = value;
+    let hmac = tampered["keep"][0]["hmacSha256"]
+        .as_str()
+        .expect("sample hmac")
+        .to_string();
+    let mut bytes = data_encoding::BASE64
+        .decode(hmac.as_bytes())
+        .expect("hmac base64");
+    bytes[0] ^= 0x01;
+    tampered["keep"][0]["hmacSha256"] = serde_json::json!(data_encoding::BASE64.encode(&bytes));
+    let tampered_path = dir.path().join("tampered-evidence.json");
+    write_private_json(&tampered_path, &tampered);
+
+    let cases = [
+        (v1, "restore-v1", 2, "unsupported sample evidence version 1"),
+        (
+            wrong_vault_path,
+            "restore-wrong-vault",
+            2,
+            "bound to a different vault",
+        ),
+        (
+            wrong_generation_path,
+            "restore-wrong-generation",
+            2,
+            "bound to a different backup generation",
+        ),
+        (
+            tampered_path,
+            "restore-tampered",
+            4,
+            "sample digest mismatch",
+        ),
+    ];
+    for (evidence, dest, expected_code, expected_error) in cases {
+        let output = run(
+            &vault,
+            &signer,
+            &[
+                "restore",
+                "drill",
+                "--manifest",
+                manifest.to_str().expect("path"),
+                "--source",
+                dir.path().join("backup").to_str().expect("path"),
+                "--dest",
+                dir.path().join(dest).to_str().expect("path"),
+                "--evidence",
+                evidence.to_str().expect("path"),
+                "--confirm",
+                &format!("drill {}", manifest.display()),
+            ],
+        );
+        assert_eq!(code(&output), expected_code, "{dest}: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains(expected_error),
+            "{dest}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
 fn restore_requires_sample_evidence_for_a_populated_keep_zone() {
     let dir = TestDir::new();
     let (vault, signer) = init(&dir);
@@ -2235,9 +2431,21 @@ fn restore_requires_sample_evidence_for_a_populated_keep_zone() {
     let manifest = dir.path().join("manifest.json");
     backup_create(&vault, &signer, &dir.path().join("backup"), &manifest);
 
+    let vault_config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&vault).expect("vault")).expect("vault json");
+    let manifest_cid =
+        atproto_dasl::compute_raw_cid(&fs::read(&manifest).expect("manifest")).to_string();
     let empty_evidence = dir.path().join("empty-evidence.json");
-    fs::write(&empty_evidence, br#"{"version":1,"castle":[],"keep":[]}"#).expect("evidence");
-    fs::set_permissions(&empty_evidence, fs::Permissions::from_mode(0o600)).expect("chmod");
+    write_private_json(
+        &empty_evidence,
+        &serde_json::json!({
+            "version": 2,
+            "vaultId": vault_config["vaultId"],
+            "manifestCid": manifest_cid,
+            "castle": [],
+            "keep": [],
+        }),
+    );
     let dest = dir.path().join("restore");
     let restored = run(
         &vault,
