@@ -85,10 +85,23 @@ pub async fn run(
             let session = open_session(config, signer_file, &vault, production, mutating).await?;
             crate::castle_cmd::run(&session, command, dry_run).await
         }
-        Command::Keep { command } => {
-            let session = open_session(config, signer_file, &vault, production, mutating).await?;
-            crate::keep_cmd::run(&session, command, dry_run, &vault).await
-        }
+        Command::Keep { command } => match command {
+            KeepCommand::Recover(args) if args.keyring_out.is_some() => {
+                let config = require_config(config)?;
+                let session = crate::session::RecoverySession::open(config, production).await?;
+                crate::keep_cmd::recover_to_keyring(&session, &args, dry_run).await
+            }
+            KeepCommand::Read(args) if args.keyring_file.is_some() => {
+                let config = require_config(config)?;
+                let session = crate::session::RecoverySession::open(config, production).await?;
+                crate::keep_cmd::read_with_keyring(&session, &args).await
+            }
+            command => {
+                let session =
+                    open_session(config, signer_file, &vault, production, mutating).await?;
+                crate::keep_cmd::run(&session, command, dry_run, &vault).await
+            }
+        },
         Command::Backup { command } => {
             let session = open_session(config, signer_file, &vault, production, mutating).await?;
             crate::backup_cmd::backup(&session, command, dry_run, cli.yes).await

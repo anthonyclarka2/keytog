@@ -557,6 +557,9 @@ pub struct KeepReadArgs {
     /// Protected output file.
     #[arg(long)]
     pub output: PathBuf,
+    /// Read with a recovered keyring instead of the device signer (read-only).
+    #[arg(long)]
+    pub keyring_file: Option<PathBuf>,
     /// Explicit zone selector; must be `keep`.
     #[arg(long, value_enum)]
     pub zone: Option<ZoneArg>,
@@ -571,6 +574,11 @@ pub struct KeepRecoverArgs {
     /// Source selected shares produced by a backup of the share set.
     #[arg(long = "share-id", value_name = "ID")]
     pub share_ids: Vec<u8>,
+    /// Write the recovered epoch keyring to this protected file without a
+    /// signer. Recovered keys can read Keep content but cannot sign head
+    /// transitions.
+    #[arg(long)]
+    pub keyring_out: Option<PathBuf>,
     /// Explicit zone selector; must be `keep`.
     #[arg(long, value_enum)]
     pub zone: Option<ZoneArg>,

@@ -48,6 +48,138 @@ pub struct VaultSession {
     pub wrap: DeviceWrapKey,
 }
 
+/// An opened local vault without the signer or genesis device keys.
+///
+/// This is the disaster-recovery entry point. It loads and verifies the pinned
+/// vault identity, local replica, and Keep head/index checkpoints but never
+/// reads the signer file or unwraps a device envelope. It is read-only for Keep
+/// state: there is deliberately no mutation method.
+pub struct RecoverySession {
+    /// Pinned configuration.
+    pub config: VaultConfig,
+    /// Local replica adapter.
+    pub adapter: LocalReplicaAdapter,
+    /// Keep head checkpoint.
+    pub keep_head_store: FileKeepHeadStore,
+    /// Keep index checkpoint.
+    pub keep_index_store: FileKeepIndexStore,
+    /// Pinned Keep identity.
+    pub keep_pin: KeepTrustPin,
+}
+
+impl RecoverySession {
+    /// Opens recovery state without a signer file or device seeds.
+    ///
+    /// The namespace read gate and all trust pins still apply. No placeholder
+    /// write warning is printed because this session cannot write vault records.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] with exit code `conflict` for a held lock, `config`
+    /// for an invalid vault pin, or a storage error.
+    pub async fn open(config: VaultConfig, production: bool) -> Result<Self, CliError> {
+        config.require_readable_namespace(production)?;
+        let (_, keep_pin) = pins(&config)?;
+        let adapter = LocalReplicaAdapter::open(
+            &config.replica_path,
+            &config.repository_did,
+            &config.vault_id,
+        )
+        .await?;
+        let keep_head_store =
+            FileKeepHeadStore::open(&config.keep_checkpoint_path, &keep_pin).await?;
+        let keep_index_store = FileKeepIndexStore::open(&config.keep_index_path, &keep_pin).await?;
+        Ok(Self {
+            config,
+            adapter,
+            keep_head_store,
+            keep_index_store,
+            keep_pin,
+        })
+    }
+
+    /// Loads and fully verifies the Keep head chain, index, envelopes, and
+    /// epoch links.
+    ///
+    /// # Errors
+    ///
+    /// Returns the repository verification errors.
+    pub async fn keep_state(&self) -> Result<KeepState, CliError> {
+        load_keep_state(
+            &self.adapter,
+            &self.keep_pin,
+            &self.keep_head_store,
+            &self.keep_index_store,
+        )
+        .await
+    }
+}
+
+struct StoreSet {
+    adapter: LocalReplicaAdapter,
+    anchors: FileAnchorPublisher,
+    castle_store: FileCastleHeadStore,
+    keep_head_store: FileKeepHeadStore,
+    keep_index_store: FileKeepIndexStore,
+}
+
+fn pins(config: &VaultConfig) -> Result<(TownTrustPin, KeepTrustPin), CliError> {
+    let vault_id = config.vault_id_parsed()?;
+    let town_pin = TownTrustPin::new(&config.repository_did, vault_id, &config.tak_did_key)
+        .map_err(|error| CliError::config(error.to_string()))?;
+    let recovery_bytes = decode_pk_recovery(&config.pk_recovery)?;
+    let recovery = XWingPublicKey::try_from(recovery_bytes.as_slice())
+        .map_err(|_| CliError::config("invalid pkRecovery"))?;
+    let keep_pin = KeepTrustPin::new(
+        &config.repository_did,
+        vault_id,
+        &recovery,
+        &config.principal_device_did_key,
+    )
+    .map_err(|error| CliError::config(error.to_string()))?;
+    Ok((town_pin, keep_pin))
+}
+
+async fn open_stores(
+    config: &VaultConfig,
+    town_pin: &TownTrustPin,
+    keep_pin: &KeepTrustPin,
+) -> Result<StoreSet, CliError> {
+    let adapter = LocalReplicaAdapter::open(
+        &config.replica_path,
+        &config.repository_did,
+        &config.vault_id,
+    )
+    .await?;
+    let anchors = FileAnchorPublisher::open(&config.anchor_path).await?;
+    let castle_store = FileCastleHeadStore::open(&config.castle_checkpoint_path, town_pin).await?;
+    let keep_head_store = FileKeepHeadStore::open(&config.keep_checkpoint_path, keep_pin).await?;
+    let keep_index_store = FileKeepIndexStore::open(&config.keep_index_path, keep_pin).await?;
+    Ok(StoreSet {
+        adapter,
+        anchors,
+        castle_store,
+        keep_head_store,
+        keep_index_store,
+    })
+}
+
+async fn load_keep_state(
+    adapter: &LocalReplicaAdapter,
+    keep_pin: &KeepTrustPin,
+    head_store: &FileKeepHeadStore,
+    index_store: &FileKeepIndexStore,
+) -> Result<KeepState, CliError> {
+    Ok(keytog_atproto::KeepRepository::load_state(
+        adapter,
+        keep_pin,
+        head_store,
+        index_store,
+        &KeepLoadLimits::default(),
+    )
+    .await?)
+}
+
 impl VaultSession {
     /// Opens every local store and verifies the signer matches the vault pin.
     ///
@@ -104,43 +236,19 @@ impl VaultSession {
                 "signer device key does not match the vault pin",
             ));
         }
-        let vault_id = config.vault_id_parsed()?;
-        let town_pin = TownTrustPin::new(&config.repository_did, vault_id, &config.tak_did_key)
-            .map_err(|error| CliError::config(error.to_string()))?;
-        let recovery_bytes = decode_pk_recovery(&config.pk_recovery)?;
-        let recovery = XWingPublicKey::try_from(recovery_bytes.as_slice())
-            .map_err(|_| CliError::config("invalid pkRecovery"))?;
-        let keep_pin = KeepTrustPin::new(
-            &config.repository_did,
-            vault_id,
-            &recovery,
-            &config.principal_device_did_key,
-        )
-        .map_err(|error| CliError::config(error.to_string()))?;
-
-        let adapter = LocalReplicaAdapter::open(
-            &config.replica_path,
-            &config.repository_did,
-            &config.vault_id,
-        )
-        .await?;
-        let anchors = FileAnchorPublisher::open(&config.anchor_path).await?;
-        let castle_store =
-            FileCastleHeadStore::open(&config.castle_checkpoint_path, &town_pin).await?;
-        let keep_head_store =
-            FileKeepHeadStore::open(&config.keep_checkpoint_path, &keep_pin).await?;
-        let keep_index_store = FileKeepIndexStore::open(&config.keep_index_path, &keep_pin).await?;
+        let (town_pin, keep_pin) = pins(&config)?;
+        let stores = open_stores(&config, &town_pin, &keep_pin).await?;
         let tak = signer.tak()?;
         let publisher = signer.publisher()?;
         let wrap = signer.device_wrap()?;
         Ok(Self {
             config,
             signer,
-            adapter,
-            anchors,
-            castle_store,
-            keep_head_store,
-            keep_index_store,
+            adapter: stores.adapter,
+            anchors: stores.anchors,
+            castle_store: stores.castle_store,
+            keep_head_store: stores.keep_head_store,
+            keep_index_store: stores.keep_index_store,
             town_pin,
             keep_pin,
             tak,
@@ -185,14 +293,13 @@ impl VaultSession {
     ///
     /// Returns the repository verification errors.
     pub async fn keep_state(&self) -> Result<KeepState, CliError> {
-        Ok(keytog_atproto::KeepRepository::load_state(
+        load_keep_state(
             &self.adapter,
             &self.keep_pin,
             &self.keep_head_store,
             &self.keep_index_store,
-            &KeepLoadLimits::default(),
         )
-        .await?)
+        .await
     }
 
     /// Unwraps the caller's current member PUK and Castle epoch key.

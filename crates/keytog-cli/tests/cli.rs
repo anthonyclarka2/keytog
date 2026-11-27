@@ -1501,6 +1501,343 @@ fn keep_init_labels_each_share_for_its_one_based_holder() {
     }
 }
 
+struct LostSignerFixture {
+    vault: PathBuf,
+    share_dir: PathBuf,
+    payloads: Vec<(String, PathBuf)>,
+    missing_signer: PathBuf,
+}
+
+fn prepare_lost_signer(dir: &TestDir, resplit: bool) -> LostSignerFixture {
+    let (vault, signer) = init(dir);
+    let mut payloads = Vec::new();
+    let first = dir.path().join("keep-payload-1.json");
+    write_private_payload(&first, br#"{"$type":"dev.keytog.note","text":"epoch one"}"#);
+    let write = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            first.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&write), 0, "{}", stderr(&write));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&write)).expect("write report");
+    payloads.push((
+        report["itemRkey"].as_str().expect("item rkey").to_string(),
+        first,
+    ));
+
+    let mut share_dir = dir.path().join("shares");
+    if resplit {
+        let resplit = run(
+            &vault,
+            &signer,
+            &[
+                "keep",
+                "resplit",
+                "--share-dir",
+                share_dir.to_str().expect("path"),
+                "--confirm",
+                "resplit keep recovery",
+            ],
+        );
+        assert_eq!(code(&resplit), 0, "{}", stderr(&resplit));
+        let report: serde_json::Value =
+            serde_json::from_str(&stdout(&resplit)).expect("resplit report");
+        share_dir = PathBuf::from(report["shareDirectory"].as_str().expect("share generation"));
+
+        let second = dir.path().join("keep-payload-2.json");
+        write_private_payload(
+            &second,
+            br#"{"$type":"dev.keytog.note","text":"epoch two"}"#,
+        );
+        let write = run(
+            &vault,
+            &signer,
+            &[
+                "keep",
+                "write",
+                "--payload-file",
+                second.to_str().expect("path"),
+            ],
+        );
+        assert_eq!(code(&write), 0, "{}", stderr(&write));
+        let report: serde_json::Value =
+            serde_json::from_str(&stdout(&write)).expect("write report");
+        payloads.push((
+            report["itemRkey"].as_str().expect("item rkey").to_string(),
+            second,
+        ));
+    }
+
+    fs::rename(&signer, dir.path().join("signer.removed.json")).expect("remove signer");
+    LostSignerFixture {
+        vault,
+        share_dir,
+        payloads,
+        missing_signer: dir.path().join("missing-signer.json"),
+    }
+}
+
+fn recover_to_keyring(fixture: &LostSignerFixture, keyring: &Path) -> Output {
+    run(
+        &fixture.vault,
+        &fixture.missing_signer,
+        &[
+            "keep",
+            "recover",
+            "--share-dir",
+            fixture.share_dir.to_str().expect("share dir"),
+            "--share-id",
+            "1",
+            "--share-id",
+            "2",
+            "--share-id",
+            "3",
+            "--keyring-out",
+            keyring.to_str().expect("keyring path"),
+        ],
+    )
+}
+
+#[test]
+fn recovery_keyring_reads_history_without_the_signer() {
+    let dir = TestDir::new();
+    let fixture = prepare_lost_signer(&dir, true);
+    let keyring = dir.path().join("recovery.keyring.json");
+
+    let dry = run(
+        &fixture.vault,
+        &fixture.missing_signer,
+        &[
+            "keep",
+            "recover",
+            "--dry-run",
+            "--share-dir",
+            fixture.share_dir.to_str().expect("share dir"),
+            "--share-id",
+            "1",
+            "--share-id",
+            "2",
+            "--share-id",
+            "3",
+            "--keyring-out",
+            keyring.to_str().expect("keyring path"),
+        ],
+    );
+    assert_eq!(code(&dry), 0, "{}", stderr(&dry));
+    assert!(!keyring.exists(), "dry run wrote the keyring");
+
+    let recovered = recover_to_keyring(&fixture, &keyring);
+    assert_eq!(code(&recovered), 0, "{}", stderr(&recovered));
+    let report: serde_json::Value =
+        serde_json::from_str(&stdout(&recovered)).expect("recover report");
+    assert_eq!(report["epochsRecovered"], 2);
+    assert_eq!(report["dryRun"], false);
+    assert_eq!(
+        fs::metadata(&keyring)
+            .expect("keyring metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&keyring).expect("keyring")).expect("keyring json");
+    assert_eq!(value["version"], 1);
+    assert_eq!(value["vaultId"], fixture_vault_id(&fixture.vault));
+    assert_eq!(
+        value["epochs"]
+            .as_array()
+            .expect("epochs")
+            .iter()
+            .map(|epoch| epoch["epoch"].clone())
+            .collect::<Vec<_>>(),
+        vec![serde_json::json!(1), serde_json::json!(2)]
+    );
+
+    for (rkey, payload) in &fixture.payloads {
+        let output = dir.path().join(format!("read-{rkey}.bin"));
+        let read = run(
+            &fixture.vault,
+            &fixture.missing_signer,
+            &[
+                "keep",
+                "read",
+                "--rkey",
+                rkey,
+                "--output",
+                output.to_str().expect("path"),
+                "--keyring-file",
+                keyring.to_str().expect("path"),
+            ],
+        );
+        assert_eq!(code(&read), 0, "{}", stderr(&read));
+        assert_eq!(
+            fs::read(&output).expect("decrypted output"),
+            fs::read(payload).expect("payload")
+        );
+    }
+
+    let mutation = run(
+        &fixture.vault,
+        &fixture.missing_signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            fixture.payloads[0].1.to_str().expect("path"),
+            "--keyring-file",
+            keyring.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&mutation), 1, "{}", stderr(&mutation));
+
+    let repeat = recover_to_keyring(&fixture, &keyring);
+    assert_eq!(code(&repeat), 5, "{}", stderr(&repeat));
+}
+
+fn fixture_vault_id(vault: &Path) -> serde_json::Value {
+    let value: serde_json::Value =
+        serde_json::from_slice(&fs::read(vault).expect("vault")).expect("vault json");
+    value["vaultId"].clone()
+}
+
+#[test]
+fn recovery_keyring_failures_and_tampered_history_fail_closed() {
+    let dir = TestDir::new();
+    let fixture = prepare_lost_signer(&dir, false);
+    let keyring = dir.path().join("recovery.keyring.json");
+    let recovered = recover_to_keyring(&fixture, &keyring);
+    assert_eq!(code(&recovered), 0, "{}", stderr(&recovered));
+    let value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&keyring).expect("keyring")).expect("keyring json");
+    let rkey = fixture.payloads[0].0.clone();
+
+    let read_with = |path: &Path, output: &str| {
+        run(
+            &fixture.vault,
+            &fixture.missing_signer,
+            &[
+                "keep",
+                "read",
+                "--rkey",
+                &rkey,
+                "--output",
+                dir.path().join(output).to_str().expect("path"),
+                "--keyring-file",
+                path.to_str().expect("path"),
+            ],
+        )
+    };
+
+    let mut wrong_vault = value.clone();
+    wrong_vault["vaultId"] = serde_json::json!("22222222-2222-2222-2222-222222222222");
+    let wrong_vault_path = dir.path().join("wrong-vault.keyring.json");
+    write_private_json(&wrong_vault_path, &wrong_vault);
+    let output = read_with(&wrong_vault_path, "wrong-vault.bin");
+    assert_eq!(code(&output), 2, "{}", stderr(&output));
+    assert!(stderr(&output).contains("different vault"));
+
+    let mut truncated = value.clone();
+    truncated["epochs"] = serde_json::json!([]);
+    let truncated_path = dir.path().join("truncated.keyring.json");
+    write_private_json(&truncated_path, &truncated);
+    let output = read_with(&truncated_path, "truncated.bin");
+    assert_eq!(code(&output), 2, "{}", stderr(&output));
+    assert!(stderr(&output).contains("full epoch history"));
+
+    let mut incomplete = value.clone();
+    incomplete["epochs"][0]["epoch"] = serde_json::json!(2);
+    let incomplete_path = dir.path().join("incomplete.keyring.json");
+    write_private_json(&incomplete_path, &incomplete);
+    let output = read_with(&incomplete_path, "incomplete.bin");
+    assert_eq!(code(&output), 2, "{}", stderr(&output));
+
+    let mut tampered = value;
+    let encoded = tampered["epochs"][0]["key"]
+        .as_str()
+        .expect("epoch key")
+        .to_string();
+    let mut bytes = data_encoding::BASE64
+        .decode(encoded.as_bytes())
+        .expect("key base64");
+    bytes[0] ^= 0x01;
+    tampered["epochs"][0]["key"] = serde_json::json!(data_encoding::BASE64.encode(&bytes));
+    let tampered_path = dir.path().join("tampered.keyring.json");
+    write_private_json(&tampered_path, &tampered);
+    let output = read_with(&tampered_path, "tampered.bin");
+    assert_eq!(code(&output), 4, "{}", stderr(&output));
+
+    let duplicate = run(
+        &fixture.vault,
+        &fixture.missing_signer,
+        &[
+            "keep",
+            "recover",
+            "--share-dir",
+            fixture.share_dir.to_str().expect("share dir"),
+            "--share-id",
+            "1",
+            "--share-id",
+            "1",
+            "--share-id",
+            "2",
+            "--keyring-out",
+            dir.path()
+                .join("duplicate.keyring.json")
+                .to_str()
+                .expect("path"),
+        ],
+    );
+    assert_eq!(code(&duplicate), 2, "{}", stderr(&duplicate));
+
+    let other = TestDir::new();
+    let _ = init(&other);
+    let wrong_shares = run(
+        &fixture.vault,
+        &fixture.missing_signer,
+        &[
+            "keep",
+            "recover",
+            "--share-dir",
+            other.path().join("shares").to_str().expect("share dir"),
+            "--share-id",
+            "1",
+            "--share-id",
+            "2",
+            "--share-id",
+            "3",
+            "--keyring-out",
+            dir.path()
+                .join("wrong-shares.keyring.json")
+                .to_str()
+                .expect("path"),
+        ],
+    );
+    assert_eq!(code(&wrong_shares), 2, "{}", stderr(&wrong_shares));
+    assert!(!dir.path().join("wrong-shares.keyring.json").exists());
+
+    // A missing epoch link is tampered history, not a recoverable gap.
+    let gap = TestDir::new();
+    let gap_fixture = prepare_lost_signer(&gap, true);
+    let links = gap.path().join("replica/records/dev.keytog.keepEpochLink");
+    let link = fs::read_dir(&links)
+        .expect("links")
+        .next()
+        .expect("link")
+        .expect("entry")
+        .path();
+    fs::remove_file(link).expect("remove epoch link");
+    let gap_keyring = gap.path().join("gap.keyring.json");
+    let output = recover_to_keyring(&gap_fixture, &gap_keyring);
+    assert_ne!(code(&output), 0, "{}", stderr(&output));
+    assert!(!gap_keyring.exists());
+}
+
 #[test]
 fn keep_recovery_rejects_duplicate_share_ids_in_the_directory() {
     let dir = TestDir::new();
