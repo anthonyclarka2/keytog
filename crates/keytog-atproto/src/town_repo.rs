@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::anchor_store::AnchorPublisher;
 use crate::storage::{
     RecordWrite, StorageAdapter, StorageError, StoreRevision, StoredRecord, check_record_limits,
-    parse_at_uri, validate_limit, validate_rkey,
+    validate_limit, validate_rkey,
 };
 
 /// Required bounds for a Town load.
@@ -234,7 +234,7 @@ impl TownRepository {
                 break;
             }
             for record in page.records {
-                let (collection, rkey) = parse_at_uri(&record.uri, trust_pin.repository_did())?;
+                let (collection, rkey) = adapter.parse_record_uri(&record.uri)?;
                 if collection != ENTRY_TYPE {
                     return Err(StorageError::InvalidPath);
                 }
@@ -255,7 +255,7 @@ impl TownRepository {
                 if encoded_bytes > limits.max_encoded_bytes {
                     return Err(StorageError::ResourceLimit);
                 }
-                let entry = Self::parse_entry(&record, &rkey, trust_pin, limits)?;
+                let entry = Self::parse_entry(adapter, &record, &rkey, trust_pin, limits)?;
                 verifier.push_entry(&entry).map_err(StorageError::Town)?;
             }
 
@@ -409,7 +409,14 @@ impl TownRepository {
             .get_record(MANIFEST_TYPE, SINGLETON_RKEY)
             .await?
             .ok_or(StorageError::NotFound)?;
-        Self::parse_record(&record, MANIFEST_TYPE, SINGLETON_RKEY, trust_pin, limits)
+        Self::parse_record(
+            adapter,
+            &record,
+            MANIFEST_TYPE,
+            SINGLETON_RKEY,
+            trust_pin,
+            limits,
+        )
     }
 
     async fn read_head<A: StorageAdapter>(
@@ -421,17 +428,25 @@ impl TownRepository {
             .get_record(TOWN_HEAD_TYPE, SINGLETON_RKEY)
             .await?
             .ok_or(StorageError::NotFound)?;
-        Self::parse_record(&record, TOWN_HEAD_TYPE, SINGLETON_RKEY, trust_pin, limits)
+        Self::parse_record(
+            adapter,
+            &record,
+            TOWN_HEAD_TYPE,
+            SINGLETON_RKEY,
+            trust_pin,
+            limits,
+        )
     }
 
     fn parse_record<T: DeserializeOwned>(
+        adapter: &impl StorageAdapter,
         record: &StoredRecord,
         expected_collection: &str,
         expected_rkey: &str,
-        trust_pin: &TownTrustPin,
+        _trust_pin: &TownTrustPin,
         limits: Option<&TownLoadLimits>,
     ) -> Result<T, StorageError> {
-        let (collection, rkey) = parse_at_uri(&record.uri, trust_pin.repository_did())?;
+        let (collection, rkey) = adapter.parse_record_uri(&record.uri)?;
         if collection != expected_collection || rkey.as_str() != expected_rkey {
             return Err(StorageError::InvalidPath);
         }
@@ -447,12 +462,13 @@ impl TownRepository {
     }
 
     fn parse_entry(
+        adapter: &impl StorageAdapter,
         record: &StoredRecord,
         expected_rkey: &str,
-        trust_pin: &TownTrustPin,
+        _trust_pin: &TownTrustPin,
         limits: &TownLoadLimits,
     ) -> Result<TownEntry, StorageError> {
-        let (collection, rkey) = parse_at_uri(&record.uri, trust_pin.repository_did())?;
+        let (collection, rkey) = adapter.parse_record_uri(&record.uri)?;
         if collection != ENTRY_TYPE || rkey.as_str() != expected_rkey {
             return Err(StorageError::InvalidPath);
         }

@@ -30,7 +30,7 @@ use crate::castle_repo::{CastleKeySource, CastleLoadLimits, CastleRepository};
 use crate::keep_checkpoint::{KeepHeadStore, KeepIndexStore, StoredKeepHead, StoredKeepIndex};
 use crate::keep_repo::{KeepKeySource, KeepLoadLimits, KeepRepository};
 use crate::storage::{
-    BlobRef, RecordWrite, StorageAdapter, StorageError, StoreRevision, parse_at_uri,
+    BlobRef, Placement, RecordWrite, StorageAdapter, StorageError, StoreRevision,
 };
 use crate::town_repo::{TownLoadLimits, TownRepository};
 
@@ -59,6 +59,9 @@ pub struct TransferVerifyContext<'a> {
     pub vault_id: &'a str,
     /// Expected repository DID.
     pub repository_did: &'a str,
+    /// Expected storage placement. Local and public are route-compatible;
+    /// Space requires an explicit Space transfer path.
+    pub placement: Placement,
     /// Expected record namespace.
     pub namespace: &'a str,
     /// Town trust pin. Required when the source carries a Town zone; when
@@ -871,8 +874,7 @@ async fn capture_view<A: StorageAdapter>(
                 break;
             }
             for record in page.records {
-                let (parsed_collection, rkey) =
-                    parse_at_uri(&record.uri, verify_ctx.repository_did)?;
+                let (parsed_collection, rkey) = adapter.parse_record_uri(&record.uri)?;
                 if parsed_collection != collection {
                     return Err(StorageError::InvalidPath);
                 }
@@ -1085,7 +1087,7 @@ pub(crate) async fn transfer_missing<B: StorageAdapter>(
 ) -> Result<TransferOutcome, StorageError> {
     let dest = destination.adapter;
     let view = &source.view;
-    let index = capture_record_index(dest, &view.manifest.repository_did, limits).await?;
+    let index = capture_record_index(dest, limits).await?;
     let existing: BTreeMap<(&str, &str), &str> = index
         .iter()
         .map(|((collection, rkey), cid)| ((collection.as_str(), rkey.as_str()), cid.as_str()))
@@ -1243,7 +1245,6 @@ pub(crate) async fn transfer_missing<B: StorageAdapter>(
 /// after their CID is validated, so it does not retain a second vault view.
 async fn capture_record_index<A: StorageAdapter>(
     adapter: &A,
-    repository_did: &str,
     limits: &BackupLimits,
 ) -> Result<BTreeMap<(String, String), String>, StorageError> {
     let mut index = BTreeMap::new();
@@ -1264,7 +1265,7 @@ async fn capture_record_index<A: StorageAdapter>(
                 break;
             }
             for record in page.records {
-                let (parsed_collection, rkey) = parse_at_uri(&record.uri, repository_did)?;
+                let (parsed_collection, rkey) = adapter.parse_record_uri(&record.uri)?;
                 if parsed_collection != collection {
                     return Err(StorageError::InvalidPath);
                 }
@@ -1480,19 +1481,39 @@ fn manifest_cid<'a>(manifest: &'a BackupManifest, collection: &str) -> Option<&'
         .map(|entry| entry.record_cid.as_str())
 }
 
-fn check_identity<A: StorageAdapter>(
+pub(crate) fn check_identity<A: StorageAdapter>(
     adapter: &A,
     verify_ctx: &TransferVerifyContext<'_>,
 ) -> Result<(), StorageError> {
-    if let Some(did) = adapter.repository_did()
-        && did != verify_ctx.repository_did
-    {
+    let repository_did = adapter.repository_did().ok_or(StorageError::Config(
+        "adapter repository identity is missing",
+    ))?;
+    if repository_did != verify_ctx.repository_did {
         return Err(StorageError::Config("adapter repository does not match"));
     }
-    if let Some(vault) = adapter.vault_id()
-        && vault != verify_ctx.vault_id
-    {
+    let vault_id = adapter
+        .vault_id()
+        .ok_or(StorageError::Config("adapter vault identity is missing"))?;
+    if vault_id != verify_ctx.vault_id {
         return Err(StorageError::Config("adapter vault does not match"));
+    }
+    let placement = adapter.placement();
+    if !placement.transfer_compatible(verify_ctx.placement) {
+        return Err(StorageError::Config(
+            "adapter placement does not match the transfer",
+        ));
+    }
+    if placement == Placement::Space || verify_ctx.placement == Placement::Space {
+        return Err(StorageError::Config("Space transfers are not supported"));
+    }
+    let route = adapter.record_route()?;
+    if route.repository_did() != verify_ctx.repository_did {
+        return Err(StorageError::Config(
+            "adapter record route has the wrong repository",
+        ));
+    }
+    if route.is_space() {
+        return Err(StorageError::Config("Space transfers are not supported"));
     }
     Ok(())
 }
@@ -1790,5 +1811,191 @@ impl KeepIndexStore for NullKeepIndex {
         _head: &keytog_core::keep::VerifiedKeepHead<'_>,
     ) -> Result<Option<StoredKeepIndex>, StorageError> {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{MemoryAdapter, Placement};
+    use serde_json::json;
+
+    const REPOSITORY: &str = "did:plc:abcdefghijklmnopqrstuvwx";
+    const SPACE_DID: &str = "did:plc:zyxwvutsrqponmlkjihgfedcba";
+    const SPACE_TYPE: &str = "dev.keytog.castleSpace";
+    const VAULT_ID: &str = "11111111-1111-1111-1111-111111111111";
+    const COLLECTION: &str = "dev.keytog.entry";
+
+    fn context(placement: Placement) -> TransferVerifyContext<'static> {
+        TransferVerifyContext {
+            vault_id: VAULT_ID,
+            repository_did: REPOSITORY,
+            placement,
+            namespace: "dev.keytog",
+            town_pin: None,
+            castle_pin: None,
+            keep_pin: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_view_accepts_public_and_space_qualified_record_uris() {
+        let value = json!({"$type": COLLECTION});
+        let public = MemoryAdapter::new(REPOSITORY)
+            .expect("public adapter")
+            .with_vault_id(VAULT_ID)
+            .expect("vault");
+        public
+            .create_record(COLLECTION, "000000000001", &value)
+            .await
+            .expect("public record");
+        let space = MemoryAdapter::new(REPOSITORY)
+            .expect("space adapter")
+            .with_vault_id(VAULT_ID)
+            .expect("vault")
+            .with_space_route(SPACE_DID, SPACE_TYPE, "self")
+            .expect("space route");
+        space
+            .create_record(COLLECTION, "000000000001", &value)
+            .await
+            .expect("space record");
+
+        let limits = BackupLimits::DEFAULT;
+        let public_view = capture_view(&public, &context(Placement::Public), &limits)
+            .await
+            .expect("public capture");
+        let space_view = capture_view(&space, &context(Placement::Space), &limits)
+            .await
+            .expect("space capture");
+        let public_record = public_view
+            .records
+            .iter()
+            .find(|(collection, _, _)| collection == COLLECTION)
+            .expect("public record view");
+        let space_record = space_view
+            .records
+            .iter()
+            .find(|(collection, _, _)| collection == COLLECTION)
+            .expect("space record view");
+        assert_eq!(public_record.0, space_record.0);
+        assert_eq!(public_record.1, space_record.1);
+        assert_eq!(public_record.1, "000000000001");
+    }
+
+    struct NoIdentity;
+
+    #[async_trait]
+    impl StorageAdapter for NoIdentity {
+        async fn get_record(
+            &self,
+            _collection: &str,
+            _rkey: &str,
+        ) -> Result<Option<crate::storage::StoredRecord>, StorageError> {
+            Err(StorageError::Config("unused"))
+        }
+
+        async fn list_records(
+            &self,
+            _collection: &str,
+            _cursor: Option<&str>,
+            _limit: u8,
+        ) -> Result<crate::storage::RecordPage, StorageError> {
+            Err(StorageError::Config("unused"))
+        }
+
+        async fn create_record(
+            &self,
+            _collection: &str,
+            _rkey: &str,
+            _value: &Value,
+        ) -> Result<crate::storage::RecordRef, StorageError> {
+            Err(StorageError::Config("unused"))
+        }
+
+        async fn put_record(
+            &self,
+            _collection: &str,
+            _rkey: &str,
+            _value: &Value,
+            _swap_cid: Option<&str>,
+        ) -> Result<crate::storage::RecordRef, StorageError> {
+            Err(StorageError::Config("unused"))
+        }
+
+        async fn delete_record(&self, _collection: &str, _rkey: &str) -> Result<(), StorageError> {
+            Err(StorageError::Config("unused"))
+        }
+
+        async fn upload_blob(
+            &self,
+            _bytes: &[u8],
+            _content_type: &str,
+        ) -> Result<crate::storage::BlobRef, StorageError> {
+            Err(StorageError::Config("unused"))
+        }
+
+        async fn get_blob(&self, _cid: &str) -> Result<Vec<u8>, StorageError> {
+            Err(StorageError::Config("unused"))
+        }
+
+        async fn apply_writes(&self, _writes: &[RecordWrite]) -> Result<(), StorageError> {
+            Err(StorageError::Config("unused"))
+        }
+    }
+
+    #[test]
+    fn transfer_rejects_a_missing_repository_identity() {
+        let result = check_identity(&NoIdentity, &context(Placement::Public));
+        assert!(
+            matches!(result, Err(StorageError::Config(_))),
+            "missing repository identity was accepted: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn transfer_requires_an_explicit_vault_identity_before_reading() {
+        let adapter = MemoryAdapter::new(REPOSITORY).expect("adapter without vault");
+        let result = plan_backup(
+            &adapter,
+            &context(Placement::Public),
+            &BackupLimits::DEFAULT,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(StorageError::Config(_))),
+            "missing vault identity was accepted: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn transfer_refuses_space_sources_and_cross_placement_destinations() {
+        let public = MemoryAdapter::new(REPOSITORY)
+            .expect("public adapter")
+            .with_vault_id(VAULT_ID)
+            .expect("vault");
+        let space = MemoryAdapter::new(REPOSITORY)
+            .expect("space adapter")
+            .with_vault_id(VAULT_ID)
+            .expect("vault")
+            .with_space_route(SPACE_DID, SPACE_TYPE, "self")
+            .expect("space route");
+
+        let source = plan_backup(&space, &context(Placement::Space), &BackupLimits::DEFAULT).await;
+        assert!(
+            matches!(source, Err(StorageError::Config(_))),
+            "Space source was accepted: {source:?}"
+        );
+
+        let destination = backup_vault(
+            &public,
+            &space,
+            &context(Placement::Public),
+            &BackupLimits::DEFAULT,
+        )
+        .await;
+        assert!(
+            matches!(destination, Err(StorageError::Config(_))),
+            "cross-placement destination was accepted: {destination:?}"
+        );
     }
 }

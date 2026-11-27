@@ -300,7 +300,7 @@ impl TestDeployment {
     pub async fn build(seed: u64, countermeasures: Countermeasures) -> Result<Self, StorageError> {
         let vault_id = VaultId::new(derive16(seed, b"vault"));
         let vault_text = keytog_core::town::vault_id_to_string(vault_id);
-        let adapter = MemoryAdapter::new(HARNESS_REPOSITORY)?;
+        let adapter = MemoryAdapter::new(HARNESS_REPOSITORY)?.with_vault_id(&vault_text)?;
         let dir = TestDir::new(seed);
         let principal = DeviceSigningKey::from_seed(&derive32(seed, b"principal"))?;
 
@@ -603,6 +603,7 @@ impl TestDeployment {
         let transfer = TransferVerifyContext {
             vault_id: keep_pin.vault_id_text(),
             repository_did: HARNESS_REPOSITORY,
+            placement: crate::storage::Placement::Local,
             namespace: HARNESS_NAMESPACE,
             town_pin: Some(&town_pin),
             castle_pin: Some(&town_pin),
@@ -766,6 +767,7 @@ impl TestDeployment {
         TransferVerifyContext {
             vault_id: self.keep_pin.vault_id_text(),
             repository_did: HARNESS_REPOSITORY,
+            placement: crate::storage::Placement::Local,
             namespace: HARNESS_NAMESPACE,
             town_pin: Some(&self.town_pin),
             castle_pin: Some(&self.castle_pin),

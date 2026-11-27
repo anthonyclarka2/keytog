@@ -82,6 +82,7 @@ async fn run<A: StorageAdapter>(
     let transfer = TransferVerifyContext {
         vault_id: &session.config.vault_id,
         repository_did: &session.config.repository_did,
+        placement: keytog_atproto::Placement::Local,
         namespace: &session.config.namespace,
         town_pin: Some(&session.town_pin),
         castle_pin: Some(&session.town_pin),

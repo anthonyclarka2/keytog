@@ -306,6 +306,14 @@ struct CidLie(MemoryAdapter);
 
 #[async_trait]
 impl StorageAdapter for CidLie {
+    fn repository_did(&self) -> Option<&str> {
+        Some(self.0.repository_did())
+    }
+
+    fn vault_id(&self) -> Option<&str> {
+        self.0.vault_id()
+    }
+
     async fn get_record(
         &self,
         collection: &str,
@@ -390,6 +398,14 @@ struct LoopCursor(MemoryAdapter);
 
 #[async_trait]
 impl StorageAdapter for LoopCursor {
+    fn repository_did(&self) -> Option<&str> {
+        Some(self.0.repository_did())
+    }
+
+    fn vault_id(&self) -> Option<&str> {
+        self.0.vault_id()
+    }
+
     async fn get_record(
         &self,
         collection: &str,

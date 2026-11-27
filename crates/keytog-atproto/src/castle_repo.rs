@@ -27,7 +27,7 @@ use zeroize::Zeroizing;
 use crate::castle_checkpoint::{CastleHeadStore, StoredCastleHead};
 use crate::storage::{
     RecordRef, RecordWrite, StorageAdapter, StorageError, StoredRecord, check_record_limits,
-    parse_at_uri, validate_limit,
+    validate_limit,
 };
 
 /// Required bounds for a Castle load.
@@ -429,6 +429,7 @@ impl CastleRepository {
             return Ok(None);
         };
         let head: CastleHead = parse_castle_record(
+            adapter,
             &record,
             CASTLE_HEAD_TYPE,
             Some(SINGLETON_RKEY),
@@ -842,8 +843,9 @@ impl CastleRepository {
                 if items.len() >= limits.max_items {
                     return Err(StorageError::ResourceLimit);
                 }
-                let item: Citem =
-                    parse_castle_record(&record, CITEM_TYPE, None, true, trust_pin, limits)?;
+                let item: Citem = parse_castle_record(
+                    adapter, &record, CITEM_TYPE, None, true, trust_pin, limits,
+                )?;
                 item.verify(trust_pin, &head)?;
                 items.push(StoredCitem {
                     item,
@@ -892,6 +894,7 @@ impl CastleRepository {
             .await?
             .ok_or(StorageError::NotFound)?;
         let item: Citem = parse_castle_record(
+            adapter,
             &record,
             CITEM_TYPE,
             Some(item_rkey),
@@ -982,7 +985,7 @@ impl CastleRepository {
                     return Err(StorageError::ResourceLimit);
                 }
                 records.push(parse_castle_record(
-                    &record, collection, None, true, trust_pin, limits,
+                    adapter, &record, collection, None, true, trust_pin, limits,
                 )?);
             }
             match page.cursor {
@@ -1131,7 +1134,7 @@ where
 
 async fn create_castle_record_at<A, T>(
     adapter: &A,
-    trust_pin: &TownTrustPin,
+    _trust_pin: &TownTrustPin,
     expected_head_cid: &str,
     collection: &str,
     rkey: String,
@@ -1167,25 +1170,21 @@ where
         )
         .await?;
     Ok(RecordRef {
-        uri: format!(
-            "at://{}/{}/{}",
-            trust_pin.repository_did(),
-            collection,
-            rkey
-        ),
+        uri: adapter.record_uri(collection, &rkey)?,
         cid,
     })
 }
 
 fn parse_castle_record<T: DeserializeOwned>(
+    adapter: &impl StorageAdapter,
     record: &StoredRecord,
     expected_collection: &str,
     expected_rkey: Option<&str>,
     check_value_rkey: bool,
-    trust_pin: &TownTrustPin,
+    _trust_pin: &TownTrustPin,
     limits: &CastleLoadLimits,
 ) -> Result<T, StorageError> {
-    let (collection, rkey) = parse_at_uri(&record.uri, trust_pin.repository_did())?;
+    let (collection, rkey) = adapter.parse_record_uri(&record.uri)?;
     if collection != expected_collection {
         return Err(StorageError::InvalidPath);
     }

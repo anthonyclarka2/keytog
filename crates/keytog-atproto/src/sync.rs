@@ -14,8 +14,8 @@ use keytog_core::keep::KeepHead;
 
 use crate::backup::{
     DestinationFence, PinnedSource, ReplacePolicy, TransferOutcome, TransferVerifyContext,
-    ZoneContinuity, ZoneHead, ZonePolicy, check_blob_bytes, plan_backup, transfer_missing,
-    verify_castle, verify_keep,
+    ZoneContinuity, ZoneHead, ZonePolicy, check_blob_bytes, check_identity, plan_backup,
+    transfer_missing, verify_castle, verify_keep,
 };
 use crate::storage::{StorageAdapter, StorageError};
 
@@ -171,23 +171,6 @@ where
     let source = plan_backup(source, verify_ctx, limits).await?;
     let dest = plan_backup(dest, verify_ctx, limits).await?;
     Ok(source.records == dest.records && source.blobs == dest.blobs)
-}
-
-fn check_identity<A: StorageAdapter>(
-    adapter: &A,
-    verify_ctx: &TransferVerifyContext<'_>,
-) -> Result<(), StorageError> {
-    if let Some(did) = adapter.repository_did()
-        && did != verify_ctx.repository_did
-    {
-        return Err(StorageError::Config("adapter repository does not match"));
-    }
-    if let Some(vault) = adapter.vault_id()
-        && vault != verify_ctx.vault_id
-    {
-        return Err(StorageError::Config("adapter vault does not match"));
-    }
-    Ok(())
 }
 
 async fn reject_terminal_keep<B: StorageAdapter>(dest: &B) -> Result<(), StorageError> {

@@ -224,8 +224,14 @@ async fn seed_two_castle_replicas(
     FileCastleHeadStore,
     String,
 ) {
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
-    let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("dest")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let source_store = FileCastleHeadStore::open(
         &fixture.dir.0.join("source-castle-heads.jsonl"),
         &fixture.pin,
@@ -436,8 +442,14 @@ struct KeepSyncZone {
 }
 
 async fn seed_two_keep_replicas() -> KeepSyncZone {
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
-    let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("dest")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let signing = keep_signing(3);
     let genesis = KeepGenesis::generate(
         REPOSITORY,
@@ -1062,6 +1074,10 @@ impl StorageAdapter for BlobInterference<'_> {
         Some(self.inner.repository_did())
     }
 
+    fn vault_id(&self) -> Option<&str> {
+        self.inner.vault_id()
+    }
+
     async fn get_record(
         &self,
         collection: &str,
@@ -1167,6 +1183,10 @@ impl StorageAdapter for RecordLieAdapter<'_> {
         Some(self.inner.repository_did())
     }
 
+    fn vault_id(&self) -> Option<&str> {
+        self.inner.vault_id()
+    }
+
     async fn get_record(
         &self,
         collection: &str,
@@ -1246,6 +1266,7 @@ fn transfer(pin: &TownTrustPin) -> TransferVerifyContext<'_> {
     TransferVerifyContext {
         vault_id: "11111111-1111-1111-1111-111111111111",
         repository_did: REPOSITORY,
+        placement: keytog_atproto::Placement::Local,
         namespace: "dev.keytog",
         town_pin: Some(pin),
         castle_pin: Some(pin),
@@ -1256,9 +1277,15 @@ fn transfer(pin: &TownTrustPin) -> TransferVerifyContext<'_> {
 #[tokio::test]
 async fn backup_and_restore_reproduce_every_cid_and_sample() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let (sample_rkey, digest) = seeded_source(&fixture, &source).await;
-    let backup = MemoryAdapter::new(REPOSITORY).expect("backup");
+    let backup = MemoryAdapter::new(REPOSITORY)
+        .expect("backup")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let manifest = backup_vault(
         &source,
         &backup,
@@ -1278,7 +1305,10 @@ async fn backup_and_restore_reproduce_every_cid_and_sample() {
     .await
     .expect("verify backup");
 
-    let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("dest")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let samples = [(sample_rkey.clone(), digest)];
     let context = RestoreVerifyContext {
         transfer: transfer(&fixture.pin),
@@ -1309,9 +1339,15 @@ async fn backup_and_restore_reproduce_every_cid_and_sample() {
 #[tokio::test]
 async fn restore_rejects_hmac_samples_from_another_key_vault_or_generation() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let (sample_rkey, _) = seeded_source(&fixture, &source).await;
-    let backup = MemoryAdapter::new(REPOSITORY).expect("backup");
+    let backup = MemoryAdapter::new(REPOSITORY)
+        .expect("backup")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let manifest = backup_vault(
         &source,
         &backup,
@@ -1331,7 +1367,10 @@ async fn restore_rejects_hmac_samples_from_another_key_vault_or_generation() {
         .expect("hmac");
     let samples = vec![(sample_rkey.clone(), hmac)];
 
-    let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("dest")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let context = RestoreVerifyContext {
         transfer: transfer(&fixture.pin),
         castle: Some(CastleRestoreVerify {
@@ -1374,7 +1413,10 @@ async fn restore_rejects_hmac_samples_from_another_key_vault_or_generation() {
         ("sample", binding, vec![(sample_rkey.clone(), altered)]),
     ];
     for (label, wrong_binding, wrong_samples) in cases {
-        let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+        let dest = MemoryAdapter::new(REPOSITORY)
+            .expect("dest")
+            .with_vault_id("11111111-1111-1111-1111-111111111111")
+            .expect("vault");
         let context = RestoreVerifyContext {
             transfer: transfer(&fixture.pin),
             castle: Some(CastleRestoreVerify {
@@ -1400,9 +1442,15 @@ async fn restore_rejects_hmac_samples_from_another_key_vault_or_generation() {
 #[tokio::test]
 async fn backup_refuses_a_non_empty_destination() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &source).await;
-    let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("dest")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     dest.create_record(
         "dev.keytog.entry",
         "000000000001",
@@ -1424,9 +1472,15 @@ async fn backup_refuses_a_non_empty_destination() {
 #[tokio::test]
 async fn restore_refuses_identity_mismatch_and_a_bad_sample() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let (sample_rkey, _) = seeded_source(&fixture, &source).await;
-    let backup = MemoryAdapter::new(REPOSITORY).expect("backup");
+    let backup = MemoryAdapter::new(REPOSITORY)
+        .expect("backup")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let manifest = backup_vault(
         &source,
         &backup,
@@ -1438,7 +1492,10 @@ async fn restore_refuses_identity_mismatch_and_a_bad_sample() {
 
     let mut wrong = transfer(&fixture.pin);
     wrong.repository_did = "did:plc:zzzzzzzzzzzzzzzzzzzzzzzz";
-    let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("dest")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let context = RestoreVerifyContext {
         transfer: wrong,
         castle: None,
@@ -1449,7 +1506,10 @@ async fn restore_refuses_identity_mismatch_and_a_bad_sample() {
         .expect_err("identity mismatch");
     assert!(matches!(error, keytog_atproto::StorageError::Config(_)));
 
-    let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("dest")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let bad = [(sample_rkey, [0u8; 32])];
     let context = RestoreVerifyContext {
         transfer: transfer(&fixture.pin),
@@ -1475,7 +1535,10 @@ async fn restore_refuses_identity_mismatch_and_a_bad_sample() {
 #[tokio::test]
 async fn restore_reads_back_every_blob_including_non_sampled_objects() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let (sample_rkey, digest) = seeded_source(&fixture, &source).await;
     let (_second_rkey, target_cid) = append_second_castle_item(&fixture, &source).await;
     let manifest =
@@ -1496,14 +1559,20 @@ async fn restore_reads_back_every_blob_including_non_sampled_objects() {
         keep: None,
     };
 
-    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let inner = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let dest = BlobInterference::new(&inner, target_cid);
     let error = restore_vault(&source, &dest, &manifest, &context, &BackupLimits::DEFAULT)
         .await
         .expect_err("tampered non-sampled blob");
     assert!(matches!(error, StorageError::CidMismatch), "{error:?}");
 
-    let intact = MemoryAdapter::new(REPOSITORY).expect("intact destination");
+    let intact = MemoryAdapter::new(REPOSITORY)
+        .expect("intact destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     restore_vault(
         &source,
         &intact,
@@ -1518,7 +1587,10 @@ async fn restore_reads_back_every_blob_including_non_sampled_objects() {
 #[tokio::test]
 async fn verify_restored_vault_reads_back_every_blob() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let (sample_rkey, digest) = seeded_source(&fixture, &source).await;
     let (_second_rkey, target_cid) = append_second_castle_item(&fixture, &source).await;
     let manifest =
@@ -1539,7 +1611,10 @@ async fn verify_restored_vault_reads_back_every_blob() {
         keep: None,
     };
 
-    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let inner = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     restore_vault(&source, &inner, &manifest, &context, &BackupLimits::DEFAULT)
         .await
         .expect("restore");
@@ -1557,14 +1632,20 @@ async fn verify_restored_vault_reads_back_every_blob() {
 #[tokio::test]
 async fn sync_reads_back_every_affected_record_and_blob() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &source).await;
     let manifest =
         keytog_atproto::plan_backup(&source, &transfer(&fixture.pin), &BackupLimits::DEFAULT)
             .await
             .expect("manifest");
 
-    let lie_inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let lie_inner = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let liar = RecordLieAdapter {
         inner: &lie_inner,
         collection: "dev.keytog.castleHead",
@@ -1581,7 +1662,10 @@ async fn sync_reads_back_every_affected_record_and_blob() {
     .expect_err("lying record adapter");
     assert!(matches!(error, StorageError::CidMismatch), "{error:?}");
 
-    let reused_inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let reused_inner = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let target = manifest.blobs.first().expect("blob").blob_cid.clone();
     reused_inner
         .upload_blob(
@@ -1605,7 +1689,10 @@ async fn sync_reads_back_every_affected_record_and_blob() {
 #[tokio::test]
 async fn readback_revision_changes_fail_with_conflict() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let (sample_rkey, digest) = seeded_source(&fixture, &source).await;
     let _ = append_second_castle_item(&fixture, &source).await;
     let manifest =
@@ -1626,7 +1713,10 @@ async fn readback_revision_changes_fail_with_conflict() {
         keep: None,
     };
 
-    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let inner = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let racing = BlobInterference::racing(&inner, String::new());
     let error = restore_vault(
         &source,
@@ -1639,8 +1729,14 @@ async fn readback_revision_changes_fail_with_conflict() {
     .expect_err("revision changed during restore readback");
     assert!(matches!(error, StorageError::Conflict), "{error:?}");
 
-    let sync_inner = MemoryAdapter::new(REPOSITORY).expect("sync destination");
-    let sync_source = MemoryAdapter::new(REPOSITORY).expect("sync source");
+    let sync_inner = MemoryAdapter::new(REPOSITORY)
+        .expect("sync destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
+    let sync_source = MemoryAdapter::new(REPOSITORY)
+        .expect("sync source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &sync_source).await;
     let racing = BlobInterference::racing(&sync_inner, String::new());
     let error = sync_replica(
@@ -1678,6 +1774,10 @@ impl<'a> CountingAdapter<'a> {
 impl StorageAdapter for CountingAdapter<'_> {
     fn repository_did(&self) -> Option<&str> {
         Some(self.inner.repository_did())
+    }
+
+    fn vault_id(&self) -> Option<&str> {
+        self.inner.vault_id()
     }
 
     async fn get_record(
@@ -1772,14 +1872,20 @@ impl StorageAdapter for CountingAdapter<'_> {
 #[tokio::test]
 async fn sync_indexes_inventory_once_and_reads_each_blob_once_per_readback() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let (castle_rkey, _) = seeded_source(&fixture, &source).await;
     let manifest =
         keytog_atproto::plan_backup(&source, &transfer(&fixture.pin), &BackupLimits::DEFAULT)
             .await
             .expect("manifest");
 
-    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let inner = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let counting = CountingAdapter::new(&inner);
     sync_replica(
         &source,
@@ -1832,6 +1938,7 @@ fn no_pin_transfer() -> TransferVerifyContext<'static> {
     TransferVerifyContext {
         vault_id: "11111111-1111-1111-1111-111111111111",
         repository_did: REPOSITORY,
+        placement: keytog_atproto::Placement::Local,
         namespace: "dev.keytog",
         town_pin: None,
         castle_pin: None,
@@ -1921,9 +2028,15 @@ fn tight_record_budget() -> BackupLimits {
 
 #[tokio::test]
 async fn capture_enforces_cumulative_record_bytes_before_destination_writes() {
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     add_budget_records(&source).await;
-    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let error = backup_vault(&source, &dest, &no_pin_transfer(), &tight_record_budget())
         .await
         .expect_err("cumulative record budget");
@@ -1942,7 +2055,10 @@ async fn capture_enforces_cumulative_record_bytes_before_destination_writes() {
 
 #[tokio::test]
 async fn capture_enforces_retained_record_memory_before_destination_writes() {
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     add_budget_records(&source).await;
     let totals = retained_bytes(&source).await;
     assert!(totals.records > 0, "the fixture must have record bytes");
@@ -1955,7 +2071,10 @@ async fn capture_enforces_retained_record_memory_before_destination_writes() {
         max_total_bytes: 1 << 20,
         max_pages: 100,
     };
-    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let error = backup_vault(&source, &dest, &no_pin_transfer(), &limits)
         .await
         .expect_err("record memory budget");
@@ -1974,7 +2093,10 @@ async fn capture_enforces_retained_record_memory_before_destination_writes() {
 
 #[tokio::test]
 async fn retained_records_and_manifest_fit_the_memory_cap_exactly() {
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     add_budget_records(&source).await;
     let totals = retained_bytes(&source).await;
     assert!(
@@ -2006,9 +2128,15 @@ async fn retained_records_and_manifest_fit_the_memory_cap_exactly() {
 
 #[tokio::test]
 async fn restored_verification_enforces_cumulative_record_bytes() {
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     add_budget_records(&source).await;
-    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     add_budget_records(&dest).await;
     let generous = BackupLimits {
         max_total_bytes: 1 << 30,
@@ -2031,9 +2159,15 @@ async fn restored_verification_enforces_cumulative_record_bytes() {
 #[tokio::test]
 async fn sync_copies_missing_records_and_rejects_divergent_rewrites() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &source).await;
-    let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("dest")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let report = sync_replica(
         &source,
         &dest,
@@ -2091,7 +2225,10 @@ async fn sync_copies_missing_records_and_rejects_divergent_rewrites() {
 #[tokio::test]
 async fn sync_uploads_temporary_blobs_before_record_association() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &source).await;
     let manifest =
         keytog_atproto::plan_backup(&source, &transfer(&fixture.pin), &BackupLimits::DEFAULT)
@@ -2105,7 +2242,10 @@ async fn sync_uploads_temporary_blobs_before_record_association() {
         HiddenBlobError::XrpcBlob,
         HiddenBlobError::XrpcRepo,
     ] {
-        let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+        let inner = MemoryAdapter::new(REPOSITORY)
+            .expect("destination")
+            .with_vault_id("11111111-1111-1111-1111-111111111111")
+            .expect("vault");
         let dest = TemporaryBlobAdapter::new(&inner, hidden);
         let report = sync_replica(
             &source,
@@ -2126,7 +2266,10 @@ async fn sync_uploads_temporary_blobs_before_record_association() {
 #[tokio::test]
 async fn restore_uploads_temporary_blobs_before_record_association() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let (sample_rkey, digest) = seeded_source(&fixture, &source).await;
     let manifest =
         keytog_atproto::plan_backup(&source, &transfer(&fixture.pin), &BackupLimits::DEFAULT)
@@ -2134,7 +2277,10 @@ async fn restore_uploads_temporary_blobs_before_record_association() {
             .expect("manifest");
     let blob_cid = manifest.blobs[0].blob_cid.clone();
     let expected = source.get_blob(&blob_cid).await.expect("source blob");
-    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let inner = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let dest = TemporaryBlobAdapter::new(&inner, HiddenBlobError::Plain);
     let samples = [(sample_rkey, digest)];
     let context = RestoreVerifyContext {
@@ -2161,9 +2307,15 @@ async fn restore_uploads_temporary_blobs_before_record_association() {
 #[tokio::test]
 async fn sync_fails_when_an_associated_blob_remains_hidden() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &source).await;
-    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let inner = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let dest = TemporaryBlobAdapter::never_exposes(&inner, HiddenBlobError::Plain);
     let error = sync_replica(
         &source,
@@ -2179,7 +2331,10 @@ async fn sync_fails_when_an_associated_blob_remains_hidden() {
 #[tokio::test]
 async fn sync_rejects_bad_upload_metadata_before_record_association() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &source).await;
     for (bad, expected) in [
         (BadUploadMetadata::Cid, "content ID mismatch"),
@@ -2189,7 +2344,10 @@ async fn sync_rejects_bad_upload_metadata_before_record_association() {
             "blob MIME type is not application/octet-stream",
         ),
     ] {
-        let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+        let inner = MemoryAdapter::new(REPOSITORY)
+            .expect("destination")
+            .with_vault_id("11111111-1111-1111-1111-111111111111")
+            .expect("vault");
         let dest = TemporaryBlobAdapter::bad_upload(&inner, bad);
         let error = sync_replica(
             &source,
@@ -2217,9 +2375,15 @@ async fn sync_rejects_bad_upload_metadata_before_record_association() {
 #[tokio::test]
 async fn sync_chunks_records_at_adapter_batch_cap() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &source).await;
-    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let inner = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let dest =
         TemporaryBlobAdapter::new(&inner, HiddenBlobError::Plain).with_batch_limits(Some(2), None);
 
@@ -2248,13 +2412,19 @@ async fn sync_chunks_records_at_adapter_batch_cap() {
 #[tokio::test]
 async fn restore_chunks_records_at_adapter_batch_cap() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let (sample_rkey, digest) = seeded_source(&fixture, &source).await;
     let manifest =
         keytog_atproto::plan_backup(&source, &transfer(&fixture.pin), &BackupLimits::DEFAULT)
             .await
             .expect("manifest");
-    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let inner = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let dest =
         TemporaryBlobAdapter::new(&inner, HiddenBlobError::Plain).with_batch_limits(Some(2), None);
     let samples = [(sample_rkey, digest)];
@@ -2289,9 +2459,15 @@ async fn restore_chunks_records_at_adapter_batch_cap() {
 #[tokio::test]
 async fn sync_resumes_after_a_mid_chunk_failure() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &source).await;
-    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let inner = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let dest = TemporaryBlobAdapter::new(&inner, HiddenBlobError::Plain)
         .with_batch_limits(Some(2), None)
         .fail_batch_once_at(2);
@@ -2340,9 +2516,15 @@ async fn sync_resumes_after_a_mid_chunk_failure() {
 #[tokio::test]
 async fn sync_rejects_an_oversized_record_batch_before_mutation() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &source).await;
-    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let inner = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let dest =
         TemporaryBlobAdapter::new(&inner, HiddenBlobError::Plain).with_batch_limits(None, Some(1));
 
@@ -2635,9 +2817,15 @@ async fn sync_rejects_a_sender_sequence_rollback_on_a_direct_successor() {
 #[tokio::test]
 async fn replicas_match_is_symmetric_and_detects_destination_only_records() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &source).await;
-    let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("dest")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     sync_replica(
         &source,
         &dest,
@@ -2711,9 +2899,15 @@ async fn replicas_match_is_symmetric_and_detects_destination_only_records() {
 #[tokio::test]
 async fn sync_rejects_a_terminal_keep_destination() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &source).await;
-    let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("dest")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     dest.create_record(
         "dev.keytog.keepHead",
         "self",
@@ -2735,14 +2929,20 @@ async fn sync_rejects_a_terminal_keep_destination() {
 #[tokio::test]
 async fn restore_drill_leaves_the_source_intact() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let (sample_rkey, digest) = seeded_source(&fixture, &source).await;
     let before = source
         .get_record("dev.keytog.castleHead", "self")
         .await
         .expect("head")
         .expect("present");
-    let backup = MemoryAdapter::new(REPOSITORY).expect("backup");
+    let backup = MemoryAdapter::new(REPOSITORY)
+        .expect("backup")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let manifest: BackupManifest = backup_vault(
         &source,
         &backup,
@@ -2751,7 +2951,10 @@ async fn restore_drill_leaves_the_source_intact() {
     )
     .await
     .expect("backup");
-    let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("dest")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let samples = [(sample_rkey, digest)];
     let context = RestoreVerifyContext {
         transfer: transfer(&fixture.pin),
@@ -2822,6 +3025,10 @@ impl<'a> InterleavingAdapter<'a> {
 impl StorageAdapter for InterleavingAdapter<'_> {
     fn repository_did(&self) -> Option<&str> {
         Some(self.inner.repository_did())
+    }
+
+    fn vault_id(&self) -> Option<&str> {
+        self.inner.vault_id()
     }
 
     async fn get_record(
@@ -2926,9 +3133,15 @@ impl StorageAdapter for InterleavingAdapter<'_> {
 #[tokio::test]
 async fn backup_fences_the_destination_before_checking_emptiness() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &source).await;
-    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let inner = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let dest = InterleavingAdapter::new(&inner, Interleaving::ChangeDuringRead);
 
     let result = backup_vault(
@@ -2946,7 +3159,10 @@ async fn backup_fences_the_destination_before_checking_emptiness() {
 #[tokio::test]
 async fn restore_fences_the_destination_before_checking_emptiness() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let (sample_rkey, digest) = seeded_source(&fixture, &source).await;
     let samples = [(sample_rkey, digest)];
     let context = RestoreVerifyContext {
@@ -2964,7 +3180,10 @@ async fn restore_fences_the_destination_before_checking_emptiness() {
     let manifest = keytog_atproto::plan_backup(&source, &context.transfer, &BackupLimits::DEFAULT)
         .await
         .expect("source manifest");
-    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let inner = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let dest = InterleavingAdapter::new(&inner, Interleaving::ChangeDuringRead);
 
     let result = restore_vault(&source, &dest, &manifest, &context, &BackupLimits::DEFAULT).await;
@@ -2976,13 +3195,19 @@ async fn restore_fences_the_destination_before_checking_emptiness() {
 #[tokio::test]
 async fn sync_fences_destination_reads_through_publication() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &source).await;
     for mode in [
         Interleaving::ChangeDuringRead,
         Interleaving::ChangeAtPublication,
     ] {
-        let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+        let inner = MemoryAdapter::new(REPOSITORY)
+            .expect("destination")
+            .with_vault_id("11111111-1111-1111-1111-111111111111")
+            .expect("vault");
         let dest = InterleavingAdapter::new(&inner, mode);
 
         let result = sync_replica(
@@ -3001,7 +3226,10 @@ async fn sync_fences_destination_reads_through_publication() {
 #[tokio::test]
 async fn transfers_reject_check_then_write_before_staging_blobs() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &source).await;
     let context = RestoreVerifyContext {
         transfer: transfer(&fixture.pin),
@@ -3011,7 +3239,10 @@ async fn transfers_reject_check_then_write_before_staging_blobs() {
     let manifest = keytog_atproto::plan_backup(&source, &context.transfer, &BackupLimits::DEFAULT)
         .await
         .expect("source manifest");
-    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let inner = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let dest = InterleavingAdapter::new(&inner, Interleaving::CheckThenWrite);
 
     let limits = &BackupLimits::DEFAULT;
@@ -3051,7 +3282,10 @@ async fn assert_concurrent_record_only(dest: &MemoryAdapter) {
 #[tokio::test]
 async fn backup_rejects_source_revision_drift_during_blob_capture_before_staging() {
     let fixture = fixture().await;
-    let inner = MemoryAdapter::new(REPOSITORY).expect("source");
+    let inner = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &inner).await;
     let context = transfer(&fixture.pin);
     let limits = &BackupLimits::DEFAULT;
@@ -3059,7 +3293,10 @@ async fn backup_rejects_source_revision_drift_during_blob_capture_before_staging
         .await
         .expect("source manifest");
     let source = InterleavingAdapter::new(&inner, Interleaving::ChangeDuringBlobRead);
-    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
 
     let result = backup_vault(&source, &dest, &context, limits).await;
 
@@ -3070,7 +3307,10 @@ async fn backup_rejects_source_revision_drift_during_blob_capture_before_staging
 #[tokio::test]
 async fn restore_rejects_a_source_revision_change_during_inventory_before_staging() {
     let fixture = fixture().await;
-    let inner = MemoryAdapter::new(REPOSITORY).expect("source");
+    let inner = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &inner).await;
     let context = RestoreVerifyContext {
         transfer: transfer(&fixture.pin),
@@ -3082,7 +3322,10 @@ async fn restore_rejects_a_source_revision_change_during_inventory_before_stagin
         .await
         .expect("source manifest");
     let source = InterleavingAdapter::new(&inner, Interleaving::ChangeDuringRead);
-    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
 
     let result = restore_vault(&source, &dest, &manifest, &context, limits).await;
 
@@ -3093,7 +3336,10 @@ async fn restore_rejects_a_source_revision_change_during_inventory_before_stagin
 #[tokio::test]
 async fn sync_rejects_a_source_revision_change_during_authorization_before_staging() {
     let fixture = fixture().await;
-    let inner = MemoryAdapter::new(REPOSITORY).expect("source");
+    let inner = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &inner).await;
     let context = transfer(&fixture.pin);
     let limits = &BackupLimits::DEFAULT;
@@ -3101,7 +3347,10 @@ async fn sync_rejects_a_source_revision_change_during_authorization_before_stagi
         .await
         .expect("source manifest");
     let source = InterleavingAdapter::new(&inner, Interleaving::ChangeDuringAuthorization);
-    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
 
     let result = sync_replica(&source, &dest, &context, limits).await;
 
@@ -3112,7 +3361,10 @@ async fn sync_rejects_a_source_revision_change_during_authorization_before_stagi
 #[tokio::test]
 async fn planning_rejects_a_source_without_revision_support() {
     let fixture = fixture().await;
-    let inner = MemoryAdapter::new(REPOSITORY).expect("source");
+    let inner = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &inner).await;
     let source = InterleavingAdapter::new(&inner, Interleaving::MissingRevision);
 
@@ -3142,7 +3394,10 @@ async fn assert_destination_untouched(dest: &MemoryAdapter, manifest: &BackupMan
 #[tokio::test]
 async fn backup_rejects_private_records_without_the_enrolled_pin() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &source).await;
     let mut context = transfer(&fixture.pin);
     let limits = &BackupLimits::DEFAULT;
@@ -3150,7 +3405,10 @@ async fn backup_rejects_private_records_without_the_enrolled_pin() {
         .await
         .expect("valid inventory");
     context.castle_pin = None;
-    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
 
     let result = backup_vault(&source, &dest, &context, limits).await;
 
@@ -3173,7 +3431,10 @@ async fn backup_rejects_a_keep_inventory_missing_its_index() {
         .delete_record("dev.keytog.keepIndex", "self")
         .await
         .expect("remove index");
-    let dest = MemoryAdapter::new(context.repository_did).expect("destination");
+    let dest = MemoryAdapter::new(context.repository_did)
+        .expect("destination")
+        .with_vault_id(context.vault_id)
+        .expect("vault");
 
     let result = backup_vault(source, &dest, &context, limits).await;
 
@@ -3184,9 +3445,15 @@ async fn backup_rejects_a_keep_inventory_missing_its_index() {
 #[tokio::test]
 async fn backup_rejects_enrolled_zones_omitted_from_the_source() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let context = transfer(&fixture.pin);
-    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
 
     let result = backup_vault(&source, &dest, &context, &BackupLimits::DEFAULT).await;
 
@@ -3196,7 +3463,10 @@ async fn backup_rejects_enrolled_zones_omitted_from_the_source() {
 #[tokio::test]
 async fn sync_rejects_a_castle_item_with_missing_signatures() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let (rkey, _) = seeded_source(&fixture, &source).await;
     let context = transfer(&fixture.pin);
     let limits = &BackupLimits::DEFAULT;
@@ -3213,7 +3483,10 @@ async fn sync_rejects_a_castle_item_with_missing_signatures() {
         .put_record("dev.keytog.citem", &rkey, &record.value, Some(&record.cid))
         .await
         .expect("write unsigned item");
-    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
 
     let result = sync_replica(&source, &dest, &context, limits).await;
 
@@ -3243,7 +3516,10 @@ async fn sync_rejects_a_keep_item_with_missing_signatures() {
         .put_record("dev.keytog.kitem", rkey, &record.value, Some(&record.cid))
         .await
         .expect("write unsigned item");
-    let dest = MemoryAdapter::new(context.repository_did).expect("destination");
+    let dest = MemoryAdapter::new(context.repository_did)
+        .expect("destination")
+        .with_vault_id(context.vault_id)
+        .expect("vault");
 
     let result = sync_replica(source, &dest, &context, limits).await;
 
@@ -3254,7 +3530,10 @@ async fn sync_rejects_a_keep_item_with_missing_signatures() {
 #[tokio::test]
 async fn backup_rejects_a_signed_castle_grant_without_its_item() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let (rkey, _) = seeded_source(&fixture, &source).await;
     let context = transfer(&fixture.pin);
     let limits = &BackupLimits::DEFAULT;
@@ -3294,7 +3573,10 @@ async fn backup_rejects_a_signed_castle_grant_without_its_item() {
         )
         .await
         .expect("write grant without its item");
-    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
 
     let result = backup_vault(&source, &dest, &context, limits).await;
 
@@ -3311,7 +3593,10 @@ async fn backup_rejects_a_signed_castle_grant_without_its_item() {
 #[tokio::test]
 async fn backup_rejects_a_town_head_without_its_manifest() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &source).await;
     let context = transfer(&fixture.pin);
     let limits = &BackupLimits::DEFAULT;
@@ -3322,7 +3607,10 @@ async fn backup_rejects_a_town_head_without_its_manifest() {
         .delete_record("dev.keytog.manifest", "self")
         .await
         .expect("remove manifest");
-    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
 
     let result = backup_vault(&source, &dest, &context, limits).await;
 
@@ -3333,7 +3621,10 @@ async fn backup_rejects_a_town_head_without_its_manifest() {
 #[tokio::test]
 async fn backup_rejects_castle_records_without_a_zone_head() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &source).await;
     let mut context = transfer(&fixture.pin);
     let limits = &BackupLimits::DEFAULT;
@@ -3347,7 +3638,10 @@ async fn backup_rejects_castle_records_without_a_zone_head() {
         .delete_record("dev.keytog.castleHead", "self")
         .await
         .expect("remove Castle head");
-    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
 
     let result = backup_vault(&source, &dest, &context, limits).await;
 
@@ -3371,7 +3665,10 @@ async fn backup_rejects_keep_records_without_a_zone_head() {
         .delete_record("dev.keytog.keepHead", "self")
         .await
         .expect("remove Keep head");
-    let dest = MemoryAdapter::new(context.repository_did).expect("destination");
+    let dest = MemoryAdapter::new(context.repository_did)
+        .expect("destination")
+        .with_vault_id(context.vault_id)
+        .expect("vault");
 
     let result = backup_vault(source, &dest, &context, limits).await;
 
@@ -3382,7 +3679,10 @@ async fn backup_rejects_keep_records_without_a_zone_head() {
 #[tokio::test]
 async fn backup_rejects_a_singleton_record_at_a_non_self_key() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &source).await;
     let context = transfer(&fixture.pin);
     let limits = &BackupLimits::DEFAULT;
@@ -3402,7 +3702,10 @@ async fn backup_rejects_a_singleton_record_at_a_non_self_key() {
         )
         .await
         .expect("duplicate head at a random key");
-    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
 
     let result = backup_vault(&source, &dest, &context, limits).await;
 
@@ -3416,7 +3719,10 @@ async fn backup_rejects_a_singleton_record_at_a_non_self_key() {
 #[tokio::test]
 async fn backup_rejects_a_castle_grant_with_missing_signatures() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let (existing_rkey, _) = seeded_source(&fixture, &source).await;
     let context = transfer(&fixture.pin);
     let limits = &BackupLimits::DEFAULT;
@@ -3473,7 +3779,10 @@ async fn backup_rejects_a_castle_grant_with_missing_signatures() {
         )
         .await
         .expect("write unsigned grant");
-    let dest = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("destination")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
 
     let result = backup_vault(&source, &dest, &context, limits).await;
 
@@ -3484,9 +3793,15 @@ async fn backup_rejects_a_castle_grant_with_missing_signatures() {
 #[tokio::test]
 async fn restore_rejects_a_populated_castle_zone_without_samples() {
     let fixture = fixture().await;
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     seeded_source(&fixture, &source).await;
-    let backup = MemoryAdapter::new(REPOSITORY).expect("backup");
+    let backup = MemoryAdapter::new(REPOSITORY)
+        .expect("backup")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let manifest = backup_vault(
         &source,
         &backup,
@@ -3496,7 +3811,10 @@ async fn restore_rejects_a_populated_castle_zone_without_samples() {
     .await
     .expect("backup");
 
-    let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("dest")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let context = RestoreVerifyContext {
         transfer: transfer(&fixture.pin),
         castle: None,
@@ -3508,7 +3826,10 @@ async fn restore_rejects_a_populated_castle_zone_without_samples() {
     assert!(matches!(error, keytog_atproto::StorageError::Config(_)));
     assert_destination_untouched(&dest, &manifest).await;
 
-    let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("dest")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let empty: [(String, [u8; 32]); 0] = [];
     let context = RestoreVerifyContext {
         transfer: transfer(&fixture.pin),
@@ -3562,7 +3883,10 @@ struct LaterSignerKeep {
 /// genesis. The pinned principal remains in the device table but does not sign
 /// the tip.
 async fn later_signer_keep(vault: VaultId) -> LaterSignerKeep {
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let principal = keep_signing(3);
     let later = keep_signing(4);
     let genesis = KeepGenesis::generate(
@@ -3763,6 +4087,7 @@ fn keep_transfer(pin: &KeepTrustPin) -> TransferVerifyContext<'_> {
     TransferVerifyContext {
         vault_id: KEEP_VAULT_ID,
         repository_did: REPOSITORY,
+        placement: keytog_atproto::Placement::Local,
         namespace: "dev.keytog",
         town_pin: None,
         castle_pin: None,
@@ -3822,7 +4147,10 @@ async fn keep_head_chain_bytes_count_toward_the_memory_cap() {
 #[tokio::test]
 async fn later_enrolled_keep_signer_restores_from_carried_head_history() {
     let fixture = later_signer_keep(VaultId::new([0x11; 16])).await;
-    let backup = MemoryAdapter::new(REPOSITORY).expect("backup");
+    let backup = MemoryAdapter::new(REPOSITORY)
+        .expect("backup")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
 
     // Baseline: without a carried chain the later-signed tip is not statically
     // verifiable and the backup fails closed.
@@ -3839,7 +4167,10 @@ async fn later_enrolled_keep_signer_restores_from_carried_head_history() {
         StorageError::Keep(keytog_core::keep::KeepError::PrincipalSignerMismatch)
     ));
 
-    let backup = MemoryAdapter::new(REPOSITORY).expect("backup");
+    let backup = MemoryAdapter::new(REPOSITORY)
+        .expect("backup")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let manifest = backup_vault_with_chain(
         &fixture.source,
         &backup,
@@ -3855,7 +4186,10 @@ async fn later_enrolled_keep_signer_restores_from_carried_head_history() {
         fixture.chain.last().expect("stored tip").cid()
     );
 
-    let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("dest")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let digest: [u8; 32] = Sha256::digest(&fixture.content).into();
     let samples = [(fixture.item_rkey.clone(), digest)];
     let context = RestoreVerifyContext {
@@ -3930,7 +4264,10 @@ async fn later_enrolled_keep_signer_restores_from_carried_head_history() {
 #[tokio::test]
 async fn carried_keep_head_chain_tampering_fails_before_mutation() {
     let fixture = later_signer_keep(VaultId::new([0x11; 16])).await;
-    let backup = MemoryAdapter::new(REPOSITORY).expect("backup");
+    let backup = MemoryAdapter::new(REPOSITORY)
+        .expect("backup")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let manifest = backup_vault_with_chain(
         &fixture.source,
         &backup,
@@ -3971,7 +4308,10 @@ async fn carried_keep_head_chain_tampering_fails_before_mutation() {
         ("reordered chain", reordered),
         ("cross-vault chain", cross_vault),
     ] {
-        let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+        let dest = MemoryAdapter::new(REPOSITORY)
+            .expect("dest")
+            .with_vault_id("11111111-1111-1111-1111-111111111111")
+            .expect("vault");
         let context = RestoreVerifyContext {
             transfer: keep_transfer(&fixture.pin),
             castle: None,
@@ -4012,7 +4352,10 @@ struct PrincipalKeep {
 }
 
 async fn principal_keep() -> PrincipalKeep {
-    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let source = MemoryAdapter::new(REPOSITORY)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let principal = keep_signing(3);
     let genesis = KeepGenesis::generate(
         REPOSITORY,
@@ -4081,7 +4424,10 @@ async fn principal_keep() -> PrincipalKeep {
 #[tokio::test]
 async fn legacy_manifest_without_chain_restores_principal_signed_keep() {
     let fixture = principal_keep().await;
-    let backup = MemoryAdapter::new(REPOSITORY).expect("backup");
+    let backup = MemoryAdapter::new(REPOSITORY)
+        .expect("backup")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let manifest = backup_vault(
         &fixture.source,
         &backup,
@@ -4092,7 +4438,10 @@ async fn legacy_manifest_without_chain_restores_principal_signed_keep() {
     .expect("backup");
     assert!(manifest.keep_head_chain.is_empty());
 
-    let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+    let dest = MemoryAdapter::new(REPOSITORY)
+        .expect("dest")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let context = RestoreVerifyContext {
         transfer: keep_transfer(&fixture.pin),
         castle: None,

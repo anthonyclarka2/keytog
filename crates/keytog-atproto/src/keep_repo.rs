@@ -31,7 +31,7 @@ use zeroize::Zeroizing;
 use crate::keep_checkpoint::{KeepHeadStore, KeepIndexStore, StoredKeepHead, StoredKeepIndex};
 use crate::storage::{
     RecordRef, RecordWrite, StorageAdapter, StorageError, StoredRecord, check_record_limits,
-    parse_at_uri, validate_limit,
+    validate_limit,
 };
 
 /// Maximum records in one atomic Keep head update.
@@ -690,6 +690,7 @@ impl KeepRepository {
             .await?
             .ok_or(StorageError::NotFound)?;
         let index: KeepIndex = parse_keep_record(
+            adapter,
             &index_record,
             KEEP_INDEX_TYPE,
             Some(SINGLETON_RKEY),
@@ -1078,7 +1079,7 @@ impl KeepRepository {
             )
             .await?;
         Ok(RecordRef {
-            uri: at_uri(trust_pin, &collector, &rkey),
+            uri: adapter.record_uri(&collector, &rkey)?,
             cid,
         })
     }
@@ -1241,7 +1242,7 @@ impl KeepRepository {
             )
             .await?;
         Ok(RecordRef {
-            uri: at_uri(trust_pin, KITEM_TYPE, &rkey),
+            uri: adapter.record_uri(KITEM_TYPE, &rkey)?,
             cid,
         })
     }
@@ -1298,7 +1299,7 @@ impl KeepRepository {
             )
             .await?;
         Ok(RecordRef {
-            uri: at_uri(trust_pin, KEEP_INDEX_TYPE, SINGLETON_RKEY),
+            uri: adapter.record_uri(KEEP_INDEX_TYPE, SINGLETON_RKEY)?,
             cid,
         })
     }
@@ -1646,10 +1647,6 @@ impl KeepRepository {
     }
 }
 
-fn at_uri(trust_pin: &KeepTrustPin, collection: &str, rkey: &str) -> String {
-    format!("at://{}/{collection}/{rkey}", trust_pin.repository_did())
-}
-
 fn pin_for_head(trust_pin: &KeepTrustPin, head: &KeepHead) -> Result<KeepTrustPin, StorageError> {
     let pk = XWingPublicKey::try_from(head.pk_recovery().as_slice())
         .map_err(|_| KeepError::InvalidPublicKey)?;
@@ -1933,6 +1930,7 @@ async fn load_head_record(
         return Err(StorageError::ResourceLimit);
     }
     let head: KeepHead = parse_keep_record(
+        adapter,
         &record,
         KEEP_HEAD_TYPE,
         Some(SINGLETON_RKEY),
@@ -1975,7 +1973,7 @@ async fn load_records<T: DeserializeOwned>(
                 return Err(StorageError::ResourceLimit);
             }
             records.push(parse_keep_record(
-                &record, collection, None, true, trust_pin, limits,
+                adapter, &record, collection, None, true, trust_pin, limits,
             )?);
         }
         match page.cursor {
@@ -1992,14 +1990,15 @@ async fn load_records<T: DeserializeOwned>(
 }
 
 fn parse_keep_record<T: DeserializeOwned>(
+    adapter: &impl StorageAdapter,
     record: &StoredRecord,
     expected_collection: &str,
     expected_rkey: Option<&str>,
     check_value_rkey: bool,
-    trust_pin: &KeepTrustPin,
+    _trust_pin: &KeepTrustPin,
     limits: &KeepLoadLimits,
 ) -> Result<T, StorageError> {
-    let (collection, rkey) = parse_at_uri(&record.uri, trust_pin.repository_did())?;
+    let (collection, rkey) = adapter.parse_record_uri(&record.uri)?;
     if collection != expected_collection {
         return Err(StorageError::InvalidPath);
     }
@@ -2105,6 +2104,7 @@ async fn load_kitem(
         .await?
         .ok_or(StorageError::NotFound)?;
     let item: Kitem = parse_keep_record(
+        adapter,
         &record,
         KITEM_TYPE,
         Some(item_rkey),
@@ -2140,7 +2140,7 @@ async fn list_verified_items(
                 return Err(StorageError::ResourceLimit);
             }
             let item: Kitem =
-                parse_keep_record(&record, KITEM_TYPE, None, true, trust_pin, limits)?;
+                parse_keep_record(adapter, &record, KITEM_TYPE, None, true, trust_pin, limits)?;
             item.verify(trust_pin, head)?;
             items.push(StoredKitem {
                 item,
