@@ -118,22 +118,15 @@ impl AnchorPublisher for FileAnchorPublisher {
     }
 }
 
+/// Flushes one directory entry set to stable storage.
+///
+/// Directory fsync is part of the durability contract. An unsupported or
+/// failing directory flush is an error: callers must not retire a journal or
+/// acknowledge a rename/unlink it could not make durable.
 pub(crate) async fn sync_directory(path: &Path) -> Result<(), StorageError> {
     let directory = tokio::fs::File::open(path).await?;
-    match directory.sync_all().await {
-        Ok(()) => Ok(()),
-        // Some platforms do not support fsync on a directory. A file in that
-        // directory was still synced; only the platform limitation is ignored.
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
-            ) =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(error.into()),
-    }
+    directory.sync_all().await?;
+    Ok(())
 }
 
 pub(crate) async fn ensure_directory(path: &Path) -> Result<(), StorageError> {

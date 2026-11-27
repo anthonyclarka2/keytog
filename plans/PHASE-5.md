@@ -517,10 +517,14 @@ reject aliased resource paths and unsupported filesystems. Never unlink or
 replace a lock file during normal operation. Acquire the lock before mutable
 initialization or recovery. Prove durability on supported filesystems,
 including directory flushes for newly created directories and record
-deletions. After a commit or rollback I/O error, block further writes until
-recovery resolves the journal. Failure injection must cover every durable
-step. Read-only verification uses a stable view or fails when obtaining one
-would require mutation.
+deletions. A local replica batch fsyncs every affected collection directory
+once before retiring its rollback journal; recovery repeats the same flushes
+before journal removal. Directory flush errors are never suppressed. A failed
+flush propagates and keeps the journal, so recovery can retry and a crash
+cannot expose an unrecorded deletion. After a commit or rollback I/O error,
+block further writes until recovery resolves the journal. Failure injection
+must cover every durable step. Read-only verification uses a stable view or
+fails when obtaining one would require mutation.
 
 A second process (or second instance in the same process) opening an already-locked replica or checkpoint store fails immediately with `StorageError::Conflict` before touching any journal or log file. Same-instance concurrent async tasks continue to serialize through the store's internal `tokio::sync::Mutex`.
 
