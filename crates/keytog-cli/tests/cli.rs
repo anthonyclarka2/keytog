@@ -2032,3 +2032,60 @@ fn keep_resplit_dry_run_writes_nothing() {
     let after = snapshot(dir.path());
     assert_eq!(before, after);
 }
+
+#[test]
+fn town_checkpoint_verifies_history_and_reports_baseline() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+
+    let first = run(&vault, &signer, &["vault", "checkpoint", "--zone", "town"]);
+    assert_eq!(code(&first), 0, "{}", stderr(&first));
+    let first_report: serde_json::Value =
+        serde_json::from_str(&stdout(&first)).expect("checkpoint report");
+    assert_eq!(first_report["rollbackChecked"], false);
+
+    let payload = dir.path().join("payload.json");
+    fs::write(
+        &payload,
+        br#"{"$type":"dev.keytog.note","text":"checkpoint"}"#,
+    )
+    .expect("payload");
+    let publish = run(
+        &vault,
+        &signer,
+        &[
+            "town",
+            "publish",
+            "--zone",
+            "town",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&publish), 0, "{}", stderr(&publish));
+
+    let second = run(&vault, &signer, &["vault", "checkpoint", "--zone", "town"]);
+    assert_eq!(code(&second), 0, "{}", stderr(&second));
+    let second_report: serde_json::Value =
+        serde_json::from_str(&stdout(&second)).expect("checkpoint report");
+    assert_eq!(second_report["rollbackChecked"], true);
+
+    // A missing history entry must fail preflight; `read_state` alone would
+    // happily sign this truncated head.
+    let entries = dir
+        .path()
+        .join("replica")
+        .join("records")
+        .join("dev.keytog.entry");
+    let newest = fs::read_dir(&entries)
+        .expect("entries")
+        .map(|entry| entry.expect("entry").path())
+        .max()
+        .expect("entry");
+    fs::remove_file(newest).expect("remove newest entry");
+    let anchors = dir.path().join("replica").join("anchors.jsonl");
+    let before = fs::read(&anchors).expect("anchors");
+    let broken = run(&vault, &signer, &["vault", "checkpoint", "--zone", "town"]);
+    assert_ne!(code(&broken), 0, "{}", stderr(&broken));
+    assert_eq!(fs::read(&anchors).expect("anchors"), before);
+}
