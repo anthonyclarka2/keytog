@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use keytog_atproto::{
     BlobRef, CastleLoadLimits, CastleRepository, CastleRestoreVerify, FileCastleHeadStore,
     MemoryAdapter, RecordPage, RecordRef, RecordWrite, RestoreVerifyContext, StorageAdapter,
-    StorageError, StoreRevision, StoredRecord, TransferVerifyContext, backup_vault, restore_vault,
-    sync_replica, verify_backup,
+    StorageError, StoreRevision, StoredRecord, TransferVerifyContext, backup_vault, replicas_match,
+    restore_vault, sync_replica, verify_backup,
 };
 use keytog_core::backup::{BackupLimits, BackupManifest};
 use keytog_core::castle::{
@@ -389,6 +389,82 @@ async fn sync_copies_missing_records_and_rejects_divergent_rewrites() {
         )
         .await
         .is_err()
+    );
+}
+
+#[tokio::test]
+async fn replicas_match_is_symmetric_and_detects_destination_only_records() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    seeded_source(&fixture, &source).await;
+    let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+    sync_replica(
+        &source,
+        &dest,
+        &transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect("sync");
+
+    assert!(
+        replicas_match(
+            &source,
+            &dest,
+            &transfer(&fixture.pin),
+            &BackupLimits::DEFAULT
+        )
+        .await
+        .expect("identical")
+    );
+    assert!(
+        replicas_match(
+            &dest,
+            &source,
+            &transfer(&fixture.pin),
+            &BackupLimits::DEFAULT
+        )
+        .await
+        .expect("identical reversed")
+    );
+
+    // Dropping the citem leaves a valid replica whose full peer holds a
+    // destination-only record.
+    let page = source
+        .list_records("dev.keytog.citem", None, 10)
+        .await
+        .expect("list citems");
+    assert_eq!(page.records.len(), 1);
+    let rkey = page.records[0]
+        .uri
+        .rsplit('/')
+        .next()
+        .expect("rkey")
+        .to_string();
+    source
+        .delete_record("dev.keytog.citem", &rkey)
+        .await
+        .expect("delete citem");
+
+    assert!(
+        !replicas_match(
+            &source,
+            &dest,
+            &transfer(&fixture.pin),
+            &BackupLimits::DEFAULT
+        )
+        .await
+        .expect("destination-only")
+    );
+    assert!(
+        !replicas_match(
+            &dest,
+            &source,
+            &transfer(&fixture.pin),
+            &BackupLimits::DEFAULT
+        )
+        .await
+        .expect("destination-only reversed")
     );
 }
 

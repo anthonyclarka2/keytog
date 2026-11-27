@@ -9,15 +9,25 @@ use crate::error::CliError;
 use crate::session::VaultSession;
 
 pub async fn sync(session: &VaultSession, args: &SyncArgs, dry_run: bool) -> Result<(), CliError> {
+    let read_only = args.noop && !dry_run;
     if args.source == session.config.replica_path {
         return run(session, &session.adapter, args, dry_run).await;
     }
-    let source = LocalReplicaAdapter::open(
-        &args.source,
-        &session.config.repository_did,
-        &session.config.vault_id,
-    )
-    .await?;
+    let source = if read_only {
+        LocalReplicaAdapter::open_read_only(
+            &args.source,
+            &session.config.repository_did,
+            &session.config.vault_id,
+        )
+        .await?
+    } else {
+        LocalReplicaAdapter::open(
+            &args.source,
+            &session.config.repository_did,
+            &session.config.vault_id,
+        )
+        .await?
+    };
     run(session, &source, args, dry_run).await
 }
 
@@ -44,6 +54,21 @@ async fn run<A: StorageAdapter>(
             "sourceBlobs": manifest.blobs.len(),
         }));
     }
+    if args.noop {
+        let dest = LocalReplicaAdapter::open_read_only(
+            &args.dest,
+            &session.config.repository_did,
+            &session.config.vault_id,
+        )
+        .await?;
+        if !keytog_atproto::replicas_match(source, &dest, &transfer, &limits).await? {
+            return Err(CliError::conflict("replicas differed"));
+        }
+        return print_json(&serde_json::json!({
+            "recordsSynced": 0,
+            "blobsSynced": 0,
+        }));
+    }
     let dest = LocalReplicaAdapter::open(
         &args.dest,
         &session.config.repository_did,
@@ -51,9 +76,6 @@ async fn run<A: StorageAdapter>(
     )
     .await?;
     let report = keytog_atproto::sync_replica(source, &dest, &transfer, &limits).await?;
-    if args.noop && (report.records_synced != 0 || report.blobs_synced != 0) {
-        return Err(CliError::conflict("replicas differed"));
-    }
     print_json(&serde_json::json!({
         "recordsSynced": report.records_synced,
         "blobsSynced": report.blobs_synced,

@@ -194,6 +194,13 @@ pub async fn sync_replica<A: StorageAdapter, B: StorageAdapter>(
     verify_ctx: &TransferVerifyContext<'_>,
     limits: &BackupLimits,
 ) -> Result<SyncReport, StorageError>;
+
+pub async fn replicas_match<A: StorageAdapter, B: StorageAdapter>(
+    source: &A,
+    dest: &B,
+    verify_ctx: &TransferVerifyContext<'_>,
+    limits: &BackupLimits,
+) -> Result<bool, StorageError>;
 ```
 
 ### Transfer safety contract (5.B4)
@@ -280,6 +287,15 @@ pub async fn sync_replica<A: StorageAdapter, B: StorageAdapter>(
    inventory verification and successful restore-drill evidence separately,
    bound to the exact backup generation. Sample success says which objects
    were decrypted and leaves other ciphertext untested for decryptability.
+7. **Compare no-op syncs before mutation.** `sync --noop` captures both
+   replicas through `plan_backup` before opening the destination for writes,
+   compares record CIDs and referenced blob CIDs/sizes symmetrically, and
+   returns `conflict` (exit `5`) on any source-only, destination-only, or
+   differing-CID inventory. Local replicas are read through
+   `LocalReplicaAdapter::open_read_only`, which creates, repairs, and locks
+   nothing and refuses mutating calls. Its revision is a constant sentinel, so
+   the comparison is a point-in-time read; a concurrent writer is outside its
+   fence.
 
 **Backup publication (SM-26).** Keep the previous verified generation intact
 until a new one is complete and durable. Stage records, blobs and the

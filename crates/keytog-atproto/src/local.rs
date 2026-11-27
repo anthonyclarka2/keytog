@@ -198,7 +198,8 @@ pub struct LocalReplicaAdapter {
     lock: Mutex<()>,
     // Held for the lifetime of the adapter; dropping it releases the lock.
     #[allow(dead_code)]
-    file_lock: FileLock,
+    file_lock: Option<FileLock>,
+    read_only: bool,
     revision: AtomicU64,
 }
 
@@ -271,11 +272,87 @@ impl LocalReplicaAdapter {
             repository_did: repository_did.to_string(),
             vault_id: vault_id.to_string(),
             lock: Mutex::new(()),
-            file_lock,
+            file_lock: Some(file_lock),
+            read_only: false,
             revision: AtomicU64::new(0),
         };
         adapter.recover_journal().await?;
         Ok(adapter)
+    }
+
+    /// Opens an existing local replica without creating, repairing, or locking
+    /// anything.
+    ///
+    /// Unlike [`Self::open`], this never creates the root, metadata, record, or
+    /// blob directories, never recovers an in-flight journal, and never
+    /// acquires the interprocess lock file. Mutating [`StorageAdapter`] methods
+    /// return [`StorageError::Config`]. Use it for read-only inspection such as
+    /// a `sync --noop` comparison. It does not exclude a concurrent writer, and
+    /// its [`StorageAdapter::repo_revision`] is a constant sentinel, so a
+    /// comparison is a point-in-time read rather than a fenced snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidPath`] for a malformed DID or vault ID or
+    /// a non-directory root, [`StorageError::NotFound`] when the root or
+    /// metadata is missing, [`StorageError::MalformedArchive`] for malformed
+    /// metadata, and [`StorageError::Config`] when the replica belongs to
+    /// another repository or vault.
+    pub async fn open_read_only(
+        root: &Path,
+        repository_did: &str,
+        vault_id: &str,
+    ) -> Result<Self, StorageError> {
+        validate_repository_did(repository_did)?;
+        validate_vault_id(vault_id)?;
+
+        match tokio::fs::symlink_metadata(root).await {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(StorageError::InvalidPath);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StorageError::NotFound);
+            }
+            Err(error) => return Err(error.into()),
+        }
+
+        let metadata_path = root.join(METADATA_FILE);
+        let bytes = match tokio::fs::read(&metadata_path).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StorageError::Config("local replica metadata is missing"));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let metadata: ReplicaMetadata =
+            serde_json::from_slice(&bytes).map_err(|_| StorageError::MalformedArchive)?;
+        if metadata.format_version != REPLICA_FORMAT_VERSION {
+            return Err(StorageError::MalformedArchive);
+        }
+        if metadata.repository_did != repository_did || metadata.vault_id != vault_id {
+            return Err(StorageError::Config(
+                "local replica belongs to another repository or vault",
+            ));
+        }
+
+        Ok(Self {
+            root: root.to_path_buf(),
+            repository_did: repository_did.to_string(),
+            vault_id: vault_id.to_string(),
+            lock: Mutex::new(()),
+            file_lock: None,
+            read_only: true,
+            revision: AtomicU64::new(0),
+        })
+    }
+
+    fn reject_read_only(&self) -> Result<(), StorageError> {
+        if self.read_only {
+            return Err(StorageError::Config("local replica is open read-only"));
+        }
+        Ok(())
     }
 
     /// Returns the repository DID this replica is bound to.
@@ -397,6 +474,7 @@ impl LocalReplicaAdapter {
         limits: &LocalRecordArchiveLimits,
     ) -> Result<(), StorageError> {
         limits.validate()?;
+        self.reject_read_only()?;
         if archive.format != LocalRecordArchiveFormat::LocalRecordArchiveV1 {
             return Err(StorageError::MalformedArchive);
         }
@@ -508,9 +586,13 @@ impl LocalReplicaAdapter {
 
     async fn collect_records(&self) -> Result<Vec<StoredRecord>, StorageError> {
         let records_dir = self.root.join(RECORDS_DIR);
-        ensure_dir(&records_dir).await?;
+        ensure_regular_directory(&records_dir).await?;
         let mut collections = Vec::new();
-        let mut entries = tokio::fs::read_dir(&records_dir).await?;
+        let mut entries = match tokio::fs::read_dir(&records_dir).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
         while let Some(entry) = entries.next_entry().await? {
             let file_type = entry.file_type().await?;
             if file_type.is_symlink() || !file_type.is_dir() {
@@ -789,6 +871,7 @@ impl StorageAdapter for LocalReplicaAdapter {
         rkey: &str,
         value: &Value,
     ) -> Result<RecordRef, StorageError> {
+        self.reject_read_only()?;
         validate_path(collection, rkey)?;
         let cid = datamodel::record_cid(value)?.to_string();
         let record = RecordFile {
@@ -817,6 +900,7 @@ impl StorageAdapter for LocalReplicaAdapter {
         value: &Value,
         swap_cid: Option<&str>,
     ) -> Result<RecordRef, StorageError> {
+        self.reject_read_only()?;
         validate_path(collection, rkey)?;
         let cid = datamodel::record_cid(value)?.to_string();
         let record = RecordFile {
@@ -842,6 +926,7 @@ impl StorageAdapter for LocalReplicaAdapter {
     }
 
     async fn delete_record(&self, collection: &str, rkey: &str) -> Result<(), StorageError> {
+        self.reject_read_only()?;
         validate_path(collection, rkey)?;
         let _guard = self.lock.lock().await;
         let path = self.record_path(collection, rkey);
@@ -857,6 +942,7 @@ impl StorageAdapter for LocalReplicaAdapter {
     }
 
     async fn upload_blob(&self, bytes: &[u8], content_type: &str) -> Result<BlobRef, StorageError> {
+        self.reject_read_only()?;
         crate::storage::validate_mime_type(content_type)?;
         let cid = atproto_dasl::compute_raw_cid(bytes).to_string();
         let _guard = self.lock.lock().await;
@@ -886,16 +972,20 @@ impl StorageAdapter for LocalReplicaAdapter {
     }
 
     fn supports_atomic_conditional_batch(&self) -> bool {
-        true
+        !self.read_only
     }
 
     async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
+        if self.read_only {
+            return Ok(Some(StoreRevision::new("read-only")));
+        }
         Ok(Some(StoreRevision::new(
             self.revision.load(Ordering::SeqCst).to_string(),
         )))
     }
 
     async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
+        self.reject_read_only()?;
         let _guard = self.lock.lock().await;
         self.apply_writes_locked(writes).await
     }
@@ -905,6 +995,7 @@ impl StorageAdapter for LocalReplicaAdapter {
         expected: Option<&StoreRevision>,
         writes: &[RecordWrite],
     ) -> Result<(), StorageError> {
+        self.reject_read_only()?;
         let expected = expected.ok_or(StorageError::Config("batch revision is required"))?;
         let _guard = self.lock.lock().await;
         if expected.as_str() != self.revision.load(Ordering::SeqCst).to_string() {
@@ -1199,6 +1290,52 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn read_only_open_creates_and_repairs_nothing() {
+        let dir = TestDir::new("read-only");
+        let adapter = open_adapter(&dir).await;
+        adapter
+            .create_record(COLLECTION, "000000000001", &json!({"seq": 1}))
+            .await
+            .expect("create");
+        drop(adapter);
+        tokio::fs::remove_file(dir.0.join(LOCK_FILE))
+            .await
+            .expect("remove lock");
+        tokio::fs::remove_dir_all(dir.0.join(BLOBS_DIR))
+            .await
+            .expect("remove blobs");
+
+        let adapter = LocalReplicaAdapter::open_read_only(&dir.0, REPOSITORY, VAULT)
+            .await
+            .expect("read-only open");
+        assert!(!dir.0.join(LOCK_FILE).exists(), "lock file was created");
+        assert!(
+            !dir.0.join(BLOBS_DIR).exists(),
+            "blobs directory was created"
+        );
+        assert!(
+            adapter
+                .get_record(COLLECTION, "000000000001")
+                .await
+                .expect("read")
+                .is_some()
+        );
+        assert!(!adapter.supports_atomic_conditional_batch());
+        assert!(matches!(
+            adapter
+                .create_record(COLLECTION, "000000000002", &json!({"seq": 2}))
+                .await,
+            Err(StorageError::Config(_))
+        ));
+        assert!(matches!(
+            adapter
+                .upload_blob(b"ciphertext", "application/octet-stream")
+                .await,
+            Err(StorageError::Config(_))
+        ));
     }
 
     #[tokio::test]
