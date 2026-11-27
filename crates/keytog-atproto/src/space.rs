@@ -48,7 +48,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
+use atproto_dasl::CidCore;
 use data_encoding::{BASE64, BASE64URL, BASE64URL_NOPAD};
+use keytog_core::datamodel::record_cid;
 use reqwest::Url;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -1188,6 +1190,7 @@ impl SpacePdsAdapter {
         value: &Value,
         swap_cid: Option<&str>,
     ) -> Result<RecordRef, StorageError> {
+        let expected_cid = record_cid(value)?;
         self.ensure_policy().await?;
         let verify_readback = swap_cid.is_some() || rkey == SINGLETON_RKEY;
         if let Some(swap_cid) = swap_cid {
@@ -1219,15 +1222,13 @@ impl SpacePdsAdapter {
         if response.uri != expected {
             return Err(StorageError::InvalidRecord);
         }
-        validate_record_cid(&response.cid)?;
+        verify_record_cid(&response.cid, &expected_cid)?;
         if verify_readback {
             let readback = self
                 .get_record(collection, rkey)
                 .await?
                 .ok_or(StorageError::CidMismatch)?;
-            if readback.cid != response.cid {
-                return Err(StorageError::CidMismatch);
-            }
+            verify_record_cid(&readback.cid, &expected_cid)?;
         }
         Ok(RecordRef {
             uri: response.uri,
@@ -1301,8 +1302,8 @@ impl StorageAdapter for SpacePdsAdapter {
                 if response.uri != expected {
                     return Err(StorageError::InvalidRecord);
                 }
-                validate_record_cid(&response.cid)?;
                 let value = response.value.ok_or(StorageError::InvalidRecord)?;
+                verify_record_cid(&response.cid, &record_cid(&value)?)?;
                 Ok(Some(StoredRecord {
                     uri: response.uri,
                     cid: response.cid,
@@ -1355,8 +1356,8 @@ impl StorageAdapter for SpacePdsAdapter {
             {
                 return Err(StorageError::InvalidRecord);
             }
-            validate_record_cid(&record.cid)?;
             let value = record.value.ok_or(StorageError::InvalidRecord)?;
+            verify_record_cid(&record.cid, &record_cid(&value)?)?;
             let uri = self.expected_record_uri(collection, &record.rkey);
             previous = Some(record.rkey.clone());
             records.push(StoredRecord {
@@ -1379,6 +1380,7 @@ impl StorageAdapter for SpacePdsAdapter {
     ) -> Result<RecordRef, StorageError> {
         self.ensure_not_deleted()?;
         validate_path(collection, rkey)?;
+        let expected_cid = record_cid(value)?;
         self.ensure_policy().await?;
         let body = json!({
             "space": self.space_ref.as_str(),
@@ -1395,7 +1397,7 @@ impl StorageAdapter for SpacePdsAdapter {
         if response.uri != expected {
             return Err(StorageError::InvalidRecord);
         }
-        validate_record_cid(&response.cid)?;
+        verify_record_cid(&response.cid, &expected_cid)?;
         Ok(RecordRef {
             uri: response.uri,
             cid: response.cid,
@@ -1567,8 +1569,11 @@ fn decode_jwt_claims(jwt: &str) -> Result<Value, StorageError> {
     serde_json::from_slice(&bytes).map_err(|_| StorageError::Auth)
 }
 
-fn validate_record_cid(cid: &str) -> Result<(), StorageError> {
-    crate::storage::parse_cid(cid).map(|_| ())
+fn verify_record_cid(reported: &str, expected: &CidCore) -> Result<(), StorageError> {
+    if crate::storage::parse_cid(reported)? != *expected {
+        return Err(StorageError::CidMismatch);
+    }
+    Ok(())
 }
 
 fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {

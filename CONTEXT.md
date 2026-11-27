@@ -184,7 +184,10 @@ chunked authenticated containers).
   the remaining hardening and live-profile work.
 - Space KEM extraction requires the independently authenticated author DID.
   The DID document ID, qualified KEM method ID, and method controller must
-  bind the key to that author.
+  bind the key to that author. Space record gets and lists verify values
+  against their reported CIDs. Individual creates and puts check the write
+  acknowledgement against the intended value CID, including comparison
+  against the verified readback for singleton or swap-guarded puts.
 - Phase 6 implemented (2026-11-26) from the `e8c6834` execution base. Six
   track branches merged in order: `opencode-phase-6-harness` (6.A1–6.A2),
   `opencode-phase-6-space` (6.B1, 6.B2, 6.B5), `opencode-phase-6-resplit`

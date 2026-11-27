@@ -59,6 +59,8 @@ Every phase writes failing tests first at one of two seams before writing implem
 
 Space KEM key extraction for Phase 5 binds the DID document ID and
 verification method controller to the independently authenticated author DID.
+Space record reads verify content CIDs, and individual writes check returned
+CIDs against the intended values.
 
 The [isolated AT Protocol test lab](ATPROTO-TEST-LAB.md) tracks the reference
 PDS, Spaces preview, CLI scenarios and independent PDS checks for Phase 6.
