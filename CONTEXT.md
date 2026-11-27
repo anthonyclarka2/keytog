@@ -350,6 +350,23 @@ chunked authenticated containers).
   read-only PDS requests and may rotate OAuth tokens server-side, and read-only
   loads do not fence concurrent local writers, so they observe a point-in-time
   view.
+- Phase 5 restore-drill isolation (#60): `restore drill` opens
+  `VaultSession::open_drill`, which reads the recovery config pins plus the
+  protected signer and authority, but never opens, creates, or advances the
+  configured replica, anchor, Castle head, Keep head, or Keep index paths. The
+  shared restore path still needs store-shaped handles, so those live in an
+  owner-only marked temporary directory owned by the session and removed on
+  drop. The isolation test moves the original vault, replica, checkpoints, and
+  health sidecar offline, then runs the drill as a subprocess against a
+  recovery workspace whose config still names the original paths and which
+  contains only copied signer/authority files, the backup generation, manifest,
+  and evidence. It asserts success, Castle and Keep sampled decryptions,
+  generation equivalence, every manifest record/blob in the destination,
+  drill health written only beside the recovery config, and byte-identical
+  originals after they are moved back. Residual: the temporary replica and
+  checkpoint stores are written under the system temporary directory during the
+  drill, the test is same-host and same-user rather than a separate machine, and
+  the backup replica, manifest, and evidence must remain reachable.
 - Phase 5 generation staging (#58): `backup create` and `restore` build the
   generation in an owner-only random sibling `.keytog-staging-<nonce>` carrying
   an owner-only `.keytog-staging.json` marker with the operation, vault ID,
