@@ -89,6 +89,7 @@ use crate::pds::{
     validate_endpoint,
 };
 use crate::storage::{StorageError, validate_collection, validate_repository_did, validate_rkey};
+use crate::tls::CaTrust;
 
 const AS_METADATA_PATH: &str = "/.well-known/oauth-authorization-server";
 const DPOP_NONCE: &str = "DPoP-Nonce";
@@ -973,15 +974,46 @@ impl DpopSession {
         timeouts: PdsTimeouts,
         session_store: Option<OAuthSessionStore>,
     ) -> Result<Self, StorageError> {
+        Self::open_with_session_store_and_trust(
+            base_url,
+            expected_did,
+            auth,
+            response_limits,
+            timeouts,
+            session_store,
+            None,
+        )
+        .await
+    }
+
+    /// Creates a session with an optional rotating store and private-CA trust.
+    ///
+    /// The CA anchors are used for the authorization-server metadata request
+    /// and every later DPoP resource/refresh request. Built-in roots remain.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::open_with_session_store`].
+    pub async fn open_with_session_store_and_trust(
+        base_url: &str,
+        expected_did: &str,
+        auth: PdsAuth,
+        response_limits: ResponseLimits,
+        timeouts: PdsTimeouts,
+        session_store: Option<OAuthSessionStore>,
+        ca: Option<&CaTrust>,
+    ) -> Result<Self, StorageError> {
         validate_base_url(base_url)?;
         validate_repository_did(expected_did)?;
         response_limits.validate()?;
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(timeouts.connect())
-            .timeout(timeouts.request())
-            .build()
-            .map_err(|_| StorageError::Http)?;
+            .timeout(timeouts.request());
+        if let Some(ca) = ca {
+            builder = ca.apply(builder);
+        }
+        let client = builder.build().map_err(|_| StorageError::Http)?;
         let (issuer, client_id, token_endpoint, dpop_key, access, refresh, as_nonce, pds_nonce) =
             match auth {
                 PdsAuth::AppPassword { .. } => {
@@ -1604,6 +1636,7 @@ pub struct OAuthLoginConfig {
     expected_did: String,
     space_scope: String,
     timeouts: PdsTimeouts,
+    ca: Option<CaTrust>,
 }
 
 impl OAuthLoginConfig {
@@ -1644,6 +1677,7 @@ impl OAuthLoginConfig {
             expected_did: expected_did.to_string(),
             space_scope,
             timeouts: PdsTimeouts::default(),
+            ca: None,
         })
     }
 
@@ -1651,6 +1685,13 @@ impl OAuthLoginConfig {
     #[must_use]
     pub fn with_timeouts(mut self, timeouts: PdsTimeouts) -> Self {
         self.timeouts = timeouts;
+        self
+    }
+
+    /// Adds private CA trust anchors while keeping the built-in roots.
+    #[must_use]
+    pub fn with_ca_trust(mut self, ca: CaTrust) -> Self {
+        self.ca = Some(ca);
         self
     }
 }
@@ -1665,6 +1706,7 @@ impl fmt::Debug for OAuthLoginConfig {
             .field("expected_did", &self.expected_did)
             .field("space_scope", &self.space_scope)
             .field("timeouts", &self.timeouts)
+            .field("ca", &self.ca)
             .finish()
     }
 }
@@ -1719,6 +1761,7 @@ pub struct OAuthLoginPending {
     space_scope: Zeroizing<String>,
     as_nonce: Option<Zeroizing<String>>,
     timeouts: PdsTimeouts,
+    ca: Option<CaTrust>,
 }
 
 impl fmt::Debug for OAuthLoginPending {
@@ -1736,6 +1779,7 @@ impl fmt::Debug for OAuthLoginPending {
             .field("space_scope", &"[redacted]")
             .field("as_nonce", &self.as_nonce.as_ref().map(|_| "[redacted]"))
             .field("timeouts", &self.timeouts)
+            .field("ca", &self.ca)
             .finish()
     }
 }
@@ -1756,12 +1800,14 @@ pub async fn oauth_login_begin(
     config: OAuthLoginConfig,
     dpop_key: &DpopKey,
 ) -> Result<OAuthLoginBegin, StorageError> {
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(config.timeouts.connect())
-        .timeout(config.timeouts.request())
-        .build()
-        .map_err(|_| StorageError::Http)?;
+        .timeout(config.timeouts.request());
+    if let Some(ca) = &config.ca {
+        builder = ca.apply(builder);
+    }
+    let client = builder.build().map_err(|_| StorageError::Http)?;
     let metadata =
         discover_authorization_server(&client, &config.issuer, AS_METADATA_LIMIT_BYTES).await?;
     let authorization_endpoint = metadata.authorization_endpoint.ok_or(StorageError::Config(
@@ -1823,6 +1869,7 @@ pub async fn oauth_login_begin(
             space_scope: Zeroizing::new(config.space_scope),
             as_nonce: as_nonce.map(Zeroizing::new),
             timeouts: config.timeouts,
+            ca: config.ca,
         },
     })
 }
@@ -1920,12 +1967,14 @@ pub async fn oauth_login_complete(
         ));
     }
 
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(pending.timeouts.connect())
-        .timeout(pending.timeouts.request())
-        .build()
-        .map_err(|_| StorageError::Http)?;
+        .timeout(pending.timeouts.request());
+    if let Some(ca) = &pending.ca {
+        builder = ca.apply(builder);
+    }
+    let client = builder.build().map_err(|_| StorageError::Http)?;
     let token_form = [
         ("grant_type", "authorization_code"),
         ("code", code.as_str()),

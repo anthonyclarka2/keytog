@@ -54,6 +54,7 @@ No new cryptographic primitive. One new dependency family: `clap` (CLI only).
 ## New dependencies and boundaries
 
 - Add `clap = { version = "4.6.7", features = ["derive"] }` and `keytog-atproto = { path = "crates/keytog-atproto" }` to `[workspace.dependencies]` in root `Cargo.toml` and wire them in `crates/keytog-cli/Cargo.toml` only. No `clap` in `keytog-core` or `keytog-atproto`.
+- Test-only TLS harness dependencies in `crates/keytog-atproto`: `rcgen`, `rustls-pemfile`, and `tokio-rustls` generate and serve ephemeral private-CA certificates for #109. They are dev-dependencies only; production TLS remains reqwest with rustls/WebPKI roots plus optional `CaTrust` anchors.
 - No new cryptographic primitive and no new crypto crate. CAR verification stays on `atproto-dasl` (CAR/CID/DRISL) + `p256` (low-S commit verification for `0x1200` `p256-pub` repo keys; `0xe7` `secp256k1-pub` repo keys return `CarError::UnsupportedRepoKeyCurve` while `k256 0.13` remains blocked by `RUSTSEC-2026-0387`). Backup inventory reuses `tck-frame/v1`, `datamodel::record_cid`, `atproto_dasl::compute_raw_cid`, and existing epoch-wrap code.
 - `keytog-core` never imports `keytog-atproto` or `keytog-cli`. `keytog-cli` never implements crypto or storage itself; it parses args, reads inputs, invokes core + `StorageAdapter`, and formats output/exit codes.
 - `StorageAdapter` retains `repository_did(&self) -> Option<&str>` and adds `vault_id(&self) -> Option<&str>`. `LocalReplicaAdapter` stores format version, vault ID, and repository DID; `backup_vault`, `restore_vault`, and `sync_replica` must check them (`G4`) before any write and refuse on mismatch.
@@ -693,6 +694,24 @@ A second process (or second instance in the same process) opening an already-loc
 All commands accept `--vault <path>` (required when stdin is not a TTY; interactive TTY defaults to `./keytog.vault.json` only after printing the resolved absolute path), `--dry-run`, and `--yes`. Secrets come only from `--share-dir`, `--signer-file`, `--authority-file`, `--key-file`, the protected OAuth/DPoP inputs (`--oauth-access-token-file`, `--oauth-refresh-token-file`, `--dpop-key-file`, `--session-store`), or stdin. `--zone town|castle|keep` is required on cross-zone commands (`vault checkpoint`) and accepted on all `town`/`castle`/`keep` subcommands (where a mismatch between the subcommand and `--zone` fails immediately with `usage` exit `1`). There is no implicit default zone and no generic `remove`/`delete` verb (`G9`/`I9`).
 
 **Placement and auth contract (#96).** Zone data operations — Town, Castle, Keep, backup/restore/sync, and checkpoints — read and write the local `replicaPath` recorded in the vault config. `vault init --storage public|space` records the intended ATProto placement as metadata for `doctor`/`status` and Space planning; it does not select a PDS-backed zone-data backend. Space management (`space create|policy|members|delete`) is the only PDS-backed CLI path: it requires the OAuth/DPoP protected inputs plus an explicit `--space-authority` and uses a local `space.lock` under the replica path for singleton fencing. The CLI does not accept `--app-password-file`; `PublicPdsAdapter` and `PdsAuth::AppPassword` remain library/test seams until a live zone-data session is wired. Missing or unsupported placement/auth combinations fail with `config`/`usage` before any store is opened. Residual: `storage: "space"` may describe intended placement while zone data still lives in the local replica, and Space management itself does not move zone records into the Space.
+
+**Private lab CA trust (#109).** The global `--ca-file <path>` names a
+protected PEM bundle with one or more private CA certificates. On Unix the file
+must be regular, non-symlink, effective-user owned, owner-only, and at most
+1 MiB; malformed or unsafe files fail with `config` before command dispatch.
+`CaTrust` adds the certificates to reqwest's root store while retaining the
+built-in WebPKI roots. The same trust configuration is applied to
+`PdsConfig`/`PublicPdsAdapter`, `OAuthLoginConfig` metadata/PAR/token clients,
+`DpopSession` metadata/resource/refresh clients, and the `SpacePdsAdapter`
+owner-PDS, authority, and credential clients. Hostname, expiry, and chain
+verification remain enabled; there is no insecure mode, process-global trust
+override, or revocation check. The MN-108 lab must serve a CA-signed endpoint
+certificate and mount only that public CA bundle. Real-TLS tests generate
+in-memory certificates with `rcgen` and serve them through `tokio-rustls`;
+`rustls-pemfile` loads test keys. These three are dev-only dependencies and do
+not enter the production graph. Residual: a CA file broadens trust for every
+endpoint reached by that client instance, and the bundle must be delivered
+through the same protected-file channel as other lab credentials.
 
 The global `--authority-file` names the protected offline Town authority key. It defaults to `<signer-file>.authority.json` and is read only on demand by TAK-authored operations. `vault init --authority-out <path>` overrides where the authority file is written; when omitted, the same sibling default is used. Routine Town publication, Keep/Castle object operations, verification, sync, and backups without `--evidence` neither load nor require the authority file. A version-1 signer with a legacy `takSeed` is a one-line-warning fallback only when the authority file is absent; version-2 signers never fall back. Missing, unsafe, malformed, or TAK-DID-mismatched authority files are `config` (exit `2`).
 

@@ -35,6 +35,10 @@ rustix.workspace = true
 
 [dev-dependencies]
 hex.workspace = true
+rcgen = "0.13.2"
+rustls-pemfile = "2.2.0"
+tokio = { workspace = true, features = ["net"] }
+tokio-rustls = "0.26.6"
 wiremock.workspace = true
 
 [lints]

@@ -34,7 +34,13 @@ pub async fn run(
     let signer_file = cli.signer_file.clone();
     let authority_file = cli.authority_file.clone();
     let vault = vault_path.clone();
+    let ca = cli
+        .ca_file
+        .as_deref()
+        .map(keytog_atproto::CaTrust::from_pem_file)
+        .transpose()?;
     let oauth = crate::space_cmd::OAuthInputs {
+        ca,
         access_token_file: cli.oauth_access_token_file.clone(),
         refresh_token_file: cli.oauth_refresh_token_file.clone(),
         dpop_key_file: cli.dpop_key_file.clone(),

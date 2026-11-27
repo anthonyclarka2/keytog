@@ -18,6 +18,7 @@ use crate::session::VaultSession;
 
 /// Protected OAuth inputs accepted by the Space commands.
 pub struct OAuthInputs {
+    pub ca: Option<keytog_atproto::CaTrust>,
     pub access_token_file: Option<PathBuf>,
     pub refresh_token_file: Option<PathBuf>,
     pub dpop_key_file: Option<PathBuf>,
@@ -419,7 +420,7 @@ async fn connect(
         .ok_or_else(|| CliError::usage("--space-authority is required for a Space command"))?;
     let limits = ResponseLimits::new(8 * 1024 * 1024, 16 * 1024 * 1024, 512 * 1024 * 1024)?;
     let lock_path = session.config.replica_path.join("space.lock");
-    let config = SpaceConfig::new(
+    let mut config = SpaceConfig::new(
         &session.config.pds_url,
         &space_authority,
         &session.config.repository_did,
@@ -431,6 +432,9 @@ async fn connect(
     .with_vault_id(&session.config.vault_id)?
     .with_timeouts(PdsTimeouts::default())
     .with_session_store(if dry_run { None } else { store });
+    if let Some(ca) = &oauth.ca {
+        config = config.with_ca_trust(ca.clone());
+    }
     Ok(SpacePdsAdapter::connect(config).await?)
 }
 
