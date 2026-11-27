@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use data_encoding::{BASE64, BASE64URL_NOPAD};
 use keytog_atproto::{
-    CASTLE_SPACE_TYPE, DpopKey, KEEP_SPACE_TYPE, MemoryAdapter, PdsAuth, ResponseLimits,
+    CASTLE_SPACE_TYPE, DpopKey, KEEP_SPACE_TYPE, MemoryAdapter, PdsAuth, Placement, ResponseLimits,
     SpaceCommitMacHeaders, SpaceConfig, SpaceMacContext, SpaceMember, SpacePdsAdapter, SpacePolicy,
     StorageAdapter, StorageError, StoreRevision, TransferVerifyContext, sync_replica,
 };
@@ -171,6 +171,37 @@ async fn adapter_with_authority(
     ))
     .await
     .expect("connect")
+}
+
+#[tokio::test]
+async fn space_record_routes_round_trip_and_reject_public_paths() {
+    let server = MockServer::start().await;
+    let temp = TempDir::new();
+    let adapter = adapter(&server, SPACE_REF, &temp.lock_path()).await;
+    assert_eq!(adapter.placement(), Placement::Space);
+    let uri = adapter.record_uri(COLLECTION, RKEY).expect("space uri");
+    assert_eq!(
+        uri,
+        format!("at://{DID}/space/dev.keytog.castleSpace/self/{DID}/{COLLECTION}/{RKEY}")
+    );
+    assert_eq!(
+        adapter.parse_record_uri(&uri).expect("space parse"),
+        (COLLECTION.to_string(), RKEY.to_string())
+    );
+    assert!(
+        adapter
+            .parse_record_uri(&format!("at://{DID}/{COLLECTION}/{RKEY}"))
+            .is_err(),
+        "public path was accepted by a Space adapter"
+    );
+    assert!(
+        adapter
+            .parse_record_uri(&format!(
+                "at://{DID}/space/dev.keytog.castleSpace/other/{DID}/{COLLECTION}/{RKEY}"
+            ))
+            .is_err(),
+        "wrong space key was accepted"
+    );
 }
 
 async fn mount_members_policy(server: &MockServer, space_ref: &str) {
@@ -635,10 +666,14 @@ async fn sync_rejects_a_space_destination_without_requests() {
     let temp = TempDir::new();
     let dest = adapter(&server, SPACE_REF, &temp.lock_path()).await;
     server.reset().await;
-    let source = MemoryAdapter::new(DID).expect("source");
+    let source = MemoryAdapter::new(DID)
+        .expect("source")
+        .with_vault_id("11111111-1111-1111-1111-111111111111")
+        .expect("vault");
     let context = TransferVerifyContext {
         vault_id: "11111111-1111-1111-1111-111111111111",
         repository_did: DID,
+        placement: keytog_atproto::Placement::Space,
         namespace: "dev.keytog",
         town_pin: None,
         castle_pin: None,

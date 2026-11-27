@@ -280,6 +280,211 @@ impl RecordWrite {
     }
 }
 
+/// Where an adapter stores zone records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    /// A local replica directory.
+    Local,
+    /// A public ATProto repository.
+    Public,
+    /// An access-controlled ATProto Space.
+    Space,
+}
+
+impl Placement {
+    /// Returns whether two placements use the same transfer route family.
+    ///
+    /// Local and public adapters share the public `at://repo/collection/rkey`
+    /// route. Space uses its own qualified route and is not interchangeable
+    /// with either without an explicit Space transfer path.
+    #[must_use]
+    pub const fn transfer_compatible(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Space, Self::Space) => true,
+            (Self::Space, _) | (_, Self::Space) => false,
+            (Self::Local | Self::Public, Self::Local | Self::Public) => true,
+        }
+    }
+}
+
+/// A validated record path builder/parser for one storage placement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordRoute {
+    /// `at://{repository_did}/{collection}/{rkey}`.
+    Public {
+        /// Repository DID that owns the record.
+        repository_did: String,
+    },
+    /// `at://{space_did}/space/{space_type}/{skey}/{repository_did}/{collection}/{rkey}`.
+    Space {
+        /// Space DID.
+        space_did: String,
+        /// Space record type, such as `dev.keytog.castleSpace`.
+        space_type: String,
+        /// Space record key.
+        skey: String,
+        /// Repository DID that owns the record inside the Space.
+        repository_did: String,
+    },
+}
+
+impl RecordRoute {
+    /// Builds a public repository route.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidPath`] for a malformed repository DID.
+    pub fn public(repository_did: &str) -> Result<Self, StorageError> {
+        validate_repository_did(repository_did)?;
+        Ok(Self::Public {
+            repository_did: repository_did.to_string(),
+        })
+    }
+
+    /// Builds a Space-qualified route.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidPath`] for a malformed Space DID, type,
+    /// key, or repository DID.
+    pub fn space(
+        space_did: &str,
+        space_type: &str,
+        skey: &str,
+        repository_did: &str,
+    ) -> Result<Self, StorageError> {
+        validate_repository_did(space_did)?;
+        validate_collection(space_type)?;
+        validate_rkey(skey)?;
+        validate_repository_did(repository_did)?;
+        Ok(Self::Space {
+            space_did: space_did.to_string(),
+            space_type: space_type.to_string(),
+            skey: skey.to_string(),
+            repository_did: repository_did.to_string(),
+        })
+    }
+
+    /// Returns the route's record-owning repository DID.
+    #[must_use]
+    pub fn repository_did(&self) -> &str {
+        match self {
+            Self::Public { repository_did } | Self::Space { repository_did, .. } => repository_did,
+        }
+    }
+
+    /// Returns the route's placement.
+    #[must_use]
+    pub const fn placement(&self) -> Placement {
+        match self {
+            Self::Public { .. } => Placement::Public,
+            Self::Space { .. } => Placement::Space,
+        }
+    }
+
+    /// Returns whether this is a Space-qualified route.
+    #[must_use]
+    pub const fn is_space(&self) -> bool {
+        matches!(self, Self::Space { .. })
+    }
+
+    /// Builds one record URI through this route.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidPath`] for a malformed collection or
+    /// record key.
+    pub fn record_uri(&self, collection: &str, rkey: &str) -> Result<String, StorageError> {
+        validate_path(collection, rkey)?;
+        Ok(match self {
+            Self::Public { repository_did } => {
+                format!("at://{repository_did}/{collection}/{rkey}")
+            }
+            Self::Space {
+                space_did,
+                space_type,
+                skey,
+                repository_did,
+            } => format!(
+                "at://{space_did}/space/{space_type}/{skey}/{repository_did}/{collection}/{rkey}"
+            ),
+        })
+    }
+
+    /// Parses one record URI and returns its collection and record key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidPath`] for a malformed URI, a URI from
+    /// another route, or a malformed collection/record key.
+    pub fn parse_record_uri(&self, uri: &str) -> Result<(String, String), StorageError> {
+        let path = uri.strip_prefix("at://").ok_or(StorageError::InvalidPath)?;
+        let parts: Vec<&str> = path.split('/').collect();
+        if parts.iter().any(|part| part.is_empty()) {
+            return Err(StorageError::InvalidPath);
+        }
+        match self {
+            Self::Public { repository_did } => {
+                let [repository, collection, rkey] = parts.as_slice() else {
+                    return Err(StorageError::InvalidPath);
+                };
+                if repository != repository_did {
+                    return Err(StorageError::InvalidPath);
+                }
+                validate_path(collection, rkey)?;
+                Ok((collection.to_string(), rkey.to_string()))
+            }
+            Self::Space {
+                space_did,
+                space_type,
+                skey,
+                repository_did,
+            } => {
+                let [
+                    did,
+                    kind,
+                    record_type,
+                    space_key,
+                    repository,
+                    collection,
+                    rkey,
+                ] = parts.as_slice()
+                else {
+                    return Err(StorageError::InvalidPath);
+                };
+                if *did != space_did.as_str()
+                    || *kind != "space"
+                    || *record_type != space_type.as_str()
+                    || *space_key != skey.as_str()
+                    || *repository != repository_did.as_str()
+                {
+                    return Err(StorageError::InvalidPath);
+                }
+                validate_path(collection, rkey)?;
+                Ok((collection.to_string(), rkey.to_string()))
+            }
+        }
+    }
+}
+
+/// Validates a vault identifier before using it as an adapter binding.
+///
+/// # Errors
+///
+/// Returns [`StorageError::InvalidPath`] for an empty, oversized, or
+/// path/control-character-bearing identifier.
+pub fn validate_vault_id(vault_id: &str) -> Result<(), StorageError> {
+    if vault_id.is_empty()
+        || vault_id.len() > 128
+        || vault_id
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || matches!(byte, b'/' | b'\\' | b'?' | b'#'))
+    {
+        return Err(StorageError::InvalidPath);
+    }
+    Ok(())
+}
+
 /// Persistence interface for records and blobs.
 ///
 /// Implementations must make [`StorageAdapter::apply_writes`] atomic and must
@@ -289,8 +494,9 @@ pub trait StorageAdapter: Send + Sync {
     /// Returns the repository DID this adapter writes, when it knows one.
     ///
     /// Keep bootstrap requires a bound DID so a signed genesis cannot be
-    /// provisioned into a different repository. Adapters without a single bound
-    /// repository leave this as `None`.
+    /// provisioned into a different repository. Backup, restore, and sync
+    /// require an explicit value; adapters that cannot bind one leave this as
+    /// `None` and are rejected before a transfer starts.
     fn repository_did(&self) -> Option<&str> {
         None
     }
@@ -298,10 +504,50 @@ pub trait StorageAdapter: Send + Sync {
     /// Returns the vault ID this adapter is bound to, when it knows one.
     ///
     /// Backup, restore, and sync must compare this against the pinned vault ID
-    /// before any write. A value reported by a remote store is not trusted as
-    /// a binding; adapters that only know the repository leave this as `None`.
+    /// before any read or write. A value reported by a remote store is not
+    /// trusted as a binding; adapters that cannot bind one leave this as `None`
+    /// and are rejected before a transfer starts.
     fn vault_id(&self) -> Option<&str> {
         None
+    }
+
+    /// Returns the adapter's storage placement.
+    ///
+    /// The default is public; local and Space adapters override it.
+    fn placement(&self) -> Placement {
+        Placement::Public
+    }
+
+    /// Returns this adapter's validated record route.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] when the adapter has no bound
+    /// repository identity.
+    fn record_route(&self) -> Result<RecordRoute, StorageError> {
+        let repository_did = self.repository_did().ok_or(StorageError::Config(
+            "adapter repository identity is missing",
+        ))?;
+        RecordRoute::public(repository_did)
+    }
+
+    /// Builds one record URI through this adapter's route.
+    ///
+    /// # Errors
+    ///
+    /// Returns the route or path errors.
+    fn record_uri(&self, collection: &str, rkey: &str) -> Result<String, StorageError> {
+        self.record_route()?.record_uri(collection, rkey)
+    }
+
+    /// Parses one record URI through this adapter's route.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidPath`] when the URI is malformed or does
+    /// not belong to this adapter's route.
+    fn parse_record_uri(&self, uri: &str) -> Result<(String, String), StorageError> {
+        self.record_route()?.parse_record_uri(uri)
     }
 
     /// Reads one record. Missing records return `Ok(None)`.
@@ -408,6 +654,9 @@ pub trait StorageAdapter: Send + Sync {
 #[derive(Debug)]
 pub struct MemoryAdapter {
     repository_did: String,
+    vault_id: Option<String>,
+    placement: Placement,
+    route: RecordRoute,
     records: RwLock<BTreeMap<(String, String), (String, Value)>>,
     blobs: RwLock<BTreeMap<String, Vec<u8>>>,
     revision: AtomicU64,
@@ -423,10 +672,40 @@ impl MemoryAdapter {
         validate_repository_did(repository_did)?;
         Ok(Self {
             repository_did: repository_did.to_string(),
+            vault_id: None,
+            placement: Placement::Public,
+            route: RecordRoute::public(repository_did)?,
             records: RwLock::new(BTreeMap::new()),
             blobs: RwLock::new(BTreeMap::new()),
             revision: AtomicU64::new(0),
         })
+    }
+
+    /// Binds a vault ID for transfer identity checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidPath`] for a malformed vault ID.
+    pub fn with_vault_id(mut self, vault_id: &str) -> Result<Self, StorageError> {
+        validate_vault_id(vault_id)?;
+        self.vault_id = Some(vault_id.to_string());
+        Ok(self)
+    }
+
+    /// Uses a Space-qualified record route.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidPath`] for malformed Space route fields.
+    pub fn with_space_route(
+        mut self,
+        space_did: &str,
+        space_type: &str,
+        skey: &str,
+    ) -> Result<Self, StorageError> {
+        self.route = RecordRoute::space(space_did, space_type, skey, &self.repository_did)?;
+        self.placement = Placement::Space;
+        Ok(self)
     }
 
     /// Returns the repository DID this adapter writes AT-URIs for.
@@ -435,8 +714,8 @@ impl MemoryAdapter {
         &self.repository_did
     }
 
-    fn uri(&self, collection: &str, rkey: &str) -> String {
-        format!("at://{}/{collection}/{rkey}", self.repository_did)
+    fn uri(&self, collection: &str, rkey: &str) -> Result<String, StorageError> {
+        self.route.record_uri(collection, rkey)
     }
 }
 
@@ -446,9 +725,16 @@ impl StorageAdapter for MemoryAdapter {
         Some(&self.repository_did)
     }
 
-    // MemoryAdapter has no vault binding; callers pin the vault separately.
     fn vault_id(&self) -> Option<&str> {
-        None
+        self.vault_id.as_deref()
+    }
+
+    fn placement(&self) -> Placement {
+        self.placement
+    }
+
+    fn record_route(&self) -> Result<RecordRoute, StorageError> {
+        Ok(self.route.clone())
     }
 
     async fn get_record(
@@ -457,11 +743,12 @@ impl StorageAdapter for MemoryAdapter {
         rkey: &str,
     ) -> Result<Option<StoredRecord>, StorageError> {
         validate_path(collection, rkey)?;
+        let uri = self.uri(collection, rkey)?;
         let records = self.records.read().await;
         Ok(records
             .get(&(collection.to_string(), rkey.to_string()))
             .map(|(cid, value)| StoredRecord {
-                uri: self.uri(collection, rkey),
+                uri: uri.clone(),
                 cid: cid.clone(),
                 value: value.clone(),
             }))
@@ -504,7 +791,7 @@ impl StorageAdapter for MemoryAdapter {
                 break;
             }
             page.push(StoredRecord {
-                uri: self.uri(collection, rkey),
+                uri: self.uri(collection, rkey)?,
                 cid: cid.clone(),
                 value: value.clone(),
             });
@@ -531,7 +818,7 @@ impl StorageAdapter for MemoryAdapter {
         records.insert(key, (cid.clone(), value.clone()));
         self.revision.fetch_add(1, Ordering::SeqCst);
         Ok(RecordRef {
-            uri: self.uri(collection, rkey),
+            uri: self.uri(collection, rkey)?,
             cid,
         })
     }
@@ -556,7 +843,7 @@ impl StorageAdapter for MemoryAdapter {
         records.insert(key, (cid.clone(), value.clone()));
         self.revision.fetch_add(1, Ordering::SeqCst);
         Ok(RecordRef {
-            uri: self.uri(collection, rkey),
+            uri: self.uri(collection, rkey)?,
             cid,
         })
     }
@@ -773,16 +1060,7 @@ pub fn validate_repository_did(did: &str) -> Result<(), StorageError> {
 /// Returns [`StorageError::InvalidPath`] when the URI is malformed, belongs to
 /// another repository, or has too many path segments.
 pub fn parse_at_uri(uri: &str, repository_did: &str) -> Result<(String, String), StorageError> {
-    let path = uri.strip_prefix("at://").ok_or(StorageError::InvalidPath)?;
-    let mut parts = path.split('/');
-    let repository = parts.next().ok_or(StorageError::InvalidPath)?;
-    let collection = parts.next().ok_or(StorageError::InvalidPath)?;
-    let rkey = parts.next().ok_or(StorageError::InvalidPath)?;
-    if parts.next().is_some() || repository != repository_did {
-        return Err(StorageError::InvalidPath);
-    }
-    validate_path(collection, rkey)?;
-    Ok((collection.to_string(), rkey.to_string()))
+    RecordRoute::public(repository_did)?.parse_record_uri(uri)
 }
 
 /// Validates a collection and record key before path construction.
@@ -1123,6 +1401,56 @@ mod tests {
             }
             .is_blob_not_found()
         );
+    }
+
+    #[test]
+    fn record_routes_round_trip_and_reject_foreign_paths() {
+        let public = RecordRoute::public(REPOSITORY).expect("public route");
+        let public_uri = public.record_uri(COLLECTION, "self").expect("public uri");
+        assert_eq!(public_uri, format!("at://{REPOSITORY}/{COLLECTION}/self"));
+        assert_eq!(
+            public.parse_record_uri(&public_uri).expect("public parse"),
+            (COLLECTION.to_string(), "self".to_string())
+        );
+
+        let space_did = "did:plc:zyxwvutsrqponmlkjihgfedcba";
+        let space_type = "dev.keytog.castleSpace";
+        let space =
+            RecordRoute::space(space_did, space_type, "self", REPOSITORY).expect("space route");
+        let space_uri = space.record_uri(COLLECTION, "self").expect("space uri");
+        assert_eq!(
+            space_uri,
+            format!("at://{space_did}/space/{space_type}/self/{REPOSITORY}/{COLLECTION}/self")
+        );
+        assert_eq!(
+            space.parse_record_uri(&space_uri).expect("space parse"),
+            (COLLECTION.to_string(), "self".to_string())
+        );
+        assert!(public.parse_record_uri(&space_uri).is_err());
+        assert!(space.parse_record_uri(&public_uri).is_err());
+        for bad in [
+            format!("at://{space_did}/space/{space_type}/self/{REPOSITORY}/{COLLECTION}"),
+            format!(
+                "at://{space_did}/space/{space_type}/self/{REPOSITORY}/{COLLECTION}/self/extra"
+            ),
+            format!(
+                "at://did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/space/{space_type}/self/{REPOSITORY}/{COLLECTION}/self"
+            ),
+            format!("at://{space_did}/repo/{space_type}/self/{REPOSITORY}/{COLLECTION}/self"),
+            format!(
+                "at://{space_did}/space/dev.keytog.keepSpace/self/{REPOSITORY}/{COLLECTION}/self"
+            ),
+            format!("at://{space_did}/space/{space_type}/other/{REPOSITORY}/{COLLECTION}/self"),
+            format!(
+                "at://{space_did}/space/{space_type}/self/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/{COLLECTION}/self"
+            ),
+            format!("at://{space_did}/space/{space_type}/self/{REPOSITORY}/{COLLECTION}/"),
+        ] {
+            assert!(
+                space.parse_record_uri(&bad).is_err(),
+                "accepted foreign URI {bad}"
+            );
+        }
     }
 
     #[test]

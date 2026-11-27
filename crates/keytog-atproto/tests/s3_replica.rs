@@ -2111,6 +2111,7 @@ fn sync_context() -> TransferVerifyContext<'static> {
     TransferVerifyContext {
         vault_id: VAULT_ID,
         repository_did: REPOSITORY,
+        placement: keytog_atproto::Placement::Public,
         namespace: "dev.keytog",
         town_pin: None,
         castle_pin: None,
@@ -2173,7 +2174,10 @@ async fn sync_converges_local_s3_memory_and_reverse() {
         "blobs must be staged before records: {blob_put} < {record_put}"
     );
 
-    let memory = MemoryAdapter::new(REPOSITORY).expect("memory");
+    let memory = MemoryAdapter::new(REPOSITORY)
+        .expect("memory")
+        .with_vault_id(VAULT_ID)
+        .expect("vault");
     let second = sync_replica(&s3, &memory, &context, &BackupLimits::DEFAULT)
         .await
         .expect("s3 to memory");

@@ -20,8 +20,8 @@ use zeroize::Zeroizing;
 use crate::local::RepoArchive;
 use crate::storage::{
     BlobRef, RecordPage, RecordRef, RecordWrite, StorageAdapter, StorageError, StoreRevision,
-    StoredRecord, parse_at_uri, parse_raw_cid, validate_collection, validate_limit, validate_path,
-    validate_repository_did,
+    StoredRecord, parse_raw_cid, validate_collection, validate_limit, validate_path,
+    validate_repository_did, validate_vault_id,
 };
 
 const CREATE_SESSION: &str = "com.atproto.server.createSession";
@@ -240,6 +240,7 @@ pub struct PublicPdsAdapter {
     client: reqwest::Client,
     base_url: String,
     repository_did: String,
+    vault_id: Option<String>,
     session: Mutex<Session>,
     refresh_lock: Mutex<()>,
     limits: ResponseLimits,
@@ -253,6 +254,7 @@ impl fmt::Debug for PublicPdsAdapter {
             .field("client", &"[reqwest::Client]")
             .field("base_url", &self.base_url)
             .field("repository_did", &self.repository_did)
+            .field("vault_id", &self.vault_id)
             .field("session", &"[redacted]")
             .field("refresh_lock", &self.refresh_lock)
             .field("limits", &self.limits)
@@ -321,6 +323,7 @@ impl PublicPdsAdapter {
             client,
             base_url: config.base_url,
             repository_did: config.expected_did,
+            vault_id: None,
             session: Mutex::new(Session {
                 state: SessionState::Dead,
                 access_jwt: Zeroizing::new(String::new()),
@@ -378,6 +381,20 @@ impl PublicPdsAdapter {
     #[must_use]
     pub fn repository_did(&self) -> &str {
         &self.repository_did
+    }
+
+    /// Binds the vault ID used by transfer identity checks.
+    ///
+    /// A public PDS session has no server-supplied vault binding, so callers
+    /// that use it as a transfer endpoint must supply the pinned vault ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidPath`] for a malformed vault ID.
+    pub fn with_vault_id(mut self, vault_id: &str) -> Result<Self, StorageError> {
+        validate_vault_id(vault_id)?;
+        self.vault_id = Some(vault_id.to_string());
+        Ok(self)
     }
 
     /// Fetches the full repository CAR.
@@ -719,7 +736,7 @@ impl PublicPdsAdapter {
             .get("value")
             .cloned()
             .ok_or(StorageError::InvalidRecord)?;
-        let (collection, rkey) = parse_at_uri(uri, &self.repository_did)?;
+        let (collection, rkey) = self.parse_record_uri(uri)?;
         validate_path(&collection, &rkey)?;
         Ok(StoredRecord {
             uri: uri.to_string(),
@@ -740,7 +757,7 @@ impl StorageAdapter for PublicPdsAdapter {
     /// A vault ID read from a PDS record or response is attacker-controlled
     /// metadata, not a trusted binding; callers pin the vault separately.
     fn vault_id(&self) -> Option<&str> {
-        None
+        self.vault_id.as_deref()
     }
 
     async fn get_record(

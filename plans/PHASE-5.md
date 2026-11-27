@@ -383,6 +383,24 @@ pub async fn replicas_match<A: StorageAdapter, B: StorageAdapter>(
    codes. Residual: Space dry runs still make read-only PDS requests and OAuth
    may rotate server-side tokens; read-only loads do not fence concurrent local
    writers, so they observe a point-in-time view.
+9. **Make record routes placement-aware.** `StorageAdapter` exposes
+   `Placement::{Local,Public,Space}` plus a validated `RecordRoute`. Public,
+   local, memory, and S3 adapters use `at://{repoDid}/{collection}/{rkey}`;
+   the Space adapter uses
+   `at://{spaceDid}/space/{spaceType}/{skey}/{repoDid}/{collection}/{rkey}`.
+   Default trait methods build and parse URIs through the route, and
+   `capture_view`, destination record indexing, Town/Castle/Keep loaders, the
+   local archive importer, and the public PDS response parser use the adapter's
+   route instead of a repository-prefix check. Transfers require a non-missing
+   repository DID, vault ID, and placement before any read or write; the route
+   repository must match the pin, and local/public placements may interoperate
+   while any Space endpoint is refused with `config` before staging because a
+   fully supported generic Space transfer path is not implemented. The public
+   `parse_at_uri(uri, repoDid)` helper remains for tests and adapters that
+   genuinely have no route. Residual: enabling Space as a generic transfer
+   source or destination requires route-aware zone capture plus destination
+   commit semantics and is deliberately disabled; `PublicPdsAdapter` callers
+   must bind a vault ID explicitly before using it as a transfer endpoint.
 
 **Backup publication (SM-26).** Keep the previous verified generation intact
 until a new one is complete and durable. Stage records, blobs and the

@@ -356,6 +356,24 @@ chunked authenticated containers).
   the pinned window is not observable unless the adapter's revision moves, and
   a destination that consistently returns altered bytes with a matching
   revision is indistinguishable from an honest one.
+- Phase 5 placement-aware record routes and transfer identity (#62):
+  `StorageAdapter` exposes `Placement` (`Local`, `Public`, `Space`) and a
+  validated `RecordRoute` that builds and parses public
+  `at://{repoDid}/{collection}/{rkey}` and Space-qualified
+  `at://{spaceDid}/space/{spaceType}/{skey}/{repoDid}/{collection}/{rkey}`
+  paths. Default trait methods route through the adapter; `capture_view`,
+  destination indexing, Town/Castle/Keep loaders, the local archive importer,
+  and public PDS responses use the route instead of a repository-prefix check.
+  Backup, restore, sync, and verification require a non-missing repository DID,
+  vault ID, and placement before any read/write, require the route repository
+  to match the pin, and refuse any Space endpoint with `config` before staging
+  because generic Space transfer is not implemented. `MemoryAdapter` can bind a
+  vault ID and Space route for tests; `PublicPdsAdapter` has an explicit
+  `with_vault_id` binding. The public `parse_at_uri` helper remains for tests
+  and route-less adapters. Residual: Space source/destination transfers remain
+  disabled until route-aware capture, Space destination commit semantics, and
+  cross-placement policy are implemented; a public PDS endpoint without
+  `with_vault_id` is rejected before transfer.
 - Phase 5 CLI placement and auth (#96): zone data operations (Town, Castle,
   Keep, backup/restore/sync, and checkpoints) always use the local
   `replicaPath` recorded in the vault config. `vault init --storage

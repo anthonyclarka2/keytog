@@ -92,10 +92,11 @@ pub use space::{
     space_unsupported_reason,
 };
 pub use storage::{
-    BlobRef, MAX_PAGE_SIZE, MemoryAdapter, RecordPage, RecordRef, RecordWrite, StorageAdapter,
-    StorageError, StoreRevision, StoredRecord, check_record_limits, json_depth, json_nodes,
-    parse_at_uri, parse_cid, parse_raw_cid, validate_collection, validate_limit,
-    validate_mime_type, validate_path, validate_repository_did, validate_rkey,
+    BlobRef, MAX_PAGE_SIZE, MemoryAdapter, Placement, RecordPage, RecordRef, RecordRoute,
+    RecordWrite, StorageAdapter, StorageError, StoreRevision, StoredRecord, check_record_limits,
+    json_depth, json_nodes, parse_at_uri, parse_cid, parse_raw_cid, validate_collection,
+    validate_limit, validate_mime_type, validate_path, validate_repository_did, validate_rkey,
+    validate_vault_id,
 };
 pub use sync::{replicas_match, sync_replica};
 pub use town_repo::{TownLoadLimits, TownRepository};

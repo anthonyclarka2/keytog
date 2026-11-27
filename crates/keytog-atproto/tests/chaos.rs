@@ -256,7 +256,10 @@ async fn delete_a_record_then_restore_from_r2() {
     let deployment = TestDeployment::build(SEED + 2, baseline())
         .await
         .expect("deployment");
-    let backup = MemoryAdapter::new(keytog_atproto::chaos::HARNESS_REPOSITORY).expect("R-2 backup");
+    let backup = MemoryAdapter::new(keytog_atproto::chaos::HARNESS_REPOSITORY)
+        .expect("R-2 backup")
+        .with_vault_id(deployment.keep_pin().vault_id_text())
+        .expect("vault");
     let manifest = backup_vault(
         deployment.adapter(),
         &backup,
@@ -296,8 +299,10 @@ async fn delete_a_record_then_restore_from_r2() {
         keytog_core::container::CHUNK_TOTAL_LEN
     );
 
-    let restored =
-        MemoryAdapter::new(keytog_atproto::chaos::HARNESS_REPOSITORY).expect("restore destination");
+    let restored = MemoryAdapter::new(keytog_atproto::chaos::HARNESS_REPOSITORY)
+        .expect("restore destination")
+        .with_vault_id(deployment.keep_pin().vault_id_text())
+        .expect("vault");
     let castle_rkey = deployment.castle_item_rkeys()[0].clone();
     let (castle_key, castle_digest) = deployment
         .castle_sample_from(deployment.adapter(), &castle_rkey)
@@ -362,7 +367,10 @@ async fn account_loss_restores_from_r2_and_a_keep_sample_decrypts() {
     let deployment = TestDeployment::build(SEED + 3, baseline())
         .await
         .expect("deployment");
-    let backup = MemoryAdapter::new(keytog_atproto::chaos::HARNESS_REPOSITORY).expect("R-2 backup");
+    let backup = MemoryAdapter::new(keytog_atproto::chaos::HARNESS_REPOSITORY)
+        .expect("R-2 backup")
+        .with_vault_id(deployment.keep_pin().vault_id_text())
+        .expect("vault");
     let manifest = backup_vault(
         deployment.adapter(),
         &backup,
@@ -373,8 +381,10 @@ async fn account_loss_restores_from_r2_and_a_keep_sample_decrypts() {
     .expect("backup to R-2");
 
     // The original account is gone. Restore into a fresh empty repository.
-    let restored =
-        MemoryAdapter::new(keytog_atproto::chaos::HARNESS_REPOSITORY).expect("restored account");
+    let restored = MemoryAdapter::new(keytog_atproto::chaos::HARNESS_REPOSITORY)
+        .expect("restored account")
+        .with_vault_id(deployment.keep_pin().vault_id_text())
+        .expect("vault");
     let keep_rkey = deployment.keep_item_rkeys()[0].clone();
     let content = deployment.keep_content(0).expect("keep content").to_vec();
     let digest: [u8; 32] = Sha256::digest(&content).into();
@@ -425,7 +435,10 @@ async fn corrupt_r2_blob_is_detected_and_r3_recovers_the_object() {
     let deployment = TestDeployment::build(SEED + 4, baseline())
         .await
         .expect("deployment");
-    let r2 = MemoryAdapter::new(keytog_atproto::chaos::HARNESS_REPOSITORY).expect("R-2");
+    let r2 = MemoryAdapter::new(keytog_atproto::chaos::HARNESS_REPOSITORY)
+        .expect("R-2")
+        .with_vault_id(deployment.keep_pin().vault_id_text())
+        .expect("vault");
     let _manifest = backup_vault(
         deployment.adapter(),
         &r2,

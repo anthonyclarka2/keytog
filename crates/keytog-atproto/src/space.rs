@@ -64,9 +64,9 @@ use crate::mime::GENERIC_MIME;
 use crate::oauth::{DpopKey, DpopSession, OAuthSessionStore, PdsAuth, unix_now};
 use crate::pds::{PdsTimeouts, ResponseLimits, parse_xrpc_error, read_bounded};
 use crate::storage::{
-    BlobRef, RecordPage, RecordRef, RecordWrite, StorageAdapter, StorageError, StoreRevision,
-    StoredRecord, parse_raw_cid, validate_collection, validate_limit, validate_mime_type,
-    validate_path, validate_repository_did, validate_rkey,
+    BlobRef, Placement, RecordPage, RecordRef, RecordRoute, RecordWrite, StorageAdapter,
+    StorageError, StoreRevision, StoredRecord, parse_raw_cid, validate_collection, validate_limit,
+    validate_mime_type, validate_path, validate_repository_did, validate_rkey,
 };
 use keytog_core::star::{
     KemVerifyingKey, MacProfile, StarError, StarLimits, VerifiedSpaceStar, derive_space_mac_secret,
@@ -1181,13 +1181,6 @@ impl SpacePdsAdapter {
         Ok(())
     }
 
-    fn expected_record_uri(&self, collection: &str, rkey: &str) -> String {
-        format!(
-            "at://{}/space/{}/{}/{}/{collection}/{rkey}",
-            self.space_did, self.space_type, self.skey, self.repository_did
-        )
-    }
-
     fn parse_space_info(&self, bytes: &[u8]) -> Result<SpaceInfo, StorageError> {
         let response: SpacePolicyResponse =
             serde_json::from_slice(bytes).map_err(|_| StorageError::InvalidRecord)?;
@@ -1402,7 +1395,7 @@ impl SpacePdsAdapter {
         let bytes = self.send_json(PUT_RECORD, &body).await?;
         let response: RecordResponse =
             serde_json::from_slice(&bytes).map_err(|_| StorageError::InvalidRecord)?;
-        let expected = self.expected_record_uri(collection, rkey);
+        let expected = self.record_uri(collection, rkey)?;
         if response.uri != expected {
             return Err(StorageError::InvalidRecord);
         }
@@ -1461,6 +1454,19 @@ impl StorageAdapter for SpacePdsAdapter {
         self.vault_id.as_deref()
     }
 
+    fn placement(&self) -> Placement {
+        Placement::Space
+    }
+
+    fn record_route(&self) -> Result<RecordRoute, StorageError> {
+        RecordRoute::space(
+            &self.space_did,
+            &self.space_type,
+            &self.skey,
+            &self.repository_did,
+        )
+    }
+
     async fn get_record(
         &self,
         collection: &str,
@@ -1481,7 +1487,7 @@ impl StorageAdapter for SpacePdsAdapter {
             Ok((bytes, _)) => {
                 let response: RecordResponse =
                     serde_json::from_slice(&bytes).map_err(|_| StorageError::InvalidRecord)?;
-                let expected = self.expected_record_uri(collection, rkey);
+                let expected = self.record_uri(collection, rkey)?;
                 if response.uri != expected {
                     return Err(StorageError::InvalidRecord);
                 }
@@ -1541,7 +1547,7 @@ impl StorageAdapter for SpacePdsAdapter {
             }
             let value = record.value.ok_or(StorageError::InvalidRecord)?;
             verify_record_cid(&record.cid, &record_cid(&value)?)?;
-            let uri = self.expected_record_uri(collection, &record.rkey);
+            let uri = self.record_uri(collection, &record.rkey)?;
             previous = Some(record.rkey.clone());
             records.push(StoredRecord {
                 uri,
@@ -1576,7 +1582,7 @@ impl StorageAdapter for SpacePdsAdapter {
         let bytes = self.send_json(CREATE_RECORD, &body).await?;
         let response: RecordResponse =
             serde_json::from_slice(&bytes).map_err(|_| StorageError::InvalidRecord)?;
-        let expected = self.expected_record_uri(collection, rkey);
+        let expected = self.record_uri(collection, rkey)?;
         if response.uri != expected {
             return Err(StorageError::InvalidRecord);
         }

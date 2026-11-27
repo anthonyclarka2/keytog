@@ -41,8 +41,8 @@ use tokio::sync::Mutex;
 
 use crate::lock::FileLock;
 use crate::storage::{
-    BlobRef, RecordPage, RecordRef, RecordWrite, StorageAdapter, StorageError, StoreRevision,
-    StoredRecord, check_record_limits, parse_at_uri, parse_cid, parse_raw_cid, validate_path,
+    BlobRef, Placement, RecordPage, RecordRef, RecordWrite, StorageAdapter, StorageError,
+    StoreRevision, StoredRecord, check_record_limits, parse_cid, parse_raw_cid, validate_path,
     validate_repository_did, validate_rkey,
 };
 
@@ -424,7 +424,7 @@ impl LocalReplicaAdapter {
                 limits.max_record_depth,
                 limits.max_record_nodes,
             )?;
-            parse_at_uri(&record.uri, &self.repository_did)?;
+            self.parse_record_uri(&record.uri)?;
             let cid = parse_cid(&record.cid)?;
             index_entries.push(LocalIndexEntry {
                 uri: record.uri.clone(),
@@ -553,7 +553,7 @@ impl LocalReplicaAdapter {
         let mut writes = Vec::with_capacity(index.records.len());
         let mut seen = BTreeSet::new();
         for entry in &index.records {
-            let (collection, rkey) = parse_at_uri(&entry.uri, &self.repository_did)?;
+            let (collection, rkey) = self.parse_record_uri(&entry.uri)?;
             if !seen.insert((collection.clone(), rkey.clone())) {
                 return Err(StorageError::MalformedArchive);
             }
@@ -882,6 +882,10 @@ impl StorageAdapter for LocalReplicaAdapter {
 
     fn vault_id(&self) -> Option<&str> {
         Some(&self.vault_id)
+    }
+
+    fn placement(&self) -> Placement {
+        Placement::Local
     }
 
     async fn get_record(
