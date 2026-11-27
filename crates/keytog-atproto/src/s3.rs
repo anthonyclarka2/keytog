@@ -2378,6 +2378,14 @@ impl StorageAdapter for S3ReplicaAdapter {
         true
     }
 
+    fn max_batch_writes(&self) -> Option<usize> {
+        Some(self.config.limits.max_batch_writes)
+    }
+
+    fn max_batch_bytes(&self) -> Option<usize> {
+        Some(self.config.limits.max_json_bytes)
+    }
+
     async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
         let _guard = self.lock.lock().await;
         self.ensure_no_journal().await?;

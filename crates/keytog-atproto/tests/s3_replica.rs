@@ -1510,6 +1510,17 @@ async fn rollback_stops_when_another_writer_commits_the_record() {
 }
 
 #[tokio::test]
+async fn reports_configured_batch_capabilities() {
+    let (server, _mock, dir) = setup().await;
+    let limits = S3Limits::new(1024 * 1024, 1024 * 1024, 1024 * 1024, 2).expect("limits");
+    let adapter = S3ReplicaAdapter::open(config(&server, &dir).with_limits(limits))
+        .await
+        .expect("open");
+    assert_eq!(adapter.max_batch_writes(), Some(2));
+    assert_eq!(adapter.max_batch_bytes(), Some(1024 * 1024));
+}
+
+#[tokio::test]
 async fn batch_above_cap_fails_before_any_mutation() {
     let (server, mock, dir) = setup().await;
     let limits = S3Limits::new(1024 * 1024, 1024 * 1024, 1024 * 1024, 1).expect("limits");

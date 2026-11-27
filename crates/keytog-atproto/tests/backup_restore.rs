@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use keytog_atproto::{
     BlobRef, CastleLoadLimits, CastleRepository, CastleRestoreVerify, CastleUpdate,
@@ -814,6 +814,11 @@ struct TemporaryBlobAdapter<'a> {
     hidden: HiddenBlobError,
     expose_after_association: bool,
     bad_upload: Option<BadUploadMetadata>,
+    max_batch_writes: Option<usize>,
+    max_batch_bytes: Option<usize>,
+    fail_batch_at: Option<usize>,
+    failed_batch: AtomicBool,
+    batch_calls: AtomicUsize,
     uploaded: Mutex<BTreeSet<String>>,
     visible: Mutex<BTreeSet<String>>,
 }
@@ -825,6 +830,11 @@ impl<'a> TemporaryBlobAdapter<'a> {
             hidden,
             expose_after_association: true,
             bad_upload: None,
+            max_batch_writes: None,
+            max_batch_bytes: None,
+            fail_batch_at: None,
+            failed_batch: AtomicBool::new(false),
+            batch_calls: AtomicUsize::new(0),
             uploaded: Mutex::new(BTreeSet::new()),
             visible: Mutex::new(BTreeSet::new()),
         }
@@ -840,6 +850,25 @@ impl<'a> TemporaryBlobAdapter<'a> {
         let mut adapter = Self::new(inner, HiddenBlobError::Plain);
         adapter.bad_upload = Some(bad_upload);
         adapter
+    }
+
+    fn with_batch_limits(mut self, writes: Option<usize>, bytes: Option<usize>) -> Self {
+        self.max_batch_writes = writes;
+        self.max_batch_bytes = bytes;
+        self
+    }
+
+    fn fail_batch_once_at(mut self, at: usize) -> Self {
+        self.fail_batch_at = Some(at);
+        self
+    }
+
+    fn batch_calls(&self) -> usize {
+        self.batch_calls.load(Ordering::SeqCst)
+    }
+
+    fn uploaded_count(&self) -> usize {
+        self.uploaded.lock().expect("uploaded blobs").len()
     }
 
     fn mark_writes(&self, writes: &[RecordWrite]) {
@@ -872,6 +901,14 @@ impl StorageAdapter for TemporaryBlobAdapter<'_> {
 
     fn vault_id(&self) -> Option<&str> {
         self.inner.vault_id()
+    }
+
+    fn max_batch_writes(&self) -> Option<usize> {
+        self.max_batch_writes
+    }
+
+    fn max_batch_bytes(&self) -> Option<usize> {
+        self.max_batch_bytes
     }
 
     async fn get_record(
@@ -974,6 +1011,10 @@ impl StorageAdapter for TemporaryBlobAdapter<'_> {
         expected: Option<&StoreRevision>,
         writes: &[RecordWrite],
     ) -> Result<(), StorageError> {
+        let call = self.batch_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail_batch_at == Some(call) && !self.failed_batch.swap(true, Ordering::SeqCst) {
+            return Err(StorageError::Conflict);
+        }
         self.inner.apply_writes_at(expected, writes).await?;
         self.mark_writes(writes);
         Ok(())
@@ -2170,6 +2211,160 @@ async fn sync_rejects_bad_upload_metadata_before_record_association() {
                 "record published after a bad upload"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn sync_chunks_records_at_adapter_batch_cap() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    seeded_source(&fixture, &source).await;
+    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest =
+        TemporaryBlobAdapter::new(&inner, HiddenBlobError::Plain).with_batch_limits(Some(2), None);
+
+    let report = sync_replica(
+        &source,
+        &dest,
+        &transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect("chunked sync");
+    assert!(report.records_synced > 2);
+    assert!(dest.batch_calls() > 1);
+    assert!(
+        replicas_match(
+            &source,
+            &dest,
+            &transfer(&fixture.pin),
+            &BackupLimits::DEFAULT
+        )
+        .await
+        .expect("replicas match")
+    );
+}
+
+#[tokio::test]
+async fn restore_chunks_records_at_adapter_batch_cap() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let (sample_rkey, digest) = seeded_source(&fixture, &source).await;
+    let manifest =
+        keytog_atproto::plan_backup(&source, &transfer(&fixture.pin), &BackupLimits::DEFAULT)
+            .await
+            .expect("manifest");
+    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest =
+        TemporaryBlobAdapter::new(&inner, HiddenBlobError::Plain).with_batch_limits(Some(2), None);
+    let samples = [(sample_rkey, digest)];
+    let context = RestoreVerifyContext {
+        transfer: transfer(&fixture.pin),
+        castle: Some(CastleRestoreVerify {
+            trust_pin: &fixture.pin,
+            epoch_key: &fixture.epoch_key,
+            member_id: fixture.member_id,
+            puk: &fixture.puk,
+            samples: &samples,
+            evidence: None,
+        }),
+        keep: None,
+    };
+    restore_vault(&source, &dest, &manifest, &context, &BackupLimits::DEFAULT)
+        .await
+        .expect("chunked restore");
+    assert!(dest.batch_calls() > 1);
+    assert!(
+        replicas_match(
+            &source,
+            &dest,
+            &transfer(&fixture.pin),
+            &BackupLimits::DEFAULT
+        )
+        .await
+        .expect("replicas match")
+    );
+}
+
+#[tokio::test]
+async fn sync_resumes_after_a_mid_chunk_failure() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    seeded_source(&fixture, &source).await;
+    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest = TemporaryBlobAdapter::new(&inner, HiddenBlobError::Plain)
+        .with_batch_limits(Some(2), None)
+        .fail_batch_once_at(2);
+
+    let error = sync_replica(
+        &source,
+        &dest,
+        &transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect_err("mid-chunk failure");
+    assert!(matches!(error, StorageError::Conflict), "{error:?}");
+    assert!(dest.batch_calls() >= 2);
+    let mut partial_records = 0usize;
+    for collection in keytog_core::backup::VAULT_COLLECTIONS {
+        partial_records += inner
+            .list_records(collection, None, 10)
+            .await
+            .expect("partial records")
+            .records
+            .len();
+    }
+    assert!(partial_records > 0, "the first chunk was not committed");
+
+    sync_replica(
+        &source,
+        &dest,
+        &transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect("resumed sync");
+    assert!(
+        replicas_match(
+            &source,
+            &dest,
+            &transfer(&fixture.pin),
+            &BackupLimits::DEFAULT
+        )
+        .await
+        .expect("replicas match")
+    );
+}
+
+#[tokio::test]
+async fn sync_rejects_an_oversized_record_batch_before_mutation() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    seeded_source(&fixture, &source).await;
+    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest =
+        TemporaryBlobAdapter::new(&inner, HiddenBlobError::Plain).with_batch_limits(None, Some(1));
+
+    let error = sync_replica(
+        &source,
+        &dest,
+        &transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect_err("oversized batch");
+    assert!(matches!(error, StorageError::ResourceLimit), "{error:?}");
+    assert_eq!(dest.uploaded_count(), 0);
+    for collection in keytog_core::backup::VAULT_COLLECTIONS {
+        assert!(
+            inner
+                .list_records(collection, None, 10)
+                .await
+                .expect("list")
+                .records
+                .is_empty()
+        );
     }
 }
 
