@@ -201,13 +201,17 @@ bounty.
   It does not verify the Space host's JWT signature, and it does not implement
   revocation notification or credential rotation. Readers obtain a fresh
   credential when the stored one expires.
-- `SpacePdsAdapter::export_repo` returns raw `com.atproto.space.getRepo` STAR
-  bytes and unverified `Atproto-Space-Commit`/`Signature-Input`/`Signature`
-  headers. `export_repo_verified` feeds exactly those values to
+- `SpacePdsAdapter::export_repo` takes an independently resolved author
+  `#atproto_kem` key, derives a per-request `SpaceMacContext`, and sends the
+  matching `Accept-Signature` key share; it returns raw `getRepo` STAR bytes and
+  unverified `Atproto-Space-Commit`/`Signature-Input`/`Signature` headers.
+  `export_repo_verified` feeds exactly those values and the context secret to
   `keytog-core::star` (STAR framing, DRISL metadata, HPKE Secret Export MAC, and
-  LtHash digest). Do not claim a verified restore from raw bytes before that
-  check runs; the adapter does not request `Accept-Signature` or perform a
-  DID-document refresh retry.
+  LtHash digest), rejects a present response `keyid` that differs from the
+  request, and accepts an absent optional `keyid`. Do not claim a verified
+  restore from raw bytes before that check runs; the adapter does not perform a
+  DID-document refresh retry, and the owner PDS/Space host remains trusted for
+  the bytes it serves.
 - Town payloads are public and caller-supplied. There is no EXIF or location
   scrubber; a future media writer must add one.
 - `dev.keytog.*` NSIDs are placeholders. The CLI refuses `--production` and

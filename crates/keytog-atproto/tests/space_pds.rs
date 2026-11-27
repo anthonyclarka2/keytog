@@ -7,14 +7,19 @@ use std::sync::{Arc, Mutex};
 use data_encoding::{BASE64, BASE64URL_NOPAD};
 use keytog_atproto::{
     CASTLE_SPACE_TYPE, DpopKey, KEEP_SPACE_TYPE, MemoryAdapter, PdsAuth, ResponseLimits,
-    SpaceConfig, SpaceMember, SpacePdsAdapter, SpacePolicy, StorageAdapter, StorageError,
-    StoreRevision, TransferVerifyContext, sync_replica,
+    SpaceCommitMacHeaders, SpaceConfig, SpaceMacContext, SpaceMember, SpacePdsAdapter, SpacePolicy,
+    StorageAdapter, StorageError, StoreRevision, TransferVerifyContext, sync_replica,
 };
 use keytog_core::backup::BackupLimits;
+use keytog_core::datamodel::drisl_bytes;
+use keytog_core::star::{
+    KemPrivateKey, MacProfile, StarError, StarLimits, compute_lt_hash,
+    derive_space_mac_secret_receive, format_space_mac_request, lt_hash_digest, sign_hmac_sha256,
+};
 use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature, VerifyingKey};
 use serde_json::{Value, json};
-use wiremock::matchers::{body_json, header, method, path, query_param};
+use wiremock::matchers::{body_json, header, header_exists, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use zeroize::Zeroizing;
 
@@ -872,7 +877,11 @@ async fn authorize_space_sync_presents_rfc9421_credential_headers() {
         .expect(1)
         .mount(&server)
         .await;
-    let (bytes, headers) = adapter.export_repo().await.expect("export");
+    let author = KemPrivateKey::generate()
+        .expect("author KEM")
+        .verifying_key();
+    let (bytes, headers, context) = adapter.export_repo(&author).await.expect("export");
+    assert!(context.key_id().starts_with("did:key:z"));
     assert_eq!(bytes, b"STAR");
     assert_eq!(
         headers.atproto_space_commit.as_deref(),
@@ -1507,5 +1516,243 @@ async fn authorize_space_sync_rejects_wrong_cnf_and_expired_credentials() {
     assert!(matches!(
         adapter.authorize_space_sync().await,
         Err(StorageError::Auth)
+    ));
+}
+
+fn push_space_varint(output: &mut Vec<u8>, mut value: usize) {
+    loop {
+        let mut byte = u8::try_from(value & 0x7f).expect("low seven bits");
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        output.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn verified_repo_star() -> (Vec<u8>, String) {
+    let revision = "3mwcj3b6uak2f";
+    let value = drisl_bytes(&json!({
+        "$type": COLLECTION,
+        "objectId": "object-1",
+        "note": "space export",
+    }))
+    .expect("record value");
+    let record_key = format!("{COLLECTION}/{RKEY}");
+    let record_cid = atproto_dasl::cid::compute_cid(&value).to_string();
+    let state = compute_lt_hash([(record_key.as_str(), record_cid.as_str())].into_iter());
+    let data = lt_hash_digest(&state);
+    let metadata = drisl_bytes(&json!({
+        "$type": "atproto-space-repo",
+        "ver": 1,
+        "repo": DID,
+        "space": SPACE_REF,
+        "rev": revision,
+        "data": {"$bytes": BASE64.encode(&data)},
+    }))
+    .expect("metadata");
+    let mut bytes = vec![0x2A, 0x6C, 0x01, 0x00];
+    push_space_varint(&mut bytes, metadata.len());
+    bytes.extend_from_slice(&metadata);
+    bytes.push(0x01);
+    push_space_varint(&mut bytes, record_key.len());
+    bytes.extend_from_slice(record_key.as_bytes());
+    push_space_varint(&mut bytes, value.len());
+    bytes.extend_from_slice(&value);
+    bytes.push(0x00);
+    let header = format!(
+        "ver=1, repo=\"{DID}\", space=\"{SPACE_REF}\", rev=\"{revision}\", data=:{}:",
+        BASE64.encode(&data)
+    );
+    (bytes, header)
+}
+
+fn accept_signature_keyid(value: &str) -> String {
+    let prefix = "mac=(\"atproto-space-commit\";sf);keyid=\"";
+    let rest = value
+        .strip_prefix(prefix)
+        .unwrap_or_else(|| panic!("unexpected Accept-Signature: {value}"));
+    rest.split('"')
+        .next()
+        .filter(|key| key.starts_with("did:key:"))
+        .expect("keyid")
+        .to_string()
+}
+
+#[tokio::test]
+async fn verified_export_binds_accept_signature_and_key_id_to_the_request() {
+    let server = MockServer::start().await;
+    let temp = TempDir::new();
+    let space_adapter = adapter(&server, SPACE_REF, &temp.lock_path()).await;
+    let recipient = Arc::new(KemPrivateKey::generate().expect("author KEM"));
+    let author = recipient.verifying_key();
+    let (star, commit_header) = verified_repo_star();
+    let captured_key = Arc::new(Mutex::new(None::<String>));
+    let responder_key = Arc::clone(&captured_key);
+    let responder_recipient = Arc::clone(&recipient);
+    let responder_star = star.clone();
+    let responder_header = commit_header.clone();
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.space.getRepo"))
+        .and(query_param("space", SPACE_REF))
+        .and(query_param("repo", DID))
+        .and(header_exists("accept-signature"))
+        .respond_with(move |request: &Request| {
+            let value = request
+                .headers
+                .get("accept-signature")
+                .expect("accept signature")
+                .to_str()
+                .expect("ascii");
+            let key_id = accept_signature_keyid(value);
+            assert_eq!(
+                value,
+                format_space_mac_request(MacProfile::Commit, &key_id).expect("request format")
+            );
+            let secret = derive_space_mac_secret_receive(&key_id, &responder_recipient)
+                .expect("receive secret");
+            let (signature_input, signature) = sign_hmac_sha256(
+                MacProfile::Commit,
+                &responder_header,
+                &secret,
+                Some(&key_id),
+                "mac",
+            )
+            .expect("sign commit");
+            *responder_key.lock().expect("lock") = Some(key_id);
+            ResponseTemplate::new(200)
+                .insert_header("DPoP-Nonce", "pds-1")
+                .insert_header("Atproto-Space-Commit", responder_header.as_str())
+                .insert_header("Signature-Input", signature_input)
+                .insert_header("Signature", signature)
+                .set_body_bytes(responder_star.clone())
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (bytes, mac_headers, context) = space_adapter.export_repo(&author).await.expect("export");
+    let key_id = captured_key
+        .lock()
+        .expect("lock")
+        .clone()
+        .expect("captured key");
+    assert_eq!(context.key_id(), key_id);
+    let verified = space_adapter
+        .export_repo_verified(&bytes, &mac_headers, &context, &StarLimits::default())
+        .expect("verified export");
+    assert_eq!(verified.repo, DID);
+    assert_eq!(verified.space, SPACE_REF);
+    assert_eq!(verified.records.len(), 1);
+    assert_eq!(verified.records[0].rkey, RKEY);
+
+    let secret = derive_space_mac_secret_receive(&key_id, &recipient).expect("secret");
+    let (wrong_input, wrong_signature) = sign_hmac_sha256(
+        MacProfile::Commit,
+        &commit_header,
+        &secret,
+        Some(
+            KemPrivateKey::generate()
+                .expect("other KEM")
+                .verifying_key()
+                .did_key(),
+        ),
+        "mac",
+    )
+    .expect("sign wrong keyid");
+    let wrong_headers = SpaceCommitMacHeaders {
+        signature_input: Some(wrong_input),
+        signature: Some(wrong_signature),
+        atproto_space_commit: Some(commit_header.clone()),
+    };
+    assert!(matches!(
+        space_adapter.export_repo_verified(
+            &bytes,
+            &wrong_headers,
+            &context,
+            &StarLimits::default()
+        ),
+        Err(StorageError::InvalidSpaceMac)
+    ));
+
+    let (no_key_input, no_key_signature) =
+        sign_hmac_sha256(MacProfile::Commit, &commit_header, &secret, None, "mac")
+            .expect("sign without keyid");
+    let no_key_headers = SpaceCommitMacHeaders {
+        signature_input: Some(no_key_input),
+        signature: Some(no_key_signature),
+        atproto_space_commit: Some(commit_header.clone()),
+    };
+    space_adapter
+        .export_repo_verified(&bytes, &no_key_headers, &context, &StarLimits::default())
+        .expect("absent optional keyid");
+
+    let (bad_input, bad_signature) = sign_hmac_sha256(
+        MacProfile::Commit,
+        &commit_header,
+        &[0x99u8; 32],
+        Some(&key_id),
+        "mac",
+    )
+    .expect("sign wrong secret");
+    let bad_headers = SpaceCommitMacHeaders {
+        signature_input: Some(bad_input),
+        signature: Some(bad_signature),
+        atproto_space_commit: Some(commit_header),
+    };
+    assert!(matches!(
+        space_adapter.export_repo_verified(&bytes, &bad_headers, &context, &StarLimits::default()),
+        Err(StorageError::Star(StarError::MacMismatch))
+    ));
+
+    let other_author = KemPrivateKey::generate()
+        .expect("other author")
+        .verifying_key();
+    let other_context =
+        SpaceMacContext::derive(&other_author, DID, SPACE_REF).expect("other context");
+    assert_ne!(other_context.key_id(), context.key_id());
+    assert!(matches!(
+        space_adapter.export_repo_verified(
+            &bytes,
+            &mac_headers,
+            &other_context,
+            &StarLimits::default()
+        ),
+        Err(StorageError::InvalidSpaceMac)
+    ));
+
+    let other_repo_context =
+        SpaceMacContext::derive(&author, "did:plc:zzzzzzzzzzzzzzzzzzzzzzzz", SPACE_REF)
+            .expect("other repo context");
+    assert!(matches!(
+        space_adapter.export_repo_verified(
+            &bytes,
+            &mac_headers,
+            &other_repo_context,
+            &StarLimits::default()
+        ),
+        Err(StorageError::Config(_))
+    ));
+
+    let mut missing_signature = mac_headers.clone();
+    missing_signature.signature_input = None;
+    assert!(matches!(
+        space_adapter.export_repo_verified(
+            &bytes,
+            &missing_signature,
+            &context,
+            &StarLimits::default()
+        ),
+        Err(StorageError::InvalidSpaceMac)
+    ));
+
+    let other_temp = TempDir::new();
+    let other = adapter(&server, KEEP_REF, &other_temp.lock_path()).await;
+    assert!(matches!(
+        other.export_repo_verified(&bytes, &mac_headers, &context, &StarLimits::default()),
+        Err(StorageError::Config(_))
     ));
 }
