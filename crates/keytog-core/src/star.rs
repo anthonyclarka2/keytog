@@ -532,19 +532,22 @@ pub fn derive_space_mac_secret_receive(
 /// Extracts the `#atproto_kem` P-256 Multikey from a DID document.
 ///
 /// Used by the `5.B5` Space adapter to pin the author's KEM key independently
-/// of an export host. The method must have `id = "{did}#atproto_kem"`,
-/// `type = "Multikey"`, and a compressed P-256 `publicKeyMultibase`; a
-/// `controller`, when present, must equal the document `id`.
+/// of an export host. The document ID must match `expected_author_did`. The
+/// method must have ID `{expected_author_did}#atproto_kem`, controller equal to
+/// `expected_author_did`, type `Multikey`, and a compressed P-256
+/// `publicKeyMultibase`.
 ///
 /// # Errors
 ///
 /// Returns [`StarError::InvalidDidDocument`] for a non-object document or a
-/// missing `id`/`verificationMethod`, [`StarError::MissingKemKey`] when no
+/// missing or mismatched `id` or missing `verificationMethod`,
+/// [`StarError::MissingKemKey`] when no
 /// method matches, [`StarError::AmbiguousKemKey`] for duplicates, and
 /// [`StarError::InvalidKemKey`]/[`StarError::InvalidDidKey`] for a malformed
 /// method.
 pub fn extract_atproto_kem_key(
     did_document: &serde_json::Value,
+    expected_author_did: &str,
 ) -> Result<KemVerifyingKey, StarError> {
     let document = did_document
         .as_object()
@@ -553,7 +556,7 @@ pub fn extract_atproto_kem_key(
         .get("id")
         .and_then(serde_json::Value::as_str)
         .ok_or(StarError::InvalidDidDocument)?;
-    if !is_valid_did(did) {
+    if did != expected_author_did || !is_valid_did(did) {
         return Err(StarError::InvalidDidDocument);
     }
     let methods = document
@@ -580,9 +583,7 @@ pub fn extract_atproto_kem_key(
         if method.get("type").and_then(serde_json::Value::as_str) != Some("Multikey") {
             return Err(StarError::InvalidKemKey);
         }
-        if let Some(controller) = method.get("controller").and_then(serde_json::Value::as_str)
-            && controller != did
-        {
+        if method.get("controller").and_then(serde_json::Value::as_str) != Some(did) {
             return Err(StarError::InvalidKemKey);
         }
         let multikey = method

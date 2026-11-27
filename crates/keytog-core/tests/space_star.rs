@@ -907,7 +907,7 @@ fn extracts_atproto_kem_key_from_did_document() {
             "publicKeyMultibase": multikey,
         }],
     });
-    let key = extract_atproto_kem_key(&document).expect("extract");
+    let key = extract_atproto_kem_key(&document, REPO).expect("extract");
     assert_eq!(
         key.did_key(),
         did_key_from_compressed(compressed.as_bytes())
@@ -915,7 +915,7 @@ fn extracts_atproto_kem_key_from_did_document() {
 
     let missing = json!({"id": REPO, "verificationMethod": []});
     assert!(matches!(
-        extract_atproto_kem_key(&missing),
+        extract_atproto_kem_key(&missing, REPO),
         Err(StarError::MissingKemKey)
     ));
     let wrong_controller = json!({
@@ -928,8 +928,51 @@ fn extracts_atproto_kem_key_from_did_document() {
         }],
     });
     assert!(matches!(
-        extract_atproto_kem_key(&wrong_controller),
+        extract_atproto_kem_key(&wrong_controller, REPO),
         Err(StarError::InvalidKemKey)
+    ));
+}
+
+#[test]
+fn rejects_atproto_kem_methods_without_an_author_controller() {
+    let multikey = EPHEMERAL_KEY.strip_prefix("did:key:").expect("did:key");
+    let mut method = json!({
+        "id": format!("{REPO}#atproto_kem"),
+        "type": "Multikey",
+        "publicKeyMultibase": multikey,
+    });
+
+    let document = json!({"id": REPO, "verificationMethod": [method]});
+    assert!(matches!(
+        extract_atproto_kem_key(&document, REPO),
+        Err(StarError::InvalidKemKey)
+    ));
+
+    for controller in [json!(null), json!(123)] {
+        method["controller"] = controller;
+        let document = json!({"id": REPO, "verificationMethod": [method]});
+        assert!(matches!(
+            extract_atproto_kem_key(&document, REPO),
+            Err(StarError::InvalidKemKey)
+        ));
+    }
+}
+
+#[test]
+fn rejects_atproto_kem_documents_for_another_author() {
+    let other_did = "did:plc:someone0000000000000000";
+    let document = json!({
+        "id": other_did,
+        "verificationMethod": [{
+            "id": format!("{other_did}#atproto_kem"),
+            "controller": other_did,
+            "type": "Multikey",
+            "publicKeyMultibase": EPHEMERAL_KEY.strip_prefix("did:key:").expect("did:key"),
+        }],
+    });
+    assert!(matches!(
+        extract_atproto_kem_key(&document, REPO),
+        Err(StarError::InvalidDidDocument)
     ));
 }
 
