@@ -234,8 +234,15 @@ pub async fn sync_replica<A: StorageAdapter, B: StorageAdapter>(
    retained object evidence for a completeness claim. A signed PDS export
    may omit objects known to the client. Without a trusted expected set,
    report verified coverage only for the records actually supplied. Missing
-   previously enrolled zones or unverifiable freshness block verified acceptance. Apply cumulative byte, page, record, blob and
-   work limits, including input decoding and retries. Abort on any gap.
+   previously enrolled zones or unverifiable freshness block verified acceptance.
+   Match each zone head to its pin in both directions: a head without a pin is
+   a configuration error, and a pin without its head is a missing zone. Once any
+   pin is supplied, dependent records without their zone head are missing-zone
+   errors; a pinless, headless transfer is an unverified structural copy.
+   Castle preflight verifies every `citem` and links every `grant` to a
+   `citem`; Keep preflight verifies every `kitem`. Apply cumulative byte, page,
+   record, blob and work limits, including input decoding and retries. Abort on
+   any gap.
 4. **Stage verified blobs.** Check declared size, generic MIME and raw CID
    against the retained snapshot, then upload before referencing records
    (Rule B1). Use bounded processing and test the backend's upload retention
