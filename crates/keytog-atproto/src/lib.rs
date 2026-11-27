@@ -31,7 +31,7 @@ pub use anchor_store::{AnchorPublisher, FileAnchorPublisher};
 pub use backup::{
     CastleRestoreVerify, KeepRestoreVerify, RestoreVerifyContext, TransferVerifyContext,
     backup_vault, backup_vault_with_chain, plan_backup, plan_backup_with_chain, restore_vault,
-    validate_keep_head_chain, verify_backup,
+    validate_keep_head_chain, verify_backup, verify_restored_vault,
 };
 pub use castle_checkpoint::{
     CastleHeadStore, FileCastleHeadStore, MAX_CASTLE_HEAD_LOG_BYTES, StoredCastleHead,

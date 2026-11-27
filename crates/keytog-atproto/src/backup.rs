@@ -521,6 +521,42 @@ where
     let mut source = source.prepare(&verify_ctx.transfer).await?;
     require_populated_zone_samples(manifest, verify_ctx)?;
     import_view(&mut source, &destination, limits).await?;
+    verify_restored_destination(dest, manifest, verify_ctx, limits, &keep_chain).await
+}
+
+/// Verifies an already-restored destination against one manifest.
+///
+/// This is the post-import half of [`restore_vault`]: it re-reads the exact
+/// inventory, runs the zone verifiers and generation-equivalence checks, and
+/// verifies the configured sample evidence without writing anything. Use it to
+/// confirm a generation that an interrupted CLI run already activated.
+///
+/// # Errors
+///
+/// Returns the same verification, chain, sample, or adapter errors as
+/// [`restore_vault`].
+pub async fn verify_restored_vault<B: StorageAdapter>(
+    dest: &B,
+    manifest: &BackupManifest,
+    verify_ctx: &RestoreVerifyContext<'_>,
+    limits: &BackupLimits,
+) -> Result<RestoreReport, StorageError> {
+    limits.validate()?;
+    manifest.validate_with(limits)?;
+    check_manifest_identity(manifest, &verify_ctx.transfer)?;
+    check_identity(dest, &verify_ctx.transfer)?;
+    let keep_chain = manifest_keep_head_store(manifest, &verify_ctx.transfer, limits)?;
+    verify_restored_destination(dest, manifest, verify_ctx, limits, &keep_chain).await
+}
+
+async fn verify_restored_destination<B: StorageAdapter>(
+    dest: &B,
+    manifest: &BackupManifest,
+    verify_ctx: &RestoreVerifyContext<'_>,
+    limits: &BackupLimits,
+    keep_chain: &[StoredKeepHead],
+) -> Result<RestoreReport, StorageError> {
+    require_populated_zone_samples(manifest, verify_ctx)?;
     let destination = capture_view(dest, &verify_ctx.transfer, limits).await?;
     if destination.manifest.records != manifest.records
         || destination.manifest.blobs != manifest.blobs
@@ -530,7 +566,7 @@ where
 
     let _ = verify_town(dest, &verify_ctx.transfer).await?;
     let _ = verify_castle(dest, &verify_ctx.transfer).await?;
-    let _ = verify_keep(dest, &verify_ctx.transfer, &keep_chain).await?;
+    let _ = verify_keep(dest, &verify_ctx.transfer, keep_chain).await?;
     // Generation equivalence: the destination reproduces the signed heads and
     // index the manifest inventoried. This proves the named generation was
     // restored; it is not an external freshness witness and does not set the
@@ -559,7 +595,7 @@ where
             return Err(StorageError::CidMismatch);
         }
     }
-    let keep_store = FixedKeepHeadStore::new(keep_chain.clone());
+    let keep_store = FixedKeepHeadStore::new(keep_chain.to_vec());
     match (
         manifest_cid(manifest, "dev.keytog.keepHead"),
         manifest_cid(manifest, "dev.keytog.keepIndex"),

@@ -859,6 +859,302 @@ fn destructive_commands_require_the_typed_phrase_without_hanging() {
     assert_eq!(code(&drill), 1, "{}", stderr(&drill));
 }
 
+fn staging_entries(parent: &Path) -> Vec<String> {
+    fs::read_dir(parent)
+        .expect("read parent")
+        .filter_map(|entry| {
+            let name = entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned();
+            name.starts_with(".keytog-staging-").then_some(name)
+        })
+        .collect()
+}
+
+fn write_staging_marker(staging: &Path, vault_id: &str, target: &Path, nonce: &str) {
+    let canonical_parent = fs::canonicalize(target.parent().expect("parent")).expect("canonical");
+    let canonical_target = canonical_parent
+        .join(target.file_name().expect("name"))
+        .to_string_lossy()
+        .into_owned();
+    write_private_json(
+        &staging.join(".keytog-staging.json"),
+        &serde_json::json!({
+            "version": 1,
+            "operation": "backup",
+            "vaultId": vault_id,
+            "target": canonical_target,
+            "nonce": nonce,
+        }),
+    );
+}
+
+#[test]
+fn backup_activation_cleans_marked_staging_and_rejects_unclaimed_paths() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let vault_config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&vault).expect("vault")).expect("vault json");
+    let vault_id = vault_config["vaultId"].as_str().expect("vault id");
+    let dest = dir.path().join("backup");
+    let nonce = "deadbeefcafebabe";
+    let stale = dir.path().join(format!(".keytog-staging-{nonce}"));
+    fs::create_dir_all(&stale).expect("stale staging");
+    fs::set_permissions(&stale, fs::Permissions::from_mode(0o700)).expect("chmod");
+    write_staging_marker(&stale, vault_id, &dest, nonce);
+
+    backup_create(
+        &vault,
+        &signer,
+        &dest,
+        &dir.path().join("stale-cleanup.manifest.json"),
+    );
+    assert!(dest.is_dir());
+    assert!(!dest.join(".keytog-staging.json").exists());
+    assert!(!stale.exists(), "marked stale staging was not cleaned");
+    assert!(staging_entries(dir.path()).is_empty());
+
+    let unclaimed = dir.path().join(".keytog-staging-unclaimed");
+    fs::create_dir_all(&unclaimed).expect("unclaimed staging");
+    fs::set_permissions(&unclaimed, fs::Permissions::from_mode(0o700)).expect("chmod");
+    let blocked_dest = dir.path().join("blocked-backup");
+    let output = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "create",
+            "--dest",
+            blocked_dest.to_str().expect("path"),
+            "--manifest",
+            dir.path()
+                .join("blocked.manifest.json")
+                .to_str()
+                .expect("path"),
+        ],
+    );
+    assert_eq!(code(&output), 5, "{}", stderr(&output));
+    assert!(unclaimed.is_dir(), "unclaimed staging was removed");
+    assert!(!blocked_dest.exists());
+
+    let foreign = dir.path().join("foreign-destination");
+    fs::create_dir_all(&foreign).expect("foreign destination");
+    fs::write(foreign.join("keep.txt"), b"not a generation").expect("foreign file");
+    let output = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "create",
+            "--dest",
+            foreign.to_str().expect("path"),
+            "--manifest",
+            dir.path()
+                .join("foreign.manifest.json")
+                .to_str()
+                .expect("path"),
+        ],
+    );
+    assert_eq!(code(&output), 5, "{}", stderr(&output));
+    assert_eq!(
+        fs::read(foreign.join("keep.txt")).expect("foreign file"),
+        b"not a generation"
+    );
+    assert!(!foreign.join("replica.json").exists());
+}
+
+#[test]
+fn backup_failure_after_staging_leaves_no_partial_generation() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+
+    // Metadata parent read-only: records are staged, then manifest staging fails.
+    let manifest_parent = dir.path().join("readonly-manifest");
+    fs::create_dir_all(&manifest_parent).expect("manifest parent");
+    fs::set_permissions(&manifest_parent, fs::Permissions::from_mode(0o500)).expect("chmod");
+    let manifest = manifest_parent.join("manifest.json");
+    let dest = dir.path().join("backup-before-manifest");
+    let output = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "create",
+            "--dest",
+            dest.to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+        ],
+    );
+    fs::set_permissions(&manifest_parent, fs::Permissions::from_mode(0o700)).expect("chmod");
+    assert_ne!(code(&output), 0, "{}", stderr(&output));
+    assert!(!dest.exists(), "partial destination survived");
+    assert!(!manifest.exists());
+    assert!(staging_entries(dir.path()).is_empty());
+    assert!(staged_leftovers(dir.path()).is_empty());
+    let retry = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "create",
+            "--dest",
+            dest.to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&retry), 0, "{}", stderr(&retry));
+
+    // Evidence parent read-only: records and manifest are staged, then evidence
+    // staging fails before activation.
+    let evidence_parent = dir.path().join("readonly-evidence");
+    fs::create_dir_all(&evidence_parent).expect("evidence parent");
+    fs::set_permissions(&evidence_parent, fs::Permissions::from_mode(0o500)).expect("chmod");
+    let evidence = evidence_parent.join("evidence.json");
+    let dest = dir.path().join("backup-before-evidence");
+    let manifest = dir.path().join("before-evidence.manifest.json");
+    let output = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "create",
+            "--dest",
+            dest.to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+            "--evidence",
+            evidence.to_str().expect("path"),
+        ],
+    );
+    fs::set_permissions(&evidence_parent, fs::Permissions::from_mode(0o700)).expect("chmod");
+    assert_ne!(code(&output), 0, "{}", stderr(&output));
+    assert!(!dest.exists(), "partial destination survived");
+    assert!(!evidence.exists());
+    assert!(staging_entries(dir.path()).is_empty());
+    assert!(staged_leftovers(dir.path()).is_empty());
+    let retry = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "create",
+            "--dest",
+            dest.to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+            "--evidence",
+            evidence.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&retry), 0, "{}", stderr(&retry));
+    assert!(evidence.is_file());
+}
+
+#[test]
+fn backup_retry_republishes_missing_metadata_without_rewriting_records() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let payload = dir.path().join("payload.json");
+    write_private_payload(
+        &payload,
+        br#"{"$type":"dev.keytog.note","text":"metadata"}"#,
+    );
+    let write = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&write), 0, "{}", stderr(&write));
+
+    let dest = dir.path().join("backup");
+    let manifest = dir.path().join("manifest.json");
+    let evidence = dir.path().join("evidence.json");
+    backup_create_with_evidence(&vault, &signer, &dest, &manifest, &evidence);
+    let manifest_before = fs::read(&manifest).expect("manifest");
+    let dest_before = snapshot(&dest);
+    fs::remove_file(&evidence).expect("remove evidence");
+
+    backup_create_with_evidence(&vault, &signer, &dest, &manifest, &evidence);
+    assert_eq!(snapshot(&dest), dest_before, "records were rewritten");
+    assert_eq!(fs::read(&manifest).expect("manifest"), manifest_before);
+    assert!(evidence.is_file());
+
+    let verify = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "verify",
+            "--manifest",
+            manifest.to_str().expect("path"),
+            "--replica",
+            dest.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+}
+
+#[test]
+fn backup_and_restore_dry_run_write_nothing() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let before = snapshot(dir.path());
+    let dest = dir.path().join("dry-backup");
+    let manifest = dir.path().join("dry.manifest.json");
+    let evidence = dir.path().join("dry.evidence.json");
+    let output = run(
+        &vault,
+        &signer,
+        &[
+            "--dry-run",
+            "backup",
+            "create",
+            "--dest",
+            dest.to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+            "--evidence",
+            evidence.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    assert_eq!(snapshot(dir.path()), before);
+
+    backup_create_with_evidence(&vault, &signer, &dest, &manifest, &evidence);
+    let before = snapshot(dir.path());
+    let restored = dir.path().join("dry-restore");
+    let drill = run(
+        &vault,
+        &signer,
+        &[
+            "--dry-run",
+            "restore",
+            "drill",
+            "--manifest",
+            manifest.to_str().expect("path"),
+            "--source",
+            dest.to_str().expect("path"),
+            "--dest",
+            restored.to_str().expect("path"),
+            "--evidence",
+            evidence.to_str().expect("path"),
+            "--confirm",
+            &format!("drill {}", manifest.display()),
+        ],
+    );
+    assert_eq!(code(&drill), 0, "{}", stderr(&drill));
+    assert_eq!(snapshot(dir.path()), before);
+}
+
 #[test]
 fn backup_create_reports_records_and_blobs_with_a_truthful_consequence() {
     let dir = TestDir::new();
@@ -2750,6 +3046,30 @@ fn restore_rejects_stale_unbound_or_tampered_evidence() {
             stderr(&output)
         );
     }
+    assert!(
+        !dir.path().join("restore-tampered").exists(),
+        "late sample failure left a partial generation"
+    );
+    assert!(staging_entries(dir.path()).is_empty());
+    let retry = run(
+        &vault,
+        &signer,
+        &[
+            "restore",
+            "drill",
+            "--manifest",
+            manifest.to_str().expect("path"),
+            "--source",
+            dir.path().join("backup").to_str().expect("path"),
+            "--dest",
+            dir.path().join("restore-tampered").to_str().expect("path"),
+            "--evidence",
+            evidence.to_str().expect("path"),
+            "--confirm",
+            &format!("drill {}", manifest.display()),
+        ],
+    );
+    assert_eq!(code(&retry), 0, "{}", stderr(&retry));
 }
 
 #[test]
@@ -3383,6 +3703,7 @@ fn restore_seeds_a_fresh_keep_head_checkpoint() {
         ],
     );
     assert_eq!(code(&restore), 0, "{}", stderr(&restore));
+    assert!(!restored.join(".keytog-staging.json").exists());
     let seeded = fs::read_to_string(&checkpoint).expect("seeded checkpoint");
     assert_eq!(seeded.lines().count(), 1, "{seeded}");
 
