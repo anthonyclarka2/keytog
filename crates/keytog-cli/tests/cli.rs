@@ -1499,16 +1499,27 @@ fn sync_noop_rejects_a_differing_record_cid_without_writing() {
 fn castle_add_other_member(dir: &TestDir, vault: &Path, signer: &Path) -> String {
     let member = keytog_core::castle::CastleId::from_bytes([7u8; 16]).to_text();
     let device = keytog_core::castle::CastleId::from_bytes([8u8; 16]).to_text();
-    let signing = dir.path().join("other-member-signing.txt");
-    let wrapping = dir.path().join("other-member-wrap.txt");
-    write_private_payload(
-        &signing,
-        data_encoding::BASE64.encode(&[7u8; 32]).as_bytes(),
-    );
-    write_private_payload(
-        &wrapping,
-        data_encoding::BASE64.encode(&[8u8; 32]).as_bytes(),
-    );
+    let verify = run(vault, signer, &["castle", "verify"]);
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+    let head: serde_json::Value = serde_json::from_slice(&verify.stdout).expect("head report");
+    let head_cid = head["headCid"].as_str().expect("head cid");
+    let head_seq = head["headSeq"].as_u64().expect("head seq").to_string();
+    let epoch = head["epoch"].as_u64().expect("epoch").to_string();
+    let second_signer = dir.path().join("other-member-signer.json");
+    let request = dir.path().join("other-member-enrollment.json");
+    let output = keytog()
+        .arg("--vault")
+        .arg(vault)
+        .arg("--signer-file")
+        .arg(&second_signer)
+        .args(["vault", "enroll", "--zone", "castle", "--new-member"])
+        .args(["--member", &member, "--device", &device])
+        .args(["--head-cid", head_cid, "--head-seq", &head_seq])
+        .args(["--head-epoch", &epoch, "--request-out"])
+        .arg(&request)
+        .output()
+        .expect("new member enroll");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
     let output = run(
         vault,
         signer,
@@ -1519,10 +1530,8 @@ fn castle_add_other_member(dir: &TestDir, vault: &Path, signer: &Path) -> String
             &member,
             "--device",
             &device,
-            "--device-signing-key-file",
-            signing.to_str().expect("path"),
-            "--device-wrap-key-file",
-            wrapping.to_str().expect("path"),
+            "--enrollment-file",
+            request.to_str().expect("path"),
         ],
     );
     assert_eq!(code(&output), 0, "{}", stderr(&output));
@@ -4726,6 +4735,265 @@ fn enrollment_bundle_tampering_fails_before_castle_mutation() {
         ],
     );
     assert_eq!(code(&output), 1, "private seed flags must be rejected");
+}
+
+#[test]
+fn new_member_enrollment_tampering_and_replay_fail_before_mutation() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let verify = run(&vault, &signer, &["castle", "verify"]);
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+    let head: serde_json::Value = serde_json::from_slice(&verify.stdout).expect("head report");
+    let head_cid = head["headCid"].as_str().expect("head cid").to_string();
+    let head_seq = head["headSeq"].as_u64().expect("head seq");
+    let epoch = head["epoch"].as_u64().expect("epoch");
+    let member = keytog_core::castle::CastleId::generate()
+        .expect("member")
+        .to_text();
+    let device = keytog_core::castle::CastleId::generate()
+        .expect("device")
+        .to_text();
+    let new_signer = dir.path().join("tamper-new-member-signer.json");
+    let request = dir.path().join("tamper-new-member-enroll.json");
+    let output = keytog()
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&new_signer)
+        .args(["vault", "enroll", "--zone", "castle", "--new-member"])
+        .args(["--member", &member, "--device", &device])
+        .args(["--head-cid", &head_cid, "--head-seq", &head_seq.to_string()])
+        .args(["--head-epoch", &epoch.to_string(), "--request-out"])
+        .arg(&request)
+        .output()
+        .expect("enroll");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let valid: serde_json::Value =
+        serde_json::from_slice(&fs::read(&request).expect("request")).expect("request json");
+    let wrong_puk = data_encoding::BASE64.encode(
+        &keytog_core::castle::DeviceWrapKey::from_seed(&[21u8; 32])
+            .public_key()
+            .to_bytes(),
+    );
+    let wrong_device = keytog_core::castle::CastleId::from_bytes([22u8; 16]).to_text();
+    let mut cases = Vec::new();
+    let mut changed = valid.clone();
+    changed["newMember"]["pukKey"] = json!({"$bytes": wrong_puk});
+    cases.push(("pukKey", changed));
+    let mut changed = valid.clone();
+    changed["newMember"]["pukId"] =
+        json!(keytog_core::castle::CastleId::from_bytes([23u8; 16]).to_text());
+    cases.push(("pukId", changed));
+    let mut changed = valid.clone();
+    changed["newMember"]["pukGeneration"] = json!(2);
+    cases.push(("pukGeneration", changed));
+    let mut changed = valid.clone();
+    changed["newMember"]["epoch"] = json!(epoch + 1);
+    cases.push(("epoch", changed));
+    let mut changed = valid.clone();
+    changed["newMember"]["successorHeadSeq"] = json!(head_seq + 2);
+    cases.push(("successorHeadSeq", changed));
+    let mut changed = valid.clone();
+    changed["newMember"]["selfWrap"]["senderDeviceId"] = json!(wrong_device);
+    cases.push(("senderDeviceId", changed));
+    let mut changed = valid.clone();
+    changed["newMember"]["selfWrap"]["signatures"][0]["signature"] =
+        json!({"$bytes": data_encoding::BASE64.encode(&[0u8; 64])});
+    cases.push(("selfWrap signature", changed));
+    let mut changed = valid.clone();
+    changed["signature"] = json!({"$bytes": data_encoding::BASE64.encode(&[0u8; 64])});
+    cases.push(("request signature", changed));
+    let mut changed = valid.clone();
+    changed["memberId"] = json!(keytog_core::castle::CastleId::from_bytes([24u8; 16]).to_text());
+    cases.push(("memberId", changed));
+    let mut changed = valid.clone();
+    changed["deviceId"] = json!(keytog_core::castle::CastleId::from_bytes([25u8; 16]).to_text());
+    cases.push(("deviceId", changed));
+
+    for (label, bundle) in cases {
+        write_private_json(&request, &bundle);
+        let output = run(
+            &vault,
+            &signer,
+            &[
+                "castle",
+                "add-member",
+                "--member",
+                &member,
+                "--device",
+                &device,
+                "--enrollment-file",
+                request.to_str().expect("path"),
+            ],
+        );
+        assert_ne!(code(&output), 0, "tampered {label} was accepted");
+        let verify = run(&vault, &signer, &["castle", "verify"]);
+        assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+        let report: serde_json::Value =
+            serde_json::from_slice(&verify.stdout).expect("verify report");
+        assert_eq!(report["headCid"], head_cid, "{label} changed the head");
+    }
+
+    write_private_json(&request, &valid);
+    let rotate = run(
+        &vault,
+        &signer,
+        &["castle", "rotate", "--confirm", "rotate castle epoch"],
+    );
+    assert_eq!(code(&rotate), 0, "{}", stderr(&rotate));
+    let rotated = run(&vault, &signer, &["castle", "verify"]);
+    assert_eq!(code(&rotated), 0, "{}", stderr(&rotated));
+    let rotated_head: serde_json::Value =
+        serde_json::from_slice(&rotated.stdout).expect("rotated report");
+    let rotated_cid = rotated_head["headCid"]
+        .as_str()
+        .expect("rotated cid")
+        .to_string();
+    let replay = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "add-member",
+            "--member",
+            &member,
+            "--device",
+            &device,
+            "--enrollment-file",
+            request.to_str().expect("path"),
+        ],
+    );
+    assert_ne!(code(&replay), 0, "a stale request was replayed");
+    let after = run(&vault, &signer, &["castle", "verify"]);
+    assert_eq!(code(&after), 0, "{}", stderr(&after));
+    let after_report: serde_json::Value =
+        serde_json::from_slice(&after.stdout).expect("after report");
+    assert_eq!(after_report["headCid"], rotated_cid);
+
+    let seed_flag = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "add-member",
+            "--member",
+            &member,
+            "--device",
+            &device,
+            "--device-signing-key-file",
+            request.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&seed_flag), 1, "private seed flags must be rejected");
+}
+
+#[test]
+fn new_member_enrollment_self_wraps_and_opens_castle_items() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let verify = run(&vault, &signer, &["castle", "verify"]);
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+    let head: serde_json::Value = serde_json::from_slice(&verify.stdout).expect("head report");
+    let head_cid = head["headCid"].as_str().expect("head cid").to_string();
+    let head_seq = head["headSeq"].as_u64().expect("head seq");
+    let epoch = head["epoch"].as_u64().expect("epoch");
+    let member = keytog_core::castle::CastleId::generate()
+        .expect("member")
+        .to_text();
+    let device = keytog_core::castle::CastleId::generate()
+        .expect("device")
+        .to_text();
+    let new_signer = dir.path().join("new-member-signer.json");
+    let request = dir.path().join("new-member-enroll.json");
+    let output = keytog()
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&new_signer)
+        .args([
+            "vault",
+            "enroll",
+            "--zone",
+            "castle",
+            "--new-member",
+            "--member",
+            &member,
+            "--device",
+            &device,
+            "--head-cid",
+            &head_cid,
+            "--head-seq",
+            &head_seq.to_string(),
+            "--head-epoch",
+            &epoch.to_string(),
+            "--request-out",
+        ])
+        .arg(&request)
+        .output()
+        .expect("new member enroll");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let request_value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&request).expect("request")).expect("request json");
+    assert_eq!(request_value["newMember"]["pukGeneration"], 1);
+    assert_eq!(request_value["newMember"]["epoch"], epoch);
+    assert_eq!(request_value["newMember"]["successorHeadSeq"], head_seq + 1);
+    assert!(request_value["newMember"]["pukKey"].is_object());
+    assert!(request_value["newMember"]["selfWrap"].is_object());
+
+    let added = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "add-member",
+            "--member",
+            &member,
+            "--device",
+            &device,
+            "--enrollment-file",
+            request.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&added), 0, "{}", stderr(&added));
+
+    let payload = dir.path().join("new-member-payload.json");
+    write_private_payload(
+        &payload,
+        br#"{"$type":"dev.keytog.note","text":"new-member"}"#,
+    );
+    let write = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--recipient",
+            &member,
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&write), 0, "{}", stderr(&write));
+    let report: serde_json::Value = serde_json::from_slice(&write.stdout).expect("write report");
+    let rkey = report["itemRkey"].as_str().expect("rkey");
+    let output_path = dir.path().join("new-member-output.json");
+    let read = run(
+        &vault,
+        &new_signer,
+        &[
+            "castle",
+            "read",
+            "--rkey",
+            rkey,
+            "--output",
+            output_path.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&read), 0, "{}", stderr(&read));
+    assert_eq!(
+        fs::read(&output_path).expect("output"),
+        fs::read(&payload).expect("payload")
+    );
 }
 
 #[test]

@@ -154,9 +154,10 @@ bounty.
   head. The self-signature proves possession of the new device signing key, not
   that the key belongs to the intended person or physical device; confirm the
   device ID and public keys out of band. A captured bundle remains replayable
-  while its head is current and the device is not yet enrolled. Initial
-  `castle add-member` still takes the new member device's seeds because the
-  current device-envelope sender rule requires that device to self-wrap.
+  while its head is current and the device is not yet enrolled. New-member
+  requests carry a device-generated PUK public key and a device-signed self-wrap
+  bound to the successor head sequence and current epoch; the enrolling device
+  verifies that self-wrap against the actual successor before publishing it.
 - The CLI operates on the local replica for Town, Castle, and Keep. The PDS and
   Space adapters exist in `keytog-atproto`, but the zone commands do not upload
   to them in Phase 5. A local write is not a remote publication.

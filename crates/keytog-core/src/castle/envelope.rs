@@ -243,6 +243,30 @@ impl Cenvelope {
     }
 }
 
+/// Explicit public binding for a new member's device self-wrap.
+///
+/// The device is not in a verified head yet, so the caller supplies the
+/// successor sequence that the enrolling head transition must use.
+#[derive(Clone, Copy, Debug)]
+pub struct NewMemberDeviceWrap<'a> {
+    /// Vault identifier.
+    pub vault_id: crate::container::VaultId,
+    /// Repository DID that signs the Castle content CID.
+    pub repository_did: &'a str,
+    /// New member identifier.
+    pub member_id: CastleId,
+    /// New device identifier.
+    pub device_id: CastleId,
+    /// New device XWing wrap public key.
+    pub wrap_key: &'a XWingPublicKey,
+    /// New member PUK identifier.
+    pub puk_id: CastleId,
+    /// New member PUK generation; the first device uses `1`.
+    pub puk_generation: u64,
+    /// Successor `headSeq` that will add the member and device.
+    pub successor_head_seq: u64,
+}
+
 /// A `dev.keytog.deviceEnvelope` record wrapping a member PUK to one device.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -326,6 +350,56 @@ impl DeviceEnvelope {
             signer,
             trust_pin.repository_did(),
         )?);
+        Ok(envelope)
+    }
+
+    /// Seals a new member's PUK to its first device before the member exists in
+    /// a verified head.
+    ///
+    /// The envelope is signed by the new device itself and bound to the explicit
+    /// successor `headSeq`. The enrolling transition must verify it against the
+    /// successor head before publishing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CastleError::InvalidHistory`] for a zero sequence, or a
+    /// signature, HPKE, or key-encoding error.
+    pub fn seal_new_member(
+        binding: NewMemberDeviceWrap<'_>,
+        signer: &DeviceSigningKey,
+        puk: &Puk,
+    ) -> Result<Self, CastleError> {
+        if binding.puk_generation == 0 || binding.successor_head_seq < 2 {
+            return Err(CastleError::InvalidHistory);
+        }
+        let aad = device_envelope_aad(
+            binding.vault_id,
+            binding.member_id,
+            binding.device_id,
+            binding.puk_id,
+            binding.puk_generation,
+            binding.device_id,
+            binding.successor_head_seq,
+        );
+        let wrapped = seal_secret(binding.wrap_key, puk.expose_secret(), &aad)?;
+        let mut envelope = Self {
+            record_type: DEVICE_ENVELOPE_TYPE.to_string(),
+            vault_id: crate::town::vault_id_to_string(binding.vault_id),
+            zone: CASTLE_ZONE.to_string(),
+            rkey: CastleId::generate()?,
+            member_id: binding.member_id,
+            device_id: binding.device_id,
+            puk_id: binding.puk_id,
+            puk_generation: binding.puk_generation,
+            wrapped: Bytes::new(wrapped.to_bytes().to_vec()),
+            sender_device_id: binding.device_id,
+            sender_head_seq: binding.successor_head_seq,
+            signatures: Vec::new(),
+        };
+        let value = record_value(&envelope)?;
+        envelope
+            .signatures
+            .push(sign_castle_record(&value, signer, binding.repository_did)?);
         Ok(envelope)
     }
 

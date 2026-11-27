@@ -6,8 +6,9 @@
 
 use std::path::Path;
 
+use keytog_core::castle::{CastleId, Puk};
 use keytog_core::enrollment::{
-    DeviceEnrollment, EnrollmentBinding, EnrollmentRequest, EnrollmentZone,
+    DeviceEnrollment, EnrollmentBinding, EnrollmentRequest, EnrollmentZone, NewMemberRequest,
 };
 use serde::Serialize;
 use zeroize::Zeroizing;
@@ -56,6 +57,7 @@ pub fn verify_enrollment(
 #[serde(rename_all = "camelCase")]
 struct EnrollReport<'a> {
     zone: &'static str,
+    new_member: bool,
     device_id: &'a str,
     head_cid: &'a str,
     head_seq: u64,
@@ -85,6 +87,21 @@ pub fn create(
             ));
         }
     };
+    if args.new_member && zone != EnrollmentZone::Castle {
+        return Err(CliError::config(
+            "--new-member is supported for Castle enrollment only",
+        ));
+    }
+    if args.new_member && args.head_epoch.is_none() {
+        return Err(CliError::config(
+            "--new-member requires the current Castle --head-epoch",
+        ));
+    }
+    if !args.new_member && args.head_epoch.is_some() {
+        return Err(CliError::config(
+            "--head-epoch is accepted only with --new-member",
+        ));
+    }
     if signer_path == args.request_out {
         return Err(CliError::config(
             "signer and enrollment request must be different paths",
@@ -144,18 +161,36 @@ pub fn create(
 
     let signing = signer.device_signing()?;
     let wrap = signer.device_wrap()?;
-    let enrollment = DeviceEnrollment::sign(
-        EnrollmentRequest {
-            vault_id: &config.vault_id,
-            zone,
-            member_id: args.member.as_deref(),
-            device_id: &args.device,
-            wrap_key: &wrap.public_key(),
-            head_cid: &args.head_cid,
-            head_seq: args.head_seq,
-        },
-        &signing,
-    )
+    let base = EnrollmentRequest {
+        vault_id: &config.vault_id,
+        zone,
+        member_id: args.member.as_deref(),
+        device_id: &args.device,
+        wrap_key: &wrap.public_key(),
+        head_cid: &args.head_cid,
+        head_seq: args.head_seq,
+    };
+    let enrollment = if args.new_member {
+        let puk = Puk::generate()
+            .map_err(|_| CliError::internal("operating-system entropy is unavailable"))?;
+        let puk_id = CastleId::generate()
+            .map_err(|_| CliError::internal("operating-system entropy is unavailable"))?;
+        let epoch = args
+            .head_epoch
+            .ok_or_else(|| CliError::config("--new-member requires --head-epoch"))?;
+        DeviceEnrollment::sign_new_member(
+            NewMemberRequest {
+                enrollment: base,
+                repository_did: &config.repository_did,
+                epoch,
+                puk_id,
+                puk: &puk,
+            },
+            &signing,
+        )
+    } else {
+        DeviceEnrollment::sign(base, &signing)
+    }
     .map_err(|error| CliError::config(format!("cannot create enrollment request: {error}")))?;
     let mut request_bytes = Zeroizing::new(serde_json::to_vec_pretty(&enrollment)?);
     request_bytes.push(b'\n');
@@ -195,6 +230,7 @@ pub fn create(
         "{}",
         serde_json::to_string_pretty(&EnrollReport {
             zone: zone.as_str(),
+            new_member: args.new_member,
             device_id: &args.device,
             head_cid: &args.head_cid,
             head_seq: args.head_seq,

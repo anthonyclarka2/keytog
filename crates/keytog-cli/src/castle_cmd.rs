@@ -8,14 +8,13 @@ use keytog_atproto::{
 };
 use keytog_core::castle::{
     CastleCadence, CastleDevice, CastleError, CastleId, CastleMember, CastlePayloadHeader,
-    CastleRotationParams, Citem, DeviceRevocationParams, DeviceSigningKey, DeviceWrapKey, Grant,
-    JitterPolicy,
+    CastleRotationParams, Citem, DeviceRevocationParams, Grant, JitterPolicy,
 };
 use keytog_core::container::{
     ObjectContext, ObjectId, ZoneId, chunk_count_for_len, padded_chunk_count, seal_object,
 };
 use keytog_core::enrollment::{EnrollmentBinding, EnrollmentZone};
-use keytog_core::keys::{EpochKey, ObjectDek};
+use keytog_core::keys::{EpochKey, ObjectDek, XWingPublicKey};
 use serde::Serialize;
 use zeroize::Zeroizing;
 
@@ -282,33 +281,52 @@ async fn add_member(
     let (_, epoch_key) = session.castle_keys(&state)?;
     let member_id = CastleId::from_text(&args.member)?;
     let device_id = CastleId::from_text(&args.device)?;
-    let new_signer = read_seed_key(&args.device_signing_key_file)?;
-    let new_wrap = read_seed_wrap_key(&args.device_wrap_key_file)?;
-    let next_seq = state
-        .head()
-        .head_seq()
+    let head_cid = state.head().record_cid()?.to_string();
+    let head_seq = state.head().head_seq();
+    let enrollment = read_enrollment(&args.enrollment_file)?;
+    let binding = EnrollmentBinding {
+        vault_id: &session.config.vault_id,
+        zone: EnrollmentZone::Castle,
+        member_id: Some(&args.member),
+        device_id: &args.device,
+        head_cid: &head_cid,
+        head_seq,
+    };
+    verify_enrollment(&enrollment, &binding)?;
+    let new_member = enrollment
+        .new_member()
+        .ok_or_else(|| CliError::verification("enrollment request is not a new-member request"))?;
+    let puk_id = CastleId::from_text(&new_member.puk_id)
+        .map_err(|_| CliError::verification("invalid enrollment PUK ID"))?;
+    let puk_key = XWingPublicKey::try_from(new_member.puk_key.as_slice())
+        .map_err(|_| CliError::verification("invalid enrollment PUK key"))?;
+    let new_signer = enrollment
+        .signing_key()
+        .map_err(|error| CliError::verification(format!("invalid enrollment request: {error}")))?;
+    let new_wrap = enrollment
+        .wrap_key()
+        .map_err(|error| CliError::verification(format!("invalid enrollment request: {error}")))?;
+    let next_seq = head_seq
         .checked_add(1)
         .ok_or_else(|| CliError::verification("Castle sequence overflow"))?;
-    let puk = keytog_core::castle::Puk::generate()?;
     let member = CastleMember::new(
         member_id,
-        CastleId::generate()?,
-        &puk.public_key(),
-        1,
+        puk_id,
+        &puk_key,
+        new_member.puk_generation,
         next_seq,
     );
-    let device = CastleDevice::new(
-        device_id,
-        member_id,
-        &new_signer.public_key(),
-        &new_wrap.public_key(),
-        next_seq,
-    );
+    let device = CastleDevice::new(device_id, member_id, &new_signer, &new_wrap, next_seq);
     let successor =
         state
             .head()
             .add_member(&session.town_pin, &session.tak()?, member, vec![device])?;
     let verified = successor.verified(&session.town_pin)?;
+    enrollment
+        .verify_new_member(&binding, &session.town_pin, &verified)
+        .map_err(|error| {
+            CliError::verification(format!("invalid new-member self-wrap: {error}"))
+        })?;
     let cenvelope = keytog_core::castle::Cenvelope::seal(
         &session.town_pin,
         &verified,
@@ -316,13 +334,7 @@ async fn add_member(
         member_id,
         &epoch_key,
     )?;
-    let device_envelope = keytog_core::castle::DeviceEnvelope::seal(
-        &session.town_pin,
-        &verified,
-        &new_signer,
-        device_id,
-        &puk,
-    )?;
+    let device_envelope = new_member.self_wrap.clone();
     if !dry_run {
         CastleRepository::update_head(
             &session.adapter,
@@ -381,6 +393,11 @@ async fn add_device(
             head_seq,
         },
     )?;
+    if enrollment.new_member().is_some() {
+        return Err(CliError::verification(
+            "a new-member request cannot enroll an existing member's device",
+        ));
+    }
     let new_signer = enrollment
         .signing_key()
         .map_err(|error| CliError::verification(format!("invalid enrollment request: {error}")))?;
@@ -801,16 +818,4 @@ fn read_seed_bytes(path: &std::path::Path, label: &str) -> Result<Zeroizing<[u8;
     let mut seed = Zeroizing::new([0u8; 32]);
     seed.copy_from_slice(&decoded);
     Ok(seed)
-}
-
-fn read_seed_key(path: &std::path::Path) -> Result<DeviceSigningKey, CliError> {
-    DeviceSigningKey::from_seed(&*read_seed_bytes(path, "device signing key")?)
-        .map_err(|_| CliError::config("invalid device signing key"))
-}
-
-fn read_seed_wrap_key(path: &std::path::Path) -> Result<DeviceWrapKey, CliError> {
-    Ok(DeviceWrapKey::from_seed(&*read_seed_bytes(
-        path,
-        "device wrap key",
-    )?))
 }

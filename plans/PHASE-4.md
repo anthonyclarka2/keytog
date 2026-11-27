@@ -174,10 +174,22 @@ enrolling operator must confirm the device ID and public keys out of band. The
 head CID/sequence binding rejects a bundle after the head advances, but a
 captured bundle remains replayable while that head is current and the device is
 not yet enrolled. A fresh enrollment-generated signer carries a new Publisher
-seed and does not inherit the original Town Publisher delegation. Initial
-`castle add-member` still takes the initial device seeds because the existing
-device-envelope sender rule requires the new member's own device to self-wrap;
-moving that ceremony to public enrollment is a follow-up.
+seed and does not inherit the original Town Publisher delegation.
+
+New-member enrollment uses `vault enroll --new-member` on the new device. It
+generates the member PUK locally and adds `newMember` to the public request:
+PUK public key, PUK ID, generation `1`, current Castle epoch, expected successor
+head sequence, and a device-signed `deviceEnvelope` self-wrap. The self-wrap
+uses `DeviceEnvelope::seal_new_member` with explicit vault/member/device/PUK
+and successor-sequence binding; the enrolling `castle add-member` verifies it
+against the actual successor head (member/device active, matching PUK and
+epoch/sequence, sender equal to the new device, signature valid) before
+publishing the head, cenvelope, and carried self-wrap. The initial device
+therefore never shares its signing or wrap seed with the enrolling device.
+
+Residual risks are out-of-band device identity confirmation, replay while the
+claimed head/epoch remains current, forward-only revocation, and dependence on
+the enrolling device supplying the current head CID/sequence/epoch.
 
 ## Keep wire shapes
 

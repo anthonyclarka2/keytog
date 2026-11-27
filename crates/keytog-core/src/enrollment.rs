@@ -14,11 +14,14 @@ use atproto_dasl::CidCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::castle::{CASTLE_ZONE, CastleId, DevicePublicKey, DeviceSigningKey};
+use crate::castle::{
+    CASTLE_ZONE, CastleId, DeviceEnvelope, DevicePublicKey, DeviceSigningKey, NewMemberDeviceWrap,
+    Puk, VerifiedCastleHead,
+};
 use crate::datamodel;
 use crate::keep::{KEEP_ZONE, KeepId};
 use crate::keys::XWingPublicKey;
-use crate::town::{Bytes, MAX_SAFE_INTEGER, vault_id_from_string};
+use crate::town::{Bytes, MAX_SAFE_INTEGER, TownTrustPin, vault_id_from_string};
 
 /// Current device enrollment format version.
 pub const ENROLLMENT_VERSION: u64 = 1;
@@ -106,8 +109,44 @@ pub struct DeviceEnrollment {
     pub head_cid: String,
     /// Current signed head sequence.
     pub head_seq: u64,
+    /// New-member self-wrap and PUK material, when enrolling a first member device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_member: Option<NewMemberEnrollment>,
     /// Domain-separated low-S signature by the new device signing key.
     pub signature: Bytes,
+}
+
+/// New-member PUK material and the new device's self-wrap.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NewMemberEnrollment {
+    /// New member PUK identifier.
+    pub puk_id: String,
+    /// PUK generation; a new member starts at `1`.
+    pub puk_generation: u64,
+    /// PUK XWing public key.
+    pub puk_key: Bytes,
+    /// Castle epoch at the requested successor head.
+    pub epoch: u64,
+    /// Successor head sequence that will add the member and device.
+    pub successor_head_seq: u64,
+    /// New device's self-signed device envelope wrapping the PUK.
+    pub self_wrap: DeviceEnvelope,
+}
+
+/// Inputs for a new-member self-wrap enrollment request.
+#[derive(Clone, Copy, Debug)]
+pub struct NewMemberRequest<'a> {
+    /// Base enrollment binding and public device keys.
+    pub enrollment: EnrollmentRequest<'a>,
+    /// Repository DID used in the Castle content CID.
+    pub repository_did: &'a str,
+    /// Castle epoch at the requested successor head.
+    pub epoch: u64,
+    /// New member PUK identifier.
+    pub puk_id: CastleId,
+    /// New member PUK, still private to the new device.
+    pub puk: &'a Puk,
 }
 
 impl DeviceEnrollment {
@@ -134,6 +173,85 @@ impl DeviceEnrollment {
             wrap_key: Bytes::new(request.wrap_key.to_bytes().to_vec()),
             head_cid: request.head_cid.to_string(),
             head_seq: request.head_seq,
+            new_member: None,
+            signature: Bytes::new(Vec::new()),
+        };
+        enrollment.validate_fields()?;
+        let message = enrollment.signing_message()?;
+        let signature = signer
+            .sign_message(&message)
+            .map_err(|_| EnrollmentError::InvalidSigningKey)?;
+        enrollment.signature = Bytes::new(signature.to_vec());
+        Ok(enrollment)
+    }
+
+    /// Signs a new-member enrollment request and its device self-wrap.
+    ///
+    /// The PUK is generated on the new device and wrapped only to that device's
+    /// public wrap key. The enrolling device receives the PUK public key, PUK
+    /// IDs, epoch/sequence binding, and the public self-wrap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnrollmentError`] for a non-Castle request, invalid PUK or
+    /// epoch, a missing member, an overflowed successor sequence, or a failed
+    /// self-wrap/signature operation.
+    pub fn sign_new_member(
+        request: NewMemberRequest<'_>,
+        signer: &DeviceSigningKey,
+    ) -> Result<Self, EnrollmentError> {
+        let base = request.enrollment;
+        if base.zone != EnrollmentZone::Castle {
+            return Err(EnrollmentError::InvalidZone);
+        }
+        let member_text = base.member_id.ok_or(EnrollmentError::InvalidMember)?;
+        let member_id =
+            CastleId::from_text(member_text).map_err(|_| EnrollmentError::InvalidMember)?;
+        let device_id =
+            CastleId::from_text(base.device_id).map_err(|_| EnrollmentError::InvalidDevice)?;
+        if request.epoch == 0 || request.epoch > MAX_SAFE_INTEGER {
+            return Err(EnrollmentError::InvalidEpoch);
+        }
+        let vault_id =
+            vault_id_from_string(base.vault_id).map_err(|_| EnrollmentError::InvalidVaultId)?;
+        let successor_head_seq = base
+            .head_seq
+            .checked_add(1)
+            .filter(|seq| *seq <= MAX_SAFE_INTEGER)
+            .ok_or(EnrollmentError::InvalidHeadSequence)?;
+        let self_wrap = DeviceEnvelope::seal_new_member(
+            NewMemberDeviceWrap {
+                vault_id,
+                repository_did: request.repository_did,
+                member_id,
+                device_id,
+                wrap_key: base.wrap_key,
+                puk_id: request.puk_id,
+                puk_generation: 1,
+                successor_head_seq,
+            },
+            signer,
+            request.puk,
+        )
+        .map_err(|_| EnrollmentError::InvalidSelfWrap)?;
+        let mut enrollment = Self {
+            version: ENROLLMENT_VERSION,
+            vault_id: base.vault_id.to_string(),
+            zone: EnrollmentZone::Castle,
+            member_id: Some(member_text.to_string()),
+            device_id: base.device_id.to_string(),
+            signing_key: signer.did_key(),
+            wrap_key: Bytes::new(base.wrap_key.to_bytes().to_vec()),
+            head_cid: base.head_cid.to_string(),
+            head_seq: base.head_seq,
+            new_member: Some(NewMemberEnrollment {
+                puk_id: request.puk_id.to_text(),
+                puk_generation: 1,
+                puk_key: Bytes::new(request.puk.public_key().to_bytes().to_vec()),
+                epoch: request.epoch,
+                successor_head_seq,
+                self_wrap,
+            }),
             signature: Bytes::new(Vec::new()),
         };
         enrollment.validate_fields()?;
@@ -146,6 +264,9 @@ impl DeviceEnrollment {
     }
 
     /// Verifies the request fields, current-head binding, and self-signature.
+    ///
+    /// A new-member request still needs [`Self::verify_new_member`] against the
+    /// actual successor head before its carried self-wrap can be trusted.
     ///
     /// # Errors
     ///
@@ -180,6 +301,87 @@ impl DeviceEnrollment {
         verifier
             .verify_low_s(&message, self.signature.as_slice())
             .map_err(|_| EnrollmentError::InvalidSignature)
+    }
+
+    /// Verifies a new-member request against the actual successor head.
+    ///
+    /// Checked fields include the successor sequence and epoch, PUK public
+    /// key/ID/generation, member/device entries and public keys, self-wrap
+    /// sender, and the self-wrap signature.
+    ///
+    /// # Errors
+    ///
+    /// Returns the base [`Self::verify`] errors plus
+    /// [`EnrollmentError::MissingNewMember`], [`EnrollmentError::InvalidPuk`],
+    /// [`EnrollmentError::InvalidEpoch`], or
+    /// [`EnrollmentError::InvalidSelfWrap`].
+    pub fn verify_new_member(
+        &self,
+        binding: &EnrollmentBinding<'_>,
+        trust_pin: &TownTrustPin,
+        successor: &VerifiedCastleHead<'_>,
+    ) -> Result<(), EnrollmentError> {
+        self.verify(binding)?;
+        let new_member = self
+            .new_member
+            .as_ref()
+            .ok_or(EnrollmentError::MissingNewMember)?;
+        if successor.head_seq() != new_member.successor_head_seq
+            || binding
+                .head_seq
+                .checked_add(1)
+                .is_none_or(|seq| seq != successor.head_seq())
+        {
+            return Err(EnrollmentError::InvalidHeadSequence);
+        }
+        if successor.epoch() != new_member.epoch {
+            return Err(EnrollmentError::InvalidEpoch);
+        }
+        let member_text = binding.member_id.ok_or(EnrollmentError::InvalidMember)?;
+        let member_id =
+            CastleId::from_text(member_text).map_err(|_| EnrollmentError::InvalidMember)?;
+        let device_id =
+            CastleId::from_text(binding.device_id).map_err(|_| EnrollmentError::InvalidDevice)?;
+        let puk_id =
+            CastleId::from_text(&new_member.puk_id).map_err(|_| EnrollmentError::InvalidPuk)?;
+        let member = successor
+            .member(member_id)
+            .ok_or(EnrollmentError::InvalidMember)?;
+        if member.puk_id() != puk_id
+            || member.puk_generation() != new_member.puk_generation
+            || member.puk_key().as_slice() != new_member.puk_key.as_slice()
+        {
+            return Err(EnrollmentError::InvalidPuk);
+        }
+        let device = successor
+            .device(device_id)
+            .ok_or(EnrollmentError::InvalidDevice)?;
+        if device.member_id() != member_id
+            || device.signing_key() != self.signing_key
+            || device.wrap_key().as_slice() != self.wrap_key.as_slice()
+            || !device.is_active_at(successor.head_seq())
+        {
+            return Err(EnrollmentError::InvalidDevice);
+        }
+        let self_wrap = &new_member.self_wrap;
+        if self_wrap.member_id() != member_id
+            || self_wrap.device_id() != device_id
+            || self_wrap.puk_id() != puk_id
+            || self_wrap.puk_generation() != new_member.puk_generation
+            || self_wrap.sender_device_id() != device_id
+            || self_wrap.sender_head_seq() != new_member.successor_head_seq
+        {
+            return Err(EnrollmentError::InvalidSelfWrap);
+        }
+        self_wrap
+            .verify(trust_pin, successor)
+            .map_err(|_| EnrollmentError::InvalidSelfWrap)
+    }
+
+    /// Returns the new-member material, when present.
+    #[must_use]
+    pub fn new_member(&self) -> Option<&NewMemberEnrollment> {
+        self.new_member.as_ref()
     }
 
     /// Returns the target zone.
@@ -271,6 +473,42 @@ impl DeviceEnrollment {
         }
         self.signing_key()?;
         self.wrap_key()?;
+        if let Some(new_member) = &self.new_member {
+            if self.zone != EnrollmentZone::Castle {
+                return Err(EnrollmentError::InvalidZone);
+            }
+            let member = self
+                .member_id
+                .as_deref()
+                .ok_or(EnrollmentError::InvalidMember)?;
+            let member_id =
+                CastleId::from_text(member).map_err(|_| EnrollmentError::InvalidMember)?;
+            let device_id =
+                CastleId::from_text(&self.device_id).map_err(|_| EnrollmentError::InvalidDevice)?;
+            let puk_id =
+                CastleId::from_text(&new_member.puk_id).map_err(|_| EnrollmentError::InvalidPuk)?;
+            if new_member.puk_generation != 1 {
+                return Err(EnrollmentError::InvalidPuk);
+            }
+            XWingPublicKey::try_from(new_member.puk_key.as_slice())
+                .map_err(|_| EnrollmentError::InvalidPuk)?;
+            if new_member.epoch == 0 || new_member.epoch > MAX_SAFE_INTEGER {
+                return Err(EnrollmentError::InvalidEpoch);
+            }
+            if self.head_seq.checked_add(1) != Some(new_member.successor_head_seq) {
+                return Err(EnrollmentError::InvalidHeadSequence);
+            }
+            let self_wrap = &new_member.self_wrap;
+            if self_wrap.member_id() != member_id
+                || self_wrap.device_id() != device_id
+                || self_wrap.puk_id() != puk_id
+                || self_wrap.puk_generation() != new_member.puk_generation
+                || self_wrap.sender_device_id() != device_id
+                || self_wrap.sender_head_seq() != new_member.successor_head_seq
+            {
+                return Err(EnrollmentError::InvalidSelfWrap);
+            }
+        }
         Ok(())
     }
 
@@ -285,6 +523,7 @@ impl DeviceEnrollment {
             "wrapKey": self.wrap_key,
             "headCid": self.head_cid,
             "headSeq": self.head_seq,
+            "newMember": self.new_member,
         })
     }
 
@@ -321,6 +560,21 @@ pub enum EnrollmentError {
     /// The Castle member identifier is missing or malformed.
     #[error("invalid enrollment member identifier")]
     InvalidMember,
+    /// The request zone does not support this enrollment kind.
+    #[error("invalid enrollment zone")]
+    InvalidZone,
+    /// The new-member PUK material is invalid.
+    #[error("invalid enrollment PUK")]
+    InvalidPuk,
+    /// The Castle epoch is invalid.
+    #[error("invalid enrollment epoch")]
+    InvalidEpoch,
+    /// A new-member request is missing its self-wrap material.
+    #[error("missing new-member self-wrap")]
+    MissingNewMember,
+    /// The new-member self-wrap is malformed, misbound, or unsigned.
+    #[error("invalid new-member self-wrap")]
+    InvalidSelfWrap,
     /// The device identifier is malformed for the selected zone.
     #[error("invalid enrollment device identifier")]
     InvalidDevice,
@@ -353,8 +607,12 @@ pub enum EnrollmentError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::castle::{DeviceSigningKey, DeviceWrapKey};
+    use crate::castle::{
+        CastleDevice, CastleHead, CastleMember, DeviceSigningKey, DeviceWrapKey, Puk,
+    };
+    use crate::container::VaultId;
     use crate::datamodel::record_cid;
+    use crate::town::TakSigningKey;
 
     const VAULT: &str = "11111111-1111-1111-1111-111111111111";
 
@@ -542,6 +800,182 @@ mod tests {
                 head_seq: 1,
             }),
             Err(EnrollmentError::InvalidMember)
+        ));
+    }
+
+    #[test]
+    fn new_member_request_self_wraps_the_puk_and_binds_the_successor() {
+        const REPO: &str = "did:plc:abcdefghijklmnopqrstuvwx";
+        let tak = TakSigningKey::from_seed(&[1u8; 32]).expect("tak");
+        let vault_id = VaultId::new([0x11u8; 16]);
+        let vault_text = crate::town::vault_id_to_string(vault_id);
+        let pin = TownTrustPin::new(REPO, vault_id, &tak.did_key()).expect("pin");
+        let principal_puk = Puk::from_seed(&[2u8; 32]);
+        let principal_member = CastleId::from_bytes([3u8; 16]);
+        let principal_puk_id = CastleId::from_bytes([4u8; 16]);
+        let principal_device = CastleId::from_bytes([5u8; 16]);
+        let principal_signing = DeviceSigningKey::from_seed(&[6u8; 32]).expect("signing");
+        let principal_wrap = DeviceWrapKey::from_seed(&[7u8; 32]);
+        let head = CastleHead::genesis(
+            &pin,
+            &tak,
+            CastleMember::new(
+                principal_member,
+                principal_puk_id,
+                &principal_puk.public_key(),
+                1,
+                1,
+            ),
+            vec![CastleDevice::new(
+                principal_device,
+                principal_member,
+                &principal_signing.public_key(),
+                &principal_wrap.public_key(),
+                1,
+            )],
+        )
+        .expect("genesis");
+        let head_cid = head.record_cid().expect("cid").to_string();
+
+        let new_member = CastleId::from_bytes([8u8; 16]);
+        let new_member_text = new_member.to_text();
+        let new_device = CastleId::from_bytes([9u8; 16]);
+        let new_device_text = new_device.to_text();
+        let puk = Puk::from_seed(&[10u8; 32]);
+        let puk_id = CastleId::from_bytes([11u8; 16]);
+        let new_signing = DeviceSigningKey::from_seed(&[12u8; 32]).expect("signing");
+        let new_wrap = DeviceWrapKey::from_seed(&[13u8; 32]);
+        let enrollment = DeviceEnrollment::sign_new_member(
+            NewMemberRequest {
+                enrollment: EnrollmentRequest {
+                    vault_id: &vault_text,
+                    zone: EnrollmentZone::Castle,
+                    member_id: Some(&new_member_text),
+                    device_id: &new_device_text,
+                    wrap_key: &new_wrap.public_key(),
+                    head_cid: &head_cid,
+                    head_seq: 1,
+                },
+                repository_did: REPO,
+                epoch: 1,
+                puk_id,
+                puk: &puk,
+            },
+            &new_signing,
+        )
+        .expect("enroll new member");
+        let successor = head
+            .add_member(
+                &pin,
+                &tak,
+                CastleMember::new(new_member, puk_id, &puk.public_key(), 1, 2),
+                vec![CastleDevice::new(
+                    new_device,
+                    new_member,
+                    &new_signing.public_key(),
+                    &new_wrap.public_key(),
+                    2,
+                )],
+            )
+            .expect("successor");
+        let successor = successor.verified(&pin).expect("verified successor");
+        let binding = EnrollmentBinding {
+            vault_id: &vault_text,
+            zone: EnrollmentZone::Castle,
+            member_id: Some(&new_member_text),
+            device_id: &new_device_text,
+            head_cid: &head_cid,
+            head_seq: 1,
+        };
+        enrollment
+            .verify_new_member(&binding, &pin, &successor)
+            .expect("self-wrap verifies");
+        let opened = enrollment
+            .new_member()
+            .expect("new member")
+            .self_wrap
+            .open_verified(&pin, &successor, &new_wrap)
+            .expect("open self-wrap");
+        assert_eq!(opened.expose_secret(), puk.expose_secret());
+
+        fn resign(enrollment: &mut DeviceEnrollment, signer: &DeviceSigningKey) {
+            enrollment.signature = Bytes::new(Vec::new());
+            let message = enrollment.signing_message().expect("message");
+            let signature = signer.sign_message(&message).expect("sign");
+            enrollment.signature = Bytes::new(signature.to_vec());
+        }
+
+        let mut changed = enrollment.clone();
+        changed.new_member.as_mut().expect("new member").puk_key = Bytes::new(
+            DeviceWrapKey::from_seed(&[14u8; 32])
+                .public_key()
+                .to_bytes()
+                .to_vec(),
+        );
+        resign(&mut changed, &new_signing);
+        assert!(matches!(
+            changed.verify_new_member(&binding, &pin, &successor),
+            Err(EnrollmentError::InvalidPuk)
+        ));
+
+        let mut changed = enrollment.clone();
+        changed.new_member.as_mut().expect("new member").epoch = 2;
+        resign(&mut changed, &new_signing);
+        assert!(matches!(
+            changed.verify_new_member(&binding, &pin, &successor),
+            Err(EnrollmentError::InvalidEpoch)
+        ));
+
+        let mut changed = enrollment.clone();
+        changed
+            .new_member
+            .as_mut()
+            .expect("new member")
+            .successor_head_seq = 3;
+        resign(&mut changed, &new_signing);
+        assert!(matches!(
+            changed.verify_new_member(&binding, &pin, &successor),
+            Err(EnrollmentError::InvalidHeadSequence)
+        ));
+
+        let mut changed = enrollment.clone();
+        changed.new_member.as_mut().expect("new member").puk_id =
+            CastleId::from_bytes([15u8; 16]).to_text();
+        resign(&mut changed, &new_signing);
+        assert!(matches!(
+            changed.verify_new_member(&binding, &pin, &successor),
+            Err(EnrollmentError::InvalidSelfWrap | EnrollmentError::InvalidPuk)
+        ));
+
+        let mut changed = enrollment.clone();
+        changed.member_id = Some(CastleId::from_bytes([16u8; 16]).to_text());
+        resign(&mut changed, &new_signing);
+        assert!(matches!(
+            changed.verify_new_member(&binding, &pin, &successor),
+            Err(EnrollmentError::BindingMismatch { field: "memberId" }
+                | EnrollmentError::InvalidSelfWrap)
+        ));
+
+        let mut changed = enrollment.clone();
+        let mut self_wrap = changed
+            .new_member
+            .as_ref()
+            .expect("new member")
+            .self_wrap
+            .clone();
+        self_wrap.sender_device_id = principal_device;
+        changed.new_member.as_mut().expect("new member").self_wrap = self_wrap;
+        resign(&mut changed, &new_signing);
+        assert!(matches!(
+            changed.verify_new_member(&binding, &pin, &successor),
+            Err(EnrollmentError::InvalidSelfWrap)
+        ));
+
+        let mut changed = enrollment;
+        changed.signature = Bytes::new(vec![0u8; 64]);
+        assert!(matches!(
+            changed.verify_new_member(&binding, &pin, &successor),
+            Err(EnrollmentError::InvalidSignature)
         ));
     }
 }
