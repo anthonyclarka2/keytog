@@ -87,6 +87,12 @@ Castle preflight verifies every `citem` and links every `grant` to a matching
 item; Keep preflight verifies every `kitem`. A pinless, headless transfer is
 an unverified structural copy and cannot claim zone trust.
 
+Protected CLI reads (#78) open with `O_NOFOLLOW | O_NONBLOCK`, validate the
+descriptor as an effective-user-owned regular file with no group/world bits,
+and read through a `limit + 1` take so oversize input returns `resource-limit`
+instead of exhausting memory. Private Castle/Keep payloads use the same gate;
+public Town payloads keep the regular-file contract.
+
 ## Account access prototype
 
 Use the [three-column sketch](../docs/prototypes/containment/account-levels.svg)

@@ -20,12 +20,12 @@ use crate::cli::{
     KeepShredArgs, KeepWriteArgs,
 };
 use crate::commands::{
-    bounded_payload, consequence, print_json, read_payload_bytes, require_list_limit,
+    bounded_payload, consequence, print_json, read_private_payload_bytes, require_list_limit,
     require_typed_confirmation, unix_now, write_protected_output,
 };
 use crate::error::CliError;
 use crate::session::VaultSession;
-use crate::vault::encode_base64;
+use crate::vault::{RECOVERY_SHARE_LIMIT, encode_base64};
 
 const MIME_ATTEMPTS: u8 = 2;
 
@@ -89,7 +89,7 @@ async fn write(
     let state = session.keep_state().await?;
     let checked = state.require_checked()?;
     let epoch_key = session.keep_epoch_key(&state)?;
-    let payload = read_payload_bytes(&args.payload_file, bounded_payload(true))?;
+    let payload = read_private_payload_bytes(&args.payload_file, bounded_payload(true))?;
     let mut header = KeepPayloadHeader::from_unix(unix_now(), "file")?;
     header.name = args
         .payload_file
@@ -776,7 +776,8 @@ fn read_share_files(
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
             continue;
         }
-        let bytes = crate::vault::read_owner_only(&path, "recovery share")?;
+        let bytes =
+            crate::vault::read_owner_only_bounded(&path, "recovery share", RECOVERY_SHARE_LIMIT)?;
         let value: serde_json::Value = serde_json::from_slice(bytes.as_slice())
             .map_err(|_| CliError::config("malformed recovery share"))?;
         let text = value

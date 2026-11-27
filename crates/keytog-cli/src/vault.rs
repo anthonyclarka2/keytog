@@ -24,6 +24,19 @@ pub const SPACE_CONFIDENTIALITY_CAVEAT: &str =
     "Access control only. The Space host can still read the bytes.";
 /// Canonical standard-base64 alphabet.
 const BASE64: data_encoding::Encoding = data_encoding::BASE64;
+/// Maximum vault file size accepted from disk.
+pub const VAULT_FILE_LIMIT: usize = 64 * 1024;
+/// Maximum signer file size accepted from disk.
+pub const SIGNER_FILE_LIMIT: usize = 16 * 1024;
+/// Maximum protected secret text (base64 seeds and tokens) accepted from disk.
+pub const SECRET_TEXT_LIMIT: usize = 4 * 1024;
+/// Maximum recovery-share file size accepted from disk.
+pub const RECOVERY_SHARE_LIMIT: usize = 4 * 1024;
+/// Maximum backup manifest size accepted from disk (64 MiB, matching
+/// `keytog_core::backup::BackupLimits::DEFAULT.max_manifest_bytes`).
+pub const BACKUP_MANIFEST_LIMIT: usize = 64 * 1024 * 1024;
+/// Default cap for callers that do not supply a format-specific limit.
+const DEFAULT_OWNER_ONLY_LIMIT: usize = VAULT_FILE_LIMIT;
 
 /// Storage placement recorded by `vault init`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -391,15 +404,62 @@ pub fn stage_vault_replace(path: &Path, config: &VaultConfig) -> Result<StagedVa
 
 /// Reads an owner-only regular file without following a symlink.
 ///
+/// The default cap is [`VAULT_FILE_LIMIT`]. Prefer
+/// [`read_owner_only_bounded`] for formats with a smaller cap.
+///
 /// # Errors
 ///
-/// Returns [`CliError`] with exit code `config` for an unsafe file and
-/// `internal` for I/O failures.
+/// Returns [`CliError`] with exit code `config` for an unsafe file,
+/// `resource-limit` when the file exceeds the default cap, and `internal` for
+/// I/O failures.
 pub fn read_owner_only(path: &Path, label: &str) -> Result<Zeroizing<Vec<u8>>, CliError> {
-    let mut file = open_owner_only(path, label)?;
+    read_owner_only_bounded(path, label, DEFAULT_OWNER_ONLY_LIMIT)
+}
+
+/// Reads an owner-only regular file without following a symlink and rejects
+/// input larger than `limit` bytes.
+///
+/// The descriptor is validated before any read, and the read is capped at
+/// `limit + 1` bytes so a file that grows after validation cannot exhaust
+/// memory. Oversize input returns exit code `resource-limit`; an unsafe file
+/// returns `config`.
+///
+/// # Errors
+///
+/// Returns [`CliError`] with exit code `config` for an unsafe file,
+/// `resource-limit` for oversize input, and `internal` for I/O failures.
+pub fn read_owner_only_bounded(
+    path: &Path,
+    label: &str,
+    limit: usize,
+) -> Result<Zeroizing<Vec<u8>>, CliError> {
+    let file = open_owner_only(path, label)?;
+    read_bounded(file, label, limit)
+}
+
+/// Reads at most `limit` bytes from `reader`.
+pub(crate) fn read_bounded(
+    reader: impl Read,
+    label: &str,
+    limit: usize,
+) -> Result<Zeroizing<Vec<u8>>, CliError> {
+    let cap = u64::try_from(limit.saturating_add(1)).map_err(|_| {
+        CliError::new(
+            crate::error::ExitCode::ResourceLimit,
+            "read limit is invalid",
+        )
+    })?;
     let mut bytes = Zeroizing::new(Vec::new());
-    file.read_to_end(bytes.as_mut())
+    reader
+        .take(cap)
+        .read_to_end(bytes.as_mut())
         .map_err(|error| CliError::internal(format!("cannot read {label}: {error}")))?;
+    if bytes.len() > limit {
+        return Err(CliError::new(
+            crate::error::ExitCode::ResourceLimit,
+            format!("{label} exceeds the read limit"),
+        ));
+    }
     Ok(bytes)
 }
 
@@ -431,7 +491,41 @@ pub fn write_new_owner_only(path: &Path, bytes: &[u8], label: &str) -> Result<()
     Ok(())
 }
 
-/// Opens an owner-only regular file without following symlinks.
+/// Opens a regular file without following symlinks or blocking on a FIFO.
+///
+/// Nonblocking open plus descriptor validation means a FIFO, socket, or device
+/// is rejected after `open(2)` returns instead of waiting for a writer.
+///
+/// # Errors
+///
+/// Returns [`CliError`] with exit code `config` when the file is a symlink or
+/// not a regular file and `internal` for I/O failures.
+pub(crate) fn open_regular_no_follow(path: &Path, label: &str) -> Result<std::fs::File, CliError> {
+    let file = open_read_no_follow(path, label)?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| CliError::config(format!("cannot inspect {label}")))?;
+    if !metadata.is_file() {
+        return Err(CliError::config(format!("{label} is not a regular file")));
+    }
+    Ok(file)
+}
+
+fn open_read_no_follow(path: &Path, label: &str) -> Result<std::fs::File, CliError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    options
+        .open(path)
+        .map_err(|_| CliError::config(format!("cannot open {label}")))
+}
+
+/// Opens an owner-only regular file without following symlinks or blocking on
+/// a FIFO.
 ///
 /// # Errors
 ///
@@ -439,41 +533,64 @@ pub fn write_new_owner_only(path: &Path, bytes: &[u8], label: &str) -> Result<()
 /// not a regular file, not owned by the effective user, or group/world
 /// accessible.
 pub fn open_owner_only(path: &Path, label: &str) -> Result<std::fs::File, CliError> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = options
-        .open(path)
-        .map_err(|_| CliError::config(format!("cannot open {label}")))?;
+    let file = open_read_no_follow(path, label)?;
     let metadata = file
         .metadata()
         .map_err(|_| CliError::config(format!("cannot inspect {label}")))?;
+    validate_owner_only_metadata(&metadata, label)?;
+    Ok(file)
+}
+
+fn validate_owner_only_metadata(metadata: &std::fs::Metadata, label: &str) -> Result<(), CliError> {
     if !metadata.is_file() {
         return Err(CliError::config(format!("{label} is not a regular file")));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        if !uid_is_effective_owner(metadata.uid(), rustix::process::geteuid().as_raw()) {
+            return Err(CliError::config(format!(
+                "{label} is not owned by the effective user"
+            )));
+        }
         if metadata.mode() & 0o077 != 0 {
             return Err(CliError::config(format!(
                 "{label} must be owner-only (0600)"
             )));
         }
     }
-    Ok(file)
+    Ok(())
+}
+
+#[cfg(unix)]
+const fn uid_is_effective_owner(uid: u32, effective_uid: u32) -> bool {
+    uid == effective_uid
 }
 
 /// Reads a protected secret text file and trims one trailing newline.
 ///
+/// The default cap is [`SECRET_TEXT_LIMIT`].
+///
 /// # Errors
 ///
-/// Returns [`CliError`] with exit code `config` for an unsafe or empty file.
+/// Returns [`CliError`] with exit code `config` for an unsafe or empty file and
+/// `resource-limit` for oversize input.
 pub fn read_secret_text(path: &Path, label: &str) -> Result<Zeroizing<String>, CliError> {
-    let bytes = read_owner_only(path, label)?;
+    read_secret_text_bounded(path, label, SECRET_TEXT_LIMIT)
+}
+
+/// Reads a protected secret text file with an explicit byte cap.
+///
+/// # Errors
+///
+/// Returns [`CliError`] with exit code `config` for an unsafe or empty file and
+/// `resource-limit` for oversize input.
+pub fn read_secret_text_bounded(
+    path: &Path,
+    label: &str,
+    limit: usize,
+) -> Result<Zeroizing<String>, CliError> {
+    let bytes = read_owner_only_bounded(path, label, limit)?;
     let text = std::str::from_utf8(bytes.as_slice())
         .map_err(|_| CliError::config(format!("{label} is not UTF-8")))?;
     let trimmed = text.strip_suffix('\n').unwrap_or(text);
@@ -547,6 +664,43 @@ fn sync_parent(path: &Path) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::fs;
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "keytog-vault-read-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).expect("temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_with_mode(path: &Path, bytes: &[u8], mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, bytes).expect("write test file");
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("test file mode");
+    }
 
     fn sample() -> VaultConfig {
         VaultConfig {
@@ -646,5 +800,111 @@ mod tests {
             SPACE_CONFIDENTIALITY_CAVEAT,
             "Access control only. The Space host can still read the bytes."
         );
+    }
+
+    #[test]
+    fn bounded_read_accepts_exactly_the_limit_and_rejects_one_more() {
+        let exact = read_bounded(Cursor::new(vec![7u8; 16]), "secret text", 16).expect("exact");
+        assert_eq!(exact.len(), 16);
+        let error =
+            read_bounded(Cursor::new(vec![7u8; 17]), "secret text", 16).expect_err("oversize");
+        assert_eq!(error.code(), crate::error::ExitCode::ResourceLimit);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_only_read_rejects_a_symlink() {
+        let dir = TempDir::new();
+        let target = dir.path().join("target.json");
+        write_with_mode(&target, b"{}", 0o600);
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        let error =
+            read_owner_only_bounded(&link, "vault file", VAULT_FILE_LIMIT).expect_err("symlink");
+        assert_eq!(error.code(), crate::error::ExitCode::Config);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_only_read_rejects_group_access() {
+        let dir = TempDir::new();
+        let path = dir.path().join("vault.json");
+        write_with_mode(&path, b"{}", 0o644);
+        let error = read_owner_only_bounded(&path, "vault file", VAULT_FILE_LIMIT)
+            .expect_err("group access");
+        assert_eq!(error.code(), crate::error::ExitCode::Config);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_only_read_rejects_a_directory() {
+        let dir = TempDir::new();
+        let error = read_owner_only_bounded(dir.path(), "vault file", VAULT_FILE_LIMIT)
+            .expect_err("directory");
+        assert_eq!(error.code(), crate::error::ExitCode::Config);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_only_read_accepts_the_effective_owner() {
+        let dir = TempDir::new();
+        let path = dir.path().join("vault.json");
+        write_with_mode(&path, b"{}", 0o600);
+        assert_eq!(
+            read_owner_only_bounded(&path, "vault file", VAULT_FILE_LIMIT)
+                .expect("owner-only file")
+                .as_slice(),
+            b"{}"
+        );
+        assert!(uid_is_effective_owner(501, 501));
+        assert!(!uid_is_effective_owner(501, 502));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_only_read_rejects_a_different_owner_when_privileged() {
+        if rustix::process::geteuid().as_raw() != 0 {
+            // A non-root process cannot create a 0600 file owned by another
+            // user, so the pure owner predicate above covers this branch.
+            return;
+        }
+        let dir = TempDir::new();
+        let path = dir.path().join("vault.json");
+        write_with_mode(&path, b"{}", 0o600);
+        std::os::unix::fs::chown(&path, Some(1), None).expect("chown");
+        let error = read_owner_only_bounded(&path, "vault file", VAULT_FILE_LIMIT)
+            .expect_err("foreign owner");
+        assert_eq!(error.code(), crate::error::ExitCode::Config);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn valid_vault_over_the_format_limit_is_a_resource_limit() {
+        let dir = TempDir::new();
+        let path = dir.path().join("vault.json");
+        let mut bytes = sample().to_json().expect("vault json");
+        bytes.extend(std::iter::repeat_n(b' ', VAULT_FILE_LIMIT));
+        write_with_mode(&path, &bytes, 0o600);
+        let error = open_vault(&path).expect_err("oversize vault");
+        assert_eq!(error.code(), crate::error::ExitCode::ResourceLimit);
+    }
+
+    #[test]
+    fn backup_manifest_limit_matches_the_core_default() {
+        assert_eq!(
+            BACKUP_MANIFEST_LIMIT,
+            usize::try_from(keytog_core::backup::BackupLimits::DEFAULT.max_manifest_bytes)
+                .expect("core manifest limit fits usize")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_text_over_the_format_limit_is_a_resource_limit() {
+        let dir = TempDir::new();
+        let path = dir.path().join("secret.txt");
+        write_with_mode(&path, &[b'a'; SECRET_TEXT_LIMIT + 1], 0o600);
+        let error = read_secret_text(&path, "secret text").expect_err("oversize secret");
+        assert_eq!(error.code(), crate::error::ExitCode::ResourceLimit);
     }
 }

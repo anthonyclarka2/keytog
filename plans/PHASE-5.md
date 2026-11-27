@@ -35,8 +35,8 @@ No new cryptographic primitive. One new dependency family: `clap` (CLI only).
 ### In scope
 
 - **CLI foundation** (before the first user-facing flow): explicit zone routing (`town`/`castle`/`keep` subcommands with `--zone` validation; `--zone` required on cross-zone commands like `vault checkpoint`), `--dry-run` that runs all preflight (including signature/CID checks), typed-phrase confirmation for revoke/rotate/shred/restore (not `[y/N]`), stdout=data / stderr=diagnostics, no prompt when stdin is not a TTY, documented exit codes (below), error redaction (tokens redacted, control characters stripped, length-bounded), no secret in argv/env/logs/stdout.
-- **Protected reads**: `castle read` and `keep read` write raw decrypted content bytes to the protected `--output` path and emit only `{"rkey":"…"}` JSON on stdout. Do not emit decrypted headers, object IDs, or plaintext byte counts there; no metadata sidecar or bundle format is defined.
-- **Vault config**: owner-only JSON vault file (`O_NOFOLLOW`, `0600` on Unix); `doctor` and `status` (expected DID, PDS URL, namespace placeholder warning/block, vault ID, anchor/head/index age + `rollback_checked`, recovery set ID + threshold/count + holder list + last drill, backup last-verified + missing blobs, binary/format version, PDS-in-`rotationKeys` warning stub when a PLC query is available).
+- **Protected reads**: `castle read` and `keep read` write raw decrypted content bytes to the protected `--output` path and emit only `{"rkey":"…"}` JSON on stdout. Do not emit decrypted headers, object IDs, or plaintext byte counts there; no metadata sidecar or bundle format is defined. Explicitly named Castle/Keep payload files are private inputs: descriptor-validated owner-only (`0600`) regular files read under the zone cap.
+- **Vault config**: owner-only JSON vault file (`O_NOFOLLOW | O_NONBLOCK`, `0600` on Unix, descriptor-validated, 64 KiB read cap); `doctor` and `status` (expected DID, PDS URL, namespace placeholder warning/block, vault ID, anchor/head/index age + `rollback_checked`, recovery set ID + threshold/count + holder list + last drill, backup last-verified + missing blobs, binary/format version, PDS-in-`rotationKeys` warning stub when a PLC query is available).
 - **`keytog-core`**: `VerifiedRepoCar` and `verify_repo_car` with `RepoVerifyingKey` (header → v3 commit map signature without mutating `"prev": null` → cycle-free, strictly ordered MST walk → record CIDs, fail closed), `BackupLimits`, `BackupManifest`, `RestoreReport`, `SyncReport`, and sample-hash helpers.
 - **`keytog-atproto`**: `StorageAdapter::{repository_did, vault_id}`, `SpacePdsAdapter` (full lifecycle), `backup_vault`, `restore_vault` (with `RestoreVerifyContext`), `sync_replica`, `export_repo_verified`, safe `FileLock` interprocess locks for replica + anchor/head/index stores, and the restore-drill harness.
 - **`keytog-cli`**: full CRUD wiring Town/Castle/Keep repositories and session executors (`CastleSessionExecutor`, `KeepSessionExecutor`), recovery ceremony, shred command, Space-vs-public choice prompt with the confidentiality caveat.
@@ -115,6 +115,19 @@ Owner-only JSON (versioned, `0600` on Unix, opened with `O_NOFOLLOW`). Pinned va
 - `StorageError::Http` and `StorageError::Xrpc` map to exit `8` (`transport`) except `status: 401 | 403` auth failures (`3`) and `status: 409 | 412` CAS conflicts (`5`).
 
 Rules: data on stdout, diagnostics on stderr; no prompt when stdin is not a TTY (fail with `usage` exit `1`); `--yes` skips ordinary confirmation prompts. Typed confirmation and verification remain mandatory where required; `--dry-run` exits `0` only when the real operation would pass preflight (including signature/CID checks) and makes no local or remote persistent changes, including store initialization, repair, checkpoint advances, credential-cache writes and lock-file creation. Every command documents its codes in `--help`; tests pin the mapping.
+
+**Protected-file reads (#78).** On Unix, owner-only files open with
+`O_NOFOLLOW | O_NONBLOCK`, then the descriptor is validated as a regular file
+owned by the effective user with no group/world mode bits before any read.
+Reads use `Read::take(limit + 1)` so a file that grows after validation cannot
+exhaust memory. Oversize input is exit `6` (`resource-limit`); a symlink,
+FIFO, device, foreign owner, or group/world mode is exit `2` (`config`).
+Format caps are 64 KiB for the vault, 16 KiB for the signer, 4 KiB for secret
+text and recovery shares, and 64 MiB for backup manifests and 1 MiB for sample
+evidence. Private Castle/Keep payload files receive the same descriptor and cap
+checks; public Town payloads keep the regular-file-only contract. The owner
+check uses the safe `rustix::process::geteuid` because the workspace forbids
+`unsafe`.
 
 ### Backup / restore / sync engine (`keytog-core::backup` + `keytog-atproto::{backup,sync}`)
 

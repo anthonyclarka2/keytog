@@ -354,7 +354,11 @@ fn transfer_context(
 }
 
 fn read_manifest(path: &Path) -> Result<BackupManifest, CliError> {
-    let bytes = crate::vault::read_owner_only(path, "backup manifest")?;
+    let bytes = crate::vault::read_owner_only_bounded(
+        path,
+        "backup manifest",
+        crate::vault::BACKUP_MANIFEST_LIMIT,
+    )?;
     let manifest: BackupManifest = serde_json::from_slice(bytes.as_slice())
         .map_err(|_| CliError::config("malformed backup manifest"))?;
     manifest
@@ -364,13 +368,7 @@ fn read_manifest(path: &Path) -> Result<BackupManifest, CliError> {
 }
 
 fn read_evidence(path: &Path) -> Result<EvidenceFile, CliError> {
-    let bytes = crate::vault::read_owner_only(path, "sample evidence")?;
-    if bytes.len() > EVIDENCE_LIMIT {
-        return Err(CliError::new(
-            crate::error::ExitCode::ResourceLimit,
-            "sample evidence exceeds the limit",
-        ));
-    }
+    let bytes = crate::vault::read_owner_only_bounded(path, "sample evidence", EVIDENCE_LIMIT)?;
     let evidence: EvidenceFile = serde_json::from_slice(bytes.as_slice())
         .map_err(|_| CliError::config("malformed sample evidence"))?;
     if evidence.version != 1 {

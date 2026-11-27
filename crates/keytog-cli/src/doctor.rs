@@ -210,7 +210,11 @@ pub async fn render(
             keep_index.rollback_checked = Some(checked);
         }
         if let Some(path) = &config.last_backup_manifest_path
-            && let Ok(bytes) = crate::vault::read_owner_only(path, "backup manifest")
+            && let Ok(bytes) = crate::vault::read_owner_only_bounded(
+                path,
+                "backup manifest",
+                crate::vault::BACKUP_MANIFEST_LIMIT,
+            )
             && let Ok(manifest) = serde_json::from_slice::<BackupManifest>(bytes.as_slice())
         {
             for blob in &manifest.blobs {
