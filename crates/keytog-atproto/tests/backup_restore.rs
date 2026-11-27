@@ -5,20 +5,27 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use keytog_atproto::{
     BlobRef, CastleLoadLimits, CastleRepository, CastleRestoreVerify, FileCastleHeadStore,
-    MemoryAdapter, RecordPage, RecordRef, RecordWrite, RestoreVerifyContext, StorageAdapter,
-    StorageError, StoreRevision, StoredRecord, TransferVerifyContext, backup_vault, replicas_match,
-    restore_vault, sync_replica, verify_backup,
+    FileKeepHeadStore, FileKeepIndexStore, KeepHeadStore, KeepKeySource, KeepLoadLimits,
+    KeepRepository, KeepRestoreVerify, KeepUpdate, MemoryAdapter, RecordPage, RecordRef,
+    RecordWrite, RestoreVerifyContext, StorageAdapter, StorageError, StoreRevision, StoredRecord,
+    TransferVerifyContext, backup_vault, backup_vault_with_chain, replicas_match, restore_vault,
+    sync_replica, validate_keep_head_chain, verify_backup,
 };
-use keytog_core::backup::{BackupLimits, BackupManifest, EvidenceKey};
+use keytog_core::backup::{BackupKeepHead, BackupLimits, BackupManifest, EvidenceKey};
 use keytog_core::castle::{
     CastleDevice, CastleHead, CastleId, CastleMember, CastlePayloadHeader, Cenvelope, Citem,
     DeviceEnvelope, DeviceSigningKey, DeviceWrapKey, Puk,
 };
 use keytog_core::container::{ObjectContext, ObjectId, VaultId, ZoneId, seal_object};
+use keytog_core::keep::{
+    KeepDevice, KeepGenesis, KeepId, KeepIndex, KeepIndexPayloadV1, KeepPayloadHeader,
+    KeepTrustPin, Kitem,
+};
 use keytog_core::keys::{EpochKey, ObjectDek};
 use keytog_core::town::{
     PublisherDelegation, PublisherSigningKey, TakSigningKey, TownHead, TownManifest, TownTrustPin,
 };
+use sha2::{Digest, Sha256};
 
 use serde_json::{Value, json};
 
@@ -1384,4 +1391,547 @@ async fn restore_rejects_a_populated_castle_zone_without_samples() {
         .expect_err("empty samples are not evidence");
     assert!(matches!(error, keytog_atproto::StorageError::Config(_)));
     assert_destination_untouched(&dest, &manifest).await;
+}
+
+const KEEP_VAULT_ID: &str = "11111111-1111-1111-1111-111111111111";
+
+fn keep_signing(seed: u8) -> DeviceSigningKey {
+    DeviceSigningKey::from_seed(&[seed; 32]).expect("Keep device signing key")
+}
+
+fn keep_wrap(seed: u8) -> DeviceWrapKey {
+    DeviceWrapKey::from_seed(&[seed; 32])
+}
+
+fn keep_device(id: u8, signing_seed: u8, wrap_seed: u8, added: u64) -> KeepDevice {
+    KeepDevice::new(
+        KeepId::from_bytes([id; 16]),
+        &keep_signing(signing_seed).public_key(),
+        &keep_wrap(wrap_seed).public_key(),
+        added,
+    )
+}
+
+struct LaterSignerKeep {
+    source: MemoryAdapter,
+    pin: KeepTrustPin,
+    epoch_key: EpochKey,
+    item_rkey: String,
+    content: Vec<u8>,
+    chain: Vec<keytog_atproto::StoredKeepHead>,
+    _dir: TestDir,
+}
+
+/// Builds a Keep zone whose tip head is signed by a device enrolled after
+/// genesis. The pinned principal remains in the device table but does not sign
+/// the tip.
+async fn later_signer_keep(vault: VaultId) -> LaterSignerKeep {
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let principal = keep_signing(3);
+    let later = keep_signing(4);
+    let genesis = KeepGenesis::generate(
+        REPOSITORY,
+        vault,
+        &principal,
+        vec![keep_device(3, 3, 103, 1)],
+    )
+    .expect("Keep genesis");
+    let pin = genesis.pin().clone();
+    let epoch_key = EpochKey::from_bytes(
+        genesis.epoch_key().epoch(),
+        *genesis.epoch_key().expose_secret(),
+    );
+    let dir = TestDir::new();
+    let head_store = FileKeepHeadStore::open(&dir.0.join("heads.jsonl"), &pin)
+        .await
+        .expect("head store");
+    let index_store = FileKeepIndexStore::open(&dir.0.join("index.jsonl"), &pin)
+        .await
+        .expect("index store");
+
+    let index_dek = ObjectDek::from_bytes([9u8; 32]);
+    let index_plaintext = KeepIndexPayloadV1::encode(Vec::new()).expect("index payload");
+    let index_context = ObjectContext {
+        vault_id: vault,
+        zone_id: ZoneId::Keep,
+        epoch: 1,
+        object_id: KeepIndex::object_id(1),
+    };
+    let sealed_index =
+        seal_object(&index_plaintext, &index_dek, &index_context).expect("seal index");
+    let mut index_blobs = Vec::new();
+    for chunk in sealed_index.chunks() {
+        index_blobs.push(
+            source
+                .upload_blob(chunk, keytog_atproto::GENERIC_MIME)
+                .await
+                .expect("index blob"),
+        );
+    }
+    let verified = genesis.head().verified(&pin).expect("genesis verified");
+    let index = KeepIndex::seal(
+        &pin,
+        &verified,
+        &principal,
+        1,
+        &epoch_key,
+        &index_dek,
+        index_blobs,
+    )
+    .expect("Keep index");
+    let mut envelopes = genesis.device_envelopes().to_vec();
+    envelopes.push(genesis.recovery_envelope().clone());
+    KeepRepository::initialize(
+        &source,
+        &pin,
+        &head_store,
+        &index_store,
+        genesis.head(),
+        &envelopes,
+        &index,
+    )
+    .await
+    .expect("initialize Keep");
+
+    let content = b"later-signed recovery history".to_vec();
+    let mut header = KeepPayloadHeader::from_unix(1_800_000_000, "file").expect("payload header");
+    header.name = Some("history.txt".to_string());
+    let plaintext = header.encode_with_content(&content).expect("payload");
+    let dek = ObjectDek::from_bytes([8u8; 32]);
+    let object_id = KeepId::from_bytes([7u8; 16]);
+    let context = ObjectContext {
+        vault_id: vault,
+        zone_id: ZoneId::Keep,
+        epoch: 1,
+        object_id: ObjectId::new(*object_id.as_bytes()),
+    };
+    let sealed = seal_object(&plaintext, &dek, &context).expect("seal object");
+    let mut blobs = Vec::new();
+    for chunk in sealed.chunks() {
+        blobs.push(
+            source
+                .upload_blob(chunk, keytog_atproto::GENERIC_MIME)
+                .await
+                .expect("object blob"),
+        );
+    }
+    let state = KeepRepository::load_state(
+        &source,
+        &pin,
+        &head_store,
+        &index_store,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("state");
+    let checked = state.require_checked().expect("checked");
+    let verified = state.verified_head(&pin).expect("verified");
+    let item = Kitem::seal(
+        &pin, &verified, &principal, object_id, &epoch_key, &dek, blobs,
+    )
+    .expect("Keep item");
+    let item_rkey = item.rkey().to_text();
+    KeepRepository::append_item(&source, &pin, &checked, &item, &Default::default())
+        .await
+        .expect("append item");
+
+    // Sequence 2: principal enrolls the later device.
+    let state = KeepRepository::load_state(
+        &source,
+        &pin,
+        &head_store,
+        &index_store,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("state");
+    let checked = state.require_checked().expect("checked");
+    let verified = state.verified_head(&pin).expect("verified");
+    let previous = verified.head().record_cid().expect("head cid");
+    let plan = verified
+        .add_device(
+            &pin,
+            &principal,
+            &previous,
+            &epoch_key,
+            keep_device(4, 4, 104, 2),
+        )
+        .expect("enroll later device");
+    KeepRepository::update_head(
+        &source,
+        &pin,
+        &head_store,
+        &checked,
+        KeepUpdate {
+            head: plan.head(),
+            envelopes: std::slice::from_ref(plan.envelope()),
+            epoch_links: &[],
+        },
+    )
+    .await
+    .expect("commit later-device enrollment");
+
+    // Sequence 3: the later device signs the new tip.
+    let state = KeepRepository::load_state(
+        &source,
+        &pin,
+        &head_store,
+        &index_store,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("state");
+    let checked = state.require_checked().expect("checked");
+    let verified = state.verified_head(&pin).expect("verified");
+    let previous = verified.head().record_cid().expect("head cid");
+    let plan = verified
+        .add_device(
+            &pin,
+            &later,
+            &previous,
+            &epoch_key,
+            keep_device(5, 5, 105, 3),
+        )
+        .expect("later-device plan");
+    KeepRepository::update_head(
+        &source,
+        &pin,
+        &head_store,
+        &checked,
+        KeepUpdate {
+            head: plan.head(),
+            envelopes: std::slice::from_ref(plan.envelope()),
+            epoch_links: &[],
+        },
+    )
+    .await
+    .expect("commit later-signed tip");
+
+    let chain = head_store
+        .heads(pin.vault_id_text())
+        .await
+        .expect("stored chain");
+    assert_eq!(chain.len(), 3);
+    LaterSignerKeep {
+        source,
+        pin,
+        epoch_key,
+        item_rkey,
+        content,
+        chain,
+        _dir: dir,
+    }
+}
+
+fn keep_transfer(pin: &KeepTrustPin) -> TransferVerifyContext<'_> {
+    TransferVerifyContext {
+        vault_id: KEEP_VAULT_ID,
+        repository_did: REPOSITORY,
+        namespace: "dev.keytog",
+        town_pin: None,
+        castle_pin: None,
+        keep_pin: Some(pin),
+    }
+}
+
+#[tokio::test]
+async fn later_enrolled_keep_signer_restores_from_carried_head_history() {
+    let fixture = later_signer_keep(VaultId::new([0x11; 16])).await;
+    let backup = MemoryAdapter::new(REPOSITORY).expect("backup");
+
+    // Baseline: without a carried chain the later-signed tip is not statically
+    // verifiable and the backup fails closed.
+    let error = backup_vault(
+        &fixture.source,
+        &backup,
+        &keep_transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect_err("later signer needs signed history");
+    assert!(matches!(
+        error,
+        StorageError::Keep(keytog_core::keep::KeepError::PrincipalSignerMismatch)
+    ));
+
+    let backup = MemoryAdapter::new(REPOSITORY).expect("backup");
+    let manifest = backup_vault_with_chain(
+        &fixture.source,
+        &backup,
+        &keep_transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+        &fixture.chain,
+    )
+    .await
+    .expect("backup with carried history");
+    assert_eq!(manifest.keep_head_chain.len(), 3);
+    assert_eq!(
+        manifest.keep_head_chain.last().expect("tip").cid,
+        fixture.chain.last().expect("stored tip").cid()
+    );
+
+    let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+    let digest: [u8; 32] = Sha256::digest(&fixture.content).into();
+    let samples = [(fixture.item_rkey.clone(), digest)];
+    let context = RestoreVerifyContext {
+        transfer: keep_transfer(&fixture.pin),
+        castle: None,
+        keep: Some(KeepRestoreVerify {
+            trust_pin: &fixture.pin,
+            epoch_key: &fixture.epoch_key,
+            samples: &samples,
+            evidence: None,
+        }),
+    };
+    restore_vault(&backup, &dest, &manifest, &context, &BackupLimits::DEFAULT)
+        .await
+        .expect("restore with carried history");
+
+    // Fresh local checkpoints: an empty store cannot authorize the tip, while
+    // the validated carried chain can.
+    let fresh = TestDir::new();
+    let empty_store = FileKeepHeadStore::open(&fresh.0.join("empty-heads.jsonl"), &fixture.pin)
+        .await
+        .expect("empty head store");
+    let empty_index = FileKeepIndexStore::open(&fresh.0.join("empty-index.jsonl"), &fixture.pin)
+        .await
+        .expect("empty index store");
+    KeepRepository::load_state(
+        &dest,
+        &fixture.pin,
+        &empty_store,
+        &empty_index,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect_err("empty checkpoint cannot authorize a later signer");
+
+    let imported = validate_keep_head_chain(&manifest, &fixture.pin, &BackupLimits::DEFAULT)
+        .expect("chain validates");
+    let head_store = FileKeepHeadStore::open(&fresh.0.join("heads.jsonl"), &fixture.pin)
+        .await
+        .expect("head store");
+    let index_store = FileKeepIndexStore::open(&fresh.0.join("index.jsonl"), &fixture.pin)
+        .await
+        .expect("index store");
+    for stored in &imported {
+        head_store.append(stored).await.expect("seed head");
+    }
+    let state = KeepRepository::load_state(
+        &dest,
+        &fixture.pin,
+        &head_store,
+        &index_store,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("load with carried history");
+    assert_eq!(state.head().head_seq(), 3);
+    let object = KeepRepository::load_object(
+        &dest,
+        &fixture.pin,
+        &state,
+        &fixture.item_rkey,
+        &KeepKeySource {
+            epoch_key: &fixture.epoch_key,
+        },
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("read old object");
+    assert_eq!(object.content(), fixture.content.as_slice());
+}
+
+#[tokio::test]
+async fn carried_keep_head_chain_tampering_fails_before_mutation() {
+    let fixture = later_signer_keep(VaultId::new([0x11; 16])).await;
+    let backup = MemoryAdapter::new(REPOSITORY).expect("backup");
+    let manifest = backup_vault_with_chain(
+        &fixture.source,
+        &backup,
+        &keep_transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+        &fixture.chain,
+    )
+    .await
+    .expect("backup");
+
+    let other = later_signer_keep(VaultId::new([0x22; 16])).await;
+    let other_chain: Vec<BackupKeepHead> = other
+        .chain
+        .iter()
+        .map(|stored| BackupKeepHead {
+            head: stored.head().clone(),
+            cid: stored.cid().to_string(),
+        })
+        .collect();
+
+    let mut dropped = manifest.clone();
+    dropped.keep_head_chain.remove(1);
+    let mut altered = manifest.clone();
+    altered.keep_head_chain[1].cid = altered.keep_head_chain[0].cid.clone();
+    let mut swapped_tip = manifest.clone();
+    swapped_tip.keep_head_chain.truncate(2);
+    let mut reordered = manifest.clone();
+    reordered.keep_head_chain.swap(0, 1);
+    let mut cross_vault = manifest.clone();
+    cross_vault.keep_head_chain = other_chain;
+
+    let digest: [u8; 32] = Sha256::digest(&fixture.content).into();
+    let samples = [(fixture.item_rkey.clone(), digest)];
+    for (label, tampered) in [
+        ("dropped middle head", dropped),
+        ("altered head CID", altered),
+        ("swapped tip", swapped_tip),
+        ("reordered chain", reordered),
+        ("cross-vault chain", cross_vault),
+    ] {
+        let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+        let context = RestoreVerifyContext {
+            transfer: keep_transfer(&fixture.pin),
+            castle: None,
+            keep: Some(KeepRestoreVerify {
+                trust_pin: &fixture.pin,
+                epoch_key: &fixture.epoch_key,
+                samples: &samples,
+                evidence: None,
+            }),
+        };
+        let error = restore_vault(&backup, &dest, &tampered, &context, &BackupLimits::DEFAULT)
+            .await
+            .expect_err(label);
+        assert!(
+            !matches!(error, StorageError::NotFound),
+            "{label}: unexpected error {error:?}"
+        );
+        assert_destination_untouched(&dest, &tampered).await;
+    }
+
+    let mut verify_tampered = manifest.clone();
+    verify_tampered.keep_head_chain[1].cid = verify_tampered.keep_head_chain[0].cid.clone();
+    let error = verify_backup(
+        &backup,
+        &verify_tampered,
+        &keep_transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect_err("verify rejects a tampered chain");
+    assert!(matches!(error, StorageError::Backup(_)));
+}
+
+struct PrincipalKeep {
+    source: MemoryAdapter,
+    pin: KeepTrustPin,
+    _dir: TestDir,
+}
+
+async fn principal_keep() -> PrincipalKeep {
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let principal = keep_signing(3);
+    let genesis = KeepGenesis::generate(
+        REPOSITORY,
+        VaultId::new([0x11; 16]),
+        &principal,
+        vec![keep_device(3, 3, 103, 1)],
+    )
+    .expect("Keep genesis");
+    let pin = genesis.pin().clone();
+    let dir = TestDir::new();
+    let head_store = FileKeepHeadStore::open(&dir.0.join("heads.jsonl"), &pin)
+        .await
+        .expect("head store");
+    let index_store = FileKeepIndexStore::open(&dir.0.join("index.jsonl"), &pin)
+        .await
+        .expect("index store");
+    let index_dek = ObjectDek::from_bytes([9u8; 32]);
+    let plaintext = KeepIndexPayloadV1::encode(Vec::new()).expect("index payload");
+    let context = ObjectContext {
+        vault_id: VaultId::new([0x11; 16]),
+        zone_id: ZoneId::Keep,
+        epoch: 1,
+        object_id: KeepIndex::object_id(1),
+    };
+    let sealed = seal_object(&plaintext, &index_dek, &context).expect("seal index");
+    let mut blobs = Vec::new();
+    for chunk in sealed.chunks() {
+        blobs.push(
+            source
+                .upload_blob(chunk, keytog_atproto::GENERIC_MIME)
+                .await
+                .expect("index blob"),
+        );
+    }
+    let verified = genesis.head().verified(&pin).expect("verified");
+    let index = KeepIndex::seal(
+        &pin,
+        &verified,
+        &principal,
+        1,
+        genesis.epoch_key(),
+        &index_dek,
+        blobs,
+    )
+    .expect("index");
+    let mut envelopes = genesis.device_envelopes().to_vec();
+    envelopes.push(genesis.recovery_envelope().clone());
+    KeepRepository::initialize(
+        &source,
+        &pin,
+        &head_store,
+        &index_store,
+        genesis.head(),
+        &envelopes,
+        &index,
+    )
+    .await
+    .expect("initialize");
+    PrincipalKeep {
+        source,
+        pin,
+        _dir: dir,
+    }
+}
+
+#[tokio::test]
+async fn legacy_manifest_without_chain_restores_principal_signed_keep() {
+    let fixture = principal_keep().await;
+    let backup = MemoryAdapter::new(REPOSITORY).expect("backup");
+    let manifest = backup_vault(
+        &fixture.source,
+        &backup,
+        &keep_transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect("backup");
+    assert!(manifest.keep_head_chain.is_empty());
+
+    let dest = MemoryAdapter::new(REPOSITORY).expect("dest");
+    let context = RestoreVerifyContext {
+        transfer: keep_transfer(&fixture.pin),
+        castle: None,
+        keep: None,
+    };
+    restore_vault(&backup, &dest, &manifest, &context, &BackupLimits::DEFAULT)
+        .await
+        .expect("legacy restore");
+
+    let fresh = TestDir::new();
+    let head_store = FileKeepHeadStore::open(&fresh.0.join("heads.jsonl"), &fixture.pin)
+        .await
+        .expect("head store");
+    let index_store = FileKeepIndexStore::open(&fresh.0.join("index.jsonl"), &fixture.pin)
+        .await
+        .expect("index store");
+    let state = KeepRepository::load_state(
+        &dest,
+        &fixture.pin,
+        &head_store,
+        &index_store,
+        &KeepLoadLimits::default(),
+    )
+    .await
+    .expect("static principal head verifies");
+    assert_eq!(state.head().head_seq(), 1);
 }

@@ -163,6 +163,7 @@ pub const VAULT_COLLECTIONS: [&str; 15] = [
 pub struct BackupLimits { /* per-entry and cumulative work, size and count limits */ }
 pub struct BackupRecordEntry { pub collection: String, pub rkey: String, pub record_cid: String }
 pub struct BackupBlobEntry { pub blob_cid: String, pub size: u64 }
+pub struct BackupKeepHead { pub head: KeepHead, pub cid: String }
 pub struct BackupManifest {
     pub version: u32,
     pub vault_id: String,
@@ -170,6 +171,8 @@ pub struct BackupManifest {
     pub namespace: String,
     pub records: Vec<BackupRecordEntry>,
     pub blobs: Vec<BackupBlobEntry>,
+    // Optional signed history ending at the keepHead record CID.
+    pub keep_head_chain: Vec<BackupKeepHead>,
 }
 pub struct VerifiedSample {
     pub zone: ZoneId,
@@ -210,6 +213,19 @@ pub async fn restore_vault<A: StorageAdapter, B: StorageAdapter>(
     verify_ctx: &RestoreVerifyContext<'_>,
     limits: &BackupLimits,
 ) -> Result<RestoreReport, StorageError>;
+
+pub async fn plan_backup_with_chain<A: StorageAdapter>(
+    source: &A,
+    verify_ctx: &TransferVerifyContext<'_>,
+    limits: &BackupLimits,
+    keep_chain: &[StoredKeepHead],
+) -> Result<BackupManifest, StorageError>;
+
+pub fn validate_keep_head_chain(
+    manifest: &BackupManifest,
+    trust_pin: &KeepTrustPin,
+    limits: &BackupLimits,
+) -> Result<Vec<StoredKeepHead>, StorageError>;
 
 pub async fn sync_replica<A: StorageAdapter, B: StorageAdapter>(
     source: &A,
@@ -330,16 +346,25 @@ previous verified generation or the fully published one. The inventory remains
 owner-only locally and carries no filenames or plaintext fingerprints. Retain
 the original trust and recovery inputs independently of the source host.
 Keep enough signed predecessor evidence to authorize later-enrolled writers
-and validate historical epochs on a replacement machine. That evidence and
-the independent freshness baseline serve distinct purposes. Exercise quorum
-recovery with a later-enrolled Keep signer, old-epoch data, and fresh local
-state without cached epoch keys.
+and validate historical epochs on a replacement machine. A manifest carries an
+optional, bounded `keepHeadChain` of complete signed heads ending at its
+`keepHead` CID. Every head replays from a principal-signed baseline under the
+caller's Keep pin; the chain is signed authorization evidence, not a new trust
+root. That evidence and the independent freshness baseline serve distinct
+purposes: a chain cannot prove its manifest is the newest generation. Exercise
+quorum recovery with a later-enrolled Keep signer, old-epoch data, and fresh
+local state without cached epoch keys.
 
 **Restore (SM-27).** A fresh target must be empty across all vault collections.
 Apply the above gates and enforce the original DID. A new account with a
 different DID, or a host that cannot provision the original DID, is outside
-Phase 5. A local restore with the original identity must work offline. A
-same-DID remote drill demonstrates only the provisioning path actually tested.
+Phase 5. A local restore with the original identity must work offline. The
+carried `keepHeadChain` replaces the empty local checkpoint for Keep state and
+sample verification; the restored chain is then seeded into the new machine's
+head (and index) checkpoint. An empty checkpoint accepts the carried chain; a
+non-empty checkpoint must be an exact prefix, and divergence fails closed
+without rewriting existing history. A same-DID remote drill demonstrates only
+the provisioning path actually tested.
 
 **Sync (SM-48).** Validate signed ancestry using the actual per-collection
 rules, with no sequence-only or server-CID shortcuts. Equal sequences require

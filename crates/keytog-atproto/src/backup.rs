@@ -11,14 +11,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use keytog_core::backup::{
-    BackupBlobEntry, BackupLimits, BackupManifest, BackupRecordEntry, EvidenceKey, RestoreReport,
-    SampleEvidence, referenced_blob_refs, require_blob_inventory, verify_record_entry_with,
+    BackupBlobEntry, BackupKeepHead, BackupLimits, BackupManifest, BackupRecordEntry, EvidenceKey,
+    RestoreReport, SampleEvidence, referenced_blob_refs, require_blob_inventory,
+    verify_record_entry_with,
 };
 use keytog_core::castle::{CastleId, Citem, Puk};
 use keytog_core::container::ZoneId;
 use keytog_core::datamodel;
-use keytog_core::keep::KeepTrustPin;
-use keytog_core::keys::EpochKey;
+use keytog_core::keep::{KeepHead, KeepTrustPin, VerifiedKeepHead};
+use keytog_core::keys::{EpochKey, XWingPublicKey};
 use keytog_core::town::{TownAnchor, TownTrustPin};
 use serde_json::Value;
 use tokio::fs::File;
@@ -125,6 +126,7 @@ pub(crate) struct PinnedSource<'a, A> {
     adapter: &'a A,
     revision: StoreRevision,
     view: SourceView,
+    keep_chain: &'a [StoredKeepHead],
 }
 
 pub(crate) struct ZoneHeadSequences {
@@ -143,6 +145,7 @@ impl<'a, A: StorageAdapter> PinnedSource<'a, A> {
         adapter: &'a A,
         verify_ctx: &TransferVerifyContext<'_>,
         limits: &BackupLimits,
+        keep_chain: &'a [StoredKeepHead],
     ) -> Result<Self, StorageError> {
         let revision = adapter
             .repo_revision()
@@ -154,6 +157,7 @@ impl<'a, A: StorageAdapter> PinnedSource<'a, A> {
             adapter,
             revision,
             view,
+            keep_chain,
         })
     }
 
@@ -222,7 +226,7 @@ impl<'a, A: StorageAdapter> PinnedSource<'a, A> {
         self.require_zone_inventory(verify_ctx)?;
         verify_town(self.adapter, verify_ctx).await?;
         let castle = verify_castle(self.adapter, verify_ctx).await?;
-        let keep = verify_keep(self.adapter, verify_ctx).await?;
+        let keep = verify_keep(self.adapter, verify_ctx, self.keep_chain).await?;
         for (cid, size) in &self.view.blobs {
             let bytes = self.adapter.get_blob(cid).await?;
             check_blob_bytes(&bytes, cid, *size)?;
@@ -377,16 +381,46 @@ where
     A: StorageAdapter,
     B: StorageAdapter,
 {
+    backup_vault_with_chain(source, dest, verify_ctx, limits, &[]).await
+}
+
+/// Copies one source view with its signed Keep head chain into an empty
+/// destination.
+///
+/// The chain is verified against the Keep pin and carried in the returned
+/// manifest. A later-enrolled Keep tip that cannot be authorized from the
+/// chain fails closed.
+///
+/// # Errors
+///
+/// Returns the errors from [`backup_vault`] plus invalid Keep chain errors.
+pub async fn backup_vault_with_chain<A, B>(
+    source: &A,
+    dest: &B,
+    verify_ctx: &TransferVerifyContext<'_>,
+    limits: &BackupLimits,
+    keep_chain: &[StoredKeepHead],
+) -> Result<BackupManifest, StorageError>
+where
+    A: StorageAdapter,
+    B: StorageAdapter,
+{
     limits.validate()?;
     check_identity(source, verify_ctx)?;
     check_identity(dest, verify_ctx)?;
     let destination = DestinationFence::pin(dest).await?;
     ensure_empty(dest).await?;
-    let source = PinnedSource::capture(source, verify_ctx, limits).await?;
+    let mut source = PinnedSource::capture(source, verify_ctx, limits, keep_chain).await?;
+    source.view.manifest = source
+        .view
+        .manifest
+        .clone()
+        .with_keep_head_chain(manifest_keep_chain(keep_chain))?;
+    let manifest = source.view.manifest.clone();
     let mut source = source.prepare(verify_ctx).await?;
     import_view(&mut source, &destination, limits).await?;
-    verify_destination(dest, &source.view.manifest, verify_ctx, limits).await?;
-    Ok(source.view.manifest)
+    verify_destination(dest, &manifest, verify_ctx, limits, keep_chain).await?;
+    Ok(manifest)
 }
 
 /// Plans a backup: validates the source view and returns its manifest without
@@ -400,11 +434,36 @@ pub async fn plan_backup<A: StorageAdapter>(
     verify_ctx: &TransferVerifyContext<'_>,
     limits: &BackupLimits,
 ) -> Result<BackupManifest, StorageError> {
+    plan_backup_with_chain(source, verify_ctx, limits, &[]).await
+}
+
+/// Plans a backup with the source session's verified Keep head chain.
+///
+/// The chain is carried in the manifest as signed history, replayed against
+/// the caller's Keep pin, and must end at the manifest `keepHead` CID. Pass an
+/// empty chain only when the Keep tip verifies statically under the pinned
+/// principal device or when no Keep zone exists.
+///
+/// # Errors
+///
+/// Returns the errors from [`plan_backup`] plus a tampered, truncated, or
+/// wrong-tip Keep chain.
+pub async fn plan_backup_with_chain<A: StorageAdapter>(
+    source: &A,
+    verify_ctx: &TransferVerifyContext<'_>,
+    limits: &BackupLimits,
+    keep_chain: &[StoredKeepHead],
+) -> Result<BackupManifest, StorageError> {
     limits.validate()?;
     check_identity(source, verify_ctx)?;
-    let source = PinnedSource::capture(source, verify_ctx, limits).await?;
+    let source = PinnedSource::capture(source, verify_ctx, limits, keep_chain).await?;
     source.verify(verify_ctx, None).await?;
-    Ok(source.view.manifest)
+    let manifest = source
+        .view
+        .manifest
+        .clone()
+        .with_keep_head_chain(manifest_keep_chain(keep_chain))?;
+    Ok(manifest)
 }
 
 /// Verifies one existing replica against a manifest without writing anything.
@@ -423,7 +482,8 @@ pub async fn verify_backup<A: StorageAdapter>(
     manifest.validate_with(limits)?;
     check_manifest_identity(manifest, verify_ctx)?;
     check_identity(adapter, verify_ctx)?;
-    let source = PinnedSource::capture(adapter, verify_ctx, limits).await?;
+    let keep_chain = manifest_keep_head_store(manifest, verify_ctx, limits)?;
+    let source = PinnedSource::capture(adapter, verify_ctx, limits, &keep_chain).await?;
     source.check_manifest(manifest)?;
     source.verify(verify_ctx, None).await?;
     Ok(())
@@ -453,9 +513,10 @@ where
     check_manifest_identity(manifest, &verify_ctx.transfer)?;
     check_identity(source, &verify_ctx.transfer)?;
     check_identity(dest, &verify_ctx.transfer)?;
+    let keep_chain = manifest_keep_head_store(manifest, &verify_ctx.transfer, limits)?;
     let destination = DestinationFence::pin(dest).await?;
     ensure_empty(dest).await?;
-    let source = PinnedSource::capture(source, &verify_ctx.transfer, limits).await?;
+    let source = PinnedSource::capture(source, &verify_ctx.transfer, limits, &keep_chain).await?;
     source.check_manifest(manifest)?;
     let mut source = source.prepare(&verify_ctx.transfer).await?;
     require_populated_zone_samples(manifest, verify_ctx)?;
@@ -469,7 +530,7 @@ where
 
     let _ = verify_town(dest, &verify_ctx.transfer).await?;
     let _ = verify_castle(dest, &verify_ctx.transfer).await?;
-    let _ = verify_keep(dest, &verify_ctx.transfer).await?;
+    let _ = verify_keep(dest, &verify_ctx.transfer, &keep_chain).await?;
     // Generation equivalence: the destination reproduces the signed heads and
     // index the manifest inventoried. This proves the named generation was
     // restored; it is not an external freshness witness and does not set the
@@ -498,6 +559,7 @@ where
             return Err(StorageError::CidMismatch);
         }
     }
+    let keep_store = FixedKeepHeadStore::new(keep_chain.clone());
     match (
         manifest_cid(manifest, "dev.keytog.keepHead"),
         manifest_cid(manifest, "dev.keytog.keepIndex"),
@@ -509,7 +571,7 @@ where
             let state = KeepRepository::load_state(
                 dest,
                 pin,
-                &NullKeepHead,
+                &keep_store,
                 &NullKeepIndex,
                 &KeepLoadLimits::default(),
             )
@@ -578,7 +640,7 @@ where
         let state = KeepRepository::load_state(
             dest,
             keep.trust_pin,
-            &NullKeepHead,
+            &keep_store,
             &NullKeepIndex,
             &KeepLoadLimits::default(),
         )
@@ -900,6 +962,7 @@ async fn verify_destination<B: StorageAdapter>(
     manifest: &BackupManifest,
     verify_ctx: &TransferVerifyContext<'_>,
     limits: &BackupLimits,
+    keep_chain: &[StoredKeepHead],
 ) -> Result<(), StorageError> {
     let view = capture_view(dest, verify_ctx, limits).await?;
     if view.manifest.records != manifest.records || view.manifest.blobs != manifest.blobs {
@@ -917,7 +980,7 @@ async fn verify_destination<B: StorageAdapter>(
     }
     let _ = verify_town(dest, verify_ctx).await?;
     let _ = verify_castle(dest, verify_ctx).await?;
-    let _ = verify_keep(dest, verify_ctx).await?;
+    let _ = verify_keep(dest, verify_ctx, keep_chain).await?;
     Ok(())
 }
 
@@ -996,6 +1059,7 @@ pub(crate) async fn verify_castle<A: StorageAdapter>(
 pub(crate) async fn verify_keep<A: StorageAdapter>(
     adapter: &A,
     verify_ctx: &TransferVerifyContext<'_>,
+    keep_chain: &[StoredKeepHead],
 ) -> Result<Option<u64>, StorageError> {
     let Some(pin) = verify_ctx.keep_pin else {
         return Ok(None);
@@ -1009,8 +1073,8 @@ pub(crate) async fn verify_keep<A: StorageAdapter>(
         return Ok(None);
     }
     let limits = KeepLoadLimits::default();
-    let state =
-        KeepRepository::load_state(adapter, pin, &NullKeepHead, &NullKeepIndex, &limits).await?;
+    let store = FixedKeepHeadStore::new(keep_chain.to_vec());
+    let state = KeepRepository::load_state(adapter, pin, &store, &NullKeepIndex, &limits).await?;
     KeepRepository::verify_items(adapter, pin, &state, &limits).await?;
     Ok(Some(state.head().head_seq()))
 }
@@ -1162,21 +1226,149 @@ impl CastleHeadStore for NullCastleHead {
     }
 }
 
-struct NullKeepHead;
+struct FixedKeepHeadStore {
+    heads: Vec<StoredKeepHead>,
+}
+
+impl FixedKeepHeadStore {
+    fn new(heads: Vec<StoredKeepHead>) -> Self {
+        Self { heads }
+    }
+}
 
 #[async_trait]
-impl KeepHeadStore for NullKeepHead {
-    async fn append(&self, _head: &StoredKeepHead) -> Result<(), StorageError> {
-        Ok(())
+impl KeepHeadStore for FixedKeepHeadStore {
+    async fn append(&self, head: &StoredKeepHead) -> Result<(), StorageError> {
+        if self.heads.is_empty() {
+            return Ok(());
+        }
+        if self.heads.last().is_some_and(|tail| {
+            tail.head().head_seq() == head.head().head_seq() && tail.cid() == head.cid()
+        }) {
+            return Ok(());
+        }
+        Err(StorageError::Config(
+            "Keep head store is fixed to the manifest chain",
+        ))
     }
 
-    async fn latest(&self, _vault_id: &str) -> Result<Option<StoredKeepHead>, StorageError> {
-        Ok(None)
+    async fn latest(&self, vault_id: &str) -> Result<Option<StoredKeepHead>, StorageError> {
+        Ok(self
+            .heads
+            .iter()
+            .rev()
+            .find(|head| head.head().vault_id() == vault_id)
+            .cloned())
     }
 
-    async fn chain(&self, _vault_id: &str) -> Result<Vec<StoredKeepHead>, StorageError> {
-        Ok(Vec::new())
+    async fn chain(&self, vault_id: &str) -> Result<Vec<StoredKeepHead>, StorageError> {
+        Ok(self
+            .heads
+            .iter()
+            .filter(|head| head.head().vault_id() == vault_id)
+            .cloned()
+            .collect())
     }
+}
+
+fn manifest_keep_chain(chain: &[StoredKeepHead]) -> Vec<BackupKeepHead> {
+    chain
+        .iter()
+        .map(|stored| BackupKeepHead {
+            head: stored.head().clone(),
+            cid: stored.cid().to_string(),
+        })
+        .collect()
+}
+
+fn keep_pin_for_head(
+    trust_pin: &KeepTrustPin,
+    head: &KeepHead,
+) -> Result<KeepTrustPin, StorageError> {
+    let pk = XWingPublicKey::try_from(head.pk_recovery().as_slice())
+        .map_err(|_| keytog_core::keep::KeepError::InvalidPublicKey)?;
+    Ok(KeepTrustPin::new(
+        trust_pin.repository_did(),
+        trust_pin.vault_id(),
+        &pk,
+        trust_pin.principal_device_did_key(),
+    )?)
+}
+
+/// Replays a manifest's carried Keep head chain against the caller's pin.
+///
+/// The returned entries are safe to feed to a Keep head checkpoint store. The
+/// chain is optional: an empty chain returns an empty vector and leaves the
+/// caller on the static principal-signed baseline.
+///
+/// # Errors
+///
+/// Returns [`StorageError::Config`] for a chain without a Keep pin,
+/// [`StorageError::CidMismatch`] when the tip does not match the manifest
+/// `keepHead`, and a Keep verification error for a tampered, truncated,
+/// reordered, forked, or cross-vault chain.
+pub fn validate_keep_head_chain(
+    manifest: &BackupManifest,
+    trust_pin: &KeepTrustPin,
+    limits: &BackupLimits,
+) -> Result<Vec<StoredKeepHead>, StorageError> {
+    manifest.validate_with(limits)?;
+    if manifest.keep_head_chain.is_empty() {
+        return Ok(Vec::new());
+    }
+    let expected_tip = manifest
+        .records
+        .iter()
+        .find(|record| record.collection == KEEP_HEAD_COLLECTION && record.rkey == "self")
+        .map(|record| record.record_cid.as_str())
+        .ok_or(StorageError::CidMismatch)?;
+    let heads: Vec<KeepHead> = manifest
+        .keep_head_chain
+        .iter()
+        .map(|entry| entry.head.clone())
+        .collect();
+    let pins = heads
+        .iter()
+        .map(|head| keep_pin_for_head(trust_pin, head))
+        .collect::<Result<Vec<_>, _>>()?;
+    let history = KeepLoadLimits::default().history_limits();
+    let mut previous: Option<VerifiedKeepHead<'_>> = None;
+    let mut stored = Vec::with_capacity(heads.len());
+    for (index, head) in heads.iter().enumerate() {
+        let verified = match &previous {
+            None => head.verified_with_limits(&pins[index], &history)?,
+            Some(previous) if head.pk_recovery() == previous.head().pk_recovery() => {
+                head.verified_successor_with_limits(&pins[index], previous, &history)?
+            }
+            Some(previous) => {
+                head.verified_resplit_successor_with_limits(&pins[index], previous, &history)?
+            }
+        };
+        stored.push(StoredKeepHead::from_replayed(
+            head.clone(),
+            manifest.keep_head_chain[index].cid.clone(),
+            trust_pin,
+        )?);
+        previous = Some(verified);
+    }
+    if stored.last().map(StoredKeepHead::cid) != Some(expected_tip) {
+        return Err(StorageError::CidMismatch);
+    }
+    Ok(stored)
+}
+
+fn manifest_keep_head_store(
+    manifest: &BackupManifest,
+    verify_ctx: &TransferVerifyContext<'_>,
+    limits: &BackupLimits,
+) -> Result<Vec<StoredKeepHead>, StorageError> {
+    if manifest.keep_head_chain.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pin = verify_ctx.keep_pin.ok_or(StorageError::Config(
+        "Keep pin is required for a manifest Keep head chain",
+    ))?;
+    validate_keep_head_chain(manifest, pin, limits)
 }
 
 struct NullKeepIndex;

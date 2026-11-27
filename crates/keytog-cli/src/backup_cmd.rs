@@ -5,9 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use keytog_atproto::{
     CastleLoadLimits, CastleRepository, CastleRestoreVerify, FileCastleHeadStore,
-    FileKeepHeadStore, FileKeepIndexStore, KeepLoadLimits, KeepRepository, KeepRestoreVerify,
-    LocalReplicaAdapter, RestoreVerifyContext, StorageAdapter, TransferVerifyContext, backup_vault,
-    plan_backup, restore_vault, verify_backup,
+    FileKeepHeadStore, FileKeepIndexStore, KeepHeadStore, KeepLoadLimits, KeepRepository,
+    KeepRestoreVerify, LocalReplicaAdapter, RestoreVerifyContext, StorageAdapter, StoredKeepHead,
+    TransferVerifyContext, backup_vault_with_chain, plan_backup_with_chain, restore_vault,
+    validate_keep_head_chain, verify_backup,
 };
 use keytog_core::backup::{BackupLimits, BackupManifest, EvidenceKey};
 use keytog_core::container::ZoneId;
@@ -23,6 +24,7 @@ use crate::error::CliError;
 use crate::session::VaultSession;
 
 const EVIDENCE_LIMIT: usize = 1024 * 1024;
+const KEEP_HEAD_COLLECTION: &str = "dev.keytog.keepHead";
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize)]
@@ -113,7 +115,9 @@ async fn create(
     );
     let transfer = transfer_context(session, true, true);
     let limits = BackupLimits::DEFAULT;
-    let manifest = plan_backup(&session.adapter, &transfer, &limits).await?;
+    let keep_chain = session_keep_chain(session).await?;
+    let manifest =
+        plan_backup_with_chain(&session.adapter, &transfer, &limits, &keep_chain).await?;
     if dry_run {
         ensure_empty_destination(&args.dest)?;
         return print_json(&BackupReport {
@@ -129,7 +133,8 @@ async fn create(
         &session.config.vault_id,
     )
     .await?;
-    let published = backup_vault(&session.adapter, &dest, &transfer, &limits).await?;
+    let published =
+        backup_vault_with_chain(&session.adapter, &dest, &transfer, &limits, &keep_chain).await?;
     let mut bytes = published.to_json_bytes()?;
     bytes.push(b'\n');
     let manifest_cid = atproto_dasl::compute_raw_cid(&bytes).to_string();
@@ -262,8 +267,15 @@ async fn run_restore<A: StorageAdapter>(
     dry_run: bool,
 ) -> Result<(), CliError> {
     let transfer = transfer_context(session, true, true);
+    let keep_chain = validate_keep_head_chain(manifest, &session.keep_pin, &BackupLimits::DEFAULT)?;
+    let existing_heads = if keep_chain.is_empty() {
+        0
+    } else {
+        check_keep_chain_prefix(session, &keep_chain).await?
+    };
     if dry_run {
-        let view = plan_backup(source, &transfer, &BackupLimits::DEFAULT).await?;
+        let view =
+            plan_backup_with_chain(source, &transfer, &BackupLimits::DEFAULT, &keep_chain).await?;
         if view.records != manifest.records || view.blobs != manifest.blobs {
             return Err(CliError::verification(
                 "source does not match the backup manifest",
@@ -335,6 +347,26 @@ async fn run_restore<A: StorageAdapter>(
         keep: keep_context,
     };
     let report = restore_vault(source, &dest, manifest, &context, &BackupLimits::DEFAULT).await?;
+    for stored in &keep_chain[existing_heads..] {
+        session.keep_head_store.append(stored).await?;
+    }
+    if !keep_chain.is_empty() {
+        // Seed the fresh index checkpoint through the same verified chain so a
+        // restored machine can pass the normal checked-read gate.
+        let temp = TempPath::new("restore-keep-head");
+        let head_store = FileKeepHeadStore::open(&temp.0, &session.keep_pin).await?;
+        for stored in &keep_chain {
+            head_store.append(stored).await?;
+        }
+        keytog_atproto::KeepRepository::load_state(
+            &dest,
+            &session.keep_pin,
+            &head_store,
+            &session.keep_index_store,
+            &KeepLoadLimits::default(),
+        )
+        .await?;
+    }
     print_json(&RestoreReportView {
         records_restored: report.records_restored,
         blobs_restored: report.blobs_restored,
@@ -388,6 +420,57 @@ async fn load_keep_state<A: StorageAdapter>(
     )
     .await?;
     Ok(state)
+}
+
+/// Captures the session's verified Keep head chain when it reaches the live
+/// head. A stale chain is dropped so a statically verifiable principal-signed
+/// tip can still back up; a later-enrolled tip then fails closed.
+async fn session_keep_chain(session: &VaultSession) -> Result<Vec<StoredKeepHead>, CliError> {
+    let Some(remote) = session
+        .adapter
+        .get_record(KEEP_HEAD_COLLECTION, "self")
+        .await?
+    else {
+        return Ok(Vec::new());
+    };
+    let chain = session
+        .keep_head_store
+        .heads(&session.config.vault_id)
+        .await?;
+    if chain
+        .last()
+        .is_some_and(|stored| stored.cid() == remote.cid)
+    {
+        Ok(chain)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// Requires an existing Keep head checkpoint to be an exact prefix of the
+/// restored chain. Returns the number of entries already present.
+async fn check_keep_chain_prefix(
+    session: &VaultSession,
+    chain: &[StoredKeepHead],
+) -> Result<usize, CliError> {
+    let existing = session
+        .keep_head_store
+        .heads(&session.config.vault_id)
+        .await?;
+    if existing.len() > chain.len() {
+        return Err(CliError::conflict(
+            "existing Keep head checkpoint conflicts with the restored chain",
+        ));
+    }
+    for (index, stored) in existing.iter().enumerate() {
+        let expected = &chain[index];
+        if stored.head() != expected.head() || stored.cid() != expected.cid() {
+            return Err(CliError::conflict(
+                "existing Keep head checkpoint conflicts with the restored chain",
+            ));
+        }
+    }
+    Ok(existing.len())
 }
 
 fn transfer_context(

@@ -241,6 +241,19 @@ chunked authenticated containers).
   suppressed. A crash before journal removal therefore converges to the
   journal's pre-batch state, and a crash after removal finds the deletions
   already durable.
+- Phase 5 signed Keep head history (#57): backup manifests carry an optional,
+  bounded `keepHeadChain` of complete signed Keep heads whose tip CID equals
+  the manifest `keepHead` record. The chain is not a trust root: every entry is
+  replayed from a principal-signed baseline under the caller's `KeepTrustPin`,
+  checking successor/re-split signatures, sequence, `prev`, epoch and
+  recovery-key transitions, and retained device history. Restore and backup
+  verification use the carried chain for Keep state and sample decryption
+  instead of an empty local checkpoint, so a later-enrolled signer survives
+  machine loss. After a successful CLI restore, the verified chain seeds a
+  fresh `FileKeepHeadStore` (and index checkpoint); a non-empty store must be an
+  exact prefix, and a divergent chain fails closed. Signed history proves
+  authorization, not freshness: a manifest cannot prove it is the newest
+  generation.
 - Phase 5 recovery-only Keep access (#71): `keep recover --keyring-out` opens a
   signer-free recovery session that loads the vault pins, local replica, and
   Keep head/index checkpoints and fully verifies the retained head chain,

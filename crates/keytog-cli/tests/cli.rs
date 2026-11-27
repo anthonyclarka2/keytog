@@ -3318,3 +3318,90 @@ fn space_session_store_corruption_fails_closed() {
     assert_eq!(code(&output), 2, "{}", stderr(&output));
     assert_eq!(fs::read(&store).expect("store"), b"{not json");
 }
+
+#[test]
+fn restore_seeds_a_fresh_keep_head_checkpoint() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let payload = dir.path().join("keep-history-payload.json");
+    write_private_payload(
+        &payload,
+        br#"{"$type":"dev.keytog.note","text":"restored history"}"#,
+    );
+    let write = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&write), 0, "{}", stderr(&write));
+    let write_report: serde_json::Value =
+        serde_json::from_str(&stdout(&write)).expect("write report");
+    let rkey = write_report["itemRkey"]
+        .as_str()
+        .expect("item rkey")
+        .to_string();
+
+    let backup = dir.path().join("history-backup");
+    let manifest = dir.path().join("history-manifest.json");
+    let evidence = dir.path().join("history-evidence.json");
+    backup_create_with_evidence(&vault, &signer, &backup, &manifest, &evidence);
+
+    let fresh = dir.path().join("fresh-machine");
+    fs::create_dir_all(&fresh).expect("fresh machine dir");
+    let checkpoint = fresh.join("keep.head.jsonl");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&vault).expect("vault")).expect("vault json");
+    config["anchorPath"] = serde_json::json!(fresh.join("anchors.jsonl"));
+    config["castleCheckpointPath"] = serde_json::json!(fresh.join("castle.jsonl"));
+    config["keepCheckpointPath"] = serde_json::json!(checkpoint);
+    config["keepIndexPath"] = serde_json::json!(fresh.join("keep.index.jsonl"));
+    write_private_json(&vault, &config);
+
+    let restored = dir.path().join("restored-replica");
+    let restore = run(
+        &vault,
+        &signer,
+        &[
+            "restore",
+            "--manifest",
+            manifest.to_str().expect("path"),
+            "--source",
+            backup.to_str().expect("path"),
+            "--dest",
+            restored.to_str().expect("path"),
+            "--evidence",
+            evidence.to_str().expect("path"),
+            "--confirm",
+            &format!("restore {}", manifest.display()),
+        ],
+    );
+    assert_eq!(code(&restore), 0, "{}", stderr(&restore));
+    let seeded = fs::read_to_string(&checkpoint).expect("seeded checkpoint");
+    assert_eq!(seeded.lines().count(), 1, "{seeded}");
+
+    config["replicaPath"] = serde_json::json!(restored);
+    write_private_json(&vault, &config);
+    let output = dir.path().join("restored-output.bin");
+    let read = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "read",
+            "--rkey",
+            &rkey,
+            "--output",
+            output.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&read), 0, "{}", stderr(&read));
+    assert_eq!(
+        fs::read(&output).expect("output"),
+        fs::read(&payload).expect("payload")
+    );
+}
