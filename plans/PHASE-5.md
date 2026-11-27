@@ -550,7 +550,7 @@ All commands accept `--vault <path>` (required when stdin is not a TTY; interact
 | --- | --- |
 | Vault | `vault init` (creates pins, TAK/Publisher/device keys, recovery shares, vault file), `doctor`, `status`, `vault checkpoint --zone town\|castle\|keep` (explicit anchor/head/index checkpoint; caller-chosen cadence) |
 | Town | `town publish --payload-file`, `town verify`, `town list` (cursor-capped) |
-| Castle | `castle write` (requires `--recipient <member_id>` for default mousehole or `--whole-castle`), `castle add-member`, `castle add-device`, `castle revoke-member`, `castle revoke-device`, `castle rotate`, `castle grant`, `castle verify`, `castle list`, `castle read` |
+| Castle | `castle write` (requires `--recipient <member_id>` for default mousehole or `--whole-castle`), `castle add-member`, `castle add-device`, `castle revoke-member`, `castle revoke-device`, `castle rotate`, `castle grant`, `castle verify`, `castle list`, `castle read`. `castle read` resolves each grant's historical PUK generation through the verified rotation chain before opening a mousehole item. |
 | Keep | `keep write` (via `KeepSessionExecutor` / `put_index`), `keep add-device`, `keep revoke-device`, `keep rotate`, `keep verify`, `keep list`, `keep read`, `keep recover` (exact-`k` subset picker), `keep rebuild-index`, `keep shred` (typed phrase) |
 | Sync/backup | `backup create`, `backup verify`, `restore` (fresh dest only), `restore drill` (isolated source-loss simulation + restore + verifier + generation-bound HMAC sample compare), `space create`, `space policy`, `space members`, `space delete`, `sync` |
 

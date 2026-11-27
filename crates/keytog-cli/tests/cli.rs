@@ -2631,3 +2631,110 @@ fn recipient_only_write_preflights_dek_output_before_committing() {
         "a preflight failure must not commit the item"
     );
 }
+
+#[test]
+fn recipient_only_item_survives_member_puk_rotation() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let signer_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&signer).expect("signer")).expect("json");
+    let member = signer_json["castleMemberId"]
+        .as_str()
+        .expect("member")
+        .to_string();
+
+    let signing_seed = dir.path().join("device-signing.seed");
+    let wrap_seed = dir.path().join("device-wrap.seed");
+    fs::write(
+        &signing_seed,
+        b"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=\n",
+    )
+    .expect("signing seed");
+    fs::write(
+        &wrap_seed,
+        b"CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo=\n",
+    )
+    .expect("wrap seed");
+    fs::set_permissions(&signing_seed, fs::Permissions::from_mode(0o600)).expect("chmod");
+    fs::set_permissions(&wrap_seed, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let device = keytog_core::castle::CastleId::generate()
+        .expect("device id")
+        .to_text();
+    let added = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "add-device",
+            "--member",
+            &member,
+            "--device",
+            &device,
+            "--device-signing-key-file",
+            signing_seed.to_str().expect("path"),
+            "--device-wrap-key-file",
+            wrap_seed.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&added), 0, "{}", stderr(&added));
+
+    let payload = dir.path().join("payload.json");
+    write_private_payload(
+        &payload,
+        br#"{"$type":"dev.keytog.note","text":"historical-recipient"}"#,
+    );
+    let write = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--recipient",
+            &member,
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&write), 0, "{}", stderr(&write));
+    let list = run(&vault, &signer, &["castle", "list"]);
+    let listed: serde_json::Value = serde_json::from_str(&stdout(&list)).expect("json");
+    let rkey = listed["items"][0]["rkey"]
+        .as_str()
+        .expect("rkey")
+        .to_string();
+
+    let revoked = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "revoke-device",
+            "--member",
+            &member,
+            "--device",
+            &device,
+            "--confirm",
+            &format!("revoke castle device {device}"),
+        ],
+    );
+    assert_eq!(code(&revoked), 0, "{}", stderr(&revoked));
+
+    let output = dir.path().join("out.json");
+    let read = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "read",
+            "--rkey",
+            &rkey,
+            "--output",
+            output.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&read), 0, "{}", stderr(&read));
+    assert_eq!(
+        fs::read(&output).expect("output"),
+        fs::read(&payload).expect("payload")
+    );
+}

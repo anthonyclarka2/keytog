@@ -1016,7 +1016,24 @@ async fn open_item_dek(
     for grant in state.grants().iter().filter(|grant| {
         grant.object_id() == item.object_id() && grant.member_id() == key_source.member_id
     }) {
-        match item.open_mousehole_verified(trust_pin, head, grant, key_source.puk) {
+        // The grant names the recipient PUK generation at grant time. Resolve
+        // that historical PUK through the verified rotation chain instead of
+        // trying only the member's current PUK.
+        let puk = match keytog_core::castle::resolve_puk(
+            trust_pin,
+            head,
+            state.rotations(),
+            key_source.member_id,
+            key_source.puk,
+            grant.puk_id(),
+        ) {
+            Ok(puk) => puk,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            }
+        };
+        match item.open_mousehole_verified(trust_pin, head, grant, &puk) {
             Ok(dek) => return Ok(dek),
             Err(error) => last_error = Some(error),
         }
