@@ -13,6 +13,7 @@ use keytog_core::container::{
 };
 use keytog_core::keys::{EpochKey, ObjectDek};
 use serde::Serialize;
+use zeroize::Zeroizing;
 
 use crate::cli::{CastleCommand, CastleWriteArgs};
 use crate::commands::{
@@ -230,7 +231,7 @@ async fn write(
         )
         .await?;
         if let Some(path) = &args.dek_out {
-            let bytes = crate::vault::encode_base64(dek.expose_secret());
+            let bytes = Zeroizing::new(crate::vault::encode_base64(dek.expose_secret()));
             crate::vault::write_new_owner_only(path, bytes.as_bytes(), "object DEK")?;
         }
         print_json(&WriteReport {
@@ -648,30 +649,35 @@ async fn read(
 
 fn read_object_dek(path: &std::path::Path) -> Result<ObjectDek, CliError> {
     let seed = read_seed_bytes(path, "object DEK")?;
-    Ok(ObjectDek::from_bytes(seed))
+    Ok(ObjectDek::from_bytes(*seed))
 }
 
 fn jitter() -> Result<JitterPolicy, CliError> {
     Ok(JitterPolicy::new(1, 5)?)
 }
 
-fn read_seed_bytes(path: &std::path::Path, label: &str) -> Result<[u8; 32], CliError> {
+fn read_seed_bytes(path: &std::path::Path, label: &str) -> Result<Zeroizing<[u8; 32]>, CliError> {
     let text = crate::vault::read_secret_text(path, label)?;
-    let decoded = data_encoding::BASE64
-        .decode(text.as_bytes())
-        .map_err(|_| CliError::config(format!("{label} is not base64")))?;
-    decoded
-        .try_into()
-        .map_err(|_| CliError::config(format!("{label} must be 32 bytes")))
+    let decoded = Zeroizing::new(
+        data_encoding::BASE64
+            .decode(text.as_bytes())
+            .map_err(|_| CliError::config(format!("{label} is not base64")))?,
+    );
+    if decoded.len() != 32 {
+        return Err(CliError::config(format!("{label} must be 32 bytes")));
+    }
+    let mut seed = Zeroizing::new([0u8; 32]);
+    seed.copy_from_slice(&decoded);
+    Ok(seed)
 }
 
 fn read_seed_key(path: &std::path::Path) -> Result<DeviceSigningKey, CliError> {
-    DeviceSigningKey::from_seed(&read_seed_bytes(path, "device signing key")?)
+    DeviceSigningKey::from_seed(&*read_seed_bytes(path, "device signing key")?)
         .map_err(|_| CliError::config("invalid device signing key"))
 }
 
 fn read_seed_wrap_key(path: &std::path::Path) -> Result<DeviceWrapKey, CliError> {
-    Ok(DeviceWrapKey::from_seed(&read_seed_bytes(
+    Ok(DeviceWrapKey::from_seed(&*read_seed_bytes(
         path,
         "device wrap key",
     )?))

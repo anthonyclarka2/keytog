@@ -364,11 +364,16 @@ async fn connect(
     let access = read_token(oauth.access_token_file.as_deref(), "OAuth access token")?;
     let refresh = read_token(oauth.refresh_token_file.as_deref(), "OAuth refresh token")?;
     let dpop_seed = read_token(oauth.dpop_key_file.as_deref(), "DPoP key")?;
-    let seed: [u8; 32] = data_encoding::BASE64
-        .decode(dpop_seed.as_bytes())
-        .map_err(|_| CliError::config("DPoP key is not base64"))?
-        .try_into()
-        .map_err(|_| CliError::config("DPoP key must be 32 bytes"))?;
+    let decoded = Zeroizing::new(
+        data_encoding::BASE64
+            .decode(dpop_seed.as_bytes())
+            .map_err(|_| CliError::config("DPoP key is not base64"))?,
+    );
+    if decoded.len() != 32 {
+        return Err(CliError::config("DPoP key must be 32 bytes"));
+    }
+    let mut seed = Zeroizing::new([0u8; 32]);
+    seed.copy_from_slice(&decoded);
     let dpop = DpopKey::from_seed(&seed)?;
     let token_endpoint = oauth
         .token_endpoint

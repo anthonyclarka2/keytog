@@ -528,6 +528,8 @@ and validate the opened descriptor and directory. Write privately from creation,
 verify complete contents before atomic no-clobber publication, and prevent
 partial final files on failure. Never emit decrypted private content, shares,
 private keys, or sample fingerprints via normal stdout, stderr, or JSON reports.
+Keep signer seeds, Castle object DEKs, DPoP seeds, and recovery-share
+serialization in zeroizing buffers across generation, decoding, and error exits.
 `vault init` durably stages keys and shares before publishing config; interruption
 must leave a recoverable set or no active config. Dry runs, reads and failed
 verification must leave production freshness state unchanged.

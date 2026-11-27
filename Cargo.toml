@@ -48,7 +48,7 @@ unsigned-varint = { version = "0.8.0", features = ["std"] }
 wiremock = "0.6.5"
 vsss-rs = { version = "6.0.1", default-features = false, features = ["std", "zeroize", "random-participant-ids"] }
 x-wing = { version = "0.1.1", features = ["zeroize"] }
-zeroize = { version = "1.9.0", features = ["derive"] }
+zeroize = { version = "1.9.0", features = ["derive", "serde"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
