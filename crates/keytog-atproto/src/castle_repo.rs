@@ -16,9 +16,9 @@ use keytog_core::castle::{
     DeviceEnvelope, GRANT_TYPE, Grant, PUK_ROTATION_TYPE, Puk, PukRotation, SINGLETON_RKEY,
     resolve_epoch,
 };
-use keytog_core::container::{ObjectContext, ObjectId, ZoneId, open_object};
+use keytog_core::container::{ContainerError, ObjectContext, ObjectId, ZoneId, open_object};
 use keytog_core::datamodel;
-use keytog_core::keys::EpochKey;
+use keytog_core::keys::{EpochKey, ObjectDek};
 use keytog_core::town::TownTrustPin;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -901,20 +901,60 @@ impl CastleRepository {
         )?;
         item.verify(trust_pin, &head)?;
         let chunks = load_blob_chunks(adapter, &item, limits).await?;
-        let dek = open_item_dek(trust_pin, &head, state, key_source, &item).await?;
-        let context = ObjectContext {
-            vault_id: trust_pin.vault_id(),
-            zone_id: ZoneId::Castle,
-            epoch: item.epoch(),
-            object_id: ObjectId::new(*item.object_id().as_bytes()),
-        };
-        let plaintext = open_object(&chunks, &dek, &context)?;
+        let deks = open_item_deks(trust_pin, &head, state, key_source, &item)?;
+        let mut last_error = None;
+        let mut plaintext = None;
+        for dek in deks {
+            match open_item_with_dek(trust_pin, &item, &chunks, &dek) {
+                Ok(opened) => {
+                    plaintext = Some(opened);
+                    break;
+                }
+                Err(error @ StorageError::Container(ContainerError::Authentication)) => {
+                    last_error = Some(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let plaintext = plaintext.ok_or_else(|| {
+            last_error.unwrap_or(StorageError::Container(ContainerError::Authentication))
+        })?;
         let (header, content) = CastlePayloadHeader::decode(&plaintext)?;
         Ok(CastleObject {
             item,
             header,
             content: Zeroizing::new(content.to_vec()),
         })
+    }
+
+    /// Verifies that a DEK decrypts one item's payload.
+    ///
+    /// This loads and checks every blob named by the citem, then runs the same
+    /// AEAD open path as [`Self::load_object`] with the item's vault ID,
+    /// creation epoch, and object ID. It does not need a recipient PUK or grant,
+    /// so callers can reject a mismatched DEK before publishing one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::NotFound`] for a missing blob,
+    /// [`StorageError::CidMismatch`] or [`StorageError::SizeMismatch`] for bad
+    /// blob bytes, [`StorageError::ResourceLimit`] past the object cap,
+    /// [`StorageError::Castle`] for an invalid item, and
+    /// [`StorageError::Container`] for a bad frame or an authentication failure.
+    pub async fn verify_item_dek<A: StorageAdapter>(
+        adapter: &A,
+        trust_pin: &TownTrustPin,
+        state: &CastleState,
+        item: &Citem,
+        dek: &ObjectDek,
+        limits: &CastleLoadLimits,
+    ) -> Result<(), StorageError> {
+        limits.validate()?;
+        let head = state.head.verified(trust_pin)?;
+        item.verify(trust_pin, &head)?;
+        let chunks = load_blob_chunks(adapter, item, limits).await?;
+        open_item_with_dek(trust_pin, item, &chunks, dek)?;
+        Ok(())
     }
 
     async fn load_records<T: DeserializeOwned>(
@@ -990,13 +1030,13 @@ async fn load_blob_chunks<A: StorageAdapter>(
     Ok(chunks)
 }
 
-async fn open_item_dek(
+fn open_item_deks(
     trust_pin: &TownTrustPin,
     head: &keytog_core::castle::VerifiedCastleHead<'_>,
     state: &CastleState,
     key_source: &CastleKeySource<'_>,
     item: &Citem,
-) -> Result<keytog_core::keys::ObjectDek, StorageError> {
+) -> Result<Vec<ObjectDek>, StorageError> {
     if item.wrapped_dek().is_some() {
         let epoch_key = if item.epoch() == state.head().epoch() {
             EpochKey::from_bytes(item.epoch(), *key_source.epoch_key.expose_secret())
@@ -1009,13 +1049,23 @@ async fn open_item_dek(
                 item.epoch(),
             )?
         };
-        return Ok(item.open_verified(trust_pin, head, &epoch_key)?);
+        return Ok(vec![item.open_verified(trust_pin, head, &epoch_key)?]);
     }
 
+    let mut grants: Vec<&Grant> = state
+        .grants()
+        .iter()
+        .filter(|grant| {
+            grant.object_id() == item.object_id()
+                && grant.epoch() == item.epoch()
+                && grant.member_id() == key_source.member_id
+        })
+        .collect();
+    // Try candidates in a stable order instead of trusting adapter order.
+    grants.sort_by_key(|grant| grant.rkey());
+    let mut deks = Vec::new();
     let mut last_error = None;
-    for grant in state.grants().iter().filter(|grant| {
-        grant.object_id() == item.object_id() && grant.member_id() == key_source.member_id
-    }) {
+    for grant in grants {
         // The grant names the recipient PUK generation at grant time. Resolve
         // that historical PUK through the verified rotation chain instead of
         // trying only the member's current PUK.
@@ -1034,14 +1084,34 @@ async fn open_item_dek(
             }
         };
         match item.open_mousehole_verified(trust_pin, head, grant, &puk) {
-            Ok(dek) => return Ok(dek),
+            Ok(dek) => deks.push(dek),
             Err(error) => last_error = Some(error),
         }
     }
-    if let Some(error) = last_error {
-        return Err(error.into());
+    if !deks.is_empty() {
+        return Ok(deks);
     }
-    Err(keytog_core::castle::CastleError::NotGranted.into())
+    if let Some(error) = last_error {
+        return Err(StorageError::Castle(error));
+    }
+    Err(StorageError::Castle(
+        keytog_core::castle::CastleError::NotGranted,
+    ))
+}
+
+fn open_item_with_dek(
+    trust_pin: &TownTrustPin,
+    item: &Citem,
+    chunks: &[Vec<u8>],
+    dek: &ObjectDek,
+) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+    let context = ObjectContext {
+        vault_id: trust_pin.vault_id(),
+        zone_id: ZoneId::Castle,
+        epoch: item.epoch(),
+        object_id: ObjectId::new(*item.object_id().as_bytes()),
+    };
+    Ok(open_object(chunks, dek, &context)?)
 }
 
 async fn create_castle_record<A, T>(
