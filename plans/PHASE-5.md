@@ -642,7 +642,13 @@ The item and grant publish in one revision-CAS batch, so a failure cannot leave
 a committed item without its grant. The optional `--dek-out` path is preflighted
 before any upload and written before the batch; if the batch then fails, the
 error names the written DEK file so the operator can remove or retain it.
-`castle grant` re-opens the target citem with the supplied DEK before sealing:
+Recipient-only uploads use the fixed-attempt MIME gate with the same per-chunk
+`JitterPacing` over `JitterPolicy` and the same delay seam as the whole-Castle
+session. Every configured attempt seals and uploads every chunk with fresh
+nonces, the write report uses the observed `upload_blob` count
+(`paddedChunks * MIME_ATTEMPTS`), and dry-run performs the chunk/count planning
+without uploading or writing records. `castle grant` re-opens the target citem
+with the supplied DEK before sealing:
 every referenced blob is read and checked, and the chunk AAD binds the item's
 vault ID, creation epoch, and object ID. A wrong or foreign DEK, a missing,
 altered, or truncated blob, or a context mismatch fails before any grant is

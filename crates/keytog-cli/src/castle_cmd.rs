@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 
 use keytog_atproto::{
     CastleExistingObject, CastleKeySource, CastleLoadLimits, CastleRealObject, CastleRepository,
-    CastleSessionExecutor, CastleUpdate, SessionDelay, StorageAdapter, TokioSessionDelay,
+    CastleSessionExecutor, CastleUpdate, SessionDelay, StorageAdapter, StorageError,
+    TokioSessionDelay,
 };
 use keytog_core::castle::{
     CastleCadence, CastleDevice, CastleError, CastleId, CastleMember, CastlePayloadHeader,
@@ -15,6 +16,7 @@ use keytog_core::container::{
 };
 use keytog_core::enrollment::{EnrollmentBinding, EnrollmentZone};
 use keytog_core::keys::{EpochKey, ObjectDek, XWingPublicKey};
+use keytog_core::wire::BlobRef;
 use serde::Serialize;
 use zeroize::Zeroizing;
 
@@ -187,18 +189,15 @@ async fn write(
             epoch: state.head().epoch(),
             object_id: ObjectId::new(*object_id.as_bytes()),
         };
-        let sealing_plaintext = plaintext.clone();
-        let sealing_dek = ObjectDek::from_bytes(*dek.expose_secret());
-        let sealing_context = context;
-        let blobs = keytog_atproto::store_object_with_fixed_mime_attempts(
-            &session.adapter,
-            move || {
-                let sealed = seal_object(&sealing_plaintext, &sealing_dek, &sealing_context)?;
-                Ok(sealed.chunks().to_vec())
-            },
-            MIME_ATTEMPTS,
-        )
-        .await?;
+        let padded = usize::try_from(padded_chunk_count(chunk_count_for_len(
+            u64::try_from(plaintext.len()).map_err(|_| CliError::internal("payload too large"))?,
+        )?)?)
+        .map_err(|_| CliError::internal("Castle chunk budget"))?;
+        let planned_uploads = padded
+            .checked_mul(MIME_ATTEMPTS)
+            .ok_or_else(|| CliError::internal("Castle upload budget"))?;
+        let delay = TokioSessionDelay;
+        let jitter = jitter()?;
         if dry_run {
             return print_json(&WriteReport {
                 object_id: object_id.to_text(),
@@ -210,13 +209,26 @@ async fn write(
                 dry_run,
             });
         }
-        let delay = TokioSessionDelay;
+        let pacer = keytog_atproto::mime::JitterPacing {
+            delay: &delay,
+            jitter: &jitter,
+        };
+        let (blobs, uploads) = upload_recipient_object(
+            &session.adapter,
+            &plaintext,
+            &dek,
+            &context,
+            padded,
+            MIME_ATTEMPTS,
+            &pacer,
+        )
+        .await?;
+        debug_assert_eq!(
+            uploads, planned_uploads,
+            "recipient-only upload count must match the planned chunks and attempts"
+        );
         delay
-            .delay(
-                jitter()?
-                    .sample()
-                    .map_err(|_| CliError::internal("jitter"))?,
-            )
+            .delay(jitter.sample().map_err(|_| CliError::internal("jitter"))?)
             .await;
         let item =
             Citem::seal_mousehole(&session.town_pin, &head, &session.device, object_id, blobs)?;
@@ -245,12 +257,36 @@ async fn write(
             object_id: object_id.to_text(),
             item_rkey: Some(item.rkey().to_text()),
             grant_rkey: Some(grant.rkey().to_text()),
-            uploads: MIME_ATTEMPTS,
+            uploads,
             records: 2,
             sharing: "recipient-only",
             dry_run,
         })
     }
+}
+
+async fn upload_recipient_object<A: StorageAdapter>(
+    adapter: &A,
+    plaintext: &[u8],
+    dek: &ObjectDek,
+    context: &ObjectContext,
+    padded: usize,
+    attempts: usize,
+    pacer: &keytog_atproto::mime::JitterPacing<'_>,
+) -> Result<(Vec<BlobRef>, usize), StorageError> {
+    keytog_atproto::mime::store_object_with_fixed_mime_attempts_paced(
+        adapter,
+        || {
+            let sealed = seal_object(plaintext, dek, context)?;
+            if sealed.chunks().len() != padded {
+                return Err(StorageError::CadenceUnsatisfiable);
+            }
+            Ok(sealed.chunks().to_vec())
+        },
+        attempts,
+        pacer,
+    )
+    .await
 }
 
 fn recipient_commit_error(
@@ -818,4 +854,78 @@ fn read_seed_bytes(path: &std::path::Path, label: &str) -> Result<Zeroizing<[u8;
     let mut seed = Zeroizing::new([0u8; 32]);
     seed.copy_from_slice(&decoded);
     Ok(seed)
+}
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use keytog_atproto::MemoryAdapter;
+    use keytog_core::container::VaultId;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct RecordingDelay(Mutex<Vec<u64>>);
+
+    impl RecordingDelay {
+        fn delays(&self) -> Vec<u64> {
+            self.0
+                .lock()
+                .map(|delays| delays.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    #[async_trait]
+    impl SessionDelay for RecordingDelay {
+        async fn delay(&self, milliseconds: u64) {
+            if let Ok(mut delays) = self.0.lock() {
+                delays.push(milliseconds);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn recipient_upload_paces_every_chunk_and_reports_observed_count() {
+        let adapter =
+            MemoryAdapter::new("did:plc:abcdefghijklmnopqrstuvwx").expect("memory adapter");
+        let dek = ObjectDek::from_bytes([0x42; 32]);
+        let context = ObjectContext {
+            vault_id: VaultId::new([0x11; 16]),
+            zone_id: ZoneId::Castle,
+            epoch: 1,
+            object_id: ObjectId::new([0x22; 16]),
+        };
+        let plaintext = vec![0x42; 1_100_000];
+        let padded = usize::try_from(
+            padded_chunk_count(
+                chunk_count_for_len(u64::try_from(plaintext.len()).expect("length"))
+                    .expect("chunks"),
+            )
+            .expect("padding"),
+        )
+        .expect("chunk count");
+        assert_eq!(padded, 2);
+        let delay = RecordingDelay::default();
+        let jitter = JitterPolicy::new(7, 7).expect("jitter");
+        let pacer = keytog_atproto::mime::JitterPacing {
+            delay: &delay,
+            jitter: &jitter,
+        };
+        let (blobs, uploads) = upload_recipient_object(
+            &adapter,
+            &plaintext,
+            &dek,
+            &context,
+            padded,
+            MIME_ATTEMPTS,
+            &pacer,
+        )
+        .await
+        .expect("recipient upload");
+        assert_eq!(delay.delays(), vec![7, 7, 7, 7]);
+        assert_eq!(uploads, 4);
+        assert_eq!(blobs.len(), 2);
+    }
 }

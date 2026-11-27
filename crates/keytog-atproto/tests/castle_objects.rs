@@ -656,49 +656,70 @@ async fn mousehole_read_tries_every_grant_until_the_payload_opens() {
     .expect("state");
     let checked = state.require_checked().expect("checked");
     let object_id = CastleId::from_bytes([0x7c; 16]);
-    let correct_dek = ObjectDek::from_bytes([0x0c; 32]);
-    let wrong_dek = ObjectDek::from_bytes([0x0d; 32]);
-    let sealed = seal_payload(
-        &CastlePayloadHeader::from_unix(1_700_000_000, "file").expect("header"),
-        b"second grant wins",
-        &correct_dek,
-        &context(&fixture, object_id, 1),
-    );
+    let header = CastlePayloadHeader::from_unix(1_700_000_000, "file").expect("header");
+    let placeholder_dek = ObjectDek::from_bytes([0x0c; 32]);
+    let preliminary = Citem::seal_mousehole(
+        &fixture.pin,
+        &fixture.head.verified(&fixture.pin).expect("head"),
+        &fixture.signing,
+        object_id,
+        upload_chunks(
+            &open.adapter,
+            &seal_payload(
+                &header,
+                b"grant-order placeholder",
+                &placeholder_dek,
+                &context(&fixture, object_id, 1),
+            ),
+        )
+        .await,
+    )
+    .expect("preliminary item");
+    let grant_a_dek = ObjectDek::from_bytes([0x0d; 32]);
+    let grant_b_dek = ObjectDek::from_bytes([0x0e; 32]);
+    let grant_a = Grant::seal(
+        &fixture.pin,
+        &fixture.head.verified(&fixture.pin).expect("head"),
+        &fixture.signing,
+        &preliminary,
+        fixture.principal.member_id(),
+        &grant_a_dek,
+    )
+    .expect("grant a");
+    let grant_b = Grant::seal(
+        &fixture.pin,
+        &fixture.head.verified(&fixture.pin).expect("head"),
+        &fixture.signing,
+        &preliminary,
+        fixture.principal.member_id(),
+        &grant_b_dek,
+    )
+    .expect("grant b");
+    let (wrong, correct, correct_dek) = if grant_a.rkey() < grant_b.rkey() {
+        (grant_a, grant_b, grant_b_dek)
+    } else {
+        (grant_b, grant_a, grant_a_dek)
+    };
     let item = Citem::seal_mousehole(
         &fixture.pin,
         &fixture.head.verified(&fixture.pin).expect("head"),
         &fixture.signing,
         object_id,
-        upload_chunks(&open.adapter, &sealed).await,
+        upload_chunks(
+            &open.adapter,
+            &seal_payload(
+                &header,
+                b"second grant wins",
+                &correct_dek,
+                &context(&fixture, object_id, 1),
+            ),
+        )
+        .await,
     )
     .expect("item");
     CastleRepository::append_item(&open.adapter, &fixture.pin, &checked, &item)
         .await
         .expect("append item");
-
-    let correct = Grant::seal(
-        &fixture.pin,
-        &fixture.head.verified(&fixture.pin).expect("head"),
-        &fixture.signing,
-        &item,
-        fixture.principal.member_id(),
-        &correct_dek,
-    )
-    .expect("correct grant");
-    let wrong = (0..64)
-        .find_map(|_| {
-            let candidate = Grant::seal(
-                &fixture.pin,
-                &fixture.head.verified(&fixture.pin).expect("head"),
-                &fixture.signing,
-                &item,
-                fixture.principal.member_id(),
-                &wrong_dek,
-            )
-            .expect("wrong grant");
-            (candidate.rkey() < correct.rkey()).then_some(candidate)
-        })
-        .expect("find an earlier wrong grant");
     CastleRepository::append_grant(&open.adapter, &fixture.pin, &checked, &item, &wrong)
         .await
         .expect("append wrong grant");
@@ -715,8 +736,10 @@ async fn mousehole_read_tries_every_grant_until_the_payload_opens() {
     .await
     .expect("state");
     assert_eq!(state.grants().len(), 2);
+    let mut ordered: Vec<&Grant> = state.grants().iter().collect();
+    ordered.sort_by_key(|grant| grant.rkey());
     assert_eq!(
-        state.grants()[0].rkey(),
+        ordered[0].rkey(),
         wrong.rkey(),
         "the wrong grant must be tried first"
     );

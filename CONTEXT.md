@@ -567,6 +567,18 @@ chunked authenticated containers).
   grant and read verification decrypt the full payload, and candidate work is
   bounded by `CastleLoadLimits.max_grants`; DEKs remain in memory only for the
   operation and are zeroized on drop.
+- Phase 5 Castle recipient-only upload pacing and accounting (#70): the
+  recipient-only path computes the natural padded chunk count, plans
+  `chunks * MIME_ATTEMPTS`, and uploads through
+  `store_object_with_fixed_mime_attempts_paced` with `JitterPacing` over the
+  same `JitterPolicy` and `TokioSessionDelay` used by the whole-Castle session.
+  Every fixed attempt seals and uploads every chunk with fresh nonces; the
+  report uses the helper's observed `upload_blob` count, and dry-run returns
+  before uploading or writing records. Residual: pacing adds noise to upload
+  and citem-write timing, not session existence; recipient-only payloads remain
+  limited by the protected payload cap and each upload is one full 1 MiB chunk.
+  The regression test adds the workspace `async-trait` crate as a dev-only
+  dependency for a recording `SessionDelay`; no production dependency was added.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key

@@ -1921,6 +1921,8 @@ fn recipient_only_write_and_grant_round_trip() {
         br#"{"$type":"dev.keytog.note","text":"recipient"}"#,
     );
     let dek = dir.path().join("dek");
+    let blobs_dir = dir.path().join("replica/blobs");
+    let before_blobs = fs::read_dir(&blobs_dir).expect("blob dir").count();
     let write = run(
         &vault,
         &signer,
@@ -1936,6 +1938,15 @@ fn recipient_only_write_and_grant_round_trip() {
         ],
     );
     assert_eq!(code(&write), 0, "{}", stderr(&write));
+    let write_report: serde_json::Value =
+        serde_json::from_str(&stdout(&write)).expect("write report");
+    assert_eq!(write_report["uploads"], 2);
+    assert_eq!(write_report["records"], 2);
+    assert_eq!(
+        fs::read_dir(&blobs_dir).expect("blob dir").count(),
+        before_blobs + 2,
+        "one chunk is uploaded once per fixed MIME attempt"
+    );
     let list = run(&vault, &signer, &["castle", "list"]);
     assert_eq!(code(&list), 0);
     let listed: serde_json::Value = serde_json::from_str(&stdout(&list)).expect("json");
@@ -2118,6 +2129,112 @@ fn castle_grant_verifies_the_dek_belongs_to_the_item() {
         fs::read(&output).expect("output"),
         fs::read(&payload_a).expect("payload a")
     );
+}
+
+#[test]
+fn recipient_only_write_reports_multi_chunk_uploads_and_dry_run_uploads_nothing() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let signer_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&signer).expect("signer")).expect("json");
+    let member = signer_json["castleMemberId"]
+        .as_str()
+        .expect("member")
+        .to_string();
+    let payload = dir.path().join("large-payload.bin");
+    write_private_payload(&payload, &vec![0x42; 1_048_550]);
+
+    let blobs_dir = dir.path().join("replica/blobs");
+    let citems_dir = dir.path().join("replica/records/dev.keytog.citem");
+    let grants_dir = dir.path().join("replica/records/dev.keytog.grant");
+    let entry_count = |path: &std::path::Path| -> usize {
+        match fs::read_dir(path) {
+            Ok(entries) => entries.count(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => panic!("read {}: {error}", path.display()),
+        }
+    };
+    let before_blobs = entry_count(&blobs_dir);
+    let before_citems = entry_count(&citems_dir);
+    let before_grants = entry_count(&grants_dir);
+
+    let write = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--recipient",
+            &member,
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&write), 0, "{}", stderr(&write));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&write)).expect("write report");
+    assert_eq!(report["uploads"], 4);
+    assert_eq!(report["records"], 2);
+    assert_eq!(
+        entry_count(&blobs_dir),
+        before_blobs + 4,
+        "two chunks are uploaded once per fixed MIME attempt"
+    );
+    assert_eq!(entry_count(&citems_dir), before_citems + 1);
+    assert_eq!(entry_count(&grants_dir), before_grants + 1);
+}
+
+#[test]
+fn recipient_only_dry_run_uploads_nothing() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let signer_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&signer).expect("signer")).expect("json");
+    let member = signer_json["castleMemberId"]
+        .as_str()
+        .expect("member")
+        .to_string();
+    let payload = dir.path().join("large-payload.bin");
+    write_private_payload(&payload, &vec![0x42; 1_048_550]);
+
+    let blobs_dir = dir.path().join("replica/blobs");
+    let citems_dir = dir.path().join("replica/records/dev.keytog.citem");
+    let grants_dir = dir.path().join("replica/records/dev.keytog.grant");
+    let entry_count = |path: &std::path::Path| -> usize {
+        match fs::read_dir(path) {
+            Ok(entries) => entries.count(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => panic!("read {}: {error}", path.display()),
+        }
+    };
+    let before_blobs = entry_count(&blobs_dir);
+    let before_citems = entry_count(&citems_dir);
+    let before_grants = entry_count(&grants_dir);
+
+    let dry_run = run(
+        &vault,
+        &signer,
+        &[
+            "--dry-run",
+            "castle",
+            "write",
+            "--recipient",
+            &member,
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&dry_run), 0, "{}", stderr(&dry_run));
+    let report: serde_json::Value =
+        serde_json::from_str(&stdout(&dry_run)).expect("dry-run report");
+    assert_eq!(report["uploads"], 0);
+    assert_eq!(report["records"], 0);
+    assert_eq!(
+        entry_count(&blobs_dir),
+        before_blobs,
+        "dry run uploaded a blob"
+    );
+    assert_eq!(entry_count(&citems_dir), before_citems);
+    assert_eq!(entry_count(&grants_dir), before_grants);
 }
 
 #[test]

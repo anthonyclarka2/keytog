@@ -558,6 +558,27 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct RecordingDelay(Mutex<Vec<u64>>);
+
+    impl RecordingDelay {
+        fn delays(&self) -> Vec<u64> {
+            self.0
+                .lock()
+                .map(|delays| delays.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    #[async_trait]
+    impl SessionDelay for RecordingDelay {
+        async fn delay(&self, milliseconds: u64) {
+            if let Ok(mut delays) = self.0.lock() {
+                delays.push(milliseconds);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn object_gate_reports_observed_uploads_and_paces_every_chunk() {
         let adapter = FakeAdapter::new(&[GENERIC_MIME; 6]);
@@ -570,6 +591,24 @@ mod tests {
         assert_eq!(observed, 6);
         assert_eq!(adapter.upload_count(), 6);
         assert_eq!(pacer.0.load(std::sync::atomic::Ordering::SeqCst), 6);
+    }
+
+    #[tokio::test]
+    async fn jitter_pacing_delays_every_chunk_upload_once() {
+        let adapter = FakeAdapter::new(&[GENERIC_MIME; 4]);
+        let delay = RecordingDelay::default();
+        let jitter = JitterPolicy::new(7, 7).expect("jitter");
+        let pacer = JitterPacing {
+            delay: &delay,
+            jitter: &jitter,
+        };
+        let (_, observed) =
+            store_object_with_fixed_mime_attempts_paced(&adapter, object_sealer(), 2, &pacer)
+                .await
+                .expect("gate");
+        assert_eq!(observed, 4);
+        assert_eq!(adapter.upload_count(), 4);
+        assert_eq!(delay.delays(), vec![7, 7, 7, 7]);
     }
 
     #[tokio::test]
