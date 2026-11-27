@@ -32,6 +32,15 @@
 //! Refreshes re-check that origin and reject a token response whose optional
 //! `iss` differs from the pin.
 //!
+//! # Login transitions
+//!
+//! [`oauth_login_begin`] fetches the issuer metadata, performs a PAR request
+//! with PKCE `S256`, a random callback state, `login_hint`, and the required
+//! `atproto`, Space, and blob scopes. It returns an authorization URL and an
+//! opaque pending value. [`oauth_login_complete`] validates the callback state
+//! and RFC 9207 `iss`, exchanges the code with the original verifier, and
+//! enforces the returned DID and scope set before returning [`PdsAuth`].
+//!
 //! # Nonce and refresh rules
 //!
 //! Every response to a request that carried a DPoP proof must include a
@@ -54,6 +63,7 @@
 //! caller's buffers are still cleared on drop. Error text is redacted for known
 //! tokens, stripped of control characters, and bounded.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -67,6 +77,7 @@ use reqwest::{Method, Url};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
@@ -83,6 +94,7 @@ const AS_METADATA_PATH: &str = "/.well-known/oauth-authorization-server";
 const DPOP_NONCE: &str = "DPoP-Nonce";
 const USE_DPOP_NONCE: &str = "use_dpop_nonce";
 const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
+const ATPROTO_SCOPE: &str = "atproto";
 const BLOB_SCOPE: &str = "blob:application/octet-stream";
 const TOKEN_RESPONSE_LIMIT_BYTES: usize = 64 * 1024;
 const AS_METADATA_LIMIT_BYTES: usize = 64 * 1024;
@@ -610,6 +622,7 @@ fn validate_session_store_metadata(metadata: &std::fs::Metadata) -> Result<(), S
 /// A validated authorization-server metadata document.
 struct AuthorizationServerMetadata {
     token_endpoint: Url,
+    authorization_endpoint: Option<Url>,
     pushed_authorization_request_endpoint: Option<Url>,
 }
 
@@ -664,13 +677,17 @@ async fn discover_authorization_server(
         &response.token_endpoint,
         "token endpoint is not bound to the authorization server issuer",
     )?;
-    if let Some(endpoint) = response.authorization_endpoint.as_deref() {
-        metadata_endpoint(
-            &issuer_url,
-            endpoint,
-            "authorization endpoint is not bound to the authorization server issuer",
-        )?;
-    }
+    let authorization_endpoint = response
+        .authorization_endpoint
+        .as_deref()
+        .map(|endpoint| {
+            metadata_endpoint(
+                &issuer_url,
+                endpoint,
+                "authorization endpoint is not bound to the authorization server issuer",
+            )
+        })
+        .transpose()?;
     let pushed_authorization_request_endpoint = response
         .pushed_authorization_request_endpoint
         .as_deref()
@@ -684,6 +701,7 @@ async fn discover_authorization_server(
         .transpose()?;
     Ok(AuthorizationServerMetadata {
         token_endpoint,
+        authorization_endpoint,
         pushed_authorization_request_endpoint,
     })
 }
@@ -1547,37 +1565,36 @@ struct DpopReply {
     body: Vec<u8>,
 }
 
-/// Configuration for the offline OAuth login helper.
+/// Configuration for the begin transition of the OAuth authorization flow.
 ///
-/// The caller supplies the authorization code that the browser leg would have
-/// delivered. `Debug` redacts the code.
+/// The caller supplies the authorization-server issuer, client metadata URL,
+/// redirect URI, expected DID, and requested Space scope. `Debug` omits secret
+/// material.
 pub struct OAuthLoginConfig {
     issuer: String,
     client_id: String,
     redirect_uri: String,
-    authorization_code: Zeroizing<String>,
     expected_did: String,
     space_scope: String,
     timeouts: PdsTimeouts,
 }
 
 impl OAuthLoginConfig {
-    /// Creates a login configuration.
+    /// Creates a begin configuration.
     ///
-    /// `issuer` is the pinned authorization-server issuer base URL. The login
-    /// helper fetches its metadata once and derives the PAR and token endpoints
-    /// from that document.
+    /// `issuer` is the pinned authorization-server issuer base URL. The begin
+    /// transition fetches its metadata once and derives the authorization, PAR,
+    /// and token endpoints from that document.
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::Config`] for an invalid issuer URL, an empty
-    /// client ID, redirect URI, code, DID, or space scope, or
-    /// [`StorageError::InvalidPath`] for a malformed DID.
+    /// Returns [`StorageError::Config`] for an invalid issuer URL, an empty or
+    /// oversized client ID or redirect URI, an empty or multi-token Space
+    /// scope, or [`StorageError::InvalidPath`] for a malformed DID.
     pub fn new(
         issuer: &str,
         client_id: &str,
         redirect_uri: &str,
-        authorization_code: impl Into<String>,
         expected_did: &str,
         space_scope: impl Into<String>,
     ) -> Result<Self, StorageError> {
@@ -1589,22 +1606,18 @@ impl OAuthLoginConfig {
             || redirect_uri.is_empty()
             || redirect_uri.len() > 2048
             || space_scope.is_empty()
+            || space_scope.split_whitespace().count() != 1
         {
             return Err(StorageError::Config("invalid OAuth login configuration"));
         }
-        let config = Self {
+        Ok(Self {
             issuer: issuer.trim_end_matches('/').to_string(),
             client_id: client_id.to_string(),
             redirect_uri: redirect_uri.to_string(),
-            authorization_code: Zeroizing::new(authorization_code.into()),
             expected_did: expected_did.to_string(),
             space_scope,
             timeouts: PdsTimeouts::default(),
-        };
-        if config.authorization_code.is_empty() {
-            return Err(StorageError::Config("invalid OAuth login configuration"));
-        }
-        Ok(config)
+        })
     }
 
     /// Sets custom connect and request timeouts.
@@ -1622,7 +1635,6 @@ impl fmt::Debug for OAuthLoginConfig {
             .field("issuer", &self.issuer)
             .field("client_id", &self.client_id)
             .field("redirect_uri", &self.redirect_uri)
-            .field("authorization_code", &"[redacted]")
             .field("expected_did", &self.expected_did)
             .field("space_scope", &self.space_scope)
             .field("timeouts", &self.timeouts)
@@ -1630,25 +1642,93 @@ impl fmt::Debug for OAuthLoginConfig {
     }
 }
 
-/// Runs the test-helper OAuth flow: fetches authorization-server metadata at
-/// `issuer`, then `/oauth/par` with PKCE `S256` and `/oauth/token` with
-/// `authorization_code` and the code verifier.
+/// The begin half of an OAuth authorization flow.
 ///
-/// Both requests carry a DPoP proof. The requested scopes are `space_scope`
-/// followed by the standalone `blob:application/octet-stream` scope. The token
-/// response must have `token_type` `DPoP`, `sub` equal to the expected DID, and
-/// an optional `iss` equal to the pinned issuer.
+/// The caller redirects the user to [`Self::authorization_url`] and retains the
+/// opaque pending value for [`oauth_login_complete`]. `Debug` does not render
+/// the authorization URL, which carries the PAR `request_uri`.
+pub struct OAuthLoginBegin {
+    authorization_url: String,
+    pending: OAuthLoginPending,
+}
+
+impl OAuthLoginBegin {
+    /// Returns the authorization URL containing `client_id` and `request_uri`.
+    #[must_use]
+    pub fn authorization_url(&self) -> &str {
+        &self.authorization_url
+    }
+
+    /// Splits the begin value into the URL and the opaque pending state.
+    #[must_use]
+    pub fn into_parts(self) -> (String, OAuthLoginPending) {
+        (self.authorization_url, self.pending)
+    }
+}
+
+impl fmt::Debug for OAuthLoginBegin {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OAuthLoginBegin")
+            .field("authorization_url", &"[redacted]")
+            .field("pending", &self.pending)
+            .finish()
+    }
+}
+
+/// Opaque state retained between PAR begin and callback completion.
+///
+/// The verifier, callback state, and AS nonce are zeroizing. `Debug` redacts
+/// them and the request scope.
+pub struct OAuthLoginPending {
+    issuer: String,
+    token_endpoint: String,
+    client_id: String,
+    redirect_uri: String,
+    expected_did: String,
+    verifier: Zeroizing<String>,
+    state: Zeroizing<String>,
+    requested_scope: Zeroizing<String>,
+    space_scope: Zeroizing<String>,
+    as_nonce: Option<Zeroizing<String>>,
+    timeouts: PdsTimeouts,
+}
+
+impl fmt::Debug for OAuthLoginPending {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OAuthLoginPending")
+            .field("issuer", &self.issuer)
+            .field("token_endpoint", &self.token_endpoint)
+            .field("client_id", &self.client_id)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("expected_did", &self.expected_did)
+            .field("verifier", &"[redacted]")
+            .field("state", &"[redacted]")
+            .field("requested_scope", &"[redacted]")
+            .field("space_scope", &"[redacted]")
+            .field("as_nonce", &self.as_nonce.as_ref().map(|_| "[redacted]"))
+            .field("timeouts", &self.timeouts)
+            .finish()
+    }
+}
+
+/// Starts the ATProto authorization flow via PAR.
+///
+/// The authorization-server metadata is fetched once, then a PAR request is
+/// sent with PKCE `S256`, a random callback state, `login_hint` set to the
+/// expected DID, and the required `atproto`, Space, and blob scopes. The
+/// returned authorization URL contains the PAR `request_uri` and `client_id`.
 ///
 /// # Errors
 ///
-/// Returns [`StorageError::Config`] for invalid URLs or metadata that does not
-/// bind its issuer and endpoints, [`StorageError::Auth`] for a missing
-/// `DPoP-Nonce`, a wrong `sub` or `iss`, or a non-DPoP token type, and
-/// XRPC/transport errors otherwise.
-pub async fn oauth_login(
+/// Returns [`StorageError::Config`] for invalid or incomplete metadata,
+/// [`StorageError::Auth`] for an empty PAR `request_uri`, and transport errors
+/// otherwise.
+pub async fn oauth_login_begin(
     config: OAuthLoginConfig,
-    dpop_key: DpopKey,
-) -> Result<PdsAuth, StorageError> {
+    dpop_key: &DpopKey,
+) -> Result<OAuthLoginBegin, StorageError> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(config.timeouts.connect())
@@ -1657,34 +1737,38 @@ pub async fn oauth_login(
         .map_err(|_| StorageError::Http)?;
     let metadata =
         discover_authorization_server(&client, &config.issuer, AS_METADATA_LIMIT_BYTES).await?;
+    let authorization_endpoint = metadata.authorization_endpoint.ok_or(StorageError::Config(
+        "authorization server metadata has no authorization endpoint",
+    ))?;
     let par_url = metadata
         .pushed_authorization_request_endpoint
         .ok_or(StorageError::Config(
             "authorization server metadata has no PAR endpoint",
         ))?;
-    let token_url = metadata.token_endpoint;
+    let token_endpoint = metadata.token_endpoint.to_string();
 
+    let requested_scope = requested_scope(&config.space_scope);
     let verifier = Zeroizing::new(random_b64url(32)?);
     let challenge = BASE64URL_NOPAD.encode(&Sha256::digest(verifier.as_bytes()));
-    let state = random_b64url(16)?;
-    let scope = format!("{} {BLOB_SCOPE}", config.space_scope);
+    let state = Zeroizing::new(random_b64url(16)?);
     let par_form = [
         ("client_id", config.client_id.as_str()),
         ("response_type", "code"),
         ("redirect_uri", config.redirect_uri.as_str()),
-        ("scope", scope.as_str()),
+        ("scope", requested_scope.as_str()),
         ("code_challenge", challenge.as_str()),
         ("code_challenge_method", "S256"),
         ("state", state.as_str()),
+        ("login_hint", config.expected_did.as_str()),
     ];
     let mut as_nonce = None;
     let par_body = as_form_request(
         &client,
-        &dpop_key,
+        dpop_key,
         &par_url,
         &par_form,
         &mut as_nonce,
-        &[config.authorization_code.as_str()],
+        &[state.as_str()],
     )
     .await?;
     let par: ParResponse = serde_json::from_slice(&par_body).map_err(|_| StorageError::Auth)?;
@@ -1692,13 +1776,137 @@ pub async fn oauth_login(
         return Err(StorageError::Auth);
     }
 
+    let mut authorization_url = authorization_endpoint;
+    {
+        let mut query = authorization_url.query_pairs_mut();
+        query.append_pair("client_id", &config.client_id);
+        query.append_pair("request_uri", &par.request_uri);
+    }
+    Ok(OAuthLoginBegin {
+        authorization_url: authorization_url.to_string(),
+        pending: OAuthLoginPending {
+            issuer: config.issuer,
+            token_endpoint,
+            client_id: config.client_id,
+            redirect_uri: config.redirect_uri,
+            expected_did: config.expected_did,
+            verifier,
+            state,
+            requested_scope,
+            space_scope: Zeroizing::new(config.space_scope),
+            as_nonce: as_nonce.map(Zeroizing::new),
+            timeouts: config.timeouts,
+        },
+    })
+}
+
+/// Completes the authorization flow from the callback URL.
+///
+/// The callback must contain exactly one `code`, one `state`, and one `iss`.
+/// The state is compared in constant time and must match the pending state.
+/// The `iss` must equal the pinned issuer. Errors, missing parameters, and
+/// duplicate parameters fail with [`StorageError::Auth`] before any token
+/// request.
+///
+/// The token request uses the original PKCE verifier. The response must be a
+/// DPoP token for the expected DID; an optional `iss` must equal the pin and an
+/// optional `scope` must be a subset of the requested scopes while still
+/// containing `atproto`, the Space scope, and the blob scope.
+///
+/// # Errors
+///
+/// Returns [`StorageError::Auth`] for callback, token, subject, issuer, or
+/// scope failures and transport errors otherwise.
+pub async fn oauth_login_complete(
+    pending: OAuthLoginPending,
+    callback_url: &str,
+    dpop_key: DpopKey,
+) -> Result<PdsAuth, StorageError> {
+    let callback = Url::parse(callback_url).map_err(|_| StorageError::Auth)?;
+    let mut code: Option<Zeroizing<String>> = None;
+    let mut state: Option<Zeroizing<String>> = None;
+    let mut issuer = None;
+    let mut error = None;
+    let mut error_description = None;
+    for (key, value) in callback.query_pairs() {
+        match key.as_ref() {
+            "code" => {
+                if code.is_some() {
+                    return Err(StorageError::Auth);
+                }
+                code = Some(Zeroizing::new(value.into_owned()));
+            }
+            "state" => {
+                if state.is_some() {
+                    return Err(StorageError::Auth);
+                }
+                state = Some(Zeroizing::new(value.into_owned()));
+            }
+            "iss" => {
+                if issuer.is_some() {
+                    return Err(StorageError::Auth);
+                }
+                issuer = Some(value.into_owned());
+            }
+            "error" => {
+                if error.is_some() {
+                    return Err(StorageError::Auth);
+                }
+                error = Some(value.into_owned());
+            }
+            "error_description" => {
+                if error_description.is_some() {
+                    return Err(StorageError::Auth);
+                }
+                error_description = Some(value.into_owned());
+            }
+            _ => {}
+        }
+    }
+    if error.is_some() || error_description.is_some() {
+        return Err(StorageError::Auth);
+    }
+    let code = code
+        .filter(|value| !value.is_empty())
+        .ok_or(StorageError::Auth)?;
+    let state = state
+        .filter(|value| !value.is_empty())
+        .ok_or(StorageError::Auth)?;
+    if !bool::from(state.as_bytes().ct_eq(pending.state.as_bytes())) {
+        return Err(StorageError::Auth);
+    }
+    let issuer = issuer
+        .filter(|value| !value.is_empty())
+        .ok_or(StorageError::Auth)?;
+    if !issuer_matches(&pending.issuer, &issuer) {
+        return Err(StorageError::Auth);
+    }
+
+    let token_url = Url::parse(&pending.token_endpoint)
+        .map_err(|_| StorageError::Config("invalid token endpoint"))?;
+    validate_endpoint(&token_url, true)?;
+    let issuer_url = Url::parse(&pending.issuer)
+        .map_err(|_| StorageError::Config("invalid authorization server issuer"))?;
+    if token_url.origin() != issuer_url.origin() {
+        return Err(StorageError::Config(
+            "token endpoint is not bound to the authorization server issuer",
+        ));
+    }
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(pending.timeouts.connect())
+        .timeout(pending.timeouts.request())
+        .build()
+        .map_err(|_| StorageError::Http)?;
     let token_form = [
         ("grant_type", "authorization_code"),
-        ("code", config.authorization_code.as_str()),
-        ("redirect_uri", config.redirect_uri.as_str()),
-        ("client_id", config.client_id.as_str()),
-        ("code_verifier", verifier.as_str()),
+        ("code", code.as_str()),
+        ("redirect_uri", pending.redirect_uri.as_str()),
+        ("client_id", pending.client_id.as_str()),
+        ("code_verifier", pending.verifier.as_str()),
     ];
+    let mut as_nonce = pending.as_nonce.as_ref().map(|nonce| nonce.to_string());
     let token_body = Zeroizing::new(
         as_form_request(
             &client,
@@ -1706,7 +1914,7 @@ pub async fn oauth_login(
             &token_url,
             &token_form,
             &mut as_nonce,
-            &[config.authorization_code.as_str(), verifier.as_str()],
+            &[code.as_str(), pending.verifier.as_str()],
         )
         .await?,
     );
@@ -1714,28 +1922,64 @@ pub async fn oauth_login(
     let tokens = tokens.into_values();
     if tokens.access_token.is_empty()
         || !tokens.token_type.eq_ignore_ascii_case("DPoP")
-        || tokens.sub.as_str() != config.expected_did.as_str()
+        || tokens.sub.as_str() != pending.expected_did.as_str()
         || tokens
             .iss
             .as_deref()
-            .is_some_and(|iss| !issuer_matches(&config.issuer, iss))
+            .is_some_and(|iss| !issuer_matches(&pending.issuer, iss))
     {
         return Err(StorageError::Auth);
     }
+    validate_granted_scope(
+        tokens.scope.as_deref(),
+        pending.requested_scope.as_str(),
+        &pending.space_scope,
+    )?;
     let refresh_token = tokens.refresh_token.ok_or(StorageError::Auth)?;
     if refresh_token.is_empty() {
         return Err(StorageError::Auth);
     }
     Ok(PdsAuth::OAuthDpop {
-        issuer: config.issuer,
-        client_id: config.client_id,
-        token_endpoint: token_url.to_string(),
+        issuer: pending.issuer,
+        client_id: pending.client_id,
+        token_endpoint: pending.token_endpoint,
         dpop_key,
         initial_access_token: tokens.access_token,
         initial_refresh_token: refresh_token,
         as_nonce,
         pds_nonce: None,
     })
+}
+
+fn requested_scope(space_scope: &str) -> Zeroizing<String> {
+    let mut values = Vec::new();
+    for value in [ATPROTO_SCOPE, space_scope, BLOB_SCOPE] {
+        if !values.contains(&value) {
+            values.push(value);
+        }
+    }
+    Zeroizing::new(values.join(" "))
+}
+
+fn validate_granted_scope(
+    granted: Option<&str>,
+    requested: &str,
+    space_scope: &str,
+) -> Result<(), StorageError> {
+    let Some(granted) = granted else {
+        return Ok(());
+    };
+    let requested: BTreeSet<&str> = requested.split_whitespace().collect();
+    let granted: BTreeSet<&str> = granted.split_whitespace().collect();
+    if granted.is_empty()
+        || !granted.is_subset(&requested)
+        || !granted.contains(ATPROTO_SCOPE)
+        || !granted.contains(space_scope)
+        || !granted.contains(BLOB_SCOPE)
+    {
+        return Err(StorageError::Auth);
+    }
+    Ok(())
 }
 
 /// Builds an ATProto `space:` OAuth scope.
@@ -1817,6 +2061,8 @@ pub struct TokenResponse {
     sub: SecretJsonString,
     #[serde(default)]
     iss: Option<SecretJsonString>,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 struct SecretJsonString(Zeroizing<String>);
@@ -1836,6 +2082,7 @@ struct TokenValues {
     token_type: Zeroizing<String>,
     sub: Zeroizing<String>,
     iss: Option<Zeroizing<String>>,
+    scope: Option<String>,
 }
 
 impl TokenResponse {
@@ -1846,6 +2093,7 @@ impl TokenResponse {
             token_type: self.token_type.0,
             sub: self.sub.0,
             iss: self.iss.map(|value| value.0),
+            scope: self.scope,
         }
     }
 }

@@ -110,6 +110,12 @@ endpoint, client, tokens, and nonces, is replaced atomically after a refresh,
 and serializes refreshes with a cross-process lock so a second session adopts
 the rotated access token instead of reusing a stale refresh token.
 
+OAuth login is a PAR begin/callback flow (#83): begin pins the AS issuer,
+requests `atproto` plus the Space and blob scopes with PKCE and callback state,
+and returns the authorization URL plus opaque pending state; complete validates
+callback state and `iss`, exchanges the code with the original verifier, and
+enforces the expected DID and granted scope set.
+
 ## Account access prototype
 
 Use the [three-column sketch](../docs/prototypes/containment/account-levels.svg)
