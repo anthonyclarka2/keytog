@@ -6,8 +6,13 @@ use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -2737,4 +2742,242 @@ fn recipient_only_item_survives_member_puk_rotation() {
         fs::read(&output).expect("output"),
         fs::read(&payload).expect("payload")
     );
+}
+
+#[tokio::test]
+async fn space_oauth_session_store_rotates_across_two_invocations() {
+    let server = MockServer::start().await;
+    let issuer = server.uri();
+    let token_endpoint = format!("{issuer}/oauth/token");
+    let space_ref = "at://did:plc:abcdefghijklmnopqrstuvwx/space/dev.keytog.castleSpace/self";
+
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-authorization-server"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "issuer": issuer,
+            "token_endpoint": token_endpoint,
+            "authorization_endpoint": format!("{issuer}/oauth/authorize"),
+            "pushed_authorization_request_endpoint": format!("{issuer}/oauth/par"),
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.space.getSpace"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "DPoP old-access-token",
+        ))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .insert_header("DPoP-Nonce", "pds-1")
+                .set_body_json(json!({"error": "AuthMissing"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let new_access_hits = Arc::new(AtomicUsize::new(0));
+    let new_access_counter = Arc::clone(&new_access_hits);
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.space.getSpace"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "DPoP new-access-token",
+        ))
+        .respond_with(move |_request: &wiremock::Request| {
+            if new_access_counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(200)
+                    .insert_header("DPoP-Nonce", "pds-1")
+                    .set_body_json(json!({
+                        "space": space_ref,
+                        "policy": {
+                            "$type": "com.atproto.memberspace.policy",
+                            "publicRead": false,
+                            "publicWrite": false,
+                            "publishPolicy": false,
+                            "publishMembers": false,
+                        },
+                    }))
+            } else {
+                ResponseTemplate::new(401)
+                    .insert_header("DPoP-Nonce", "pds-2")
+                    .set_body_json(json!({"error": "AuthMissing"}))
+            }
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.space.getSpace"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "DPoP third-access-token",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("DPoP-Nonce", "pds-2")
+                .set_body_json(json!({
+                    "space": space_ref,
+                    "policy": {
+                        "$type": "com.atproto.memberspace.policy",
+                        "publicRead": false,
+                        "publicWrite": false,
+                        "publishPolicy": false,
+                        "publishMembers": false,
+                    },
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with({
+            let issuer = issuer.clone();
+            move |request: &wiremock::Request| {
+                let body = String::from_utf8_lossy(&request.body);
+                if body.contains("refresh_token=old-refresh-token") {
+                    ResponseTemplate::new(200)
+                        .insert_header("DPoP-Nonce", "as-2")
+                        .set_body_json(json!({
+                            "access_token": "new-access-token",
+                            "refresh_token": "new-refresh-token",
+                            "token_type": "DPoP",
+                            "sub": "did:plc:abcdefghijklmnopqrstuvwx",
+                            "iss": issuer,
+                        }))
+                } else if body.contains("refresh_token=new-refresh-token") {
+                    ResponseTemplate::new(200)
+                        .insert_header("DPoP-Nonce", "as-3")
+                        .set_body_json(json!({
+                            "access_token": "third-access-token",
+                            "refresh_token": "third-refresh-token",
+                            "token_type": "DPoP",
+                            "sub": "did:plc:abcdefghijklmnopqrstuvwx",
+                            "iss": issuer,
+                        }))
+                } else {
+                    ResponseTemplate::new(400)
+                        .insert_header("DPoP-Nonce", "as-err")
+                        .set_body_json(json!({"error": "invalid_grant"}))
+                }
+            }
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let dir = TestDir::new();
+    let (vault, signer, mut init) = init_command(&dir, &issuer);
+    let init = init
+        .args(["--allow-placeholder-namespace", "--storage", "public"])
+        .output()
+        .expect("run init");
+    assert_eq!(code(&init), 0, "{}", stderr(&init));
+
+    let access = dir.path().join("access-token");
+    let refresh = dir.path().join("refresh-token");
+    let dpop = dir.path().join("dpop-key");
+    let store = dir.path().join("oauth-session.json");
+    write_private_payload(&access, b"old-access-token");
+    write_private_payload(&refresh, b"old-refresh-token");
+    let seed = data_encoding::BASE64.encode(&[7u8; 32]);
+    write_private_payload(&dpop, seed.as_bytes());
+
+    for expected in [0, 0] {
+        let output = keytog()
+            .arg("--vault")
+            .arg(&vault)
+            .arg("--signer-file")
+            .arg(&signer)
+            .arg("--oauth-access-token-file")
+            .arg(&access)
+            .arg("--oauth-refresh-token-file")
+            .arg(&refresh)
+            .arg("--dpop-key-file")
+            .arg(&dpop)
+            .arg("--issuer")
+            .arg(&issuer)
+            .arg("--token-endpoint")
+            .arg(&token_endpoint)
+            .arg("--client-id")
+            .arg("cli-client")
+            .arg("--session-store")
+            .arg(&store)
+            .arg("--dry-run")
+            .args([
+                "space",
+                "policy",
+                "--zone",
+                "castle",
+                "--space-ref",
+                space_ref,
+            ])
+            .current_dir(dir.path())
+            .output()
+            .expect("run space policy");
+        assert_eq!(code(&output), expected, "{}", stderr(&output));
+    }
+
+    let stored: Value = serde_json::from_slice(&fs::read(&store).expect("session store"))
+        .expect("session store json");
+    assert_eq!(stored["accessToken"], "third-access-token");
+    assert_eq!(stored["refreshToken"], "third-refresh-token");
+    assert_eq!(stored["clientId"], "cli-client");
+    assert_eq!(stored["issuer"], issuer);
+    assert_eq!(stored["tokenEndpoint"], token_endpoint);
+    assert_eq!(
+        fs::metadata(&store)
+            .expect("store metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    let token_requests: Vec<_> = server
+        .received_requests()
+        .await
+        .expect("requests")
+        .into_iter()
+        .filter(|request| request.url.path() == "/oauth/token")
+        .collect();
+    assert_eq!(token_requests.len(), 2);
+    let first = String::from_utf8_lossy(&token_requests[0].body);
+    let second = String::from_utf8_lossy(&token_requests[1].body);
+    assert!(first.contains("refresh_token=old-refresh-token"));
+    assert!(first.contains("client_id=cli-client"));
+    assert!(second.contains("refresh_token=new-refresh-token"));
+    assert!(second.contains("client_id=cli-client"));
+}
+
+#[test]
+fn space_session_store_corruption_fails_closed() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let store = dir.path().join("oauth-session.json");
+    let dpop = dir.path().join("dpop-key");
+    write_private_payload(&store, b"{not json");
+    let seed = data_encoding::BASE64.encode(&[7u8; 32]);
+    write_private_payload(&dpop, seed.as_bytes());
+    let output = keytog()
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&signer)
+        .arg("--dpop-key-file")
+        .arg(&dpop)
+        .arg("--session-store")
+        .arg(&store)
+        .args([
+            "space",
+            "policy",
+            "--zone",
+            "castle",
+            "--space-ref",
+            "at://did:plc:abcdefghijklmnopqrstuvwx/space/dev.keytog.castleSpace/self",
+        ])
+        .output()
+        .expect("run space policy");
+    assert_eq!(code(&output), 2, "{}", stderr(&output));
+    assert_eq!(fs::read(&store).expect("store"), b"{not json");
 }

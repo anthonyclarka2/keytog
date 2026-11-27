@@ -104,6 +104,12 @@ Login and session creation fetch the AS metadata once over HTTPS, require its
 and reject cross-origin authorization/PAR endpoints; refresh re-checks the
 issuer binding and any token-response `iss`. The CLI requires `--issuer`.
 
+OAuth sessions preserve the client ID and can persist rotating credentials
+through `--session-store` (#84). The owner-only store holds the issuer, token
+endpoint, client, tokens, and nonces, is replaced atomically after a refresh,
+and serializes refreshes with a cross-process lock so a second session adopts
+the rotated access token instead of reusing a stale refresh token.
+
 ## Account access prototype
 
 Use the [three-column sketch](../docs/prototypes/containment/account-levels.svg)

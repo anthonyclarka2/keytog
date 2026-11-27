@@ -38,6 +38,7 @@ pub async fn run(
         dpop_key_file: cli.dpop_key_file.clone(),
         token_endpoint: cli.token_endpoint.clone(),
         issuer: cli.issuer.clone(),
+        session_store: cli.session_store.clone(),
         client_id: cli.client_id.clone(),
     };
     match cli.command {

@@ -3,17 +3,20 @@
 //! Every case is offline: wiremock stands in for the authorization server and
 //! the PDS. No token, key, or proof is logged.
 
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use data_encoding::BASE64URL_NOPAD;
 use keytog_atproto::{
-    DpopKey, DpopSession, OAuthLoginConfig, PdsAuth, PdsTimeouts, ResponseLimits, SpaceConfig,
-    SpacePdsAdapter, StorageError, oauth_login, space_scope,
+    DpopKey, DpopSession, OAuthLoginConfig, OAuthSessionRecord, OAuthSessionStore, PdsAuth,
+    PdsTimeouts, ResponseLimits, SpaceConfig, SpacePdsAdapter, StorageError, oauth_login,
+    space_scope,
 };
 use serde_json::{Value, json};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use zeroize::Zeroizing;
 
@@ -112,6 +115,46 @@ fn ok_with_nonce(value: Value, nonce: &'static str) -> ResponseTemplate {
     ResponseTemplate::new(200)
         .insert_header("DPoP-Nonce", nonce)
         .set_body_json(value)
+}
+
+fn percent_decode(input: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(input.len());
+    let mut index = 0;
+    while index < input.len() {
+        if input[index] == b'%' && index + 2 < input.len() {
+            let high = (input[index + 1] as char).to_digit(16);
+            let low = (input[index + 2] as char).to_digit(16);
+            if let (Some(high), Some(low)) = (high, low) {
+                output.push((high * 16 + low) as u8);
+                index += 3;
+                continue;
+            }
+        }
+        output.push(input[index]);
+        index += 1;
+    }
+    output
+}
+
+fn form_pairs(body: &[u8]) -> Vec<(String, String)> {
+    String::from_utf8_lossy(body)
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (
+                String::from_utf8(percent_decode(key.as_bytes())).expect("utf8 key"),
+                String::from_utf8(percent_decode(value.as_bytes())).expect("utf8 value"),
+            )
+        })
+        .collect()
+}
+
+fn form_value<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    pairs
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
 }
 
 fn error_with_nonce(status: u16, value: Value, nonce: &'static str) -> ResponseTemplate {
@@ -994,4 +1037,363 @@ async fn refresh_rejects_a_token_response_issuer_mismatch() {
         Err(StorageError::Auth)
     ));
     assert!(session.is_dead().await);
+}
+
+fn session_record(as_server: &MockServer, as_nonce: Option<&str>) -> OAuthSessionRecord {
+    OAuthSessionRecord::new(
+        as_server.uri(),
+        CLIENT_ID,
+        format!("{}/oauth/token", as_server.uri()),
+        DID,
+        ACCESS,
+        REFRESH,
+        as_nonce.map(str::to_string),
+        None,
+    )
+    .expect("session record")
+}
+
+fn new_tokens(access: &str, refresh: &str, issuer: &str) -> Value {
+    json!({
+        "access_token": access,
+        "refresh_token": refresh,
+        "token_type": "DPoP",
+        "sub": DID,
+        "iss": issuer,
+    })
+}
+
+#[tokio::test]
+async fn refresh_includes_client_id_and_persists_rotated_tokens() {
+    let as_server = MockServer::start().await;
+    let server = MockServer::start().await;
+    let temp = TempDir::new();
+    let store = OAuthSessionStore::new(temp.0.join("oauth-session.json"));
+    store
+        .save(&session_record(&as_server, Some("as-0")))
+        .await
+        .expect("seed store");
+    mount_metadata(&as_server, &format!("{}/oauth/token", as_server.uri())).await;
+
+    Mock::given(method("GET"))
+        .and(path(format!("/xrpc/{GET_SPACE}")))
+        .and(header("authorization", format!("DPoP {ACCESS}")))
+        .respond_with(error_with_nonce(
+            401,
+            json!({"error": "AuthMissing"}),
+            "pds-1",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/xrpc/{GET_SPACE}")))
+        .and(header("authorization", "DPoP new-access-token"))
+        .respond_with(ok_with_nonce(json!({"space": SPACE_REF}), "pds-1"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(nonce_is(Some("as-0")))
+        .respond_with(ok_with_nonce(
+            new_tokens("new-access-token", "new-refresh-token", &as_server.uri()),
+            "as-2",
+        ))
+        .expect(1)
+        .mount(&as_server)
+        .await;
+
+    let record = store.load().await.expect("stored session");
+    let session = DpopSession::open_with_session_store(
+        &server.uri(),
+        DID,
+        record.into_auth(key()),
+        limits(),
+        timeouts(),
+        Some(store.clone()),
+    )
+    .await
+    .expect("session");
+    session
+        .get(GET_SPACE, &[("space", SPACE_REF)], limits().max_json_bytes)
+        .await
+        .expect("refresh succeeds");
+
+    let saved = store.load().await.expect("rotated store");
+    assert_eq!(saved.access_token(), "new-access-token");
+    assert_eq!(saved.refresh_token(), "new-refresh-token");
+    assert_eq!(saved.as_nonce(), Some("as-2"));
+    assert_eq!(saved.pds_nonce(), Some("pds-1"));
+    let mode = fs::metadata(store.path())
+        .expect("store metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let token_requests: Vec<_> = as_server
+        .received_requests()
+        .await
+        .expect("requests")
+        .into_iter()
+        .filter(|request| request.url.path() == "/oauth/token")
+        .collect();
+    assert_eq!(token_requests.len(), 1);
+    let form = form_pairs(&token_requests[0].body);
+    assert_eq!(form_value(&form, "client_id"), Some(CLIENT_ID));
+    assert_eq!(form_value(&form, "refresh_token"), Some(REFRESH));
+}
+
+#[tokio::test]
+async fn reopened_session_refreshes_with_the_persisted_refresh_token() {
+    let as_server = MockServer::start().await;
+    let first_pds = MockServer::start().await;
+    let second_pds = MockServer::start().await;
+    let temp = TempDir::new();
+    let store = OAuthSessionStore::new(temp.0.join("oauth-session.json"));
+    store
+        .save(&session_record(&as_server, Some("as-0")))
+        .await
+        .expect("seed store");
+    mount_metadata(&as_server, &format!("{}/oauth/token", as_server.uri())).await;
+
+    Mock::given(method("GET"))
+        .and(path(format!("/xrpc/{GET_SPACE}")))
+        .and(header("authorization", format!("DPoP {ACCESS}")))
+        .respond_with(error_with_nonce(
+            401,
+            json!({"error": "AuthMissing"}),
+            "pds-1",
+        ))
+        .expect(1)
+        .mount(&first_pds)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/xrpc/{GET_SPACE}")))
+        .and(header("authorization", "DPoP new-access-token"))
+        .respond_with(ok_with_nonce(json!({"space": SPACE_REF}), "pds-1"))
+        .expect(1)
+        .mount(&first_pds)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(nonce_is(Some("as-0")))
+        .respond_with(ok_with_nonce(
+            new_tokens("new-access-token", "new-refresh-token", &as_server.uri()),
+            "as-2",
+        ))
+        .expect(1)
+        .mount(&as_server)
+        .await;
+
+    let first = store.load().await.expect("first stored session");
+    let first_session = DpopSession::open_with_session_store(
+        &first_pds.uri(),
+        DID,
+        first.into_auth(key()),
+        limits(),
+        timeouts(),
+        Some(store.clone()),
+    )
+    .await
+    .expect("first session");
+    first_session
+        .get(GET_SPACE, &[("space", SPACE_REF)], limits().max_json_bytes)
+        .await
+        .expect("first refresh");
+
+    Mock::given(method("GET"))
+        .and(path(format!("/xrpc/{GET_SPACE}")))
+        .and(header("authorization", "DPoP new-access-token"))
+        .respond_with(error_with_nonce(
+            401,
+            json!({"error": "AuthMissing"}),
+            "pds-2",
+        ))
+        .expect(1)
+        .mount(&second_pds)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/xrpc/{GET_SPACE}")))
+        .and(header("authorization", "DPoP third-access-token"))
+        .respond_with(ok_with_nonce(json!({"space": SPACE_REF}), "pds-2"))
+        .expect(1)
+        .mount(&second_pds)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(nonce_is(Some("as-2")))
+        .respond_with(ok_with_nonce(
+            new_tokens(
+                "third-access-token",
+                "third-refresh-token",
+                &as_server.uri(),
+            ),
+            "as-3",
+        ))
+        .expect(1)
+        .mount(&as_server)
+        .await;
+
+    let second = store.load().await.expect("reopened store");
+    assert_eq!(second.refresh_token(), "new-refresh-token");
+    let second_session = DpopSession::open_with_session_store(
+        &second_pds.uri(),
+        DID,
+        second.into_auth(key()),
+        limits(),
+        timeouts(),
+        Some(store.clone()),
+    )
+    .await
+    .expect("second session");
+    second_session
+        .get(GET_SPACE, &[("space", SPACE_REF)], limits().max_json_bytes)
+        .await
+        .expect("second refresh");
+
+    let token_requests: Vec<_> = as_server
+        .received_requests()
+        .await
+        .expect("requests")
+        .into_iter()
+        .filter(|request| request.url.path() == "/oauth/token")
+        .collect();
+    assert_eq!(token_requests.len(), 2);
+    let second_form = form_pairs(&token_requests[1].body);
+    assert_eq!(
+        form_value(&second_form, "refresh_token"),
+        Some("new-refresh-token")
+    );
+    assert_eq!(form_value(&second_form, "client_id"), Some(CLIENT_ID));
+    assert_eq!(
+        store.load().await.expect("third store").refresh_token(),
+        "third-refresh-token"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_sessions_serialize_refresh_and_adopt_the_store_update() {
+    let as_server = MockServer::start().await;
+    let pds = MockServer::start().await;
+    let temp = TempDir::new();
+    let store = OAuthSessionStore::new(temp.0.join("oauth-session.json"));
+    store
+        .save(&session_record(&as_server, Some("as-0")))
+        .await
+        .expect("seed store");
+    mount_metadata(&as_server, &format!("{}/oauth/token", as_server.uri())).await;
+
+    Mock::given(method("GET"))
+        .and(path(format!("/xrpc/{GET_SPACE}")))
+        .and(header("authorization", format!("DPoP {ACCESS}")))
+        .respond_with(error_with_nonce(
+            401,
+            json!({"error": "AuthMissing"}),
+            "pds-1",
+        ))
+        .expect(2)
+        .mount(&pds)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/xrpc/{GET_SPACE}")))
+        .and(header("authorization", "DPoP new-access-token"))
+        .respond_with(ok_with_nonce(json!({"space": SPACE_REF}), "pds-1"))
+        .expect(2)
+        .mount(&pds)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(nonce_is(Some("as-0")))
+        .respond_with(ok_with_nonce(
+            new_tokens("new-access-token", "new-refresh-token", &as_server.uri()),
+            "as-2",
+        ))
+        .expect(1)
+        .mount(&as_server)
+        .await;
+
+    let first = store.load().await.expect("first stored session");
+    let second = store.load().await.expect("second stored session");
+    let first_session = DpopSession::open_with_session_store(
+        &pds.uri(),
+        DID,
+        first.into_auth(key()),
+        limits(),
+        timeouts(),
+        Some(store.clone()),
+    )
+    .await
+    .expect("first session");
+    let second_session = DpopSession::open_with_session_store(
+        &pds.uri(),
+        DID,
+        second.into_auth(key()),
+        limits(),
+        timeouts(),
+        Some(store.clone()),
+    )
+    .await
+    .expect("second session");
+
+    let (first_result, second_result) = tokio::join!(
+        first_session.get(GET_SPACE, &[("space", SPACE_REF)], limits().max_json_bytes),
+        second_session.get(GET_SPACE, &[("space", SPACE_REF)], limits().max_json_bytes),
+    );
+    first_result.expect("first read");
+    second_result.expect("second read");
+    assert_eq!(
+        store.load().await.expect("store").refresh_token(),
+        "new-refresh-token"
+    );
+    let token_requests = as_server
+        .received_requests()
+        .await
+        .expect("requests")
+        .into_iter()
+        .filter(|request| request.url.path() == "/oauth/token")
+        .count();
+    assert_eq!(token_requests, 1);
+}
+
+#[tokio::test]
+async fn corrupt_or_mismatched_session_store_fails_closed() {
+    let as_server = MockServer::start().await;
+    let temp = TempDir::new();
+    let store = OAuthSessionStore::new(temp.0.join("oauth-session.json"));
+    assert!(matches!(store.load().await, Err(StorageError::NotFound)));
+
+    fs::write(store.path(), b"{not json").expect("corrupt store");
+    fs::set_permissions(store.path(), fs::Permissions::from_mode(0o600)).expect("store mode");
+    assert!(matches!(store.load().await, Err(StorageError::Config(_))));
+
+    let record = session_record(&as_server, None);
+    store.save(&record).await.expect("valid store");
+    fs::set_permissions(store.path(), fs::Permissions::from_mode(0o644)).expect("store mode");
+    assert!(matches!(store.load().await, Err(StorageError::Config(_))));
+
+    fs::set_permissions(store.path(), fs::Permissions::from_mode(0o600)).expect("store mode");
+    let record = store.load().await.expect("owner-only store");
+    assert!(matches!(
+        record.validate_for(
+            OTHER_DID,
+            Some(&as_server.uri()),
+            Some(CLIENT_ID),
+            Some(&format!("{}/oauth/token", as_server.uri())),
+        ),
+        Err(StorageError::Config(_))
+    ));
+    assert!(matches!(
+        record.validate_for(DID, Some("https://other.example"), Some(CLIENT_ID), None,),
+        Err(StorageError::Config(_))
+    ));
+    assert!(matches!(
+        record.validate_for(DID, None, Some("other-client"), None),
+        Err(StorageError::Config(_))
+    ));
+    assert!(matches!(
+        record.validate_for(DID, None, None, Some("https://other.example/token")),
+        Err(StorageError::Config(_))
+    ));
 }
