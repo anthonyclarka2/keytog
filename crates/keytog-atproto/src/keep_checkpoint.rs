@@ -234,9 +234,10 @@ pub struct FileKeepHeadStore {
     lock: Mutex<()>,
     // Held for the lifetime of the store; dropping it releases the lock.
     #[allow(dead_code)]
-    file_lock: FileLock,
+    file_lock: Option<FileLock>,
     trust_pin: KeepTrustPin,
     max_bytes: u64,
+    read_only: bool,
 }
 
 impl FileKeepHeadStore {
@@ -275,9 +276,48 @@ impl FileKeepHeadStore {
         Ok(Self {
             path: path.to_path_buf(),
             lock: Mutex::new(()),
-            file_lock,
+            file_lock: Some(file_lock),
             trust_pin: trust_pin.clone(),
             max_bytes,
+            read_only: false,
+        })
+    }
+
+    /// Opens an existing checkpoint without creating, repairing, or locking it.
+    ///
+    /// A missing checkpoint reads as empty. Appends validate the head but do
+    /// not advance the checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidPath`] when the path is a symlink or not
+    /// a regular file, and the usual I/O errors otherwise.
+    pub async fn open_read_only(
+        path: &Path,
+        trust_pin: &KeepTrustPin,
+    ) -> Result<Self, StorageError> {
+        Self::open_read_only_with_cap(path, trust_pin, MAX_KEEP_CHECKPOINT_BYTES).await
+    }
+
+    /// Opens an existing checkpoint read-only with an explicit byte cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidPath`] when the path is a symlink or not
+    /// a regular file, and the usual I/O errors otherwise.
+    pub async fn open_read_only_with_cap(
+        path: &Path,
+        trust_pin: &KeepTrustPin,
+        max_bytes: u64,
+    ) -> Result<Self, StorageError> {
+        append_log::validate_existing_file(path).await?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            lock: Mutex::new(()),
+            file_lock: None,
+            trust_pin: trust_pin.clone(),
+            max_bytes,
+            read_only: true,
         })
     }
 
@@ -442,6 +482,11 @@ impl KeepHeadStore for FileKeepHeadStore {
     async fn append(&self, head: &StoredKeepHead) -> Result<(), StorageError> {
         let _guard = self.lock.lock().await;
         head.validate(&self.trust_pin)?;
+        if self.read_only {
+            // A read-only load may observe a newer verified head. Do not
+            // advance the local checkpoint, but keep the verified state usable.
+            return Ok(());
+        }
         self.repair_partial_line().await?;
         let existing = self.read_heads(head.head.vault_id()).await?;
         if existing.last().is_some_and(|tail| {
@@ -592,9 +637,10 @@ pub struct FileKeepIndexStore {
     lock: Mutex<()>,
     // Held for the lifetime of the store; dropping it releases the lock.
     #[allow(dead_code)]
-    file_lock: FileLock,
+    file_lock: Option<FileLock>,
     trust_pin: KeepTrustPin,
     max_bytes: u64,
+    read_only: bool,
 }
 
 impl FileKeepIndexStore {
@@ -630,9 +676,49 @@ impl FileKeepIndexStore {
         Ok(Self {
             path: path.to_path_buf(),
             lock: Mutex::new(()),
-            file_lock,
+            file_lock: Some(file_lock),
             trust_pin: trust_pin.clone(),
             max_bytes,
+            read_only: false,
+        })
+    }
+
+    /// Opens an existing index checkpoint without creating, repairing, or
+    /// locking it.
+    ///
+    /// A missing checkpoint reads as empty. Appends validate the index but do
+    /// not advance the checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidPath`] when the path is a symlink or not
+    /// a regular file, and the usual I/O errors otherwise.
+    pub async fn open_read_only(
+        path: &Path,
+        trust_pin: &KeepTrustPin,
+    ) -> Result<Self, StorageError> {
+        Self::open_read_only_with_cap(path, trust_pin, MAX_KEEP_CHECKPOINT_BYTES).await
+    }
+
+    /// Opens an existing index checkpoint read-only with an explicit byte cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidPath`] when the path is a symlink or not
+    /// a regular file, and the usual I/O errors otherwise.
+    pub async fn open_read_only_with_cap(
+        path: &Path,
+        trust_pin: &KeepTrustPin,
+        max_bytes: u64,
+    ) -> Result<Self, StorageError> {
+        append_log::validate_existing_file(path).await?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            lock: Mutex::new(()),
+            file_lock: None,
+            trust_pin: trust_pin.clone(),
+            max_bytes,
+            read_only: true,
         })
     }
 
@@ -720,6 +806,11 @@ impl KeepIndexStore for FileKeepIndexStore {
     ) -> Result<(), StorageError> {
         let _guard = self.lock.lock().await;
         index.validate(&self.trust_pin, head)?;
+        if self.read_only {
+            // A read-only load may observe a newer verified index. Do not
+            // advance the local checkpoint, but keep the verified state usable.
+            return Ok(());
+        }
         self.repair_partial_line().await?;
         let existing = self.read_indexes(index.index.vault_id(), head).await?;
         if let Some(tail) = existing.last() {
@@ -832,6 +923,47 @@ mod tests {
         )
         .expect("index");
         StoredKeepIndex::new(index, pin, &verified).expect("stored index")
+    }
+
+    #[tokio::test]
+    async fn read_only_open_reads_empty_without_creating_or_locking() {
+        let (pin, head, epoch_key, principal) = fixture();
+        let dir = TestDir::new();
+        let head_path = dir.path("heads.jsonl");
+        let index_path = dir.path("index.jsonl");
+        let head_store = FileKeepHeadStore::open_read_only(&head_path, &pin)
+            .await
+            .expect("read-only head open");
+        let index_store = FileKeepIndexStore::open_read_only(&index_path, &pin)
+            .await
+            .expect("read-only index open");
+        assert!(
+            head_store
+                .latest(pin.vault_id_text())
+                .await
+                .expect("latest")
+                .is_none()
+        );
+        let stored = StoredKeepHead::new(head.clone(), &pin).expect("stored head");
+        head_store
+            .append(&stored)
+            .await
+            .expect("read-only head append is ignored");
+        let verified = head.verified(&pin).expect("verified head");
+        index_store
+            .append(
+                &stored_index(&pin, &head, &epoch_key, &principal, 1),
+                &verified,
+            )
+            .await
+            .expect("read-only index append is ignored");
+        for path in [&head_path, &index_path] {
+            assert!(!path.exists(), "read-only open created {path:?}");
+            assert!(
+                !lock_path_for(path).expect("lock path").exists(),
+                "read-only open created the lock for {path:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

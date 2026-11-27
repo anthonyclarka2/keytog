@@ -35,7 +35,8 @@ pub struct FileAnchorPublisher {
     lock: Mutex<()>,
     // Held for the lifetime of the publisher; dropping it releases the lock.
     #[allow(dead_code)]
-    file_lock: FileLock,
+    file_lock: Option<FileLock>,
+    read_only: bool,
 }
 
 impl FileAnchorPublisher {
@@ -58,7 +59,27 @@ impl FileAnchorPublisher {
         Ok(Self {
             path: path.to_path_buf(),
             lock: Mutex::new(()),
-            file_lock,
+            file_lock: Some(file_lock),
+            read_only: false,
+        })
+    }
+
+    /// Opens an existing anchor log without creating, repairing, or locking it.
+    ///
+    /// A missing log reads as empty. `append` fails with
+    /// [`StorageError::Config`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidPath`] when the path is a symlink or not
+    /// a regular file, and the usual I/O errors otherwise.
+    pub async fn open_read_only(path: &Path) -> Result<Self, StorageError> {
+        append_log::validate_existing_file(path).await?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            lock: Mutex::new(()),
+            file_lock: None,
+            read_only: true,
         })
     }
 
@@ -101,6 +122,9 @@ impl FileAnchorPublisher {
 #[async_trait]
 impl AnchorPublisher for FileAnchorPublisher {
     async fn append(&self, anchor: &TownAnchor) -> Result<(), StorageError> {
+        if self.read_only {
+            return Err(StorageError::Config("anchor log is open read-only"));
+        }
         let _guard = self.lock.lock().await;
         self.repair_partial_line().await?;
         if let Some(previous) = self.anchors(anchor.vault_id()).await?.last() {
@@ -232,6 +256,38 @@ mod tests {
 
     fn anchor_for(town: &Town, head: &TownHead, at: u64) -> TownAnchor {
         TownAnchor::new(&town.manifest, head, &town.pin, at, &town.tak).expect("anchor")
+    }
+
+    #[tokio::test]
+    async fn read_only_open_reads_empty_without_creating_or_locking() {
+        let dir = TestDir::new();
+        let path = dir.0.join("anchors.jsonl");
+        let town = town();
+        let publisher = FileAnchorPublisher::open_read_only(&path)
+            .await
+            .expect("read-only open");
+        assert!(
+            publisher
+                .latest(town.pin.vault_id_text())
+                .await
+                .expect("latest")
+                .is_none()
+        );
+        let anchor = anchor_for(&town, &town.head, 1_700_000_001);
+        assert!(matches!(
+            publisher.append(&anchor).await,
+            Err(StorageError::Config(_))
+        ));
+        assert!(!path.exists(), "read-only open created the log");
+        assert!(
+            !path
+                .with_file_name(format!(
+                    "{}.lock",
+                    path.file_name().expect("file name").to_string_lossy()
+                ))
+                .exists(),
+            "read-only open created the lock"
+        );
     }
 
     #[tokio::test]

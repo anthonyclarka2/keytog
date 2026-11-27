@@ -48,7 +48,7 @@ pub async fn run(
                 members,
             } = target;
             consequence(SPACE_ACCESS_CONSEQUENCE);
-            let adapter = connect(session, &space_ref, &oauth).await?;
+            let adapter = connect(session, &space_ref, &oauth, dry_run).await?;
             if dry_run {
                 return print_json(&serde_json::json!({
                     "dryRun": true,
@@ -93,7 +93,7 @@ async fn policy(
         .ok_or_else(|| CliError::usage("--space-ref is required for an existing Space"))?;
     validate_space_ref(session, args.zone, space_ref)?;
     consequence(SPACE_ACCESS_CONSEQUENCE);
-    let adapter = connect(session, space_ref, oauth).await?;
+    let adapter = connect(session, space_ref, oauth, dry_run).await?;
     let current = adapter.get_space().await?;
     if dry_run {
         return print_json(&serde_json::json!({
@@ -133,23 +133,46 @@ async fn members(
         .ok_or_else(|| CliError::usage("--space-ref is required for an existing Space"))?;
     validate_space_ref(session, args.zone, space_ref)?;
     consequence(SPACE_ACCESS_CONSEQUENCE);
-    let adapter = connect(session, space_ref, oauth).await?;
-    if !dry_run {
-        if let Some(put) = &args.put {
-            adapter.put_members(&parse_members(put)?).await?;
-        }
-        if let Some(remove) = &args.remove {
-            let dids = remove
+    let adapter = connect(session, space_ref, oauth, dry_run).await?;
+    let put = args
+        .put
+        .as_deref()
+        .map(parse_members)
+        .transpose()?
+        .filter(|members| !members.is_empty());
+    if args.put.is_some() && put.is_none() {
+        return Err(CliError::usage("member list is empty"));
+    }
+    let remove = args
+        .remove
+        .as_deref()
+        .map(|remove| {
+            remove
                 .split(',')
                 .map(str::trim)
                 .filter(|did| !did.is_empty())
                 .map(ToString::to_string)
-                .collect::<Vec<_>>();
-            adapter.remove_members(&dids).await?;
+                .collect::<Vec<_>>()
+        })
+        .filter(|dids| !dids.is_empty());
+    if args.remove.is_some() && remove.is_none() {
+        return Err(CliError::usage("member removal list is empty"));
+    }
+    if let Some(remove) = &remove {
+        for did in remove {
+            validate_repository_did(did).map_err(CliError::from)?;
+        }
+    }
+    if !dry_run {
+        if let Some(put) = &put {
+            adapter.put_members(put).await?;
+        }
+        if let Some(remove) = &remove {
+            adapter.remove_members(remove).await?;
         }
     }
     let members = adapter.list_members().await?;
-    print_json(&serde_json::json!({ "members": members }))
+    print_json(&serde_json::json!({ "members": members, "dryRun": dry_run }))
 }
 
 async fn delete(
@@ -168,7 +191,7 @@ async fn delete(
         &format!("delete space {space_ref}"),
     )?;
     consequence(SPACE_ACCESS_CONSEQUENCE);
-    let adapter = connect(session, space_ref, oauth).await?;
+    let adapter = connect(session, space_ref, oauth, dry_run).await?;
     if dry_run {
         let info = adapter.get_space().await?;
         return print_json(&serde_json::json!({
@@ -363,6 +386,7 @@ async fn connect(
     session: &VaultSession,
     space_ref: &str,
     oauth: &OAuthInputs,
+    dry_run: bool,
 ) -> Result<SpacePdsAdapter, CliError> {
     let session_store = oauth.session_store.clone().map(OAuthSessionStore::new);
     let (auth, store) = match &session_store {
@@ -406,7 +430,7 @@ async fn connect(
     )?
     .with_vault_id(&session.config.vault_id)?
     .with_timeouts(PdsTimeouts::default())
-    .with_session_store(store);
+    .with_session_store(if dry_run { None } else { store });
     Ok(SpacePdsAdapter::connect(config).await?)
 }
 

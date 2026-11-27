@@ -90,6 +90,7 @@ pub async fn run(
                     &vault,
                     production,
                     mutating,
+                    dry_run,
                 )
                 .await?;
                 crate::checkpoint::checkpoint(&session, args.zone, dry_run).await
@@ -103,6 +104,7 @@ pub async fn run(
                 &vault,
                 production,
                 mutating,
+                dry_run,
             )
             .await?;
             match command {
@@ -121,6 +123,7 @@ pub async fn run(
                 &vault,
                 production,
                 mutating,
+                dry_run,
             )
             .await?;
             crate::castle_cmd::run(&session, command, dry_run).await
@@ -134,7 +137,7 @@ pub async fn run(
             KeepCommand::Read(args) if args.keyring_file.is_some() => {
                 let config = require_config(config)?;
                 let session = crate::session::RecoverySession::open(config, production).await?;
-                crate::keep_cmd::read_with_keyring(&session, &args).await
+                crate::keep_cmd::read_with_keyring(&session, &args, dry_run).await
             }
             command => {
                 let session = open_session(
@@ -144,6 +147,7 @@ pub async fn run(
                     &vault,
                     production,
                     mutating,
+                    dry_run,
                 )
                 .await?;
                 crate::keep_cmd::run(&session, command, dry_run, &vault).await
@@ -157,6 +161,7 @@ pub async fn run(
                 &vault,
                 production,
                 mutating,
+                dry_run,
             )
             .await?;
             crate::backup_cmd::backup(&session, command, &vault, dry_run, cli.yes).await
@@ -176,6 +181,7 @@ pub async fn run(
                 &vault,
                 production,
                 mutating,
+                dry_run,
             )
             .await?;
             crate::backup_cmd::restore(
@@ -192,6 +198,7 @@ pub async fn run(
                 &vault,
                 production,
                 mutating,
+                dry_run,
             )
             .await?;
             crate::space_cmd::run(&session, command, oauth, dry_run, cli.yes).await
@@ -204,6 +211,7 @@ pub async fn run(
                 &vault,
                 production,
                 mutating,
+                dry_run,
             )
             .await?;
             crate::sync_cmd::sync(&session, &args, dry_run).await
@@ -218,12 +226,13 @@ async fn open_session(
     vault_path: &Path,
     production: bool,
     mutating: bool,
+    dry_run: bool,
 ) -> Result<VaultSession, CliError> {
     let config = require_config(config)?;
     let signer_path = signer_file.unwrap_or_else(|| default_signer_path(vault_path));
     let authority_path = authority_file.unwrap_or_else(|| default_authority_path(&signer_path));
     if mutating {
-        VaultSession::open(config, &signer_path, &authority_path, production).await
+        VaultSession::open(config, &signer_path, &authority_path, production, dry_run).await
     } else {
         VaultSession::open_read_only(config, &signer_path, &authority_path, production).await
     }
@@ -393,11 +402,13 @@ pub fn require_list_limit(limit: usize) -> Result<(), CliError> {
 /// Returns [`CliError`] with exit code `conflict` when the path exists,
 /// `config` when the parent is not a directory, and `internal` for I/O.
 pub fn write_protected_output(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
-    let parent = crate::vault::parent_directory(path);
-    if !parent.is_dir() {
-        return Err(CliError::config("output parent directory is missing"));
-    }
+    preflight_protected_output(path)?;
     crate::vault::write_new_owner_only(path, bytes, "private output")
+}
+
+/// Validates a protected output destination without creating it.
+pub fn preflight_protected_output(path: &Path) -> Result<(), CliError> {
+    crate::vault::preflight_new_owner_only(path, "private output")
 }
 
 #[cfg(test)]

@@ -71,7 +71,7 @@ pub async fn run(
         }
         KeepCommand::Verify(_) => verify(session).await,
         KeepCommand::List(args) => list(session, args.limit).await,
-        KeepCommand::Read(args) => read(session, &args.rkey, &args.output).await,
+        KeepCommand::Read(args) => read(session, &args.rkey, &args.output, dry_run).await,
         KeepCommand::Recover(args) => recover(session, &args).await,
         KeepCommand::Resplit(args) => {
             require_typed_confirmation(args.confirm.as_deref(), "resplit keep recovery")?;
@@ -402,6 +402,7 @@ async fn read(
     session: &VaultSession,
     rkey: &str,
     output: &std::path::Path,
+    dry_run: bool,
 ) -> Result<(), CliError> {
     let state = session.keep_state().await?;
     state.require_checked()?;
@@ -418,6 +419,10 @@ async fn read(
         &keytog_atproto::KeepLoadLimits::default(),
     )
     .await?;
+    if dry_run {
+        crate::commands::preflight_protected_output(output)?;
+        return print_json(&serde_json::json!({ "rkey": rkey, "dryRun": true }));
+    }
     write_protected_output(output, object.content())?;
     print_json(&serde_json::json!({ "rkey": rkey }))
 }
@@ -450,7 +455,9 @@ pub async fn recover_to_keyring(
     let verified = state.verified_head(&session.keep_pin)?;
     let shares = selected_shares(&session.config, args)?;
     let keyring = recover_keyring(&state, &session.keep_pin, &shares)?;
-    if !dry_run {
+    if dry_run {
+        crate::commands::preflight_protected_output(output)?;
+    } else {
         crate::keyring::write_keyring(output, &keyring, &session.config, &state)?;
     }
     print_json(&serde_json::json!({
@@ -468,6 +475,7 @@ pub async fn recover_to_keyring(
 pub async fn read_with_keyring(
     session: &RecoverySession,
     args: &KeepReadArgs,
+    dry_run: bool,
 ) -> Result<(), CliError> {
     let path = args
         .keyring_file
@@ -492,6 +500,10 @@ pub async fn read_with_keyring(
         &keytog_atproto::KeepLoadLimits::default(),
     )
     .await?;
+    if dry_run {
+        crate::commands::preflight_protected_output(&args.output)?;
+        return print_json(&serde_json::json!({ "rkey": args.rkey, "dryRun": true }));
+    }
     write_protected_output(&args.output, object.content())?;
     print_json(&serde_json::json!({ "rkey": args.rkey }))
 }

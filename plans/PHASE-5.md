@@ -349,6 +349,24 @@ pub async fn replicas_match<A: StorageAdapter, B: StorageAdapter>(
    nothing and refuses mutating calls. Its revision is a constant sentinel, so
    the comparison is a point-in-time read; a concurrent writer is outside its
    fence.
+8. **Keep every dry run read-only.** Dry-run dispatch opens the local replica,
+   anchor log, Castle head, Keep head, and Keep index through read-only
+   constructors that never create, repair, chmod, lock, or append. A missing
+   log reads as empty; an existing symlink or non-file fails. Read-only loads
+   may observe a newer verified head but do not advance the checkpoint.
+   Castle/Keep reads run full object and destination validation but write no
+   plaintext or output and report `dryRun: true`; `--dek-out` and keyring
+   destinations are preflighted without writing. `backup create --dry-run`
+   verifies the destination, manifest, and evidence targets. Restore and drill
+   dry runs verify the source inventory, Keep chain, evidence binding, decrypted
+   samples, and empty destination. `sync --dry-run` compares both replicas and
+   reports planned record/blob counts plus conflicts without opening a writable
+   destination. Space member syntax and policy validation run before the
+   dry-run return, and no OAuth session store is written. Dry-run exits `0` only
+   when the corresponding real preflight would pass; failures keep their exit
+   codes. Residual: Space dry runs still make read-only PDS requests and OAuth
+   may rotate server-side tokens; read-only loads do not fence concurrent local
+   writers, so they observe a point-in-time view.
 
 **Backup publication (SM-26).** Keep the previous verified generation intact
 until a new one is complete and durable. Stage records, blobs and the

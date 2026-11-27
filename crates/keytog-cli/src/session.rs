@@ -20,7 +20,10 @@ use crate::error::CliError;
 use crate::signer::SignerFile;
 use crate::vault::{VaultConfig, decode_pk_recovery};
 
-/// An opened local vault with all checkpoint locks held.
+/// An opened local vault.
+///
+/// A mutating session holds every checkpoint lock. A read-only session holds
+/// no interprocess lock and uses read-only stores.
 pub struct VaultSession {
     /// Pinned configuration.
     pub config: VaultConfig,
@@ -75,23 +78,25 @@ impl RecoverySession {
     ///
     /// The namespace read gate and all trust pins still apply. No placeholder
     /// write warning is printed because this session cannot write vault records.
+    /// The stores are read-only and take no interprocess lock.
     ///
     /// # Errors
     ///
-    /// Returns [`CliError`] with exit code `conflict` for a held lock, `config`
-    /// for an invalid vault pin, or a storage error.
+    /// Returns [`CliError`] with exit code `config` for an invalid vault pin, or
+    /// a storage error.
     pub async fn open(config: VaultConfig, production: bool) -> Result<Self, CliError> {
         config.require_readable_namespace(production)?;
         let (_, keep_pin) = pins(&config)?;
-        let adapter = LocalReplicaAdapter::open(
+        let adapter = LocalReplicaAdapter::open_read_only(
             &config.replica_path,
             &config.repository_did,
             &config.vault_id,
         )
         .await?;
         let keep_head_store =
-            FileKeepHeadStore::open(&config.keep_checkpoint_path, &keep_pin).await?;
-        let keep_index_store = FileKeepIndexStore::open(&config.keep_index_path, &keep_pin).await?;
+            FileKeepHeadStore::open_read_only(&config.keep_checkpoint_path, &keep_pin).await?;
+        let keep_index_store =
+            FileKeepIndexStore::open_read_only(&config.keep_index_path, &keep_pin).await?;
         Ok(Self {
             config,
             adapter,
@@ -147,17 +152,38 @@ async fn open_stores(
     config: &VaultConfig,
     town_pin: &TownTrustPin,
     keep_pin: &KeepTrustPin,
+    read_only: bool,
 ) -> Result<StoreSet, CliError> {
-    let adapter = LocalReplicaAdapter::open(
-        &config.replica_path,
-        &config.repository_did,
-        &config.vault_id,
-    )
-    .await?;
-    let anchors = FileAnchorPublisher::open(&config.anchor_path).await?;
-    let castle_store = FileCastleHeadStore::open(&config.castle_checkpoint_path, town_pin).await?;
-    let keep_head_store = FileKeepHeadStore::open(&config.keep_checkpoint_path, keep_pin).await?;
-    let keep_index_store = FileKeepIndexStore::open(&config.keep_index_path, keep_pin).await?;
+    let adapter = if read_only {
+        LocalReplicaAdapter::open_read_only(
+            &config.replica_path,
+            &config.repository_did,
+            &config.vault_id,
+        )
+        .await?
+    } else {
+        LocalReplicaAdapter::open(
+            &config.replica_path,
+            &config.repository_did,
+            &config.vault_id,
+        )
+        .await?
+    };
+    let (anchors, castle_store, keep_head_store, keep_index_store) = if read_only {
+        (
+            FileAnchorPublisher::open_read_only(&config.anchor_path).await?,
+            FileCastleHeadStore::open_read_only(&config.castle_checkpoint_path, town_pin).await?,
+            FileKeepHeadStore::open_read_only(&config.keep_checkpoint_path, keep_pin).await?,
+            FileKeepIndexStore::open_read_only(&config.keep_index_path, keep_pin).await?,
+        )
+    } else {
+        (
+            FileAnchorPublisher::open(&config.anchor_path).await?,
+            FileCastleHeadStore::open(&config.castle_checkpoint_path, town_pin).await?,
+            FileKeepHeadStore::open(&config.keep_checkpoint_path, keep_pin).await?,
+            FileKeepIndexStore::open(&config.keep_index_path, keep_pin).await?,
+        )
+    };
     Ok(StoreSet {
         adapter,
         anchors,
@@ -186,9 +212,9 @@ async fn load_keep_state(
 impl VaultSession {
     /// Opens every local store and verifies the signer matches the vault pin.
     ///
-    /// This is the mutating path: it enforces the placeholder write gate and
-    /// prints the placeholder warning. Read-only commands use
-    /// [`VaultSession::open_read_only`].
+    /// This path enforces the placeholder write gate and prints the placeholder
+    /// warning; a dry run keeps that gate but opens the stores read-only.
+    /// Strictly read-only commands use [`VaultSession::open_read_only`].
     ///
     /// # Errors
     ///
@@ -199,27 +225,38 @@ impl VaultSession {
         signer_path: &Path,
         authority_path: &Path,
         production: bool,
+        dry_run: bool,
     ) -> Result<Self, CliError> {
-        Self::open_with_mode(config, signer_path, authority_path, production, true).await
+        Self::open_with_mode(
+            config,
+            signer_path,
+            authority_path,
+            production,
+            true,
+            dry_run,
+        )
+        .await
     }
 
     /// Opens every local store for a read-only command.
     ///
     /// A placeholder vault that was not initialized for placeholder writes can
     /// still be inspected and read. The write gate and warning are deliberately
-    /// skipped, but `--production` still fails closed.
+    /// skipped, but `--production` still fails closed. Read-only stores take no
+    /// interprocess lock, so the view is point-in-time and may miss a
+    /// concurrent writer.
     ///
     /// # Errors
     ///
-    /// Returns [`CliError`] with exit code `conflict` for a held lock,
-    /// `config` for a mismatched signer, or a storage error.
+    /// Returns [`CliError`] with exit code `config` for a mismatched signer or
+    /// a storage error.
     pub async fn open_read_only(
         config: VaultConfig,
         signer_path: &Path,
         authority_path: &Path,
         production: bool,
     ) -> Result<Self, CliError> {
-        Self::open_with_mode(config, signer_path, authority_path, production, false).await
+        Self::open_with_mode(config, signer_path, authority_path, production, false, true).await
     }
 
     async fn open_with_mode(
@@ -228,6 +265,7 @@ impl VaultSession {
         authority_path: &Path,
         production: bool,
         mutating: bool,
+        read_only_stores: bool,
     ) -> Result<Self, CliError> {
         if mutating {
             config.require_writable_namespace(production)?;
@@ -238,7 +276,7 @@ impl VaultSession {
         let signer = SignerFile::read(signer_path)?;
         let device = signer.device_signing()?;
         let (town_pin, keep_pin) = pins(&config)?;
-        let stores = open_stores(&config, &town_pin, &keep_pin).await?;
+        let stores = open_stores(&config, &town_pin, &keep_pin, read_only_stores).await?;
         let publisher = signer.publisher()?;
         let wrap = signer.device_wrap()?;
         Ok(Self {

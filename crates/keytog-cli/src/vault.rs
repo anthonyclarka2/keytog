@@ -626,8 +626,17 @@ pub fn preflight_new_owner_only(path: &Path, label: &str) -> Result<(), CliError
             "{label} parent directory is missing"
         )));
     }
-    if path.exists() {
-        return Err(CliError::conflict(format!("{label} already exists")));
+    if path.file_name().is_none() {
+        return Err(CliError::config(format!("{label} path has no file name")));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => return Err(CliError::conflict(format!("{label} already exists"))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(CliError::internal(format!(
+                "cannot inspect {label}: {error}"
+            )));
+        }
     }
     Ok(())
 }
