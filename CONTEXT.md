@@ -256,6 +256,18 @@ chunked authenticated containers).
   suppressed. A crash before journal removal therefore converges to the
   journal's pre-batch state, and a crash after removal finds the deletions
   already durable.
+- Phase 5 private-zone verify coverage (#75): `keep verify` decrypts every
+  object named by the encrypted index and fails on a missing `kitem`, missing
+  or altered blob, authentication failure, or indexed object-ID mismatch.
+  `castle verify` enumerates every `citem`, verifies each grant and its item
+  linkage, checks every referenced blob, decrypts whole-Castle items and
+  recipient-only items granted to the caller, and structurally verifies
+  recipient-only items for other members without decrypting them. Reports keep
+  the head/envelope/epoch-link/rollback fields and add item, answered-object,
+  and opened-object counts. Residual: recipient-only items for other members
+  are not decrypted, so verification proves signed inventory, blob integrity,
+  and grant linkage rather than recipient confidentiality; verification reads
+  all referenced blobs.
 - Phase 5 temporary checkpoint ownership (#80): restore sample and checkpoint
   seeding stores live in an owner-only random
   `.keytog-tmp-<operation>-<nonce>` directory under the system temporary

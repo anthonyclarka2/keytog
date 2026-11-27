@@ -1424,8 +1424,201 @@ fn sync_noop_rejects_a_differing_record_cid_without_writing() {
     assert_eq!(snapshot(&old), dest_before, "destination must not change");
 }
 
+fn castle_add_other_member(dir: &TestDir, vault: &Path, signer: &Path) -> String {
+    let member = keytog_core::castle::CastleId::from_bytes([7u8; 16]).to_text();
+    let device = keytog_core::castle::CastleId::from_bytes([8u8; 16]).to_text();
+    let signing = dir.path().join("other-member-signing.txt");
+    let wrapping = dir.path().join("other-member-wrap.txt");
+    write_private_payload(
+        &signing,
+        data_encoding::BASE64.encode(&[7u8; 32]).as_bytes(),
+    );
+    write_private_payload(
+        &wrapping,
+        data_encoding::BASE64.encode(&[8u8; 32]).as_bytes(),
+    );
+    let output = run(
+        vault,
+        signer,
+        &[
+            "castle",
+            "add-member",
+            "--member",
+            &member,
+            "--device",
+            &device,
+            "--device-signing-key-file",
+            signing.to_str().expect("path"),
+            "--device-wrap-key-file",
+            wrapping.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    member
+}
+
 #[test]
-fn castle_verify_labels_grants_without_claiming_an_item_count() {
+fn castle_verify_checks_other_member_items_without_decrypting() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let member = castle_add_other_member(&dir, &vault, &signer);
+    let payload = dir.path().join("payload.json");
+    write_private_payload(&payload, br#"{"$type":"dev.keytog.note","text":"other"}"#);
+    let write = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--recipient",
+            &member,
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&write), 0, "{}", stderr(&write));
+    let write_report: serde_json::Value =
+        serde_json::from_str(&stdout(&write)).expect("write report");
+    let item_rkey = write_report["itemRkey"]
+        .as_str()
+        .expect("item rkey")
+        .to_string();
+
+    let verify = run(&vault, &signer, &["castle", "verify"]);
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&verify)).expect("report");
+    assert_eq!(report["items"], 1);
+    assert_eq!(report["grants"], 1);
+    assert_eq!(report["objectsVerified"], 1);
+    assert_eq!(report["objectsOpened"], 0);
+
+    let citem = dir
+        .path()
+        .join("replica/records/dev.keytog.citem")
+        .join(format!("{item_rkey}.json"));
+    let citem_value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&citem).expect("citem")).expect("citem json");
+    let blob_cid = citem_value["value"]["blobs"][0]["ref"]["$link"]
+        .as_str()
+        .expect("blob cid")
+        .to_string();
+    fs::remove_file(dir.path().join("replica/blobs").join(&blob_cid)).expect("remove blob");
+    let verify = run(&vault, &signer, &["castle", "verify"]);
+    assert_ne!(code(&verify), 0, "{}", stderr(&verify));
+
+    let grants = dir.path().join("replica/records/dev.keytog.grant");
+    let grant = fs::read_dir(&grants)
+        .expect("grants")
+        .next()
+        .expect("grant")
+        .expect("entry")
+        .path();
+    fs::remove_file(grant).expect("remove grant");
+    let verify = run(&vault, &signer, &["castle", "verify"]);
+    assert_ne!(code(&verify), 0, "{}", stderr(&verify));
+    assert!(
+        stderr(&verify).contains("no grant") || stderr(&verify).contains("missing"),
+        "{}",
+        stderr(&verify)
+    );
+}
+
+#[test]
+fn keep_verify_checks_every_referenced_object() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let payload = dir.path().join("payload.json");
+    write_private_payload(&payload, br#"{"$type":"dev.keytog.note","text":"keep"}"#);
+    let write = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&write), 0, "{}", stderr(&write));
+    let write_report: serde_json::Value =
+        serde_json::from_str(&stdout(&write)).expect("write report");
+    let item_rkey = write_report["itemRkey"]
+        .as_str()
+        .expect("item rkey")
+        .to_string();
+
+    let verify = run(&vault, &signer, &["keep", "verify"]);
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&verify)).expect("report");
+    assert_eq!(report["objects"], 1);
+
+    let kitem = dir
+        .path()
+        .join("replica/records/dev.keytog.kitem")
+        .join(format!("{item_rkey}.json"));
+    fs::remove_file(&kitem).expect("remove kitem");
+    let verify = run(&vault, &signer, &["keep", "verify"]);
+    assert_ne!(code(&verify), 0, "{}", stderr(&verify));
+
+    let blobs = TestDir::new();
+    let (vault, signer) = init(&blobs);
+    let payload = blobs.path().join("payload.json");
+    write_private_payload(&payload, br#"{"$type":"dev.keytog.note","text":"blob"}"#);
+    let write = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&write), 0, "{}", stderr(&write));
+    for entry in fs::read_dir(blobs.path().join("replica/blobs")).expect("blobs") {
+        fs::remove_file(entry.expect("entry").path()).expect("remove blob");
+    }
+    let verify = run(&vault, &signer, &["keep", "verify"]);
+    assert_ne!(code(&verify), 0, "{}", stderr(&verify));
+
+    let mismatched = TestDir::new();
+    let (vault, signer) = init(&mismatched);
+    let payload = mismatched.path().join("payload.json");
+    write_private_payload(&payload, br#"{"$type":"dev.keytog.note","text":"index"}"#);
+    let write = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&write), 0, "{}", stderr(&write));
+    let write_report: serde_json::Value =
+        serde_json::from_str(&stdout(&write)).expect("write report");
+    let item_rkey = write_report["itemRkey"]
+        .as_str()
+        .expect("item rkey")
+        .to_string();
+    let path = mismatched
+        .path()
+        .join("replica/records/dev.keytog.kitem")
+        .join(format!("{item_rkey}.json"));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).expect("kitem")).expect("kitem json");
+    record["value"]["objectId"] =
+        serde_json::json!(keytog_core::keep::KeepId::from_bytes([9u8; 16]).to_text());
+    let cid = keytog_core::datamodel::record_cid(&record["value"]).expect("record cid");
+    record["cid"] = serde_json::json!(cid.to_string());
+    fs::write(&path, serde_json::to_vec(&record).expect("json")).expect("tamper kitem");
+    let verify = run(&vault, &signer, &["keep", "verify"]);
+    assert_ne!(code(&verify), 0, "{}", stderr(&verify));
+}
+
+#[test]
+fn castle_verify_counts_and_opens_whole_items_and_rejects_orphan_grants() {
     let dir = TestDir::new();
     let (vault, signer) = init(&dir);
     let payload = dir.path().join("payload.json");
@@ -1447,7 +1640,9 @@ fn castle_verify_labels_grants_without_claiming_an_item_count() {
     assert_eq!(code(&verify), 0, "{}", stderr(&verify));
     let report: serde_json::Value = serde_json::from_str(&stdout(&verify)).expect("report");
     assert_eq!(report["grants"], 0);
-    assert!(report.get("items").is_none());
+    assert_eq!(report["items"], 1);
+    assert_eq!(report["objectsVerified"], 1);
+    assert_eq!(report["objectsOpened"], 1);
 
     let other = TestDir::new();
     let (vault, signer) = init(&other);
@@ -1475,6 +1670,13 @@ fn castle_verify_labels_grants_without_claiming_an_item_count() {
     let write_report: serde_json::Value =
         serde_json::from_str(&stdout(&write)).expect("write report");
     let item_rkey = write_report["itemRkey"].as_str().expect("item rkey");
+    let verify = run(&vault, &signer, &["castle", "verify"]);
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&verify)).expect("report");
+    assert_eq!(report["grants"], 1);
+    assert_eq!(report["items"], 1);
+    assert_eq!(report["objectsOpened"], 1);
+
     fs::remove_file(
         other
             .path()
@@ -1482,12 +1684,13 @@ fn castle_verify_labels_grants_without_claiming_an_item_count() {
             .join(format!("{item_rkey}.json")),
     )
     .expect("remove citem");
-
     let verify = run(&vault, &signer, &["castle", "verify"]);
-    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
-    let report: serde_json::Value = serde_json::from_str(&stdout(&verify)).expect("report");
-    assert_eq!(report["grants"], 1);
-    assert!(report.get("items").is_none());
+    assert_ne!(code(&verify), 0, "{}", stderr(&verify));
+    assert!(
+        stderr(&verify).contains("missing item"),
+        "{}",
+        stderr(&verify)
+    );
 }
 
 #[test]

@@ -325,21 +325,35 @@ async fn verify(session: &VaultSession) -> Result<(), CliError> {
     let key_source = KeepKeySource {
         epoch_key: &epoch_key,
     };
+    let limits = keytog_atproto::KeepLoadLimits::default();
     let entries = KeepRepository::list_objects(
         &session.adapter,
         &session.keep_pin,
         &state,
         &key_source,
-        &keytog_atproto::KeepLoadLimits::default(),
+        &limits,
     )
     .await?;
+    let mut objects = 0usize;
+    for entry in &entries {
+        KeepRepository::load_object(
+            &session.adapter,
+            &session.keep_pin,
+            &state,
+            &entry.rkey().to_text(),
+            &key_source,
+            &limits,
+        )
+        .await?;
+        objects = objects.saturating_add(1);
+    }
     print_json(&serde_json::json!({
         "headSeq": state.head().head_seq(),
         "headCid": state.head_cid(),
         "indexSeq": state.index().index_seq(),
         "indexCid": state.index_cid(),
         "epoch": state.head().epoch(),
-        "objects": entries.len(),
+        "objects": objects,
         "rollbackChecked": checked,
         "localCheckpointWarning": "Local checkpoint. Not an external witness.",
     }))
