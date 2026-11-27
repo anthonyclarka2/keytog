@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::cli::{CastleCommand, CastleWriteArgs};
 use crate::commands::{
-    bounded_payload, consequence, print_json, read_payload_bytes, require_list_limit,
+    bounded_payload, consequence, print_json, read_private_payload_bytes, require_list_limit,
     require_typed_confirmation, unix_now, write_protected_output,
 };
 use crate::error::CliError;
@@ -98,7 +98,7 @@ async fn write(
     let state = session.castle_state().await?;
     let checked = state.require_checked()?;
     let (_, epoch_key) = session.castle_keys(&state)?;
-    let payload = read_payload_bytes(&args.payload_file, bounded_payload(true))?;
+    let payload = read_private_payload_bytes(&args.payload_file, bounded_payload(true))?;
     let mut header = CastlePayloadHeader::from_unix(unix_now(), "file")?;
     header.name = args
         .payload_file

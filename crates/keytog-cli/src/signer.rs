@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::error::CliError;
-use crate::vault::{encode_base64, read_owner_only, write_new_owner_only};
+use crate::vault::{
+    SIGNER_FILE_LIMIT, encode_base64, read_owner_only_bounded, write_new_owner_only,
+};
 
 /// Version of the signer-key file.
 pub const SIGNER_VERSION: u32 = 1;
@@ -94,7 +96,7 @@ impl SignerFile {
     ///
     /// Returns [`CliError`] for an unsafe, malformed, or unsupported file.
     pub fn read(path: &Path) -> Result<Self, CliError> {
-        let bytes = read_owner_only(path, "signer file")?;
+        let bytes = read_owner_only_bounded(path, "signer file", SIGNER_FILE_LIMIT)?;
         let signer: Self = serde_json::from_slice(bytes.as_slice())
             .map_err(|_| CliError::config("malformed signer file"))?;
         if signer.version != SIGNER_VERSION {

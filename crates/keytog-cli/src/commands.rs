@@ -1,7 +1,6 @@
 //! Command handlers. They parse protected inputs, call the library seams, and
 //! format stdout/stderr. Crypto and storage policy stay in the library crates.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -219,34 +218,34 @@ pub const fn bounded_payload(private: bool) -> usize {
 
 /// Reads a bounded, non-symlink payload file.
 ///
+/// Public payloads keep their regular-file contract: any owner and mode are
+/// accepted, but symlinks and non-regular files are refused.
+///
 /// # Errors
 ///
-/// Returns [`CliError`] with exit code `config` for an unsafe or oversized
-/// file and `internal` for I/O failures.
+/// Returns [`CliError`] with exit code `config` for a symlink or non-regular
+/// file, `resource-limit` for oversize input, and `internal` for I/O failures.
 pub fn read_payload_bytes(path: &Path, limit: usize) -> Result<Zeroizing<Vec<u8>>, CliError> {
-    let metadata = std::fs::symlink_metadata(path)
-        .map_err(|_| CliError::config("cannot read payload file"))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(CliError::config("payload must be a regular file"));
-    }
-    if metadata.len() > limit as u64 {
-        return Err(CliError::new(
-            crate::error::ExitCode::ResourceLimit,
-            "payload exceeds the zone limit",
-        ));
-    }
-    let mut file =
-        std::fs::File::open(path).map_err(|_| CliError::config("cannot read payload file"))?;
-    let mut bytes = Zeroizing::new(Vec::new());
-    file.read_to_end(bytes.as_mut())
-        .map_err(|error| CliError::internal(format!("cannot read payload: {error}")))?;
-    if bytes.len() > limit {
-        return Err(CliError::new(
-            crate::error::ExitCode::ResourceLimit,
-            "payload exceeds the zone limit",
-        ));
-    }
-    Ok(bytes)
+    let file = crate::vault::open_regular_no_follow(path, "payload")?;
+    crate::vault::read_bounded(file, "payload", limit)
+}
+
+/// Reads a bounded private payload file.
+///
+/// The descriptor must be a regular file owned by the effective user with mode
+/// `0600`; a FIFO or device never blocks the read. Public payloads use
+/// [`read_payload_bytes`].
+///
+/// # Errors
+///
+/// Returns [`CliError`] with exit code `config` for an unsafe file,
+/// `resource-limit` for oversize input, and `internal` for I/O failures.
+pub fn read_private_payload_bytes(
+    path: &Path,
+    limit: usize,
+) -> Result<Zeroizing<Vec<u8>>, CliError> {
+    let file = crate::vault::open_owner_only(path, "payload")?;
+    crate::vault::read_bounded(file, "payload", limit)
 }
 
 /// Reads a payload file as JSON.
@@ -302,4 +301,129 @@ pub fn write_protected_output(path: &Path, bytes: &[u8]) -> Result<(), CliError>
         return Err(CliError::config("output parent directory is missing"));
     }
     crate::vault::write_new_owner_only(path, bytes, "private output")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "keytog-payload-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).expect("temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_with_mode(path: &Path, bytes: &[u8], mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, bytes).expect("write payload");
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("payload mode");
+    }
+
+    fn read_private_with_timeout(
+        path: PathBuf,
+        limit: usize,
+    ) -> Result<Zeroizing<Vec<u8>>, CliError> {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(read_private_payload_bytes(&path, limit));
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("private payload read blocked")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_payload_requires_owner_only_mode() {
+        let dir = TempDir::new();
+        let path = dir.path().join("payload.json");
+        write_with_mode(&path, b"{}", 0o644);
+        let error = read_private_payload_bytes(&path, 1024).expect_err("group access");
+        assert_eq!(error.code(), crate::error::ExitCode::Config);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_payload_rejects_symlinks_and_non_regular_files() {
+        let dir = TempDir::new();
+        let target = dir.path().join("target.json");
+        write_with_mode(&target, b"{}", 0o600);
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        let error = read_private_payload_bytes(&link, 1024).expect_err("symlink");
+        assert_eq!(error.code(), crate::error::ExitCode::Config);
+
+        let error = read_private_payload_bytes(dir.path(), 1024).expect_err("directory");
+        assert_eq!(error.code(), crate::error::ExitCode::Config);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_payload_fifo_is_rejected_without_blocking() {
+        let dir = TempDir::new();
+        let path = dir.path().join("payload.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let error = read_private_with_timeout(path, 1024).expect_err("fifo");
+        assert_eq!(error.code(), crate::error::ExitCode::Config);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_payload_bounds_the_read() {
+        let dir = TempDir::new();
+        let path = dir.path().join("payload.bin");
+        write_with_mode(&path, &[7u8; 17], 0o600);
+        let error = read_private_payload_bytes(&path, 16).expect_err("oversize");
+        assert_eq!(error.code(), crate::error::ExitCode::ResourceLimit);
+        assert_eq!(
+            read_private_payload_bytes(&path, 17)
+                .expect("exact limit")
+                .len(),
+            17
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn public_payload_keeps_the_regular_file_contract() {
+        let dir = TempDir::new();
+        let path = dir.path().join("payload.json");
+        write_with_mode(&path, b"{}", 0o644);
+        assert_eq!(
+            read_payload_bytes(&path, 1024)
+                .expect("public payload")
+                .as_slice(),
+            b"{}"
+        );
+    }
 }

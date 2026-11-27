@@ -135,6 +135,7 @@ fn json(output: &Output) -> serde_json::Value {
 fn write_payload(dir: &TestDir, name: &str, bytes: &[u8]) -> PathBuf {
     let path = dir.path().join(name);
     fs::write(&path, bytes).expect("payload");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("payload mode");
     path
 }
 

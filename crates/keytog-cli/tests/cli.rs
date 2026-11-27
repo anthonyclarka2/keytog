@@ -2,11 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -132,6 +133,64 @@ fn backup_create(vault: &Path, signer: &Path, dest: &Path, manifest: &Path) {
         ],
     );
     assert_eq!(code(&output), 0, "{}", stderr(&output));
+}
+
+/// Runs a command and fails the test instead of waiting forever for a blocked
+/// protected read.
+fn output_with_timeout(command: &mut Command, timeout: Duration) -> Output {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn keytog");
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().expect("poll keytog") {
+            return collect_output(child, status);
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let status = child.wait().expect("wait killed keytog");
+            let output = collect_output(child, status);
+            panic!(
+                "keytog blocked for {timeout:?}: status {:?}, stderr {}",
+                output.status.code(),
+                stderr(&output)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn collect_output(mut child: std::process::Child, status: std::process::ExitStatus) -> Output {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        pipe.read_to_end(&mut stdout).expect("read stdout");
+    }
+    if let Some(mut pipe) = child.stderr.take() {
+        pipe.read_to_end(&mut stderr).expect("read stderr");
+    }
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
+fn mkfifo(path: &Path) {
+    let status = Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+}
+
+fn write_private_payload(path: &Path, bytes: &[u8]) {
+    fs::write(path, bytes).expect("private payload");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .expect("owner-only private payload");
 }
 
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -469,6 +528,113 @@ fn group_accessible_and_symlinked_vaults_are_rejected() {
 }
 
 #[test]
+fn fifo_vault_and_signer_are_rejected_without_blocking() {
+    let fifo_dir = TestDir::new();
+    let vault = fifo_dir.path().join("vault-fifo.json");
+    mkfifo(&vault);
+    let signer = fifo_dir.path().join("signer.json");
+    let mut command = keytog();
+    command
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&signer)
+        .arg("status");
+    let output = output_with_timeout(&mut command, Duration::from_secs(5));
+    assert_eq!(code(&output), 2, "{}", stderr(&output));
+
+    let dir = TestDir::new();
+    let (vault, _signer) = init(&dir);
+    let signer = dir.path().join("signer-fifo.json");
+    mkfifo(&signer);
+    let mut command = keytog();
+    command
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&signer)
+        .arg("town")
+        .arg("verify");
+    let output = output_with_timeout(&mut command, Duration::from_secs(5));
+    assert_eq!(code(&output), 2, "{}", stderr(&output));
+}
+
+#[test]
+fn oversize_vault_and_signer_are_resource_limits() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let mut bytes = fs::read(&vault).expect("vault bytes");
+    bytes.extend(std::iter::repeat_n(b' ', 70 * 1024));
+    fs::write(&vault, bytes).expect("oversize vault");
+    let output = run(&vault, &signer, &["status"]);
+    assert_eq!(code(&output), 6, "{}", stderr(&output));
+
+    let other = TestDir::new();
+    let (vault, signer) = init(&other);
+    let mut bytes = fs::read(&signer).expect("signer bytes");
+    bytes.extend(std::iter::repeat_n(b' ', 20 * 1024));
+    fs::write(&signer, bytes).expect("oversize signer");
+    let output = run(&vault, &signer, &["town", "verify"]);
+    assert_eq!(code(&output), 6, "{}", stderr(&output));
+}
+
+#[test]
+fn oversize_private_payload_is_a_resource_limit() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let payload = dir.path().join("payload.bin");
+    let bytes = vec![7u8; 1024 * 1024 + 1];
+    write_private_payload(&payload, &bytes);
+    let output = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--whole-castle",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&output), 6, "{}", stderr(&output));
+}
+
+#[test]
+fn private_payloads_require_owner_only_files() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let payload = dir.path().join("payload.json");
+    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"private"}"#).expect("payload");
+    fs::set_permissions(&payload, fs::Permissions::from_mode(0o644)).expect("group access");
+    let output = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--whole-castle",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&output), 2, "{}", stderr(&output));
+
+    fs::set_permissions(&payload, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let output = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--whole-castle",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+}
+
+#[test]
 fn dry_run_leaves_the_replica_byte_identical() {
     let dir = TestDir::new();
     let (vault, signer) = init(&dir);
@@ -588,7 +754,7 @@ fn backup_create_reports_records_and_blobs_with_a_truthful_consequence() {
     let dir = TestDir::new();
     let (vault, signer) = init(&dir);
     let payload = dir.path().join("payload.json");
-    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"backup"}"#).expect("payload");
+    write_private_payload(&payload, br#"{"$type":"dev.keytog.note","text":"backup"}"#);
     let keep = run(
         &vault,
         &signer,
@@ -698,7 +864,7 @@ fn sync_noop_rejects_a_destination_only_record_without_writing() {
     backup_create(&vault, &signer, &old, &dir.path().join("old.manifest.json"));
 
     let payload = dir.path().join("payload.json");
-    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"castle"}"#).expect("payload");
+    write_private_payload(&payload, br#"{"$type":"dev.keytog.note","text":"castle"}"#);
     let castle = run(
         &vault,
         &signer,
@@ -740,7 +906,7 @@ fn sync_noop_rejects_a_differing_record_cid_without_writing() {
     backup_create(&vault, &signer, &old, &dir.path().join("old.manifest.json"));
 
     let payload = dir.path().join("payload.json");
-    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"keep"}"#).expect("payload");
+    write_private_payload(&payload, br#"{"$type":"dev.keytog.note","text":"keep"}"#);
     let keep = run(
         &vault,
         &signer,
@@ -777,7 +943,7 @@ fn castle_verify_labels_grants_without_claiming_an_item_count() {
     let dir = TestDir::new();
     let (vault, signer) = init(&dir);
     let payload = dir.path().join("payload.json");
-    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"castle"}"#).expect("payload");
+    write_private_payload(&payload, br#"{"$type":"dev.keytog.note","text":"castle"}"#);
 
     let whole = run(
         &vault,
@@ -806,7 +972,7 @@ fn castle_verify_labels_grants_without_claiming_an_item_count() {
         .expect("member")
         .to_string();
     let payload = other.path().join("payload.json");
-    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"grant"}"#).expect("payload");
+    write_private_payload(&payload, br#"{"$type":"dev.keytog.note","text":"grant"}"#);
     let write = run(
         &vault,
         &signer,
@@ -894,7 +1060,7 @@ fn isolated_restore_drill_reproduces_cids_and_samples() {
     let dir = TestDir::new();
     let (vault, signer) = init(&dir);
     let payload = dir.path().join("payload.json");
-    fs::write(&payload, br#"{"$type":"dev.keytog.note","text":"drill"}"#).expect("payload");
+    write_private_payload(&payload, br#"{"$type":"dev.keytog.note","text":"drill"}"#);
     let castle = run(
         &vault,
         &signer,
@@ -980,11 +1146,10 @@ fn recipient_only_write_and_grant_round_trip() {
         .expect("member")
         .to_string();
     let payload = dir.path().join("payload.json");
-    fs::write(
+    write_private_payload(
         &payload,
         br#"{"$type":"dev.keytog.note","text":"recipient"}"#,
-    )
-    .expect("payload");
+    );
     let dek = dir.path().join("dek");
     let write = run(
         &vault,
@@ -1052,7 +1217,7 @@ fn private_reads_emit_only_the_public_rkey_and_preserve_content() {
     let (vault, signer) = init(&dir);
     let payload = dir.path().join("private-name-sentinel.json");
     let payload_bytes = br#"{"$type":"dev.keytog.note","text":"private-content-sentinel"}"#;
-    fs::write(&payload, payload_bytes).expect("payload");
+    write_private_payload(&payload, payload_bytes);
 
     let castle_write = run(
         &vault,
