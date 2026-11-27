@@ -133,7 +133,18 @@ pub fn analyze_view(
 // keytog-atproto::chaos (Seam 2 — deployment simulation, ablations, chaos & §17.4 resilience)
 pub struct TestDeployment { /* seeded Town + Castle + Keep across R-1/R-2/R-3 adapters */ }
 pub struct ChaosPlan { /* sequence of HostileMutation + resilience faults */ }
-pub struct ChaosReport { /* per-step detection and recovery outcomes */ }
+pub struct ChaosStepReport {
+    pub step: ChaosStep,
+    pub detected: bool,
+    pub honest_copy_readable: bool,
+    pub backup_restored: bool,
+}
+pub struct ChaosReport { /* per-step detection, honest-read, and restore outcomes */ }
+
+impl TestDeployment {
+    pub fn with_full_repo_car(self, archive: RepoArchive) -> Result<Self, StorageError>;
+    pub async fn inject_private_orphan_blob(&mut self, bytes: Vec<u8>) -> Result<String, StorageError>;
+}
 
 pub async fn simulate_deployment(
     seed: u64,
@@ -147,6 +158,12 @@ pub async fn run_chaos<A: StorageAdapter>(
 ```
 
 `simulate_deployment` runs with all countermeasures enabled (asserting `0` plaintext bytes, `0` exact sizes, `0` equality classes, `0` MIME label leaks, `0` non-power-of-two object chunk counts, `0` plaintext private timestamps, and `timestamps_jittered == true` for Castle/Keep) and with each countermeasure toggled off individually (encryption off, bucket padding off, jitter off, MIME gate off, audit/signatures off) to prove each countermeasure changes its corresponding metric in `AdversaryReport`.
+
+The default `MemoryAdapter` deployment has no full-repository export, so `TestDeployment` normally supplies a record-only CAR. `with_full_repo_car` accepts a `RepoArchive` from a real `PublicPdsAdapter::export_repo` (or another full export); the chaos test verifies it with `verify_repo_car`, injects it, asserts the attacker view contains the full bytes, and detects a marker present only in the signed commit block. The default record-only archive remains a pinned non-full baseline.
+
+`BlobInput::private` labels Castle/Keep blobs, including blobs with no referencing record. `plaintext_private_timestamps` scans every private-labeled blob, so `inject_private_orphan_blob` proves an orphaned blob with an RFC 3339 string is not missed. Town blobs stay public and unlabelled.
+
+`ChaosStepReport::honest_copy_readable` describes only whether the unwrapped adapter still served the expected record, blob, or MIME label. `run_chaos` never restores a backup, so `backup_restored` is always `false` there. After a real `restore_vault` (and its verification) succeeds, a caller may call `ChaosReport::mark_backup_restored`; `all_honest_copies_readable` and `all_backups_restored` never stand in for one another.
 
 ### Space compatibility matrix (`keytog-atproto::space`, `SM-36`)
 
@@ -269,8 +286,8 @@ Detailed per-track owns and merge order are in `plans/PHASE-6-SPLIT.md`.
 
 ### Track A — Adversarial harness + fuzz/chaos
 
-- **6.A1 Harness core**: `AttackerView`, `Countermeasures`, `AdversaryReport`, and `analyze_view` in `keytog-core::adversary`; `HostileMutation::CorruptBlob`, bounded `HostilePdsAdapter` logs (`SM-15`), `TestDeployment`, `simulate_deployment`, `ChaosPlan`, and `run_chaos` in `keytog-atproto`.
-- **6.A2 §17.1–17.4 test matrix**: countermeasure-ablation suite, full 8-row §17.2 truth table, §17.3 crypto negative tests, and all four §17.4 resilience drills as `cargo test` suites.
+- **6.A1 Harness core**: `AttackerView`, `Countermeasures`, `AdversaryReport`, and `analyze_view` in `keytog-core::adversary`; `HostileMutation::CorruptBlob`, bounded `HostilePdsAdapter` logs (`SM-15`), `TestDeployment`, `simulate_deployment`, `ChaosPlan`, and `run_chaos` in `keytog-atproto`. `TestDeployment` accepts a verified full PDS CAR, labels private-zone blobs (including orphan injection), and `ChaosStepReport` separates honest-copy readability from `backup_restored`.
+- **6.A2 §17.1–17.4 test matrix**: countermeasure-ablation suite, full 8-row §17.2 truth table, §17.3 crypto negative tests, and all four §17.4 resilience drills as `cargo test` suites, including a mock-PDS full-CAR scan, an orphaned private timestamp, and a real R-2 restore marked separately from honest-copy readability.
 - **6.A3 Fuzz targets & corpus replay**: `fuzz/` (`exclude = ["fuzz"]` in root `Cargo.toml`) for `verify_repo_car`, `verify_space_repo_star` / RFC 9421 headers, record decoders, `CKP1`/`KBP1`/`KIP1`, `LocalRecordArchiveV1`, `BackupManifest`, and Space/OAuth JSON, plus deterministic corpus-replay tests in `keytog-core` and `keytog-atproto`.
 - **6.A4 CI wiring**: `.github/workflows/harness.yml` runs the harness and corpus replay on every merge and runs `cargo-fuzz` smoke nightly.
 
