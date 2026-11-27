@@ -1148,6 +1148,167 @@ fn space_commands_require_protected_oauth_inputs() {
 }
 
 #[test]
+fn space_commands_bind_zone_type_and_authority_before_network() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let repository = "did:plc:abcdefghijklmnopqrstuvwx";
+    let keep_ref = format!("at://{repository}/space/dev.keytog.keepSpace/self");
+    let foreign_ref = "at://did:plc:otherrepository00000000/space/dev.keytog.keepSpace/self";
+
+    let wrong_zone = run(
+        &vault,
+        &signer,
+        &[
+            "space",
+            "delete",
+            "--zone",
+            "castle",
+            "--space-ref",
+            keep_ref.as_str(),
+        ],
+    );
+    assert_eq!(code(&wrong_zone), 2, "{}", stderr(&wrong_zone));
+    assert!(
+        stderr(&wrong_zone).contains("space type does not match the selected zone"),
+        "{}",
+        stderr(&wrong_zone)
+    );
+
+    let wrong_authority = run(
+        &vault,
+        &signer,
+        &[
+            "space",
+            "delete",
+            "--zone",
+            "keep",
+            "--space-ref",
+            foreign_ref,
+        ],
+    );
+    assert_eq!(code(&wrong_authority), 2, "{}", stderr(&wrong_authority));
+    assert!(
+        stderr(&wrong_authority).contains("space authority does not match the vault"),
+        "{}",
+        stderr(&wrong_authority)
+    );
+
+    let policy_wrong_type = run(
+        &vault,
+        &signer,
+        &[
+            "space",
+            "policy",
+            "--zone",
+            "castle",
+            "--space-ref",
+            keep_ref.as_str(),
+            "--public-read",
+        ],
+    );
+    assert_eq!(
+        code(&policy_wrong_type),
+        2,
+        "{}",
+        stderr(&policy_wrong_type)
+    );
+    assert!(
+        stderr(&policy_wrong_type).contains("space type does not match the selected zone"),
+        "{}",
+        stderr(&policy_wrong_type)
+    );
+
+    let keep_members = run(
+        &vault,
+        &signer,
+        &[
+            "space",
+            "create",
+            "--zone",
+            "keep",
+            "--space-type",
+            "dev.keytog.keepSpace",
+            "--members",
+            "did:plc:memberdid0000000000000",
+        ],
+    );
+    assert_eq!(code(&keep_members), 2, "{}", stderr(&keep_members));
+    assert!(
+        stderr(&keep_members).contains("personalspace has no member list"),
+        "{}",
+        stderr(&keep_members)
+    );
+
+    let invalid_member = run(
+        &vault,
+        &signer,
+        &[
+            "space",
+            "create",
+            "--zone",
+            "castle",
+            "--space-type",
+            "dev.keytog.castleSpace",
+            "--members",
+            "not-a-did",
+        ],
+    );
+    assert_eq!(code(&invalid_member), 2, "{}", stderr(&invalid_member));
+    assert!(
+        !stderr(&invalid_member).contains("access token"),
+        "{}",
+        stderr(&invalid_member)
+    );
+
+    let create_wrong_type = run(
+        &vault,
+        &signer,
+        &[
+            "space",
+            "create",
+            "--zone",
+            "keep",
+            "--space-type",
+            "dev.keytog.keepSpace",
+            "--space-ref",
+            &format!("at://{repository}/space/dev.keytog.castleSpace/self"),
+        ],
+    );
+    assert_eq!(
+        code(&create_wrong_type),
+        2,
+        "{}",
+        stderr(&create_wrong_type)
+    );
+    assert!(
+        stderr(&create_wrong_type).contains("space type does not match the selected zone"),
+        "{}",
+        stderr(&create_wrong_type)
+    );
+
+    let valid_ref = run(
+        &vault,
+        &signer,
+        &[
+            "space",
+            "create",
+            "--zone",
+            "keep",
+            "--space-type",
+            "dev.keytog.keepSpace",
+            "--space-ref",
+            keep_ref.as_str(),
+        ],
+    );
+    assert_eq!(code(&valid_ref), 1, "{}", stderr(&valid_ref));
+    assert!(
+        stderr(&valid_ref).contains("access token"),
+        "{}",
+        stderr(&valid_ref)
+    );
+}
+
+#[test]
 fn keep_resplit_rotates_recovery_and_writes_a_new_generation() {
     let dir = TestDir::new();
     let (vault, signer) = init(&dir);

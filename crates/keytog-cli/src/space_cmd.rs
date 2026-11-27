@@ -4,11 +4,14 @@ use std::path::PathBuf;
 
 use keytog_atproto::{
     CASTLE_SPACE_TYPE, DpopKey, KEEP_SPACE_TYPE, PdsAuth, PdsTimeouts, ResponseLimits, SpaceConfig,
-    SpaceMember, SpacePdsAdapter, SpacePolicy,
+    SpaceMember, SpacePdsAdapter, SpacePolicy, validate_collection, validate_repository_did,
+    validate_rkey,
 };
 use zeroize::Zeroizing;
 
-use crate::cli::{SpaceCommand, SpaceDeleteArgs, SpaceMembersArgs, SpacePolicyArgs, ZoneArg};
+use crate::cli::{
+    SpaceCommand, SpaceCreateArgs, SpaceDeleteArgs, SpaceMembersArgs, SpacePolicyArgs, ZoneArg,
+};
 use crate::commands::{consequence, print_json, require_typed_confirmation};
 use crate::error::CliError;
 use crate::session::VaultSession;
@@ -34,8 +37,13 @@ pub async fn run(
 ) -> Result<(), CliError> {
     match command {
         SpaceCommand::Create(args) => {
-            let (space_type, skey, space_ref) =
-                create_ref(session, args.zone, &args.space_type, args.skey.as_deref())?;
+            let target = create_target(session, &args)?;
+            let CreateTarget {
+                space_type,
+                skey,
+                space_ref,
+                members,
+            } = target;
             consequence(SPACE_ACCESS_CONSEQUENCE);
             let adapter = connect(session, &space_ref, &oauth).await?;
             if dry_run {
@@ -49,11 +57,10 @@ pub async fn run(
             let info = adapter
                 .create_space(&space_type, Some(&skey), &policy_for(args.zone))
                 .await?;
-            if args.zone == ZoneArg::Castle
-                && let Some(members) = &args.members
+            if let Some(members) = members
+                && let Err(error) = adapter.put_members(&members).await
             {
-                let members = parse_members(members)?;
-                adapter.put_members(&members).await?;
+                return Err(partial_create_error(&space_ref, args.zone, error));
             }
             print_json(&serde_json::json!({
                 "space": info.space,
@@ -81,6 +88,7 @@ async fn policy(
         .space_ref
         .as_deref()
         .ok_or_else(|| CliError::usage("--space-ref is required for an existing Space"))?;
+    validate_space_ref(session, args.zone, space_ref)?;
     consequence(SPACE_ACCESS_CONSEQUENCE);
     let adapter = connect(session, space_ref, oauth).await?;
     let current = adapter.get_space().await?;
@@ -120,6 +128,7 @@ async fn members(
         .space_ref
         .as_deref()
         .ok_or_else(|| CliError::usage("--space-ref is required for an existing Space"))?;
+    validate_space_ref(session, args.zone, space_ref)?;
     consequence(SPACE_ACCESS_CONSEQUENCE);
     let adapter = connect(session, space_ref, oauth).await?;
     if !dry_run {
@@ -150,6 +159,7 @@ async fn delete(
         .space_ref
         .as_deref()
         .ok_or_else(|| CliError::usage("--space-ref is required for an existing Space"))?;
+    validate_space_ref(session, args.zone, space_ref)?;
     require_typed_confirmation(
         args.confirm.as_deref(),
         &format!("delete space {space_ref}"),
@@ -167,39 +177,168 @@ async fn delete(
     print_json(&serde_json::json!({ "deleted": space_ref }))
 }
 
-fn create_ref(
-    session: &VaultSession,
-    zone: ZoneArg,
-    space_type: &str,
-    skey: Option<&str>,
-) -> Result<(String, String, String), CliError> {
-    let expected = match zone {
-        ZoneArg::Keep => KEEP_SPACE_TYPE,
-        ZoneArg::Castle => CASTLE_SPACE_TYPE,
-        ZoneArg::Town => {
-            return Err(CliError::usage(
-                "Town stays in the public repository; it has no Space",
-            ));
-        }
-    };
-    if space_type != expected {
+struct CreateTarget {
+    space_type: String,
+    skey: String,
+    space_ref: String,
+    members: Option<Vec<SpaceMember>>,
+}
+
+fn create_target(session: &VaultSession, args: &SpaceCreateArgs) -> Result<CreateTarget, CliError> {
+    let expected = expected_space_type(args.zone)?;
+    if args.space_type != expected {
         return Err(CliError::config(
             "space type does not match the selected zone",
         ));
     }
-    let skey = match skey {
-        Some(skey) => skey.to_string(),
-        None => keytog_core::keep::KeepId::generate()
-            .map_err(|_| CliError::internal("operating-system entropy is unavailable"))?
-            .to_text(),
+    let authority = expected_space_authority(session);
+    let members = match &args.members {
+        Some(_) if args.zone == ZoneArg::Keep => {
+            return Err(CliError::config("personalspace has no member list"));
+        }
+        Some(text) => {
+            let members = parse_members(text)?;
+            if members.is_empty() {
+                return Err(CliError::usage("member list is empty"));
+            }
+            Some(members)
+        }
+        None => None,
     };
-    let space_did = session
+    let (skey, space_ref) = if let Some(value) = &args.space_ref {
+        let parsed = parse_space_ref(value)?;
+        if parsed.space_type != expected {
+            return Err(CliError::config(
+                "space type does not match the selected zone",
+            ));
+        }
+        if parsed.did != authority {
+            return Err(CliError::config("space authority does not match the vault"));
+        }
+        if let Some(requested) = &args.skey
+            && requested != parsed.skey
+        {
+            return Err(CliError::config("space key does not match --space-ref"));
+        }
+        (
+            parsed.skey.to_string(),
+            canonical_space_ref(parsed.did, parsed.space_type, parsed.skey),
+        )
+    } else {
+        let skey = match &args.skey {
+            Some(skey) => {
+                validate_rkey(skey).map_err(|_| CliError::config("invalid space key"))?;
+                skey.clone()
+            }
+            None => keytog_core::keep::KeepId::generate()
+                .map_err(|_| CliError::internal("operating-system entropy is unavailable"))?
+                .to_text(),
+        };
+        let space_ref = canonical_space_ref(authority, expected, &skey);
+        (skey, space_ref)
+    };
+    Ok(CreateTarget {
+        space_type: expected.to_string(),
+        skey,
+        space_ref,
+        members,
+    })
+}
+
+struct ParsedSpaceRef<'a> {
+    did: &'a str,
+    space_type: &'a str,
+    skey: &'a str,
+}
+
+fn parse_space_ref(value: &str) -> Result<ParsedSpaceRef<'_>, CliError> {
+    let path = value
+        .strip_prefix("at://")
+        .ok_or_else(|| CliError::config("invalid space reference"))?;
+    let mut parts = path.split('/');
+    let did = parts
+        .next()
+        .filter(|part| !part.is_empty())
+        .ok_or_else(|| CliError::config("invalid space reference"))?;
+    let kind = parts
+        .next()
+        .ok_or_else(|| CliError::config("invalid space reference"))?;
+    let space_type = parts
+        .next()
+        .ok_or_else(|| CliError::config("invalid space reference"))?;
+    let skey = parts
+        .next()
+        .ok_or_else(|| CliError::config("invalid space reference"))?;
+    if kind != "space" || parts.next().is_some() {
+        return Err(CliError::config("invalid space reference"));
+    }
+    validate_repository_did(did).map_err(|_| CliError::config("invalid space DID"))?;
+    validate_collection(space_type).map_err(|_| CliError::config("invalid space type"))?;
+    validate_rkey(skey).map_err(|_| CliError::config("invalid space key"))?;
+    Ok(ParsedSpaceRef {
+        did,
+        space_type,
+        skey,
+    })
+}
+
+fn validate_space_ref(session: &VaultSession, zone: ZoneArg, value: &str) -> Result<(), CliError> {
+    let parsed = parse_space_ref(value)?;
+    if parsed.space_type != expected_space_type(zone)? {
+        return Err(CliError::config(
+            "space type does not match the selected zone",
+        ));
+    }
+    if parsed.did != expected_space_authority(session) {
+        return Err(CliError::config("space authority does not match the vault"));
+    }
+    Ok(())
+}
+
+fn expected_space_type(zone: ZoneArg) -> Result<&'static str, CliError> {
+    match zone {
+        ZoneArg::Keep => Ok(KEEP_SPACE_TYPE),
+        ZoneArg::Castle => Ok(CASTLE_SPACE_TYPE),
+        ZoneArg::Town => Err(CliError::usage(
+            "Town stays in the public repository; it has no Space",
+        )),
+    }
+}
+
+fn expected_space_authority(session: &VaultSession) -> &str {
+    session
         .config
         .space_did
-        .clone()
-        .unwrap_or_else(|| session.config.repository_did.clone());
-    let space_ref = format!("at://{space_did}/space/{space_type}/{skey}");
-    Ok((space_type.to_string(), skey, space_ref))
+        .as_deref()
+        .unwrap_or(&session.config.repository_did)
+}
+
+fn canonical_space_ref(did: &str, space_type: &str, skey: &str) -> String {
+    format!("at://{did}/space/{space_type}/{skey}")
+}
+
+fn partial_create_error(
+    space_ref: &str,
+    zone: ZoneArg,
+    error: keytog_atproto::StorageError,
+) -> CliError {
+    let cli = CliError::from(error);
+    let code = cli.code();
+    CliError::new(
+        code,
+        format!(
+            "space {space_ref} was created but initial members were not applied: {cli}; delete the Space with `keytog space delete --zone {} --space-ref {space_ref}`",
+            zone_name(zone)
+        ),
+    )
+}
+
+const fn zone_name(zone: ZoneArg) -> &'static str {
+    match zone {
+        ZoneArg::Town => "town",
+        ZoneArg::Castle => "castle",
+        ZoneArg::Keep => "keep",
+    }
 }
 
 fn policy_for(zone: ZoneArg) -> SpacePolicy {
@@ -266,4 +405,62 @@ fn read_token(path: Option<&std::path::Path>, label: &str) -> Result<Zeroizing<S
     let path =
         path.ok_or_else(|| CliError::usage(format!("a protected {label} file is required")))?;
     crate::vault::read_secret_text(path, label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keytog_atproto::StorageError;
+
+    const REPOSITORY: &str = "did:plc:abcdefghijklmnopqrstuvwx";
+
+    #[test]
+    fn space_ref_requires_the_exact_space_shape() {
+        let valid = format!("at://{REPOSITORY}/space/dev.keytog.keepSpace/self");
+        let parsed = parse_space_ref(&valid).expect("valid ref");
+        assert_eq!(parsed.did, REPOSITORY);
+        assert_eq!(parsed.space_type, KEEP_SPACE_TYPE);
+        assert_eq!(parsed.skey, "self");
+
+        for invalid in [
+            format!("{REPOSITORY}/space/dev.keytog.keepSpace/self"),
+            format!("at://{REPOSITORY}/repo/dev.keytog.keepSpace/self"),
+            format!("at://{REPOSITORY}/space/dev.keytog.keepSpace"),
+            format!("at://{REPOSITORY}/space/dev.keytog.keepSpace/self/extra"),
+            "at://not-a-did/space/dev.keytog.keepSpace/self".to_string(),
+        ] {
+            assert!(
+                parse_space_ref(&invalid).is_err(),
+                "{invalid} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn zone_binding_rejects_town_without_a_space_type() {
+        assert_eq!(
+            expected_space_type(ZoneArg::Keep).expect("keep"),
+            KEEP_SPACE_TYPE
+        );
+        assert_eq!(
+            expected_space_type(ZoneArg::Castle).expect("castle"),
+            CASTLE_SPACE_TYPE
+        );
+        let error = expected_space_type(ZoneArg::Town).expect_err("town has no Space");
+        assert_eq!(error.code(), crate::error::ExitCode::Usage);
+    }
+
+    #[test]
+    fn partial_create_error_preserves_code_and_names_the_space() {
+        let reference = format!("at://{REPOSITORY}/space/dev.keytog.castleSpace/self");
+        let error = partial_create_error(
+            &reference,
+            ZoneArg::Castle,
+            StorageError::Config("member write failed"),
+        );
+        assert_eq!(error.code(), crate::error::ExitCode::Config);
+        assert!(error.message().contains("was created"));
+        assert!(error.message().contains(&reference));
+        assert!(error.message().contains("--zone castle"));
+    }
 }
