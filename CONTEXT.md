@@ -271,6 +271,11 @@ chunked authenticated containers).
   `LocalReplicaAdapter::open_read_only`. The live vault adapter is never used,
   so a healthy live vault cannot hide a damaged backup and later live writes
   do not fail an intact generation.
+- Phase 5 Town checkpoint history (#74): `vault checkpoint --zone town`
+  replays the complete entry chain against the durable anchor before signing a
+  new anchor. A missing, truncated, or mismatched history fails; the reported
+  `rollbackChecked` is the verified summary, including `false` on the first
+  baseline when no anchor exists yet.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key

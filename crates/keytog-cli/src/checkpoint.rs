@@ -1,6 +1,6 @@
 //! Explicit local checkpoint command.
 
-use keytog_atproto::{AnchorPublisher, CastleRepository, KeepRepository};
+use keytog_atproto::{AnchorPublisher, CastleRepository, KeepRepository, TownRepository};
 use keytog_core::town::TownAnchor;
 use serde::Serialize;
 
@@ -27,12 +27,32 @@ pub async fn checkpoint(
 ) -> Result<(), CliError> {
     match zone {
         ZoneArg::Town => {
-            let (manifest, head) = keytog_atproto::TownRepository::read_state(
+            let limits = keytog_atproto::TownLoadLimits::new(
+                100,
+                1_000_000,
+                256 * 1024 * 1024,
+                64,
+                200_000,
+            )?;
+            let (manifest, head) =
+                TownRepository::read_state(&session.adapter, &session.town_pin, None).await?;
+            // Sign only after replaying the complete chain against the durable
+            // anchor. `load` errors on a missing entry, a truncated head, or an
+            // anchor mismatch; the summary reports whether an anchor matched.
+            let summary = TownRepository::load(
                 &session.adapter,
+                &session.anchors,
                 &session.town_pin,
-                None,
+                &limits,
             )
             .await?;
+            if summary.entry_seq != head.entry_seq()
+                || summary.manifest_seq != manifest.manifest_seq()
+            {
+                return Err(CliError::conflict(
+                    "Town state changed while the checkpoint was verifying",
+                ));
+            }
             let anchor = TownAnchor::new(
                 &manifest,
                 &head,
@@ -46,7 +66,7 @@ pub async fn checkpoint(
             }
             print_json(&CheckpointReport {
                 zone: "town",
-                rollback_checked: true,
+                rollback_checked: summary.rollback_checked,
                 head_cid,
                 sequence: head.entry_seq(),
                 local_checkpoint_warning: "Local checkpoint. Not an external witness.",
