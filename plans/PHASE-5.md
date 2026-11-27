@@ -400,14 +400,22 @@ the provisioning path actually tested.
 
 **Sync (SM-48).** Validate signed ancestry using the actual per-collection
 rules, with no sequence-only or server-CID shortcuts. Equal sequences require
-equal CIDs. Use the zone's guarded replacement rules for mutable records
-(including Castle and Keep items); require identical CIDs for reused immutable paths.
-Require a
-trusted common base or explicit per-record continuity evidence for
-replacements; a higher Keep index sequence alone is insufficient.
-Reject divergence, older state, unsupported revisions or atomicity, and
-known terminal Keep destinations. Do not infer deletion from absence or
-automatically repopulate a partial or shredded live Keep. After publication,
+equal CIDs. Load and verify both Castle and Keep heads, bind the replacement
+policy to their CIDs, and allow zone-head advancement only when the source head
+is the direct verified successor of the destination head. An identical head
+allows a same-rkey citem/kitem reseal only when the item retains the same object
+ID and creation epoch and its sender sequence is not older than the destination
+item; every configured attempt is otherwise rejected. Equivocal same-sequence
+heads, sequence gaps, and independent branches conflict for replacements.
+Missing records remain additive. Use the zone's guarded replacement rules for
+mutable records (including Castle and Keep items); require identical CIDs for
+reused immutable paths. Require a trusted common base or explicit per-record
+continuity evidence for replacements; a higher Keep index sequence alone is
+insufficient. Keep re-splits that change the recovery pin are not authorized
+because sync carries one pin and no head chain. Reject divergence, older state,
+unsupported revisions or atomicity, and known terminal Keep destinations. Do
+not infer deletion from absence or automatically repopulate a partial or
+shredded live Keep. After publication,
 read back every written record and every blob associated with those records
 (including reused blobs), verify record CIDs, blob sizes/raw CIDs, and the
 destination revision before reporting counts. Verified sync reports only what

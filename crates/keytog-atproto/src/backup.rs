@@ -14,10 +14,10 @@ use keytog_core::backup::{
     BackupBlobEntry, BackupKeepHead, BackupLimits, BackupManifest, BackupRecordEntry, EvidenceKey,
     RestoreReport, SampleEvidence, referenced_blob_refs, verify_record_entry_with,
 };
-use keytog_core::castle::{CastleId, Citem, Puk};
+use keytog_core::castle::{CastleHead, CastleId, Citem, Puk};
 use keytog_core::container::ZoneId;
 use keytog_core::datamodel;
-use keytog_core::keep::{KeepHead, KeepTrustPin, VerifiedKeepHead};
+use keytog_core::keep::{KeepHead, KeepTrustPin, Kitem, VerifiedKeepHead};
 use keytog_core::keys::{EpochKey, XWingPublicKey};
 use keytog_core::town::{TownAnchor, TownTrustPin};
 use serde_json::Value;
@@ -161,15 +161,22 @@ pub(crate) struct PinnedSource<'a, A> {
     keep_chain: &'a [StoredKeepHead],
 }
 
-pub(crate) struct ZoneHeadSequences {
-    pub(crate) castle: Option<u64>,
-    pub(crate) keep: Option<u64>,
+/// A verified zone head and the record CID it was loaded under.
+#[derive(Clone, Debug)]
+pub(crate) struct ZoneHead<H> {
+    pub(crate) head: H,
+    pub(crate) cid: String,
+}
+
+pub(crate) struct ZoneHeads {
+    pub(crate) castle: Option<ZoneHead<CastleHead>>,
+    pub(crate) keep: Option<ZoneHead<KeepHead>>,
 }
 
 pub(crate) struct PreparedSource {
     view: SourceView,
     spool: Option<File>,
-    pub(crate) heads: ZoneHeadSequences,
+    pub(crate) heads: ZoneHeads,
 }
 
 impl<'a, A: StorageAdapter> PinnedSource<'a, A> {
@@ -254,7 +261,7 @@ impl<'a, A: StorageAdapter> PinnedSource<'a, A> {
         &self,
         verify_ctx: &TransferVerifyContext<'_>,
         mut spool: Option<&mut File>,
-    ) -> Result<ZoneHeadSequences, StorageError> {
+    ) -> Result<ZoneHeads, StorageError> {
         self.require_zone_inventory(verify_ctx)?;
         verify_town(self.adapter, verify_ctx).await?;
         let castle = verify_castle(self.adapter, verify_ctx).await?;
@@ -267,7 +274,7 @@ impl<'a, A: StorageAdapter> PinnedSource<'a, A> {
             }
         }
         require_current_revision(self.adapter, &self.revision).await?;
-        Ok(ZoneHeadSequences { castle, keep })
+        Ok(ZoneHeads { castle, keep })
     }
 
     pub(crate) async fn prepare(
@@ -948,11 +955,46 @@ async fn import_view<B: StorageAdapter>(
     destination.publish(&writes).await
 }
 
-/// Copies missing blobs and records from `source` into `dest` without
-/// overwriting a conflicting path.
+/// Proven head relation for one private zone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ZoneContinuity {
+    /// At least one side has no zone head.
+    Absent,
+    /// Source and destination heads have the same record CID.
+    Identical,
+    /// Source head is the direct verified successor of the destination head.
+    Successor,
+    /// The heads are unrelated, gapped, or equivocal.
+    Independent,
+}
+
+/// Replacement authority bound to one pair of verified zone heads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ZonePolicy {
+    pub(crate) source_head_cid: Option<String>,
+    pub(crate) dest_head_cid: Option<String>,
+    pub(crate) continuity: ZoneContinuity,
+}
+
+impl ZonePolicy {
+    pub(crate) fn absent() -> Self {
+        Self {
+            source_head_cid: None,
+            dest_head_cid: None,
+            continuity: ZoneContinuity::Absent,
+        }
+    }
+}
+
+/// Proven replacement authority for the mutable zone records in one sync.
+///
+/// Each zone policy binds a continuity decision to the exact source and
+/// destination head CIDs that were verified. A missing head authorizes no
+/// replacement; an identical head authorizes ordered item reseals; only a
+/// direct successor authorizes a zone-head advance.
 pub(crate) struct ReplacePolicy {
-    pub castle_newer: bool,
-    pub keep_newer: bool,
+    pub(crate) castle: ZonePolicy,
+    pub(crate) keep: ZonePolicy,
 }
 
 /// One record written by sync that must be read back byte-for-byte.
@@ -991,6 +1033,35 @@ pub(crate) async fn transfer_missing<B: StorageAdapter>(
         let cid = datamodel::record_cid(value)?.to_string();
         match existing.get(&(collection.as_str(), rkey.as_str())) {
             Some(current) if *current == cid => continue,
+            Some(current) if is_zone_head(collection) => {
+                let Some(zone) = zone_policy_for(collection, policy) else {
+                    return Err(StorageError::Conflict);
+                };
+                let Some(dest_record) = dest.get_record(collection, rkey).await? else {
+                    return Err(StorageError::Conflict);
+                };
+                let source_seq = singleton_sequence(collection, value)?;
+                let dest_seq = singleton_sequence(collection, &dest_record.value)?;
+                if zone.continuity != ZoneContinuity::Successor
+                    || zone.source_head_cid.as_deref() != Some(cid.as_str())
+                    || zone.dest_head_cid.as_deref() != Some(*current)
+                    || source_seq <= dest_seq
+                {
+                    return Err(StorageError::Conflict);
+                }
+                writes.push(RecordWrite::Put {
+                    collection: collection.clone(),
+                    rkey: rkey.clone(),
+                    value: value.clone(),
+                });
+                readback_records.push(TransferRecordCheck {
+                    collection: collection.clone(),
+                    rkey: rkey.clone(),
+                    cid: cid.clone(),
+                    value: value.clone(),
+                });
+                records_synced += 1;
+            }
             Some(_) if is_mutable_singleton(collection) => {
                 let Some(dest_record) = dest.get_record(collection, rkey).await? else {
                     return Err(StorageError::Conflict);
@@ -1013,7 +1084,16 @@ pub(crate) async fn transfer_missing<B: StorageAdapter>(
                 });
                 records_synced += 1;
             }
-            Some(_) if is_zone_item(collection, policy) => {
+            Some(_) if is_zone_item(collection) => {
+                let Some(zone) = zone_policy_for(collection, policy) else {
+                    return Err(StorageError::Conflict);
+                };
+                let Some(dest_record) = dest.get_record(collection, rkey).await? else {
+                    return Err(StorageError::Conflict);
+                };
+                if !zone_item_replacement_allowed(collection, zone, value, &dest_record.value)? {
+                    return Err(StorageError::Conflict);
+                }
                 writes.push(RecordWrite::Put {
                     collection: collection.clone(),
                     rkey: rkey.clone(),
@@ -1222,7 +1302,7 @@ async fn verify_town<A: StorageAdapter>(
 pub(crate) async fn verify_castle<A: StorageAdapter>(
     adapter: &A,
     verify_ctx: &TransferVerifyContext<'_>,
-) -> Result<Option<u64>, StorageError> {
+) -> Result<Option<ZoneHead<CastleHead>>, StorageError> {
     let Some(pin) = verify_ctx.castle_pin else {
         return Ok(None);
     };
@@ -1263,14 +1343,17 @@ pub(crate) async fn verify_castle<A: StorageAdapter>(
             .verify(pin, &head, item)
             .map_err(StorageError::Castle)?;
     }
-    Ok(Some(state.head().head_seq()))
+    Ok(Some(ZoneHead {
+        head: state.head().clone(),
+        cid: state.head_cid().to_string(),
+    }))
 }
 
 pub(crate) async fn verify_keep<A: StorageAdapter>(
     adapter: &A,
     verify_ctx: &TransferVerifyContext<'_>,
     keep_chain: &[StoredKeepHead],
-) -> Result<Option<u64>, StorageError> {
+) -> Result<Option<ZoneHead<KeepHead>>, StorageError> {
     let Some(pin) = verify_ctx.keep_pin else {
         return Ok(None);
     };
@@ -1286,7 +1369,10 @@ pub(crate) async fn verify_keep<A: StorageAdapter>(
     let store = FixedKeepHeadStore::new(keep_chain.to_vec());
     let state = KeepRepository::load_state(adapter, pin, &store, &NullKeepIndex, &limits).await?;
     KeepRepository::verify_items(adapter, pin, &state, &limits).await?;
-    Ok(Some(state.head().head_seq()))
+    Ok(Some(ZoneHead {
+        head: state.head().clone(),
+        cid: state.head_cid().to_string(),
+    }))
 }
 
 /// Requires independent sample evidence for every populated private zone.
@@ -1390,9 +1476,55 @@ fn is_mutable_singleton(collection: &str) -> bool {
     is_singleton(collection)
 }
 
-fn is_zone_item(collection: &str, policy: &ReplacePolicy) -> bool {
-    (collection == "dev.keytog.citem" && policy.castle_newer)
-        || (collection == "dev.keytog.kitem" && policy.keep_newer)
+fn is_zone_head(collection: &str) -> bool {
+    matches!(collection, "dev.keytog.castleHead" | "dev.keytog.keepHead")
+}
+
+fn zone_policy_for<'a>(collection: &str, policy: &'a ReplacePolicy) -> Option<&'a ZonePolicy> {
+    match collection {
+        "dev.keytog.castleHead" | "dev.keytog.citem" => Some(&policy.castle),
+        "dev.keytog.keepHead" | "dev.keytog.kitem" => Some(&policy.keep),
+        _ => None,
+    }
+}
+
+fn is_zone_item(collection: &str) -> bool {
+    matches!(collection, "dev.keytog.citem" | "dev.keytog.kitem")
+}
+
+fn zone_item_replacement_allowed(
+    collection: &str,
+    policy: &ZonePolicy,
+    source: &Value,
+    dest: &Value,
+) -> Result<bool, StorageError> {
+    if !matches!(
+        policy.continuity,
+        ZoneContinuity::Identical | ZoneContinuity::Successor
+    ) {
+        return Ok(false);
+    }
+    match collection {
+        "dev.keytog.citem" => {
+            let source: Citem =
+                serde_json::from_value(source.clone()).map_err(StorageError::Json)?;
+            let dest: Citem = serde_json::from_value(dest.clone()).map_err(StorageError::Json)?;
+            Ok(source.rkey() == dest.rkey()
+                && source.object_id() == dest.object_id()
+                && source.epoch() == dest.epoch()
+                && source.sender_head_seq() >= dest.sender_head_seq())
+        }
+        "dev.keytog.kitem" => {
+            let source: Kitem =
+                serde_json::from_value(source.clone()).map_err(StorageError::Json)?;
+            let dest: Kitem = serde_json::from_value(dest.clone()).map_err(StorageError::Json)?;
+            Ok(source.rkey() == dest.rkey()
+                && source.object_id() == dest.object_id()
+                && source.epoch() == dest.epoch()
+                && source.sender_head_seq() >= dest.sender_head_seq())
+        }
+        _ => Ok(false),
+    }
 }
 
 fn singleton_sequence(collection: &str, value: &Value) -> Result<u64, StorageError> {
