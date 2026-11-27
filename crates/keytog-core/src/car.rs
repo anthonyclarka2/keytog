@@ -653,11 +653,18 @@ impl<'a, 'b> MstWalk<'a, 'b> {
         let node = decode_node(bytes)?;
         let (left, entries) = parse_node(&node)?;
 
-        if !is_root && entries.is_empty() {
-            return Err(CarError::MstNode);
-        }
-        if is_root && entries.is_empty() && left.is_some() {
-            return Err(CarError::MstNode);
+        if entries.is_empty() {
+            if is_root {
+                // An empty repository is one empty leaf. The root may not be
+                // only a pointer to a child, because that would skip a level.
+                if left.is_some() {
+                    return Err(CarError::MstNode);
+                }
+            } else if left.is_none() {
+                // Empty non-root nodes are retained only as pruned-tree
+                // intermediates with a child link.
+                return Err(CarError::MstNode);
+            }
         }
 
         let layer = match expected_layer {
