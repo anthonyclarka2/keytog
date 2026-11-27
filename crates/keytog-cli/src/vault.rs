@@ -483,6 +483,32 @@ pub(crate) struct StagedFile {
 }
 
 impl StagedFile {
+    /// Atomically replaces the target with the staged file.
+    ///
+    /// A symlink or non-regular target is refused. The staged file is
+    /// owner-only (`0600`) and the parent directory is synced after the rename.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] with exit code `config` for an unsafe target and
+    /// `internal` for an I/O failure.
+    pub(crate) fn replace(mut self) -> Result<(), CliError> {
+        if let Ok(metadata) = std::fs::symlink_metadata(&self.target)
+            && !metadata.file_type().is_file()
+        {
+            return Err(CliError::config(format!(
+                "{} path is not a regular file",
+                self.label
+            )));
+        }
+        std::fs::rename(&self.temp, &self.target).map_err(|error| {
+            CliError::internal(format!("cannot publish {}: {error}", self.label))
+        })?;
+        sync_parent(&self.target)?;
+        self.published = true;
+        Ok(())
+    }
+
     /// Publishes the staged file without replacing an existing path.
     ///
     /// # Errors
@@ -617,6 +643,23 @@ pub fn preflight_new_owner_only(path: &Path, label: &str) -> Result<(), CliError
 /// `config` for an unsafe destination, and `internal` for I/O failures.
 pub fn write_new_owner_only(path: &Path, bytes: &[u8], label: &str) -> Result<(), CliError> {
     stage_owner_only(path, bytes, label)?.publish()
+}
+
+/// Atomically replaces an owner-only file.
+///
+/// The bytes are staged owner-only (`0600`), written and `fsync`ed, then
+/// published by atomic rename. A symlink or non-regular target is refused.
+///
+/// # Errors
+///
+/// Returns [`CliError`] with exit code `config` for an unsafe destination and
+/// `internal` for I/O failures.
+pub(crate) fn write_replace_owner_only(
+    path: &Path,
+    bytes: &[u8],
+    label: &str,
+) -> Result<(), CliError> {
+    stage_owner_only(path, bytes, label)?.replace()
 }
 
 /// Opens a regular file without following symlinks or blocking on a FIFO.

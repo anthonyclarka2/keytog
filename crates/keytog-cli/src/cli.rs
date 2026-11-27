@@ -115,9 +115,12 @@ pub enum Command {
         #[command(subcommand)]
         command: VaultCommand,
     },
-    /// Report configuration, freshness, recovery, and backup health.
+    /// Report configuration, freshness, recovery, and explicit zone/backup
+    /// health. Prints the report, then exits verification when any zone,
+    /// recorded backup generation, or drill record fails.
     Doctor,
-    /// Report the same fields as `doctor` in a compact form.
+    /// Report a compact health summary. Prints the report, then exits
+    /// verification when any zone, backup generation, or drill record fails.
     Status,
     /// Publish, verify, or list the public Town.
     Town {

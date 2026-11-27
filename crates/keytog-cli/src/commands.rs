@@ -159,7 +159,7 @@ pub async fn run(
                 mutating,
             )
             .await?;
-            crate::backup_cmd::backup(&session, command, dry_run, cli.yes).await
+            crate::backup_cmd::backup(&session, command, &vault, dry_run, cli.yes).await
         }
         Command::Restore {
             action,
@@ -179,7 +179,8 @@ pub async fn run(
             )
             .await?;
             crate::backup_cmd::restore(
-                &session, action, manifest, source, dest, evidence, confirm, dry_run, cli.yes,
+                &session, action, manifest, source, dest, evidence, confirm, &vault, dry_run,
+                cli.yes,
             )
             .await
         }

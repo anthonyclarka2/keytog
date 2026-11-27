@@ -134,6 +134,14 @@ fn authority_path(signer: &Path) -> PathBuf {
     signer.with_file_name(format!("{name}.authority.json"))
 }
 
+fn health_path(vault: &Path) -> PathBuf {
+    let name = vault
+        .file_name()
+        .expect("vault file name")
+        .to_string_lossy();
+    vault.with_file_name(format!("{name}.health.json"))
+}
+
 fn head_binding(vault: &Path, signer: &Path, zone: &str) -> (String, u64) {
     let output = run(vault, signer, &[zone, "verify"]);
     assert_eq!(code(&output), 0, "{}", stderr(&output));
@@ -509,6 +517,387 @@ fn vault_init_defaults_to_public_with_a_recorded_fallback() {
     );
     assert_eq!(code(&publish), 0, "{}", stderr(&publish));
     assert!(stderr(&publish).contains("WARNING: writing dev.keytog.* placeholder records"));
+}
+
+#[test]
+fn doctor_and_status_report_zone_verification_failures() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    fs::write(
+        dir.path().join("replica/castle.head.jsonl"),
+        b"{not-json}\n",
+    )
+    .expect("corrupt castle head");
+    let doctor = run(&vault, &signer, &["doctor"]);
+    assert_eq!(code(&doctor), 4, "{}", stderr(&doctor));
+    let report: serde_json::Value = serde_json::from_slice(&doctor.stdout).expect("doctor report");
+    assert_eq!(report["health"]["castle"]["status"], "failed");
+    assert!(
+        report["health"]["castle"]["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty())
+    );
+    assert_eq!(report["castleHead"]["status"], "failed");
+    assert!(!stderr(&doctor).is_empty());
+
+    let status = run(&vault, &signer, &["status"]);
+    assert_eq!(code(&status), 4, "{}", stderr(&status));
+    let report: serde_json::Value = serde_json::from_slice(&status.stdout).expect("status report");
+    assert_eq!(report["health"]["castle"]["status"], "failed");
+
+    let keep_dir = TestDir::new();
+    let (vault, signer) = init(&keep_dir);
+    fs::write(
+        keep_dir.path().join("replica/keep.head.jsonl"),
+        b"{not-json}\n",
+    )
+    .expect("corrupt keep head");
+    let doctor = run(&vault, &signer, &["doctor"]);
+    assert_eq!(code(&doctor), 4, "{}", stderr(&doctor));
+    let report: serde_json::Value = serde_json::from_slice(&doctor.stdout).expect("doctor report");
+    assert_eq!(report["health"]["keep"]["status"], "failed");
+    assert_eq!(report["keepHead"]["status"], "failed");
+    assert_eq!(report["keepIndex"]["status"], "failed");
+}
+
+#[test]
+fn backup_create_records_health_and_stale_manifest_fails() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let backup = dir.path().join("health-backup");
+    let manifest = dir.path().join("health-manifest.json");
+    let created = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "create",
+            "--dest",
+            backup.to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&created), 0, "{}", stderr(&created));
+
+    let health = health_path(&vault);
+    assert!(health.is_file(), "backup create must record health");
+    let mode = fs::metadata(&health)
+        .expect("health metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&health).expect("health")).expect("health json");
+    let manifest_value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).expect("manifest")).expect("manifest json");
+    let manifest_cid =
+        atproto_dasl::compute_raw_cid(&fs::read(&manifest).expect("manifest")).to_string();
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&vault).expect("vault")).expect("vault json");
+    assert_eq!(record["vaultId"], config["vaultId"]);
+    assert_eq!(record["backup"]["manifestCid"], manifest_cid);
+    assert_eq!(
+        record["backup"]["manifestPath"],
+        manifest.to_str().expect("manifest path")
+    );
+    assert_eq!(
+        record["backup"]["records"],
+        manifest_value["records"].as_array().expect("records").len()
+    );
+    assert_eq!(
+        record["backup"]["blobs"],
+        manifest_value["blobs"].as_array().expect("blobs").len()
+    );
+    assert_eq!(record["backup"]["missingBlobs"], json!([]));
+
+    let doctor = run(&vault, &signer, &["doctor"]);
+    assert_eq!(code(&doctor), 0, "{}", stderr(&doctor));
+    let report: serde_json::Value = serde_json::from_slice(&doctor.stdout).expect("doctor report");
+    assert_eq!(report["health"]["backup"]["status"], "ok");
+    assert_eq!(report["health"]["backup"]["manifestCid"], manifest_cid);
+    assert_eq!(
+        report["lastBackupManifestPath"],
+        manifest.to_str().expect("path")
+    );
+    assert!(report["lastBackupVerifiedAt"].is_string());
+
+    let mut bytes = fs::read(&manifest).expect("manifest");
+    bytes.push(b' ');
+    fs::write(&manifest, bytes).expect("mutate manifest");
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let stale = run(&vault, &signer, &["doctor"]);
+    assert_eq!(code(&stale), 4, "{}", stderr(&stale));
+    let report: serde_json::Value = serde_json::from_slice(&stale.stdout).expect("doctor report");
+    assert_eq!(report["health"]["backup"]["status"], "failed");
+    assert!(
+        report["health"]["backup"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("CID"))
+    );
+    let status = run(&vault, &signer, &["status"]);
+    assert_eq!(code(&status), 4, "{}", stderr(&status));
+    let report: serde_json::Value = serde_json::from_slice(&status.stdout).expect("status report");
+    assert_eq!(report["health"]["backup"]["status"], "failed");
+}
+
+#[test]
+fn doctor_reports_missing_recorded_backup_blobs() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let payload = dir.path().join("health-blob.json");
+    write_private_payload(
+        &payload,
+        br#"{"$type":"dev.keytog.note","text":"health blob"}"#,
+    );
+    let write = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&write), 0, "{}", stderr(&write));
+    let backup = dir.path().join("health-blob-backup");
+    let manifest = dir.path().join("health-blob.manifest.json");
+    let created = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "create",
+            "--dest",
+            backup.to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&created), 0, "{}", stderr(&created));
+    let inventory: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).expect("manifest")).expect("manifest json");
+    let blob_cid = inventory["blobs"][0]["blobCid"]
+        .as_str()
+        .expect("blob cid")
+        .to_string();
+    fs::remove_file(dir.path().join("replica/blobs").join(&blob_cid)).expect("remove blob");
+
+    let doctor = run(&vault, &signer, &["doctor"]);
+    assert_eq!(code(&doctor), 4, "{}", stderr(&doctor));
+    let report: serde_json::Value = serde_json::from_slice(&doctor.stdout).expect("doctor report");
+    assert_eq!(report["health"]["backup"]["status"], "failed");
+    assert_eq!(
+        report["health"]["backup"]["missingBlobs"],
+        json!([blob_cid])
+    );
+}
+
+#[test]
+fn backup_verify_updates_health_only_after_success() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let backup = dir.path().join("verify-health-backup");
+    let manifest = dir.path().join("verify-health.manifest.json");
+    let created = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "create",
+            "--dest",
+            backup.to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&created), 0, "{}", stderr(&created));
+    let health = health_path(&vault);
+    let manifest_cid =
+        atproto_dasl::compute_raw_cid(&fs::read(&manifest).expect("manifest")).to_string();
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&health).expect("health")).expect("health json");
+    let wrong_cid = atproto_dasl::compute_raw_cid(b"wrong-generation").to_string();
+    record["backup"]["manifestCid"] = json!(wrong_cid);
+    write_private_json(&health, &record);
+    let before = fs::read(&health).expect("health bytes");
+
+    let missing_replica = dir.path().join("missing-replica");
+    let failed = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "verify",
+            "--replica",
+            missing_replica.to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+        ],
+    );
+    assert_ne!(code(&failed), 0);
+    assert_eq!(fs::read(&health).expect("health bytes"), before);
+
+    let verified = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "verify",
+            "--replica",
+            backup.to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&verified), 0, "{}", stderr(&verified));
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&health).expect("health")).expect("health json");
+    assert_eq!(record["backup"]["manifestCid"], manifest_cid);
+}
+
+#[test]
+fn restore_drill_records_health_only_on_success() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let backup = dir.path().join("drill-health-backup");
+    let manifest = dir.path().join("drill-health.manifest.json");
+    let evidence = dir.path().join("drill-health.evidence.json");
+    let created = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "create",
+            "--dest",
+            backup.to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+            "--evidence",
+            evidence.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&created), 0, "{}", stderr(&created));
+    let restored = dir.path().join("drill-health-restored");
+    let drill = run(
+        &vault,
+        &signer,
+        &[
+            "restore",
+            "drill",
+            "--manifest",
+            manifest.to_str().expect("path"),
+            "--source",
+            backup.to_str().expect("path"),
+            "--dest",
+            restored.to_str().expect("path"),
+            "--evidence",
+            evidence.to_str().expect("path"),
+            "--confirm",
+            &format!("drill {}", manifest.display()),
+        ],
+    );
+    assert_eq!(code(&drill), 0, "{}", stderr(&drill));
+    let health = health_path(&vault);
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&health).expect("health")).expect("health json");
+    let manifest_cid =
+        atproto_dasl::compute_raw_cid(&fs::read(&manifest).expect("manifest")).to_string();
+    assert_eq!(record["restoreDrill"]["manifestCid"], manifest_cid);
+    assert!(record["restoreDrill"]["drilledAtUnix"].is_number());
+    let doctor = run(&vault, &signer, &["doctor"]);
+    assert_eq!(code(&doctor), 0, "{}", stderr(&doctor));
+    let report: serde_json::Value = serde_json::from_slice(&doctor.stdout).expect("doctor report");
+    assert_eq!(report["health"]["restoreDrill"]["status"], "ok");
+
+    let before = fs::read(&health).expect("health bytes");
+    let failed = run(
+        &vault,
+        &signer,
+        &[
+            "restore",
+            "drill",
+            "--manifest",
+            manifest.to_str().expect("path"),
+            "--source",
+            backup.to_str().expect("path"),
+            "--dest",
+            dir.path()
+                .join("drill-health-failed")
+                .to_str()
+                .expect("path"),
+            "--evidence",
+            evidence.to_str().expect("path"),
+            "--confirm",
+            "wrong phrase",
+        ],
+    );
+    assert_ne!(code(&failed), 0);
+    assert_eq!(fs::read(&health).expect("health bytes"), before);
+}
+
+#[test]
+fn unsafe_or_mismatched_health_records_fail_closed() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let backup = dir.path().join("unsafe-health-backup");
+    let manifest = dir.path().join("unsafe-health.manifest.json");
+    let created = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "create",
+            "--dest",
+            backup.to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&created), 0, "{}", stderr(&created));
+    let health = health_path(&vault);
+    let original: serde_json::Value =
+        serde_json::from_slice(&fs::read(&health).expect("health")).expect("health json");
+
+    fs::set_permissions(&health, fs::Permissions::from_mode(0o644)).expect("chmod");
+    let doctor = run(&vault, &signer, &["doctor"]);
+    assert_eq!(code(&doctor), 4, "{}", stderr(&doctor));
+    let report: serde_json::Value = serde_json::from_slice(&doctor.stdout).expect("doctor report");
+    assert_eq!(report["health"]["backup"]["status"], "failed");
+
+    fs::write(&health, b"{not-json").expect("malformed health");
+    fs::set_permissions(&health, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let doctor = run(&vault, &signer, &["doctor"]);
+    assert_eq!(code(&doctor), 4, "{}", stderr(&doctor));
+
+    let mut wrong_vault = original.clone();
+    wrong_vault["vaultId"] = json!("22222222-2222-2222-2222-222222222222");
+    write_private_json(&health, &wrong_vault);
+    let doctor = run(&vault, &signer, &["doctor"]);
+    assert_eq!(code(&doctor), 4, "{}", stderr(&doctor));
+
+    let mut wrong_cid = original.clone();
+    wrong_cid["backup"]["manifestCid"] =
+        json!(atproto_dasl::compute_raw_cid(b"other-manifest").to_string());
+    write_private_json(&health, &wrong_cid);
+    let doctor = run(&vault, &signer, &["doctor"]);
+    assert_eq!(code(&doctor), 4, "{}", stderr(&doctor));
+    let report: serde_json::Value = serde_json::from_slice(&doctor.stdout).expect("doctor report");
+    assert_eq!(report["health"]["backup"]["status"], "failed");
+
+    write_private_json(&health, &original);
+    fs::remove_file(&manifest).expect("remove manifest");
+    let doctor = run(&vault, &signer, &["doctor"]);
+    assert_eq!(code(&doctor), 4, "{}", stderr(&doctor));
+
+    let target = dir.path().join("health-target.json");
+    write_private_json(&target, &original);
+    fs::remove_file(&health).expect("remove health");
+    std::os::unix::fs::symlink(&target, &health).expect("health symlink");
+    let doctor = run(&vault, &signer, &["doctor"]);
+    assert_eq!(code(&doctor), 4, "{}", stderr(&doctor));
 }
 
 #[test]
