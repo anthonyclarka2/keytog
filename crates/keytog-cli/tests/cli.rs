@@ -3838,3 +3838,115 @@ fn backup_dry_run_matches_the_real_destination_preflight() {
     assert_eq!(code(&dry), 0, "{}", stderr(&dry));
     assert_eq!(snapshot(dir.path()), before);
 }
+
+#[cfg(unix)]
+#[test]
+fn restore_does_not_delete_another_operations_predictable_checkpoint() {
+    use std::io::Write;
+    use std::time::Duration;
+
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let payload = dir.path().join("payload.json");
+    write_private_payload(&payload, br#"{"$type":"dev.keytog.note","text":"temp"}"#);
+    let castle = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--whole-castle",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&castle), 0, "{}", stderr(&castle));
+    let keep = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&keep), 0, "{}", stderr(&keep));
+    let backup = dir.path().join("backup");
+    let manifest = dir.path().join("manifest.json");
+    let evidence = dir.path().join("evidence.json");
+    backup_create_with_evidence(&vault, &signer, &backup, &manifest, &evidence);
+
+    let script = dir.path().join("gate.sh");
+    fs::write(
+        &script,
+        b"#!/bin/sh\npidfile=$1\ngofile=$2\nshift 2\necho $$ > \"$pidfile\"\nwhile [ ! -e \"$gofile\" ]; do sleep 0.01; done\nexec \"$@\"\n",
+    )
+    .expect("gate script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).expect("gate mode");
+    let pidfile = dir.path().join("child.pid");
+    let gofile = dir.path().join("go");
+    let dest = dir.path().join("restored");
+    let child = Command::new("/bin/sh")
+        .arg(&script)
+        .arg(&pidfile)
+        .arg(&gofile)
+        .arg(env!("CARGO_BIN_EXE_keytog"))
+        .arg("--vault")
+        .arg(&vault)
+        .arg("--signer-file")
+        .arg(&signer)
+        .args([
+            "restore",
+            "drill",
+            "--manifest",
+            manifest.to_str().expect("path"),
+            "--source",
+            backup.to_str().expect("path"),
+            "--dest",
+            dest.to_str().expect("path"),
+            "--evidence",
+            evidence.to_str().expect("path"),
+            "--confirm",
+            &format!("drill {}", manifest.display()),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn gated keytog");
+
+    let mut pid_text = String::new();
+    for _ in 0..500 {
+        if let Ok(text) = fs::read_to_string(&pidfile) {
+            pid_text = text;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let pid: u32 = pid_text.trim().parse().expect("child pid");
+    let old = std::env::temp_dir().join(format!("keytog-castle-{pid}-0.jsonl"));
+    let old_lock = PathBuf::from(format!("{}.lock", old.display()));
+    fs::write(&old, b"foreign checkpoint").expect("old checkpoint");
+    fs::write(&old_lock, b"").expect("old lock");
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o600)).expect("old mode");
+    fs::set_permissions(&old_lock, fs::Permissions::from_mode(0o600)).expect("old lock mode");
+    fs::File::create(&gofile)
+        .expect("go file")
+        .write_all(b"go")
+        .expect("trigger");
+
+    let output = child.wait_with_output().expect("gated output");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read(&old).expect("old checkpoint"),
+        b"foreign checkpoint"
+    );
+    assert!(old_lock.is_file());
+    let _ = fs::remove_file(&old);
+    let _ = fs::remove_file(&old_lock);
+}

@@ -375,7 +375,12 @@ also builds into a marked owner-only sibling staging directory, runs the full
 source/destination, chain, sample, and evidence verification there, and only
 then atomically renames it to `--dest`. A late sample or evidence failure leaves
 no final destination and no staging directory, so the same command retries
-cleanly. An already-active destination is accepted only when it verifies
+cleanly. Restore sample and checkpoint-seeding stores use an owner-only random
+temporary directory under the system temporary directory, with an owner-only
+marker binding the operation, vault ID, and nonce. Checkpoint and lock files
+stay inside it and are removed only after the stores close. Cleanup removes
+only a marker-matched directory, never follows symlinks, and leaves unmarked or
+foreign paths untouched; predictable legacy paths are never deleted. An already-active destination is accepted only when it verifies
 against the manifest; that retry path seeds missing checkpoints but reports
 reduced sample evidence. The carried `keepHeadChain` replaces the empty local
 checkpoint for Keep state and sample verification; the restored chain is then

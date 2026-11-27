@@ -241,6 +241,17 @@ chunked authenticated containers).
   suppressed. A crash before journal removal therefore converges to the
   journal's pre-batch state, and a crash after removal finds the deletions
   already durable.
+- Phase 5 temporary checkpoint ownership (#80): restore sample and checkpoint
+  seeding stores live in an owner-only random
+  `.keytog-tmp-<operation>-<nonce>` directory under the system temporary
+  directory. An owner-only marker binds the operation, vault ID, and nonce.
+  Checkpoint and lock files stay inside that directory and are removed only
+  after the stores close. Cleanup removes only a marker-matched directory,
+  never follows symlinks, and leaves unmarked or foreign temporary paths
+  untouched. A crashed operation leaves a marked directory that a future run
+  with the same operation and vault may remove. Residual: cleanup cannot
+  distinguish a concurrent same-operation same-vault process from a crashed
+  one, and it assumes the system temporary directory itself is trusted.
 - Phase 5 transfer readback (#64): restore, backup destination verification,
   and `verify_restored_vault` pin a fresh destination revision, require the
   exact manifest record/blob inventory, read every referenced blob one at a
