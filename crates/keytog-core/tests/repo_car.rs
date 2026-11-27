@@ -193,6 +193,54 @@ fn add_block(blocks: &mut Vec<(CidCore, Vec<u8>)>, bytes: Vec<u8>) -> CidCore {
     cid
 }
 
+/// Builds a layer-2 root whose left subtree is a layer-1 node with no
+/// entries, pointing at a layer-0 child. This is the valid pruned-tree shape
+/// which must not be confused with an empty leaf.
+fn empty_intermediate_graph() -> Graph {
+    let candidates: Vec<String> = (0..4000)
+        .map(|index| format!("com.example.records/{index:04}"))
+        .collect();
+    let child_key = candidates
+        .iter()
+        .find(|key| layer_of(key) == 0)
+        .expect("layer-0 child")
+        .clone();
+    let root_key = candidates
+        .iter()
+        .find(|key| key.as_str() > child_key.as_str() && layer_of(key) == 2)
+        .expect("layer-2 root")
+        .clone();
+    let child_bytes = record_bytes(
+        "com.example.records",
+        child_key.split_once('/').expect("key").1,
+    );
+    let root_bytes = record_bytes(
+        "com.example.records",
+        root_key.split_once('/').expect("key").1,
+    );
+    let child_value = compute_cid(&child_bytes);
+    let root_value = compute_cid(&root_bytes);
+
+    let mut blocks = vec![
+        (child_value, child_bytes.clone()),
+        (root_value, root_bytes.clone()),
+    ];
+    let child = add_block(
+        &mut blocks,
+        canonical_node(None, &[(child_key.clone(), child_value, None)]),
+    );
+    let empty = add_block(&mut blocks, node_bytes(Some(child), &[]));
+    let root = add_block(
+        &mut blocks,
+        canonical_node(Some(empty), &[(root_key.clone(), root_value, None)]),
+    );
+    Graph {
+        root,
+        blocks,
+        records: vec![(child_key, child_bytes), (root_key, root_bytes)],
+    }
+}
+
 fn standard_graph() -> Graph {
     let (keys, root_index) = fixture_keys();
     let mut blocks = Vec::new();
@@ -373,6 +421,68 @@ fn accepts_signed_repo_with_prev_null_and_duplicate_blocks() {
         assert_eq!(record.cid, compute_cid(bytes));
         assert_eq!(record.value, bytes.as_slice());
     }
+}
+
+#[test]
+fn accepts_valid_empty_intermediate_mst_node() {
+    let graph = empty_intermediate_graph();
+    let car = standard_car(&graph);
+    let verified = verify(&car, &CarLimits::default()).expect("empty intermediate node");
+    assert_eq!(verified.mst_root, graph.root);
+    assert_eq!(verified.records.len(), 2);
+    for (record, (key, bytes)) in verified.records.iter().zip(&graph.records) {
+        let (collection, rkey) = key.split_once('/').expect("key");
+        assert_eq!(record.collection, collection);
+        assert_eq!(record.rkey, rkey);
+        assert_eq!(record.cid, compute_cid(bytes));
+        assert_eq!(record.value, bytes.as_slice());
+    }
+    let (header, _) = atproto_dasl::CarHeader::from_bytes(&car).expect("CAR header");
+    assert_eq!(header.roots.len(), 1);
+    // Fixed P-256 test key (seed 7) and deterministic hand-encoded commit.
+    assert_eq!(
+        header.roots[0].to_string(),
+        "bafyreidu2fppmwjkafe6b5wmi6g4c5hgtiw4bdodvtokri2zamip4fsaau"
+    );
+}
+
+#[test]
+fn accepts_empty_root_leaf() {
+    let mut blocks = Vec::new();
+    let root = add_block(&mut blocks, node_bytes(None, &[]));
+    let car = car_from_blocks(None, blocks, root, DID, 3, Prev::Null, None);
+    let verified = verify(&car, &CarLimits::default()).expect("empty root leaf");
+    assert!(verified.records.is_empty());
+    assert_eq!(verified.mst_root, root);
+}
+
+#[test]
+fn rejects_level_inconsistent_empty_intermediate_node() {
+    let graph = empty_intermediate_graph();
+    let wrong_child_key = fixture_keys().0[2].clone();
+    let wrong_child_bytes = record_bytes(
+        "com.example.records",
+        wrong_child_key.split_once('/').expect("key").1,
+    );
+    let (root_key, root_bytes) = &graph.records[1];
+    let root_value = compute_cid(root_bytes);
+    let mut blocks = vec![(root_value, root_bytes.clone())];
+    let wrong_child_value = compute_cid(&wrong_child_bytes);
+    blocks.push((wrong_child_value, wrong_child_bytes));
+    let wrong_child = add_block(
+        &mut blocks,
+        canonical_node(None, &[(wrong_child_key, wrong_child_value, None)]),
+    );
+    let empty = add_block(&mut blocks, node_bytes(Some(wrong_child), &[]));
+    let root = add_block(
+        &mut blocks,
+        canonical_node(Some(empty), &[(root_key.clone(), root_value, None)]),
+    );
+    let car = car_from_blocks(None, blocks, root, DID, 3, Prev::Null, None);
+    assert!(matches!(
+        expect_error(&car, &CarLimits::default()),
+        CarError::MstLayer
+    ));
 }
 
 #[test]

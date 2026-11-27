@@ -214,6 +214,16 @@ chunked authenticated containers).
   local replicas, Public PDS via `swapCommit`, and S3 under its per-prefix
   lease plus journal claim provide it. A Space destination fails closed on this
   path because its write endpoint has no atomic revision guard.
+- Phase 5 CAR pruned-tree invariant (#90): the MST walker accepts an empty
+  non-root node only when it carries a left child link to the next lower layer;
+  such intermediate nodes preserve hash-derived levels after pruning. An empty
+  non-root leaf is rejected, and an empty root with a child is rejected while
+  the empty-repository root leaf remains valid. Strict global key order,
+  canonical prefixes, layer checks, cycle/diamond detection, and record
+  validation are unchanged. Tests use a fixed P-256 key and a hand-encoded
+  reference graph with an empty intermediate node; the commit CID is pinned.
+  Residual: malformed provider-specific tree shapes remain fail-closed rather
+  than repaired.
 - Phase 6 S3 transfer batch chunking (#104): `StorageAdapter` exposes
   optional `max_batch_writes`/`max_batch_bytes` capabilities; `MemoryAdapter`
   and local replicas leave them unbounded, while S3 reports its configured
