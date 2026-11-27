@@ -375,6 +375,7 @@ pub enum PdsAuth {
         app_password: Zeroizing<String>,
     },
     OAuthDpop {
+        issuer: String,
         client_id: String,
         token_endpoint: String,
         dpop_key: DpopKey,
@@ -394,6 +395,7 @@ pub enum SessionV2 {
     ActiveDpop {
         access_token: Zeroizing<String>,
         refresh_token: Zeroizing<String>,
+        issuer: String,
         token_endpoint: String,
         dpop_key: DpopKey,
         as_nonce: Option<String>,
@@ -404,10 +406,11 @@ pub enum SessionV2 {
 }
 ```
 
+- **Authorization-server binding (`#93`, `#102`):** The PDS origin and AS issuer are separately trusted. `OAuthLoginConfig` takes the issuer and fetches `https://{issuer}/.well-known/oauth-authorization-server` once; `DpopSession::open` does the same before constructing a session. The metadata must include an `issuer` equal to the pinned issuer, a `token_endpoint` equal to the configured endpoint, and every advertised `authorization_endpoint`/`pushed_authorization_request_endpoint` must be same-origin with the issuer. The login helper derives PAR and token endpoints from metadata. The pinned issuer is stored in `SessionV2::ActiveDpop`; refresh re-checks the token endpoint origin and rejects a token response whose optional `iss` differs from the pin. The CLI requires `--issuer` alongside `--token-endpoint`.
 - Access tokens are treated as **opaque** (never parsed as JWTs, `atproto-website#606`). Requests request `space:<spaceType>?authority=...&manage=...` plus standalone `blob:application/octet-stream` (`blob:` is disallowed inside permission sets, `5a64fdd`).
 - `ActiveDpop` sends `Authorization: DPoP <access_token>` and `DPoP: <proof_jwt>` (`typ: "dpop+jwt"`, `alg: "ES256"`, public `jwk` with `kty`/`crv`/`x`/`y` only, random `jti`, `htm`, normalized `htu` stripped of query/fragment, `iat`, `ath = base64url_no_pad(SHA-256(access_token))`, and cached per-origin `nonce`).
 - **Mandatory `DPoP-Nonce` & `use_dpop_nonce` retry (`e09d0a89`):** Reject any DPoP response missing a `DPoP-Nonce` header (case-insensitive). On HTTP `4xx` with `DPoP-Nonce` and either a PDS `WWW-Authenticate` DPoP challenge or an AS JSON error whose code is `use_dpop_nonce`, update that origin's cached nonce (`as_nonce` or `pds_nonce`), mint a fresh DPoP proof, and retry **at most once** (including POST writes and token refresh) without incrementing `server_generation` or marking `Dead`.
-- **Token refresh (`SM-42`):** On a non-nonce `401` on idempotent reads, acquire `refresh_lock`, refresh once at `token_endpoint` (`grant_type=refresh_token`), verify `sub == expected_did`, increment `server_generation`, and retry. `400/401/403` refresh failure marks `Dead`; `429/5xx` stays `ActiveDpop`. No automatic downgrade from `OAuthDpop` to `AppPassword`/Bearer is permitted.
+- **Token refresh (`SM-42`):** On a non-nonce `401` on idempotent reads, acquire `refresh_lock`, re-check that `token_endpoint` is same-origin with the pinned issuer, refresh once at `token_endpoint` (`grant_type=refresh_token`), verify `sub == expected_did` and an optional `iss == issuer`, increment `server_generation`, and retry. `400/401/403` refresh failure marks `Dead`; `429/5xx` stays `ActiveDpop`. No automatic downgrade from `OAuthDpop` to `AppPassword`/Bearer is permitted.
 
 ### `SpacePdsAdapter` (`keytog-atproto::space`, `SM-28`, revised 2026-11-22 per OD-1–OD-5)
 
@@ -719,6 +722,7 @@ verification consumes read-only storage and checkpoint views.
 **Test (Red):**
 
 - `PdsAuth::OAuthDpop` (`SessionV2::ActiveDpop`) completes `/oauth/par` (PKCE `S256`) + `/oauth/token` (`sub == expected_did`) + XRPC calls with `Authorization: DPoP` and ES256 `DPoP` proof (`ath`, query-stripped `htu`, `jti`, `iat`, `nonce`) against offline `wiremock` AS/PDS servers, requesting `space:` + standalone `blob:` scopes.
+- AS metadata binding: valid metadata is fetched before PAR; missing `issuer`, a mismatched metadata issuer, a cross-origin token/authorization/PAR endpoint, a configured token endpoint that differs from metadata, and a token response `iss` that differs from the pin all fail before refresh credentials are sent. `DpopSession::open` rejects the same metadata mismatches before constructing a session, and refresh re-checks the token endpoint origin.
 - Rejects any DPoP response missing a `DPoP-Nonce` header (`e09d0a89`); retries structured `use_dpop_nonce` challenges at most once on HTTP `4xx` (reads, POST writes, and `/oauth/token` refresh); treats access tokens as opaque; `400/401/403` refresh failure marks `Dead`, `429/5xx` stays `ActiveDpop`; never downgrades to Bearer; `PdsAuth::AppPassword` continues to pass.
 
 **Implementation (Green):**

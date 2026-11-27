@@ -42,6 +42,7 @@ fn key() -> DpopKey {
 
 fn auth(server: &MockServer) -> PdsAuth {
     PdsAuth::OAuthDpop {
+        issuer: server.uri(),
         client_id: CLIENT_ID.to_string(),
         token_endpoint: format!("{}/oauth/token", server.uri()),
         dpop_key: key(),
@@ -50,6 +51,19 @@ fn auth(server: &MockServer) -> PdsAuth {
         as_nonce: None,
         pds_nonce: None,
     }
+}
+
+async fn mount_metadata(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-authorization-server"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "issuer": server.uri(),
+            "token_endpoint": format!("{}/oauth/token", server.uri()),
+            "authorization_endpoint": format!("{}/oauth/authorize", server.uri()),
+            "pushed_authorization_request_endpoint": format!("{}/oauth/par", server.uri()),
+        })))
+        .mount(server)
+        .await;
 }
 
 fn ok(value: Value) -> ResponseTemplate {
@@ -102,6 +116,7 @@ fn config(server: &MockServer, space_ref: &str, auth: PdsAuth, lock: &Path) -> S
 }
 
 async fn adapter(server: &MockServer, space_ref: &str, lock: &Path) -> SpacePdsAdapter {
+    mount_metadata(server).await;
     SpacePdsAdapter::connect(config(server, space_ref, auth(server), lock))
         .await
         .expect("connect")
@@ -152,6 +167,7 @@ async fn connect_rejects_plain_http_outside_loopback() {
         DID,
         SPACE_REF,
         PdsAuth::OAuthDpop {
+            issuer: "https://example.com".to_string(),
             client_id: CLIENT_ID.to_string(),
             token_endpoint: "https://example.com/oauth/token".to_string(),
             dpop_key: key(),
@@ -566,6 +582,7 @@ async fn sync_rejects_a_space_destination_without_requests() {
     let server = MockServer::start().await;
     let temp = TempDir::new();
     let dest = adapter(&server, SPACE_REF, &temp.lock_path()).await;
+    server.reset().await;
     let source = MemoryAdapter::new(DID).expect("source");
     let context = TransferVerifyContext {
         vault_id: "11111111-1111-1111-1111-111111111111",
@@ -1067,6 +1084,13 @@ async fn live_space_probe() {
     let Ok(space_ref) = std::env::var("KEYTOG_TEST_SPACE_REF") else {
         return;
     };
+    let issuer = std::env::var("KEYTOG_TEST_SPACE_ISSUER").unwrap_or_else(|_| {
+        endpoint
+            .split("/oauth/token")
+            .next()
+            .unwrap_or(endpoint.as_str())
+            .to_string()
+    });
     let access = Zeroizing::new(std::fs::read_to_string(access_path).expect("access token file"));
     let refresh =
         Zeroizing::new(std::fs::read_to_string(refresh_path).expect("refresh token file"));
@@ -1087,6 +1111,7 @@ async fn live_space_probe() {
         DID,
         &space_ref,
         PdsAuth::OAuthDpop {
+            issuer,
             client_id,
             token_endpoint: endpoint,
             dpop_key: dpop,
