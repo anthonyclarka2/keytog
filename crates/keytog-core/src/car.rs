@@ -6,9 +6,9 @@
 //!    arbitrary block order and identical duplicate blocks. Every block's CID is
 //!    recomputed from its exact bytes before any link is followed.
 //! 2. Decode the single root as a v3 commit map, check the repository DID,
-//!    version, revision, optional `prev`, and the 64-byte signature, then verify
-//!    a low-S P-256 signature over the unsigned map. The map is cloned with only
-//!    `"sig"` removed; an absent `"prev"` and `"prev": null` stay distinct.
+//!    version, TID revision, required nullable `prev`, and the 64-byte signature,
+//!    then verify a low-S P-256 signature over the unsigned map. The map is
+//!    cloned with only `"sig"` removed, preserving `"prev": null`.
 //! 3. Walk the MST in order with cycle and diamond detection, canonical
 //!    hash-derived layers, the `atproto#5975` pruned-tree invariants, canonical
 //!    prefix compression, normalized NSID collections, and strict global key
@@ -41,6 +41,7 @@ use atproto_dasl::{
 };
 
 use crate::attest;
+use crate::star::is_valid_tid;
 
 /// A repository signing key bound to the expected DID before verification.
 #[derive(Clone, Debug)]
@@ -437,12 +438,12 @@ pub fn verify_repo_car<'a>(
     }
 
     let rev = match commit_map.get("rev") {
-        Some(Ipld::String(rev)) if !rev.is_empty() => rev.clone(),
+        Some(Ipld::String(rev)) if is_valid_tid(rev) => rev.clone(),
         _ => return Err(CarError::MalformedCommit),
     };
 
     let prev = match commit_map.get("prev") {
-        None | Some(Ipld::Null) => None,
+        Some(Ipld::Null) => None,
         Some(Ipld::Link(cid)) => Some(cid.inner().to_string()),
         _ => return Err(CarError::MalformedCommit),
     };
