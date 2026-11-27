@@ -29,7 +29,9 @@ use crate::castle_checkpoint::{CastleHeadStore, StoredCastleHead};
 use crate::castle_repo::{CastleKeySource, CastleLoadLimits, CastleRepository};
 use crate::keep_checkpoint::{KeepHeadStore, KeepIndexStore, StoredKeepHead, StoredKeepIndex};
 use crate::keep_repo::{KeepKeySource, KeepLoadLimits, KeepRepository};
-use crate::storage::{RecordWrite, StorageAdapter, StorageError, StoreRevision, parse_at_uri};
+use crate::storage::{
+    BlobRef, RecordWrite, StorageAdapter, StorageError, StoreRevision, parse_at_uri,
+};
 use crate::town_repo::{TownLoadLimits, TownRepository};
 
 const TOWN_HEAD_COLLECTION: &str = "dev.keytog.townHead";
@@ -350,6 +352,14 @@ pub(crate) fn check_blob_bytes(bytes: &[u8], cid: &str, size: u64) -> Result<(),
         || atproto_dasl::compute_raw_cid(bytes).to_string() != cid
     {
         return Err(StorageError::CidMismatch);
+    }
+    Ok(())
+}
+
+fn check_uploaded_blob(reference: &BlobRef, bytes: &[u8]) -> Result<(), StorageError> {
+    crate::mime::verify_blob_reference(reference, bytes)?;
+    if reference.mime_type != crate::mime::GENERIC_MIME {
+        return Err(StorageError::MimeNotGeneric);
     }
     Ok(())
 }
@@ -924,17 +934,11 @@ async fn import_view<B: StorageAdapter>(
                 }
                 continue;
             }
-            Err(StorageError::NotFound) => {}
+            Err(error) if error.is_blob_not_found() => {}
             Err(error) => return Err(error),
         }
         let reference = dest.upload_blob(&bytes, crate::mime::GENERIC_MIME).await?;
-        if reference.cid != *cid || reference.size != *size {
-            return Err(StorageError::CidMismatch);
-        }
-        let readback = dest.get_blob(cid).await?;
-        if readback != bytes {
-            return Err(StorageError::CidMismatch);
-        }
+        check_uploaded_blob(&reference, &bytes)?;
     }
 
     let mut writes = Vec::with_capacity(view.records.len());
@@ -1137,15 +1141,9 @@ pub(crate) async fn transfer_missing<B: StorageAdapter>(
                     return Err(StorageError::CidMismatch);
                 }
             }
-            Err(StorageError::NotFound) => {
+            Err(error) if error.is_blob_not_found() => {
                 let reference = dest.upload_blob(&bytes, crate::mime::GENERIC_MIME).await?;
-                if reference.cid != *cid || reference.size != *size {
-                    return Err(StorageError::CidMismatch);
-                }
-                let readback = dest.get_blob(cid).await?;
-                if readback != bytes {
-                    return Err(StorageError::CidMismatch);
-                }
+                check_uploaded_blob(&reference, &bytes)?;
                 blobs_synced += 1;
                 readback_blobs.insert(cid.clone(), *size);
             }

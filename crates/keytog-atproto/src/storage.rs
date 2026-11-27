@@ -2,7 +2,9 @@
 //!
 //! Adapters return each page in ascending record-key order. The caller follows
 //! cursors and enforces its own record and byte limits. Missing records return
-//! `Ok(None)`; missing blobs return [`StorageError::NotFound`].
+//! `Ok(None)`; missing blobs return [`StorageError::NotFound`] or
+//! [`StorageError::BlobNotFound`], and callers use
+//! [`StorageError::is_blob_not_found`] to normalize remote not-found codes.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -158,6 +160,24 @@ pub enum StorageError {
     /// Space STAR, LtHash, HPKE-MAC, or RFC 9421 verification failed.
     #[error(transparent)]
     Star(#[from] keytog_core::star::StarError),
+}
+
+impl StorageError {
+    /// Returns whether this error means the requested blob is absent.
+    ///
+    /// Adapters normalize their own missing-blob responses where they can, but
+    /// transfer callers also accept the documented XRPC not-found codes so an
+    /// upload can proceed when a remote store reports the blob as missing.
+    #[must_use]
+    pub fn is_blob_not_found(&self) -> bool {
+        match self {
+            Self::NotFound | Self::BlobNotFound => true,
+            Self::Xrpc { code, .. } => {
+                matches!(code.as_str(), "BlobNotFound" | "RepoNotFound" | "NotFound")
+            }
+            _ => false,
+        }
+    }
 }
 
 /// A record returned by an adapter.
@@ -1051,6 +1071,34 @@ mod tests {
                 .await
                 .expect("get")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn blob_not_found_codes_are_normalized() {
+        for error in [
+            StorageError::NotFound,
+            StorageError::BlobNotFound,
+            StorageError::Xrpc {
+                status: 404,
+                code: "BlobNotFound".to_string(),
+                message: String::new(),
+            },
+            StorageError::Xrpc {
+                status: 404,
+                code: "RepoNotFound".to_string(),
+                message: String::new(),
+            },
+        ] {
+            assert!(error.is_blob_not_found(), "{error:?}");
+        }
+        assert!(
+            !StorageError::Xrpc {
+                status: 500,
+                code: "InternalServerError".to_string(),
+                message: String::new(),
+            }
+            .is_blob_not_found()
         );
     }
 

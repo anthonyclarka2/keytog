@@ -418,6 +418,43 @@ async fn public_http_urls_are_rejected() {
 }
 
 #[tokio::test]
+async fn get_blob_maps_documented_not_found_codes() {
+    let server = MockServer::start().await;
+    let adapter = login(&server).await;
+    let missing = atproto_dasl::compute_raw_cid(b"missing blob").to_string();
+    let other_error = atproto_dasl::compute_raw_cid(b"other failure").to_string();
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.sync.getBlob"))
+        .and(query_param("cid", missing.as_str()))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "error": "BlobNotFound",
+            "message": "blob is missing",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.sync.getBlob"))
+        .and(query_param("cid", other_error.as_str()))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+            "error": "InternalServerError",
+            "message": "not a missing blob",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    assert!(matches!(
+        adapter.get_blob(&missing).await,
+        Err(StorageError::NotFound)
+    ));
+    assert!(matches!(
+        adapter.get_blob(&other_error).await,
+        Err(StorageError::Xrpc { code, .. }) if code == "InternalServerError"
+    ));
+}
+
+#[tokio::test]
 async fn get_blob_verifies_the_raw_cid() {
     let server = MockServer::start().await;
     let adapter = login(&server).await;

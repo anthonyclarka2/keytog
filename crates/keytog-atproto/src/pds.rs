@@ -931,7 +931,7 @@ impl StorageAdapter for PublicPdsAdapter {
     async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError> {
         parse_raw_cid(cid)?;
         let query = [("did", self.repository_did.as_str()), ("cid", cid)];
-        let bytes = self
+        let bytes = match self
             .send_authed(
                 Method::GET,
                 GET_BLOB,
@@ -940,7 +940,12 @@ impl StorageAdapter for PublicPdsAdapter {
                 self.limits.max_blob_bytes,
                 true,
             )
-            .await?;
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(error) if error.is_blob_not_found() => return Err(StorageError::NotFound),
+            Err(error) => return Err(error),
+        };
         if atproto_dasl::compute_raw_cid(&bytes).to_string() != cid {
             return Err(StorageError::CidMismatch);
         }

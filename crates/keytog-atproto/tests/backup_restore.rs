@@ -1,7 +1,8 @@
 //! Backup, restore, and sync integration over in-memory replicas.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use keytog_atproto::{
@@ -12,7 +13,9 @@ use keytog_atproto::{
     StoredRecord, TransferVerifyContext, backup_vault, backup_vault_with_chain, replicas_match,
     restore_vault, sync_replica, validate_keep_head_chain, verify_backup, verify_restored_vault,
 };
-use keytog_core::backup::{BackupKeepHead, BackupLimits, BackupManifest, EvidenceKey};
+use keytog_core::backup::{
+    BackupKeepHead, BackupLimits, BackupManifest, EvidenceKey, referenced_blob_refs,
+};
 use keytog_core::castle::{
     CastleDevice, CastleHead, CastleId, CastleMember, CastlePayloadHeader, CastleRotationParams,
     Cenvelope, Citem, DeviceEnvelope, DeviceSigningKey, DeviceWrapKey, Puk,
@@ -771,6 +774,212 @@ async fn append_second_castle_item(fixture: &Fixture, adapter: &MemoryAdapter) -
 /// Wraps a destination and optionally returns altered bytes for one blob
 /// after writes are published. It can also fault in a concurrent record write
 /// to move the destination revision during readback.
+#[derive(Clone, Copy)]
+enum HiddenBlobError {
+    Plain,
+    TypedBlob,
+    XrpcBlob,
+    XrpcRepo,
+}
+
+#[derive(Clone, Copy)]
+enum BadUploadMetadata {
+    Cid,
+    Size,
+    Mime,
+}
+
+impl HiddenBlobError {
+    fn error(self) -> StorageError {
+        match self {
+            Self::Plain => StorageError::NotFound,
+            Self::TypedBlob => StorageError::BlobNotFound,
+            Self::XrpcBlob => StorageError::Xrpc {
+                status: 404,
+                code: "BlobNotFound".to_string(),
+                message: String::new(),
+            },
+            Self::XrpcRepo => StorageError::Xrpc {
+                status: 404,
+                code: "RepoNotFound".to_string(),
+                message: String::new(),
+            },
+        }
+    }
+}
+
+/// Simulates a PDS that hides uploaded blobs until a record references them.
+struct TemporaryBlobAdapter<'a> {
+    inner: &'a MemoryAdapter,
+    hidden: HiddenBlobError,
+    expose_after_association: bool,
+    bad_upload: Option<BadUploadMetadata>,
+    uploaded: Mutex<BTreeSet<String>>,
+    visible: Mutex<BTreeSet<String>>,
+}
+
+impl<'a> TemporaryBlobAdapter<'a> {
+    fn new(inner: &'a MemoryAdapter, hidden: HiddenBlobError) -> Self {
+        Self {
+            inner,
+            hidden,
+            expose_after_association: true,
+            bad_upload: None,
+            uploaded: Mutex::new(BTreeSet::new()),
+            visible: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    fn never_exposes(inner: &'a MemoryAdapter, hidden: HiddenBlobError) -> Self {
+        let mut adapter = Self::new(inner, hidden);
+        adapter.expose_after_association = false;
+        adapter
+    }
+
+    fn bad_upload(inner: &'a MemoryAdapter, bad_upload: BadUploadMetadata) -> Self {
+        let mut adapter = Self::new(inner, HiddenBlobError::Plain);
+        adapter.bad_upload = Some(bad_upload);
+        adapter
+    }
+
+    fn mark_writes(&self, writes: &[RecordWrite]) {
+        if !self.expose_after_association {
+            return;
+        }
+        let mut visible = self.visible.lock().expect("visible blobs");
+        for write in writes {
+            let (collection, value) = match write {
+                RecordWrite::Create {
+                    collection, value, ..
+                }
+                | RecordWrite::Put {
+                    collection, value, ..
+                } => (collection, value),
+                RecordWrite::Delete { .. } => continue,
+            };
+            if let Ok(references) = referenced_blob_refs(collection, value) {
+                visible.extend(references.into_iter().map(|reference| reference.blob_cid));
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl StorageAdapter for TemporaryBlobAdapter<'_> {
+    fn repository_did(&self) -> Option<&str> {
+        Some(self.inner.repository_did())
+    }
+
+    fn vault_id(&self) -> Option<&str> {
+        self.inner.vault_id()
+    }
+
+    async fn get_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<Option<StoredRecord>, StorageError> {
+        self.inner.get_record(collection, rkey).await
+    }
+
+    async fn list_records(
+        &self,
+        collection: &str,
+        cursor: Option<&str>,
+        limit: u8,
+    ) -> Result<RecordPage, StorageError> {
+        self.inner.list_records(collection, cursor, limit).await
+    }
+
+    async fn create_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &Value,
+    ) -> Result<RecordRef, StorageError> {
+        let reference = self.inner.create_record(collection, rkey, value).await?;
+        self.mark_writes(&[RecordWrite::Create {
+            collection: collection.to_string(),
+            rkey: rkey.to_string(),
+            value: value.clone(),
+        }]);
+        Ok(reference)
+    }
+
+    async fn put_record(
+        &self,
+        collection: &str,
+        rkey: &str,
+        value: &Value,
+        swap_cid: Option<&str>,
+    ) -> Result<RecordRef, StorageError> {
+        let reference = self
+            .inner
+            .put_record(collection, rkey, value, swap_cid)
+            .await?;
+        self.mark_writes(&[RecordWrite::Put {
+            collection: collection.to_string(),
+            rkey: rkey.to_string(),
+            value: value.clone(),
+        }]);
+        Ok(reference)
+    }
+
+    async fn delete_record(&self, collection: &str, rkey: &str) -> Result<(), StorageError> {
+        self.inner.delete_record(collection, rkey).await
+    }
+
+    async fn upload_blob(&self, bytes: &[u8], content_type: &str) -> Result<BlobRef, StorageError> {
+        let mut reference = self.inner.upload_blob(bytes, content_type).await?;
+        match self.bad_upload {
+            Some(BadUploadMetadata::Cid) => {
+                reference.cid = atproto_dasl::compute_raw_cid(b"wrong blob").to_string();
+            }
+            Some(BadUploadMetadata::Size) => reference.size = reference.size.saturating_add(1),
+            Some(BadUploadMetadata::Mime) => reference.mime_type = "text/plain".to_string(),
+            None => {}
+        }
+        self.uploaded
+            .lock()
+            .expect("uploaded blobs")
+            .insert(reference.cid.clone());
+        Ok(reference)
+    }
+
+    async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError> {
+        let hidden = self.uploaded.lock().expect("uploaded blobs").contains(cid)
+            && !self.visible.lock().expect("visible blobs").contains(cid);
+        if hidden {
+            return Err(self.hidden.error());
+        }
+        self.inner.get_blob(cid).await
+    }
+
+    fn supports_atomic_conditional_batch(&self) -> bool {
+        self.inner.supports_atomic_conditional_batch()
+    }
+
+    async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
+        self.inner.repo_revision().await
+    }
+
+    async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
+        self.inner.apply_writes(writes).await?;
+        self.mark_writes(writes);
+        Ok(())
+    }
+
+    async fn apply_writes_at(
+        &self,
+        expected: Option<&StoreRevision>,
+        writes: &[RecordWrite],
+    ) -> Result<(), StorageError> {
+        self.inner.apply_writes_at(expected, writes).await?;
+        self.mark_writes(writes);
+        Ok(())
+    }
+}
+
 struct BlobInterference<'a> {
     inner: &'a MemoryAdapter,
     target_cid: String,
@@ -1836,6 +2045,132 @@ async fn sync_copies_missing_records_and_rejects_divergent_rewrites() {
         .await
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn sync_uploads_temporary_blobs_before_record_association() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    seeded_source(&fixture, &source).await;
+    let manifest =
+        keytog_atproto::plan_backup(&source, &transfer(&fixture.pin), &BackupLimits::DEFAULT)
+            .await
+            .expect("manifest");
+    let blob_cid = manifest.blobs[0].blob_cid.clone();
+    let expected = source.get_blob(&blob_cid).await.expect("source blob");
+    for hidden in [
+        HiddenBlobError::Plain,
+        HiddenBlobError::TypedBlob,
+        HiddenBlobError::XrpcBlob,
+        HiddenBlobError::XrpcRepo,
+    ] {
+        let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+        let dest = TemporaryBlobAdapter::new(&inner, hidden);
+        let report = sync_replica(
+            &source,
+            &dest,
+            &transfer(&fixture.pin),
+            &BackupLimits::DEFAULT,
+        )
+        .await
+        .expect("temporary upload");
+        assert!(report.blobs_synced > 0);
+        assert_eq!(
+            inner.get_blob(&blob_cid).await.expect("associated blob"),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn restore_uploads_temporary_blobs_before_record_association() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    let (sample_rkey, digest) = seeded_source(&fixture, &source).await;
+    let manifest =
+        keytog_atproto::plan_backup(&source, &transfer(&fixture.pin), &BackupLimits::DEFAULT)
+            .await
+            .expect("manifest");
+    let blob_cid = manifest.blobs[0].blob_cid.clone();
+    let expected = source.get_blob(&blob_cid).await.expect("source blob");
+    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest = TemporaryBlobAdapter::new(&inner, HiddenBlobError::Plain);
+    let samples = [(sample_rkey, digest)];
+    let context = RestoreVerifyContext {
+        transfer: transfer(&fixture.pin),
+        castle: Some(CastleRestoreVerify {
+            trust_pin: &fixture.pin,
+            epoch_key: &fixture.epoch_key,
+            member_id: fixture.member_id,
+            puk: &fixture.puk,
+            samples: &samples,
+            evidence: None,
+        }),
+        keep: None,
+    };
+    restore_vault(&source, &dest, &manifest, &context, &BackupLimits::DEFAULT)
+        .await
+        .expect("restore temporary upload");
+    assert_eq!(
+        inner.get_blob(&blob_cid).await.expect("associated blob"),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn sync_fails_when_an_associated_blob_remains_hidden() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    seeded_source(&fixture, &source).await;
+    let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+    let dest = TemporaryBlobAdapter::never_exposes(&inner, HiddenBlobError::Plain);
+    let error = sync_replica(
+        &source,
+        &dest,
+        &transfer(&fixture.pin),
+        &BackupLimits::DEFAULT,
+    )
+    .await
+    .expect_err("hidden associated blob");
+    assert!(matches!(error, StorageError::NotFound), "{error:?}");
+}
+
+#[tokio::test]
+async fn sync_rejects_bad_upload_metadata_before_record_association() {
+    let fixture = fixture().await;
+    let source = MemoryAdapter::new(REPOSITORY).expect("source");
+    seeded_source(&fixture, &source).await;
+    for (bad, expected) in [
+        (BadUploadMetadata::Cid, "content ID mismatch"),
+        (BadUploadMetadata::Size, "blob size mismatch"),
+        (
+            BadUploadMetadata::Mime,
+            "blob MIME type is not application/octet-stream",
+        ),
+    ] {
+        let inner = MemoryAdapter::new(REPOSITORY).expect("destination");
+        let dest = TemporaryBlobAdapter::bad_upload(&inner, bad);
+        let error = sync_replica(
+            &source,
+            &dest,
+            &transfer(&fixture.pin),
+            &BackupLimits::DEFAULT,
+        )
+        .await
+        .expect_err("bad upload metadata");
+        assert_eq!(error.to_string(), expected);
+        for collection in keytog_core::backup::VAULT_COLLECTIONS {
+            assert!(
+                inner
+                    .list_records(collection, None, 10)
+                    .await
+                    .expect("list")
+                    .records
+                    .is_empty(),
+                "record published after a bad upload"
+            );
+        }
+    }
 }
 
 #[tokio::test]

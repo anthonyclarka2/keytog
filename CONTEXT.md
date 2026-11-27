@@ -309,6 +309,19 @@ chunked authenticated containers).
   with the same operation and vault may remove. Residual: cleanup cannot
   distinguish a concurrent same-operation same-vault process from a crashed
   one, and it assumes the system temporary directory itself is trusted.
+- Phase 5 transfer blob lifecycle (#53): restore and sync verify only the
+  `uploadBlob` response metadata (raw CID, exact size, generic MIME) before
+  record association; they do not download a blob while it is still in
+  temporary PDS storage. Associated records are published next, and the
+  existing #64 post-publish readback is the first point where every associated
+  blob must be downloadable. Missing-destination detection uses
+  `StorageError::is_blob_not_found`, covering `NotFound`, `BlobNotFound`, and
+  the documented XRPC `BlobNotFound`/`RepoNotFound`/`NotFound` codes; other
+  XRPC errors still fail. `PublicPdsAdapter` and `SpacePdsAdapter` normalize
+  those `getBlob` responses to the typed missing case. A blob that remains
+  hidden after association fails the post-publish readback. Residual: a remote
+  PDS may expose a just-associated blob with eventual delay, and servers may
+  use additional provider-specific not-found codes; those still fail closed.
 - Phase 5 transfer readback (#64): restore, backup destination verification,
   and `verify_restored_vault` pin a fresh destination revision, require the
   exact manifest record/blob inventory, read every referenced blob one at a
