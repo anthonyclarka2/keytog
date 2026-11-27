@@ -18,6 +18,7 @@ mod session;
 mod signer;
 mod space_cmd;
 mod sync_cmd;
+mod temp_owned;
 mod town;
 mod vault;
 mod vault_init;

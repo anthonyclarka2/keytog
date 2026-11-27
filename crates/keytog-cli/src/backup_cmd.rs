@@ -1,7 +1,6 @@
 //! Backup and restore command handlers.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use keytog_atproto::{
     CastleLoadLimits, CastleRepository, CastleRestoreVerify, FileCastleHeadStore,
@@ -21,11 +20,11 @@ use crate::commands::{consequence, print_json, require_typed_confirmation};
 use crate::error::CliError;
 use crate::generation::{GenerationLock, StagedGeneration};
 use crate::session::VaultSession;
+use crate::temp_owned::OwnedTempDir;
 use crate::vault::StagedFile;
 
 const EVIDENCE_LIMIT: usize = 1024 * 1024;
 const KEEP_HEAD_COLLECTION: &str = "dev.keytog.keepHead";
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -512,10 +511,12 @@ async fn load_castle_state<A: StorageAdapter>(
     adapter: &A,
     pin: &keytog_core::town::TownTrustPin,
 ) -> Result<keytog_atproto::CastleState, CliError> {
-    let temp = TempPath::new("castle");
-    let store = FileCastleHeadStore::open(&temp.0, pin).await?;
+    let temp = OwnedTempDir::create("restore-castle-sample", pin.vault_id_text())?;
+    let store = FileCastleHeadStore::open(&temp.file("castle-head"), pin).await?;
     let state =
         CastleRepository::load_state(adapter, pin, &store, &CastleLoadLimits::default()).await?;
+    drop(store);
+    drop(temp);
     Ok(state)
 }
 
@@ -523,10 +524,9 @@ async fn load_keep_state<A: StorageAdapter>(
     adapter: &A,
     pin: &keytog_core::keep::KeepTrustPin,
 ) -> Result<keytog_atproto::KeepState, CliError> {
-    let head_temp = TempPath::new("keep-head");
-    let index_temp = TempPath::new("keep-index");
-    let head_store = FileKeepHeadStore::open(&head_temp.0, pin).await?;
-    let index_store = FileKeepIndexStore::open(&index_temp.0, pin).await?;
+    let temp = OwnedTempDir::create("restore-keep-sample", pin.vault_id_text())?;
+    let head_store = FileKeepHeadStore::open(&temp.file("keep-head"), pin).await?;
+    let index_store = FileKeepIndexStore::open(&temp.file("keep-index"), pin).await?;
     let state = KeepRepository::load_state(
         adapter,
         pin,
@@ -535,6 +535,9 @@ async fn load_keep_state<A: StorageAdapter>(
         &KeepLoadLimits::default(),
     )
     .await?;
+    drop(head_store);
+    drop(index_store);
+    drop(temp);
     Ok(state)
 }
 
@@ -857,19 +860,23 @@ async fn seed_keep_checkpoints(
     if !keep_chain.is_empty() {
         // Seed the fresh index checkpoint through the same verified chain so a
         // restored machine can pass the normal checked-read gate.
-        let temp = TempPath::new("restore-keep-head");
-        let head_store = FileKeepHeadStore::open(&temp.0, &session.keep_pin).await?;
+        let temp = OwnedTempDir::create("restore-keep-seed", session.keep_pin.vault_id_text())?;
+        let head_store =
+            FileKeepHeadStore::open(&temp.file("keep-head"), &session.keep_pin).await?;
         for stored in keep_chain {
             head_store.append(stored).await?;
         }
-        keytog_atproto::KeepRepository::load_state(
+        let result = keytog_atproto::KeepRepository::load_state(
             dest,
             &session.keep_pin,
             &head_store,
             &session.keep_index_store,
             &KeepLoadLimits::default(),
         )
-        .await?;
+        .await;
+        drop(head_store);
+        drop(temp);
+        result?;
     }
     Ok(())
 }
@@ -886,24 +893,5 @@ fn ensure_empty_destination(path: &Path) -> Result<(), CliError> {
         Err(error) => Err(CliError::internal(format!(
             "cannot inspect restore destination: {error}"
         ))),
-    }
-}
-
-struct TempPath(PathBuf);
-
-impl TempPath {
-    fn new(label: &str) -> Self {
-        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        Self(std::env::temp_dir().join(format!(
-            "keytog-{label}-{}-{counter}.jsonl",
-            std::process::id()
-        )))
-    }
-}
-
-impl Drop for TempPath {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_file(format!("{}.lock", self.0.display()));
     }
 }
