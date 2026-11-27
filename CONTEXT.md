@@ -341,6 +341,11 @@ chunked authenticated containers).
   blobs, and signed heads. The Town/Castle/Keep rollback fields are `None`
   unless protected independent checkpoint evidence is supplied; they never
   report manifest equivalence as freshness.
+- Phase 5 historical recipient-only reads (#77): `CastleRepository::load_object`
+  resolves each grant's `pukId` through the verified TAK-signed PUK-rotation
+  chain from the member's current PUK before opening the mousehole DEK. An
+  authorized member therefore keeps reading historical recipient-only items
+  across PUK rotation; a broken or branching chain fails closed.
 - Research & architecture review completed (2026-11-03, rev 2.1 errata):
   `plans/RESEARCH-atproto-keybase.md` audits both the v0.1 Spec and the prior
   planning pass (`bf7a323`), correcting 14 flaws across the Keep/Castle key
