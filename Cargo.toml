@@ -27,6 +27,7 @@ hex = "0.4.3"
 hmac = "0.13.0"
 # nistp enables DHKEM(P-256, HKDF-SHA256) for Space MAC secret export.
 hpke = { version = "0.15.1", features = ["nistp"] }
+http-auth = { version = "0.1.10", default-features = false }
 keytog-core = { path = "crates/keytog-core" }
 keytog-atproto = { path = "crates/keytog-atproto" }
 libc = "0.2.191"

@@ -406,11 +406,14 @@ async fn use_dpop_nonce_retries_a_get_once_with_a_fresh_nonce() {
     Mock::given(method("GET"))
         .and(path(format!("/xrpc/{GET_SPACE}")))
         .and(nonce_is(None))
-        .respond_with(error_with_nonce(
-            400,
-            json!({"error": "use_dpop_nonce", "message": "nonce required"}),
-            "pds-2",
-        ))
+        .respond_with(
+            error_with_nonce(
+                400,
+                json!({"error": "use_dpop_nonce", "message": "nonce required"}),
+                "pds-2",
+            )
+            .insert_header("WWW-Authenticate", r#"DPoP error="use_dpop_nonce""#),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -454,11 +457,10 @@ async fn use_dpop_nonce_retries_a_post_write_once() {
     Mock::given(method("POST"))
         .and(path(format!("/xrpc/{CREATE_RECORD}")))
         .and(nonce_is(None))
-        .respond_with(error_with_nonce(
-            400,
-            json!({"error": "use_dpop_nonce"}),
-            "pds-2",
-        ))
+        .respond_with(
+            error_with_nonce(400, json!({"error": "use_dpop_nonce"}), "pds-2")
+                .insert_header("WWW-Authenticate", r#"DPoP error="use_dpop_nonce""#),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -562,11 +564,10 @@ async fn a_repeated_nonce_challenge_is_not_retried_twice() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path(format!("/xrpc/{GET_SPACE}")))
-        .respond_with(error_with_nonce(
-            400,
-            json!({"error": "use_dpop_nonce"}),
-            "pds-2",
-        ))
+        .respond_with(
+            error_with_nonce(401, json!({"error": "use_dpop_nonce"}), "pds-2")
+                .insert_header("WWW-Authenticate", r#"DPoP error="use_dpop_nonce""#),
+        )
         .expect(2)
         .mount(&server)
         .await;
@@ -578,7 +579,7 @@ async fn a_repeated_nonce_challenge_is_not_retried_twice() {
     assert!(matches!(
         error,
         StorageError::Xrpc {
-            status: 400,
+            status: 401,
             ref code,
             ..
         } if code == "use_dpop_nonce"
@@ -586,6 +587,13 @@ async fn a_repeated_nonce_challenge_is_not_retried_twice() {
     let requests = server.received_requests().await.expect("requests");
     assert_eq!(requests.len(), 2);
     assert!(!session.is_dead().await);
+    assert!(
+        as_server
+            .received_requests()
+            .await
+            .expect("requests")
+            .is_empty()
+    );
 }
 
 #[tokio::test]
