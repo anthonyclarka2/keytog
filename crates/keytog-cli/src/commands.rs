@@ -174,16 +174,20 @@ pub async fn run(
             evidence,
             confirm,
         } => {
-            let session = open_session(
-                config,
-                signer_file,
-                authority_file,
-                &vault,
-                production,
-                mutating,
-                dry_run,
-            )
-            .await?;
+            let session = if matches!(&action, Some(crate::cli::RestoreAction::Drill(_))) {
+                open_drill_session(config, signer_file, authority_file, &vault, production).await?
+            } else {
+                open_session(
+                    config,
+                    signer_file,
+                    authority_file,
+                    &vault,
+                    production,
+                    mutating,
+                    dry_run,
+                )
+                .await?
+            };
             crate::backup_cmd::restore(
                 &session, action, manifest, source, dest, evidence, confirm, &vault, dry_run,
                 cli.yes,
@@ -236,6 +240,20 @@ async fn open_session(
     } else {
         VaultSession::open_read_only(config, &signer_path, &authority_path, production).await
     }
+}
+
+/// Opens the isolated, throwaway store set used by `restore drill`.
+async fn open_drill_session(
+    config: Option<VaultConfig>,
+    signer_file: Option<PathBuf>,
+    authority_file: Option<PathBuf>,
+    vault_path: &Path,
+    production: bool,
+) -> Result<VaultSession, CliError> {
+    let config = require_config(config)?;
+    let signer_path = signer_file.unwrap_or_else(|| default_signer_path(vault_path));
+    let authority_path = authority_file.unwrap_or_else(|| default_authority_path(&signer_path));
+    VaultSession::open_drill(config, &signer_path, &authority_path, production).await
 }
 
 /// Returns whether a command can write to the vault.

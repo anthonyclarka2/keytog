@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 use crate::authority::AuthorityFile;
 use crate::error::CliError;
 use crate::signer::SignerFile;
+use crate::temp_owned::OwnedTempDir;
 use crate::vault::{VaultConfig, decode_pk_recovery};
 
 /// An opened local vault.
@@ -52,6 +53,8 @@ pub struct VaultSession {
     pub device: DeviceSigningKey,
     /// Principal device wrap key.
     pub wrap: DeviceWrapKey,
+    /// Owns the throwaway stores for an isolated drill session.
+    _scratch: Option<OwnedTempDir>,
 }
 
 /// An opened local vault without the signer or genesis device keys.
@@ -193,6 +196,33 @@ async fn open_stores(
     })
 }
 
+async fn open_scratch_stores(
+    config: &VaultConfig,
+    town_pin: &TownTrustPin,
+    keep_pin: &KeepTrustPin,
+    root: &Path,
+) -> Result<StoreSet, CliError> {
+    let adapter = LocalReplicaAdapter::open(
+        &root.join("replica"),
+        &config.repository_did,
+        &config.vault_id,
+    )
+    .await?;
+    let anchors = FileAnchorPublisher::open(&root.join("anchors.jsonl")).await?;
+    let castle_store =
+        FileCastleHeadStore::open(&root.join("castle-heads.jsonl"), town_pin).await?;
+    let keep_head_store = FileKeepHeadStore::open(&root.join("keep-heads.jsonl"), keep_pin).await?;
+    let keep_index_store =
+        FileKeepIndexStore::open(&root.join("keep-indexes.jsonl"), keep_pin).await?;
+    Ok(StoreSet {
+        adapter,
+        anchors,
+        castle_store,
+        keep_head_store,
+        keep_index_store,
+    })
+}
+
 async fn load_keep_state(
     adapter: &LocalReplicaAdapter,
     keep_pin: &KeepTrustPin,
@@ -234,6 +264,37 @@ impl VaultSession {
             production,
             true,
             dry_run,
+            false,
+        )
+        .await
+    }
+
+    /// Opens an isolated restore-drill session.
+    ///
+    /// The recovery config still supplies the pinned identity and the signer
+    /// and authority files supply the keys, but every local replica and
+    /// checkpoint store lives in an owner-only temporary directory. The
+    /// configured `replicaPath` and checkpoint paths are never opened, created,
+    /// or advanced. Temporary state is removed when the session drops.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same configuration, signer, pin, and storage errors as
+    /// [`Self::open`], plus temporary-directory allocation failures.
+    pub async fn open_drill(
+        config: VaultConfig,
+        signer_path: &Path,
+        authority_path: &Path,
+        production: bool,
+    ) -> Result<Self, CliError> {
+        Self::open_with_mode(
+            config,
+            signer_path,
+            authority_path,
+            production,
+            true,
+            false,
+            true,
         )
         .await
     }
@@ -256,7 +317,16 @@ impl VaultSession {
         authority_path: &Path,
         production: bool,
     ) -> Result<Self, CliError> {
-        Self::open_with_mode(config, signer_path, authority_path, production, false, true).await
+        Self::open_with_mode(
+            config,
+            signer_path,
+            authority_path,
+            production,
+            false,
+            true,
+            false,
+        )
+        .await
     }
 
     async fn open_with_mode(
@@ -266,6 +336,7 @@ impl VaultSession {
         production: bool,
         mutating: bool,
         read_only_stores: bool,
+        isolated: bool,
     ) -> Result<Self, CliError> {
         if mutating {
             config.require_writable_namespace(production)?;
@@ -276,7 +347,16 @@ impl VaultSession {
         let signer = SignerFile::read(signer_path)?;
         let device = signer.device_signing()?;
         let (town_pin, keep_pin) = pins(&config)?;
-        let stores = open_stores(&config, &town_pin, &keep_pin, read_only_stores).await?;
+        let (stores, scratch) = if isolated {
+            let scratch = OwnedTempDir::create("drill-session", &config.vault_id)?;
+            let stores = open_scratch_stores(&config, &town_pin, &keep_pin, scratch.path()).await?;
+            (stores, Some(scratch))
+        } else {
+            (
+                open_stores(&config, &town_pin, &keep_pin, read_only_stores).await?,
+                None,
+            )
+        };
         let publisher = signer.publisher()?;
         let wrap = signer.device_wrap()?;
         Ok(Self {
@@ -293,6 +373,7 @@ impl VaultSession {
             publisher,
             device,
             wrap,
+            _scratch: scratch,
         })
     }
 

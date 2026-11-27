@@ -126,6 +126,40 @@ fn run_with_authority(vault: &Path, signer: &Path, authority: &Path, args: &[&st
         .expect("run keytog")
 }
 
+fn run_drill(
+    vault: &Path,
+    signer: &Path,
+    authority: &Path,
+    manifest: &Path,
+    source: &Path,
+    dest: &Path,
+    evidence: &Path,
+) -> Output {
+    keytog()
+        .arg("--vault")
+        .arg(vault)
+        .arg("--signer-file")
+        .arg(signer)
+        .arg("--authority-file")
+        .arg(authority)
+        .args([
+            "restore",
+            "drill",
+            "--manifest",
+            manifest.to_str().expect("manifest path"),
+            "--source",
+            source.to_str().expect("source path"),
+            "--dest",
+            dest.to_str().expect("dest path"),
+            "--evidence",
+            evidence.to_str().expect("evidence path"),
+            "--confirm",
+            &format!("drill {}", manifest.display()),
+        ])
+        .output()
+        .expect("run keytog drill")
+}
+
 fn authority_path(signer: &Path) -> PathBuf {
     let name = signer
         .file_name()
@@ -244,6 +278,360 @@ fn backup_create_with_evidence(
     assert_eq!(code(&output), 0, "{}", stderr(&output));
 }
 
+struct DrillIsolation {
+    recovery_root: PathBuf,
+    recovery_vault: PathBuf,
+    recovery_signer: PathBuf,
+    recovery_authority: PathBuf,
+    backup: PathBuf,
+    manifest: PathBuf,
+    evidence: PathBuf,
+    original_paths: Vec<PathBuf>,
+    original_before: BTreeMap<PathBuf, Vec<u8>>,
+    moved: Vec<(PathBuf, PathBuf)>,
+}
+
+impl DrillIsolation {
+    fn destination(&self, name: &str) -> PathBuf {
+        self.recovery_root.join(name)
+    }
+
+    fn recovery_health(&self) -> PathBuf {
+        health_path(&self.recovery_vault)
+    }
+
+    /// Fails when the drill recreated or modified any original local path.
+    fn assert_original_untouched(&self) {
+        for path in &self.original_paths {
+            assert!(
+                !path.exists(),
+                "drill wrote or recreated the original path {}",
+                path.display()
+            );
+        }
+    }
+
+    /// Moves the original files back and proves they are byte-identical.
+    fn restore_and_assert_intact(&mut self) {
+        for (original, moved) in &self.moved {
+            assert!(
+                moved.exists(),
+                "moved original is missing: {}",
+                moved.display()
+            );
+            fs::rename(moved, original).expect("restore original path");
+        }
+        assert_eq!(
+            snapshot_paths(&self.original_paths),
+            self.original_before,
+            "the drill modified the original vault state"
+        );
+    }
+}
+
+fn copy_private(from: &Path, to: &Path) {
+    fs::copy(from, to).expect("copy protected file");
+    fs::set_permissions(to, fs::Permissions::from_mode(0o600)).expect("chmod protected copy");
+}
+
+/// Builds a recovery workspace whose config pins still name the original local
+/// paths, then moves every original local file offline. The drill must use only
+/// the copied signer/authority, pinned config, backup, manifest, and evidence.
+fn isolate_drill(dir: &TestDir) -> DrillIsolation {
+    let (vault, signer) = init(dir);
+    let payload = dir.path().join("isolation-payload.json");
+    write_private_payload(
+        &payload,
+        br#"{"$type":"dev.keytog.note","text":"isolated recovery sentinel"}"#,
+    );
+    let castle = run(
+        &vault,
+        &signer,
+        &[
+            "castle",
+            "write",
+            "--whole-castle",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&castle), 0, "{}", stderr(&castle));
+    let keep = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "write",
+            "--payload-file",
+            payload.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&keep), 0, "{}", stderr(&keep));
+
+    let backup = dir.path().join("isolation-backup");
+    let manifest = dir.path().join("isolation.manifest.json");
+    let evidence = dir.path().join("isolation.evidence.json");
+    backup_create_with_evidence(&vault, &signer, &backup, &manifest, &evidence);
+
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&vault).expect("vault")).expect("vault json");
+    let authority = authority_path(&signer);
+    let health = health_path(&vault);
+
+    let recovery_root = dir.path().join("recovery-host");
+    fs::create_dir_all(&recovery_root).expect("recovery root");
+    let recovery_vault = recovery_root.join("vault.json");
+    let recovery_signer = recovery_root.join("signer.json");
+    let recovery_authority = recovery_root.join("authority.json");
+    copy_private(&signer, &recovery_signer);
+    copy_private(&authority, &recovery_authority);
+    write_private_json(&recovery_vault, &config);
+    let recovery_backup = recovery_root.join("backup");
+    let recovery_manifest = recovery_root.join("manifest.json");
+    let recovery_evidence = recovery_root.join("evidence.json");
+    fs::rename(&backup, &recovery_backup).expect("move backup");
+    fs::rename(&manifest, &recovery_manifest).expect("move manifest");
+    fs::rename(&evidence, &recovery_evidence).expect("move evidence");
+
+    let mut original_paths = vec![vault, signer, authority, health];
+    for key in [
+        "replicaPath",
+        "anchorPath",
+        "castleCheckpointPath",
+        "keepCheckpointPath",
+        "keepIndexPath",
+    ] {
+        original_paths.push(PathBuf::from(
+            config[key].as_str().expect("configured local path"),
+        ));
+    }
+    let original_before = snapshot_paths(&original_paths);
+
+    let offline = dir.path().join("original-offline");
+    fs::create_dir_all(&offline).expect("offline root");
+    let mut moved = Vec::new();
+    for (index, path) in original_paths.iter().enumerate() {
+        if !path.exists() {
+            continue;
+        }
+        let name = path.file_name().expect("original file name");
+        let destination = offline.join(format!("{index}-{}", name.to_string_lossy()));
+        fs::rename(path, &destination).expect("move original offline");
+        moved.push((path.clone(), destination));
+    }
+
+    DrillIsolation {
+        recovery_root,
+        recovery_vault,
+        recovery_signer,
+        recovery_authority,
+        backup: recovery_backup,
+        manifest: recovery_manifest,
+        evidence: recovery_evidence,
+        original_paths,
+        original_before,
+        moved,
+    }
+}
+
+#[test]
+fn restore_drill_recovers_with_the_original_vault_inaccessible() {
+    let dir = TestDir::new();
+    let mut isolation = isolate_drill(&dir);
+    let dest = isolation.destination("restored");
+    let drill = run_drill(
+        &isolation.recovery_vault,
+        &isolation.recovery_signer,
+        &isolation.recovery_authority,
+        &isolation.manifest,
+        &isolation.backup,
+        &dest,
+        &isolation.evidence,
+    );
+    assert_eq!(code(&drill), 0, "{}", stderr(&drill));
+
+    let report: serde_json::Value = serde_json::from_slice(&drill.stdout).expect("drill report");
+    assert_eq!(report["generationEquivalent"], true);
+    assert_eq!(report["missingBlobs"], json!([]));
+    let samples = report["verifiedSamples"]
+        .as_array()
+        .expect("verified samples");
+    assert!(
+        samples.iter().any(|sample| sample["zone"] == "castle"),
+        "no Castle sample: {report}"
+    );
+    assert!(
+        samples.iter().any(|sample| sample["zone"] == "keep"),
+        "no Keep sample: {report}"
+    );
+    let combined = format!("{}{}", stdout(&drill), stderr(&drill));
+    assert!(
+        !combined.contains("isolated recovery sentinel"),
+        "the drill printed plaintext"
+    );
+
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&isolation.manifest).expect("manifest"))
+            .expect("manifest json");
+    for record in manifest["records"].as_array().expect("manifest records") {
+        let collection = record["collection"].as_str().expect("collection");
+        let rkey = record["rkey"].as_str().expect("rkey");
+        let expected_cid = record["recordCid"].as_str().expect("record cid");
+        let relative = Path::new("records")
+            .join(collection)
+            .join(format!("{rkey}.json"));
+        let restored: serde_json::Value =
+            serde_json::from_slice(&fs::read(dest.join(&relative)).expect("restored record"))
+                .expect("restored record json");
+        assert_eq!(restored["cid"], expected_cid, "{collection}/{rkey}");
+        let source: serde_json::Value = serde_json::from_slice(
+            &fs::read(isolation.backup.join(&relative)).expect("backup record"),
+        )
+        .expect("backup record json");
+        assert_eq!(restored["value"], source["value"], "{collection}/{rkey}");
+    }
+    for blob in manifest["blobs"].as_array().expect("manifest blobs") {
+        let cid = blob["blobCid"].as_str().expect("blob cid");
+        assert_eq!(
+            fs::read(dest.join("blobs").join(cid)).expect("restored blob"),
+            fs::read(isolation.backup.join("blobs").join(cid)).expect("backup blob")
+        );
+    }
+
+    let health_path = isolation.recovery_health();
+    let health: serde_json::Value =
+        serde_json::from_slice(&fs::read(&health_path).expect("recovery health"))
+            .expect("recovery health json");
+    let manifest_cid =
+        atproto_dasl::compute_raw_cid(&fs::read(&isolation.manifest).expect("manifest"))
+            .to_string();
+    assert_eq!(health["restoreDrill"]["manifestCid"], manifest_cid);
+
+    assert!(staging_entries(&isolation.recovery_root).is_empty());
+    isolation.assert_original_untouched();
+    isolation.restore_and_assert_intact();
+}
+
+#[test]
+fn restore_drill_isolation_rejects_bad_inputs_without_touching_original() {
+    let dir = TestDir::new();
+    let mut isolation = isolate_drill(&dir);
+    let other_dir = TestDir::new();
+    let (_, other_signer) = init(&other_dir);
+    let other_authority = authority_path(&other_signer);
+
+    let wrong_manifest = isolation.recovery_root.join("wrong-manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&isolation.manifest).expect("manifest"))
+            .expect("manifest json");
+    manifest["records"][0]["recordCid"] =
+        json!(atproto_dasl::compute_raw_cid(b"wrong record").to_string());
+    write_private_json(&wrong_manifest, &manifest);
+
+    let tampered_evidence = isolation.recovery_root.join("tampered-evidence.json");
+    let mut evidence: serde_json::Value =
+        serde_json::from_slice(&fs::read(&isolation.evidence).expect("evidence"))
+            .expect("evidence json");
+    let hmac = evidence["keep"][0]["hmacSha256"]
+        .as_str()
+        .expect("keep hmac")
+        .to_string();
+    let mut bytes = data_encoding::BASE64
+        .decode(hmac.as_bytes())
+        .expect("hmac base64");
+    bytes[0] ^= 0x01;
+    evidence["keep"][0]["hmacSha256"] = json!(data_encoding::BASE64.encode(&bytes));
+    write_private_json(&tampered_evidence, &evidence);
+
+    let missing_signer = isolation.recovery_root.join("missing-signer.json");
+    let missing_authority = isolation.recovery_root.join("missing-authority.json");
+    let missing_manifest = isolation.recovery_root.join("missing-manifest.json");
+    let missing_evidence = isolation.recovery_root.join("missing-evidence.json");
+
+    let cases = [
+        (
+            "missing-signer",
+            &missing_signer,
+            &isolation.recovery_authority,
+            &isolation.manifest,
+            &isolation.evidence,
+        ),
+        (
+            "wrong-signer",
+            &other_signer,
+            &isolation.recovery_authority,
+            &isolation.manifest,
+            &isolation.evidence,
+        ),
+        (
+            "missing-authority",
+            &isolation.recovery_signer,
+            &missing_authority,
+            &isolation.manifest,
+            &isolation.evidence,
+        ),
+        (
+            "wrong-authority",
+            &isolation.recovery_signer,
+            &other_authority,
+            &isolation.manifest,
+            &isolation.evidence,
+        ),
+        (
+            "missing-manifest",
+            &isolation.recovery_signer,
+            &isolation.recovery_authority,
+            &missing_manifest,
+            &isolation.evidence,
+        ),
+        (
+            "wrong-manifest",
+            &isolation.recovery_signer,
+            &isolation.recovery_authority,
+            &wrong_manifest,
+            &isolation.evidence,
+        ),
+        (
+            "missing-evidence",
+            &isolation.recovery_signer,
+            &isolation.recovery_authority,
+            &isolation.manifest,
+            &missing_evidence,
+        ),
+        (
+            "tampered-evidence",
+            &isolation.recovery_signer,
+            &isolation.recovery_authority,
+            &isolation.manifest,
+            &tampered_evidence,
+        ),
+    ];
+    for (name, signer, authority, manifest, evidence) in cases {
+        let dest = isolation.destination(name);
+        let output = run_drill(
+            &isolation.recovery_vault,
+            signer,
+            authority,
+            manifest,
+            &isolation.backup,
+            &dest,
+            evidence,
+        );
+        assert_ne!(code(&output), 0, "{name} unexpectedly succeeded");
+        assert!(!dest.exists(), "{name} left a destination generation");
+        assert!(
+            !isolation.recovery_health().exists(),
+            "{name} wrote drill health"
+        );
+        assert!(
+            staging_entries(&isolation.recovery_root).is_empty(),
+            "{name} left a staging directory"
+        );
+        isolation.assert_original_untouched();
+    }
+    isolation.restore_and_assert_intact();
+}
+
 /// Runs a command and fails the test instead of waiting forever for a blocked
 /// protected read.
 fn output_with_timeout(command: &mut Command, timeout: Duration) -> Output {
@@ -320,6 +708,21 @@ fn staged_leftovers(dir: &Path) -> Vec<String> {
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut files = BTreeMap::new();
     walk(root, &mut files);
+    files
+}
+
+/// Snapshots a mixed list of files and directories keyed by their full paths.
+fn snapshot_paths(paths: &[PathBuf]) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    for path in paths {
+        match fs::metadata(path) {
+            Ok(metadata) if metadata.is_dir() => walk(path, &mut files),
+            Ok(metadata) if metadata.is_file() => {
+                files.insert(path.clone(), fs::read(path).unwrap_or_default());
+            }
+            _ => {}
+        }
+    }
     files
 }
 

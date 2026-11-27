@@ -425,6 +425,28 @@ empty checkpoint accepts the carried chain; a non-empty checkpoint must be an
 exact prefix, and divergence fails closed without rewriting existing history. A same-DID remote drill demonstrates only
 the provisioning path actually tested.
 
+**Restore-drill isolation (#60).** A `restore drill` subprocess must prove
+recovery with the original machine state unavailable. `VaultSession::open_drill`
+therefore consumes only the recovery config's pinned identity and the protected
+signer/authority files; it never opens, creates, or advances the configured
+replica, anchor, Castle head, Keep head, or Keep index paths. The shared
+restore/verifier code still needs store-shaped handles, so the drill session
+owns an owner-only marked temporary directory for a fresh replica and
+checkpoint logs and removes it on drop. The production drill continues to
+write only the isolated destination and, on success, the health sidecar beside
+the supplied recovery config. The isolation test moves the original vault,
+replica, checkpoints, and health sidecar offline, then runs the drill against a
+recovery workspace containing copied signer/authority files, the backup
+generation, manifest, and evidence while the recovery config still names the
+original local paths. It asserts successful generation-equivalent restore,
+Castle and Keep sampled decryptions, every manifest record/blob in the
+destination, no recreation of any original path, and byte-identical originals
+after they are moved back. Bad signer, authority, manifest, evidence, and sample
+cases fail without creating a destination or health record. Residual: drill
+temporary stores still touch the system temporary directory, the test is
+same-host/same-user rather than a separate machine, and the backup replica,
+manifest, and evidence remain independent inputs that must be reachable.
+
 **Sync (SM-48).** Validate signed ancestry using the actual per-collection
 rules, with no sequence-only or server-CID shortcuts. Equal sequences require
 equal CIDs. Load and verify both Castle and Keep heads, bind the replacement

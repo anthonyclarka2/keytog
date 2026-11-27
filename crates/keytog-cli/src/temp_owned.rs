@@ -95,6 +95,11 @@ impl OwnedTempDir {
         Err(CliError::internal("cannot allocate a temporary directory"))
     }
 
+    /// Returns the temporary directory path.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Returns a checkpoint file path inside the directory.
     pub(crate) fn file(&self, name: &str) -> PathBuf {
         self.path.join(format!("{name}.jsonl"))
