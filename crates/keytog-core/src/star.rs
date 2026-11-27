@@ -1220,9 +1220,13 @@ fn apply_element(
     element.extend_from_slice(key.as_bytes());
     element.push(b'/');
     element.extend_from_slice(record_cid.as_bytes());
+    apply_element_bytes(state, &element, subtract);
+}
 
+/// Applies one already-formatted LtHash element to the lane state.
+fn apply_element_bytes(state: &mut [u8; LT_HASH_STATE_BYTES], element: &[u8], subtract: bool) {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(&element);
+    hasher.update(element);
     let mut lanes = [0u8; LT_HASH_STATE_BYTES];
     hasher.finalize_xof().fill(&mut lanes);
 
@@ -2598,6 +2602,20 @@ mod tests {
         let mut output = [0u8; 32];
         context.export(b"", &mut output).expect("export");
         assert_eq!(hex::encode(output), expected);
+    }
+
+    #[test]
+    fn upstream_lthash_one_two_known_answer() {
+        // Upstream `LtHash.add` takes raw elements. `compute_lt_hash` composes
+        // `{collection}/{rkey}/{cid}`, so exercise the shared element path
+        // directly for the pinned raw-element vector.
+        let mut state = [0u8; LT_HASH_STATE_BYTES];
+        apply_element_bytes(&mut state, b"one", false);
+        apply_element_bytes(&mut state, b"two", false);
+        assert_eq!(
+            hex::encode(lt_hash_digest(&state)),
+            "ae05cb6d224379d9710c290c8529945c5b0e0fde9ead30b9699057ce701c63e7"
+        );
     }
 
     #[test]

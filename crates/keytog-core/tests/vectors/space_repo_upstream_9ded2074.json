@@ -1,0 +1,50 @@
+{
+  "source": {
+    "repository": "https://github.com/bluesky-social/atproto",
+    "commit": "9ded2074",
+    "lthash_test": "packages/space/src/lthash.test.ts#L68-L74",
+    "repo_commit_test": "packages/space/src/repo-commit.test.ts",
+    "extracted": "2026-11-27",
+    "star_framing": "packages/star/tests/interop/README.md"
+  },
+  "lt_hash_one_two": {
+    "elements": [
+      "one",
+      "two"
+    ],
+    "digest_hex": "ae05cb6d224379d9710c290c8529945c5b0e0fde9ead30b9699057ce701c63e7"
+  },
+  "derivation": {
+    "record_values": "Canonical DRISL for {\"text\":\"hello\"} and {\"text\":\"world\"}.",
+    "record_cids": "The pinned CID_A/CID_B values from packages/space/src/repo-commit.test.ts. Python confirms the canonical DRISL bytes hash to those CIDs.",
+    "data_hex": "Standalone BLAKE3-XOF (2048 bytes), little-endian u16 lane addition modulo 2^16, then SHA-256 over the two n.c.*/r.key/<cid> elements; generator used blake3 1.8.7 and sha2 0.11.1 directly, not keytog_core::compute_lt_hash.",
+    "archive": "Canonical DRISL metadata plus STAR v1 framing. The archive base64 is pinned and decoded by tests; it is not rebuilt by the positive test.",
+    "mac": "Standalone HMAC-SHA256 over the RFC 9421 signature base with the fixed test key 5a...5a; generator used the hmac/sha2 primitives directly, not sign_hmac_sha256.",
+    "rev": "Upstream repo-commit uses 3kbcq3p7ad400, which is not TID-form; this fixture uses TID-form 3kbcq3p7ad4a2 because the keytog STAR/commit parser enforces TIDs.",
+    "meta_archive": "No byte-exact atproto-space-meta fixture is published at 9ded2074; existing generated meta tests remain the coverage."
+  },
+  "repo": "did:example:alice",
+  "space": "at://did:example:space/space/app.bsky.group/test",
+  "rev": "3kbcq3p7ad4a2",
+  "data_hex": "26eec0e0c075d590b312bedd29fb5b781ac252053ddde94d36c1be67c56a7bb3",
+  "shared_secret_hex": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+  "commit_header": "ver=1, repo=\"did:example:alice\", space=\"at://did:example:space/space/app.bsky.group/test\", rev=\"3kbcq3p7ad4a2\", data=:Ju7A4MB11ZCzEr7dKftbeBrCUgU93elNNsG+Z8Vqe7M=:",
+  "signature_input": "mac=(\"atproto-space-commit\";sf);tag=\"atproto-space-commit\"",
+  "signature_params": "(\"atproto-space-commit\";sf);tag=\"atproto-space-commit\"",
+  "signature": "mac=:vrgSDfFy7O0EtivpUDG629lX75EszKNRTq+5RcZy4Og=:",
+  "records": [
+    {
+      "key": "n.c.a/1",
+      "cid": "bafyreidefdycgbfy3oglcb6ism3eqhyp5llsrpzxjsuac2gsy4mtrtx244",
+      "value_base64": "oWR0ZXh0ZWhlbGxv"
+    },
+    {
+      "key": "n.c.b/2",
+      "cid": "bafyreidpw4cbv6gr4ukh33z23pvvrpr3wi4gnpmi4doamlsl3sa4rgri2a",
+      "value_base64": "oWR0ZXh0ZXdvcmxk"
+    }
+  ],
+  "metadata_base64": "pmNyZXZtM2tiY3EzcDdhZDRhMmN2ZXIBZGRhdGFYICbuwODAddWQsxK+3Sn7W3gawlIFPd3pTTbBvmfFanuzZHJlcG9xZGlkOmV4YW1wbGU6YWxpY2VlJHR5cGVyYXRwcm90by1zcGFjZS1yZXBvZXNwYWNleDBhdDovL2RpZDpleGFtcGxlOnNwYWNlL3NwYWNlL2FwcC5ic2t5Lmdyb3VwL3Rlc3Q=",
+  "archive_base64": "KmwBAKcBpmNyZXZtM2tiY3EzcDdhZDRhMmN2ZXIBZGRhdGFYICbuwODAddWQsxK+3Sn7W3gawlIFPd3pTTbBvmfFanuzZHJlcG9xZGlkOmV4YW1wbGU6YWxpY2VlJHR5cGVyYXRwcm90by1zcGFjZS1yZXBvZXNwYWNleDBhdDovL2RpZDpleGFtcGxlOnNwYWNlL3NwYWNlL2FwcC5ic2t5Lmdyb3VwL3Rlc3QBB24uYy5hLzEMoWR0ZXh0ZWhlbGxvAQduLmMuYi8yDKFkdGV4dGV3b3JsZAA=",
+  "archive_hex": "2a6c0100a701a6637265766d336b626371337037616434613263766572016464617461582026eec0e0c075d590b312bedd29fb5b781ac252053ddde94d36c1be67c56a7bb3647265706f716469643a6578616d706c653a616c69636565247479706572617470726f746f2d73706163652d7265706f657370616365783061743a2f2f6469643a6578616d706c653a73706163652f73706163652f6170702e62736b792e67726f75702f7465737401076e2e632e612f310ca164746578746568656c6c6f01076e2e632e622f320ca1647465787465776f726c6400"
+}
