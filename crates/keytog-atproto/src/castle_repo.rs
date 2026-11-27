@@ -734,6 +734,81 @@ impl CastleRepository {
         .await
     }
 
+    /// Verifies and atomically creates a mousehole item and its grant.
+    ///
+    /// The item and grant are published in one revision-CAS batch, so a
+    /// failure cannot leave a committed item without its grant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Config`] for an unchecked or revision-less
+    /// state, [`StorageError::Castle`] for an invalid item or grant, and
+    /// adapter errors.
+    pub async fn append_item_with_grant<A: StorageAdapter>(
+        adapter: &A,
+        trust_pin: &TownTrustPin,
+        state: &CheckedCastleState<'_>,
+        item: &Citem,
+        grant: &Grant,
+    ) -> Result<(RecordRef, RecordRef), StorageError> {
+        let head = state.head().verified(trust_pin)?;
+        item.verify(trust_pin, &head)?;
+        verify_item_blobs(adapter, item).await?;
+        grant.verify(trust_pin, &head, item)?;
+
+        let revision = adapter.repo_revision().await?.ok_or(StorageError::Config(
+            "Castle mutations require a revision-capable adapter",
+        ))?;
+        let current = adapter
+            .get_record(CASTLE_HEAD_TYPE, SINGLETON_RKEY)
+            .await?
+            .ok_or(StorageError::NotFound)?;
+        if current.cid != state.head_cid() {
+            return Err(StorageError::Conflict);
+        }
+        let item_value = serde_json::to_value(item)?;
+        let item_cid = datamodel::record_cid(&item_value)?.to_string();
+        let grant_value = serde_json::to_value(grant)?;
+        let grant_cid = datamodel::record_cid(&grant_value)?.to_string();
+        adapter
+            .apply_writes_at(
+                Some(&revision),
+                &[
+                    RecordWrite::Create {
+                        collection: CITEM_TYPE.to_string(),
+                        rkey: item.rkey().to_text(),
+                        value: item_value,
+                    },
+                    RecordWrite::Create {
+                        collection: GRANT_TYPE.to_string(),
+                        rkey: grant.rkey().to_text(),
+                        value: grant_value,
+                    },
+                ],
+            )
+            .await?;
+        Ok((
+            RecordRef {
+                uri: format!(
+                    "at://{}/{}/{}",
+                    trust_pin.repository_did(),
+                    CITEM_TYPE,
+                    item.rkey().to_text()
+                ),
+                cid: item_cid,
+            },
+            RecordRef {
+                uri: format!(
+                    "at://{}/{}/{}",
+                    trust_pin.repository_did(),
+                    GRANT_TYPE,
+                    grant.rkey().to_text()
+                ),
+                cid: grant_cid,
+            },
+        ))
+    }
+
     /// Lists and verifies every citem under the configured item cap.
     ///
     /// # Errors

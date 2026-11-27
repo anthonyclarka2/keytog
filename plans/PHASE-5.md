@@ -565,6 +565,10 @@ For `castle write --recipient`, use authenticated recipient-only sealing and
 publish the corresponding grant. Test with two current members: the recipient
 can open the object, while a second member holding the epoch key cannot.
 The existing whole-Castle session path is only for `--whole-castle`.
+The item and grant publish in one revision-CAS batch, so a failure cannot leave
+a committed item without its grant. The optional `--dek-out` path is preflighted
+before any upload and written before the batch; if the batch then fails, the
+error names the written DEK file so the operator can remove or retain it.
 Recipient-only failure must abort without a broader wrap and preserve the
 applicable session cadence constraints.
 
