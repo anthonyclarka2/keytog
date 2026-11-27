@@ -5,10 +5,11 @@ use std::time::Duration;
 use data_encoding::BASE64URL_NOPAD;
 use keytog_atproto::{
     DpopKey, DpopSession, OAuthLoginConfig, PdsAuth, PdsTimeouts, PublicPdsAdapter, ResponseLimits,
-    SessionStatus, SpacePolicy, StorageError, oauth_login, space_scope,
+    SessionStatus, SpacePolicy, StorageError, oauth_login_begin, oauth_login_complete, space_scope,
 };
 use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature, VerifyingKey};
+use reqwest::Url;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use wiremock::matchers::{header, header_exists, method, path, query_param};
@@ -178,7 +179,7 @@ fn bearer_mock(body: Value) -> ResponseTemplate {
 }
 
 #[tokio::test]
-async fn par_and_token_use_pkce_s256_and_space_scopes() {
+async fn par_and_callback_use_pkce_state_and_space_scopes() {
     let as_server = MockServer::start().await;
     let scope = space_scope(
         "dev.keytog.castleSpace",
@@ -189,6 +190,7 @@ async fn par_and_token_use_pkce_s256_and_space_scopes() {
         &["create", "update", "delete"],
     )
     .expect("scope");
+    mount_metadata(&as_server, &format!("{}/oauth/token", as_server.uri())).await;
     Mock::given(method("POST"))
         .and(path("/oauth/par"))
         .and(header_exists("DPoP"))
@@ -199,34 +201,92 @@ async fn par_and_token_use_pkce_s256_and_space_scopes() {
         .expect(1)
         .mount(&as_server)
         .await;
+
+    let config = OAuthLoginConfig::new(&as_server.uri(), CLIENT_ID, REDIRECT, DID, scope.clone())
+        .expect("config")
+        .with_timeouts(timeouts());
+    let begin = oauth_login_begin(config, &key()).await.expect("begin");
+    let authorization = Url::parse(begin.authorization_url()).expect("authorization URL");
+    let authorization_query = authorization.query_pairs().collect::<Vec<_>>();
+    assert!(
+        authorization_query
+            .iter()
+            .any(|(key, value)| { key == "client_id" && value == CLIENT_ID })
+    );
+    assert!(authorization_query.iter().any(|(key, value)| {
+        key == "request_uri" && value == "urn:ietf:params:oauth:request_uri:test"
+    }));
+    assert!(authorization_query.iter().all(|(key, _)| key != "state"));
+
+    let par = as_server
+        .received_requests()
+        .await
+        .expect("requests")
+        .into_iter()
+        .find(|request| request.url.path() == "/oauth/par")
+        .expect("par request");
+    let par_form = form_pairs(&par.body);
+    let state = form_value(&par_form, "state").expect("state").to_string();
+    let challenge = form_value(&par_form, "code_challenge")
+        .expect("challenge")
+        .to_string();
+    assert!(state.len() >= 20);
+    assert_eq!(
+        BASE64URL_NOPAD
+            .decode(challenge.as_bytes())
+            .expect("challenge base64url")
+            .len(),
+        32
+    );
+    assert_eq!(
+        form_value(&par_form, "scope"),
+        Some(format!("atproto {scope} blob:application/octet-stream").as_str())
+    );
+    assert_eq!(form_value(&par_form, "code_challenge_method"), Some("S256"));
+    assert_eq!(form_value(&par_form, "login_hint"), Some(DID));
+    let par_claims = proof_claims(&par);
+    assert_eq!(par_claims["htm"], "POST");
+    assert_eq!(par_claims["htu"], format!("{}/oauth/par", as_server.uri()));
+    assert!(par_claims.get("ath").is_none());
+    assert!(par_claims.get("nonce").is_none());
+
+    let expected_challenge = challenge.clone();
+    let issuer = as_server.uri();
     Mock::given(method("POST"))
         .and(path("/oauth/token"))
         .and(header_exists("DPoP"))
-        .respond_with(bearer_mock(json!({
-            "access_token": ACCESS,
-            "refresh_token": REFRESH,
-            "token_type": "DPoP",
-            "sub": DID,
-            "iss": as_server.uri(),
-            "expires_in": 3600,
-            "scope": format!("{scope} blob:application/octet-stream"),
-        })))
+        .respond_with(move |request: &Request| {
+            let form = form_pairs(&request.body);
+            let verifier = form_value(&form, "code_verifier").unwrap_or_default();
+            if BASE64URL_NOPAD.encode(&Sha256::digest(verifier.as_bytes())) == expected_challenge {
+                ResponseTemplate::new(200)
+                    .insert_header("DPoP-Nonce", "as-2")
+                    .set_body_json(json!({
+                        "access_token": ACCESS,
+                        "refresh_token": REFRESH,
+                        "token_type": "DPoP",
+                        "sub": DID,
+                        "iss": issuer,
+                        "scope": format!("atproto {scope} blob:application/octet-stream"),
+                    }))
+            } else {
+                ResponseTemplate::new(400)
+                    .insert_header("DPoP-Nonce", "as-err")
+                    .set_body_json(json!({"error": "invalid_grant"}))
+            }
+        })
         .expect(1)
         .mount(&as_server)
         .await;
 
-    let config = OAuthLoginConfig::new(
-        &as_server.uri(),
-        CLIENT_ID,
-        REDIRECT,
-        CODE,
-        DID,
-        scope.clone(),
-    )
-    .expect("config")
-    .with_timeouts(timeouts());
-    mount_metadata(&as_server, &format!("{}/oauth/token", as_server.uri())).await;
-    let auth = oauth_login(config, key()).await.expect("login");
+    let callback = format!(
+        "{REDIRECT}?code={CODE}&state={state}&iss={}",
+        as_server.uri()
+    );
+    let (_, pending) = begin.into_parts();
+    let auth = oauth_login_complete(pending, &callback, key())
+        .await
+        .expect("complete");
     let PdsAuth::OAuthDpop {
         token_endpoint,
         initial_access_token,
@@ -234,78 +294,64 @@ async fn par_and_token_use_pkce_s256_and_space_scopes() {
         as_nonce,
         pds_nonce,
         ..
-    } = auth
+    } = &auth
     else {
         panic!("expected OAuth DPoP auth");
     };
-    assert_eq!(token_endpoint, format!("{}/oauth/token", as_server.uri()));
+    assert_eq!(token_endpoint, &format!("{}/oauth/token", as_server.uri()));
     assert_eq!(initial_access_token.as_str(), ACCESS);
     assert_eq!(initial_refresh_token.as_str(), REFRESH);
-    assert_eq!(as_nonce.as_deref(), Some("as-1"));
-    assert_eq!(pds_nonce, None);
+    assert_eq!(as_nonce.as_deref(), Some("as-2"));
+    assert_eq!(pds_nonce, &None);
 
     let requests = as_server.received_requests().await.expect("requests");
-    assert_eq!(requests.len(), 3);
-    let metadata_index = requests
-        .iter()
-        .position(|request| request.url.path() == "/.well-known/oauth-authorization-server")
-        .expect("metadata request");
-    let par = requests
-        .iter()
-        .find(|request| request.url.path() == "/oauth/par")
-        .expect("par request");
-    let token = requests
-        .iter()
-        .find(|request| request.url.path() == "/oauth/token")
-        .expect("token request");
     let par_index = requests
         .iter()
         .position(|request| request.url.path() == "/oauth/par")
         .expect("par index");
+    let token = requests
+        .iter()
+        .find(|request| request.url.path() == "/oauth/token")
+        .expect("token request");
     let token_index = requests
         .iter()
         .position(|request| request.url.path() == "/oauth/token")
         .expect("token index");
-    assert!(metadata_index < par_index && metadata_index < token_index);
-    let par_form = form_pairs(&par.body);
+    assert!(par_index < token_index);
     let token_form = form_pairs(&token.body);
-    assert_eq!(form_value(&par_form, "grant_type"), None);
-    assert_eq!(form_value(&par_form, "response_type"), Some("code"));
-    assert_eq!(form_value(&par_form, "client_id"), Some(CLIENT_ID));
-    assert_eq!(form_value(&par_form, "redirect_uri"), Some(REDIRECT));
-    assert_eq!(
-        form_value(&par_form, "scope"),
-        Some(format!("{scope} blob:application/octet-stream").as_str())
-    );
-    assert_eq!(form_value(&par_form, "code_challenge_method"), Some("S256"));
     assert_eq!(
         form_value(&token_form, "grant_type"),
         Some("authorization_code")
     );
     assert_eq!(form_value(&token_form, "code"), Some(CODE));
+    assert_eq!(form_value(&token_form, "client_id"), Some(CLIENT_ID));
     let verifier = form_value(&token_form, "code_verifier").expect("verifier");
     assert!(verifier.len() >= 43);
     assert_eq!(
-        form_value(&par_form, "code_challenge"),
-        Some(
-            BASE64URL_NOPAD
-                .encode(&Sha256::digest(verifier.as_bytes()))
-                .as_str()
-        )
+        BASE64URL_NOPAD.encode(&Sha256::digest(verifier.as_bytes())),
+        challenge
     );
-    assert!(par.headers.get("authorization").is_none());
-    assert!(token.headers.get("authorization").is_none());
-    let par_claims = proof_claims(par);
-    assert_eq!(par_claims["htm"], "POST");
-    assert_eq!(par_claims["htu"], format!("{}/oauth/par", as_server.uri()));
-    assert!(par_claims.get("ath").is_none());
-    assert!(par_claims.get("nonce").is_none());
     let token_claims = proof_claims(token);
     assert_eq!(token_claims["nonce"], "as-1");
     assert!(token_claims.get("ath").is_none());
+
+    let pds = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/xrpc/{GET_SPACE}")))
+        .and(header("authorization", format!("DPoP {ACCESS}")))
+        .respond_with(ok_with_nonce(json!({"space": SPACE}), "pds-1"))
+        .expect(1)
+        .mount(&pds)
+        .await;
+    let session = DpopSession::open(&pds.uri(), DID, auth, limits(), timeouts())
+        .await
+        .expect("session from completed flow");
     assert_eq!(
-        token_claims["htu"],
-        format!("{}/oauth/token", as_server.uri())
+        session
+            .get(GET_SPACE, &[], limits().max_json_bytes)
+            .await
+            .expect("authorized read"),
+        br#"{"space":"at://did:plc:abcdefghijklmnopqrstuvwx/space/dev.keytog.castleSpace/self"}"#
     );
 }
 
@@ -811,14 +857,29 @@ async fn token_type_bearer_is_never_accepted() {
         &as_server.uri(),
         CLIENT_ID,
         REDIRECT,
-        CODE,
         DID,
         space_scope("dev.keytog.castleSpace", "self", "*", &[], &["read"], &[]).expect("scope"),
     )
     .expect("config");
     mount_metadata(&as_server, &format!("{}/oauth/token", as_server.uri())).await;
+    let begin = oauth_login_begin(config, &key()).await.expect("begin");
+    let par = as_server
+        .received_requests()
+        .await
+        .expect("requests")
+        .into_iter()
+        .find(|request| request.url.path() == "/oauth/par")
+        .expect("par request");
+    let state = form_value(&form_pairs(&par.body), "state")
+        .expect("state")
+        .to_string();
+    let (_, pending) = begin.into_parts();
+    let callback = format!(
+        "{REDIRECT}?code={CODE}&state={state}&iss={}",
+        as_server.uri()
+    );
     assert!(matches!(
-        oauth_login(config, key()).await,
+        oauth_login_complete(pending, &callback, key()).await,
         Err(StorageError::Auth)
     ));
 
@@ -1010,7 +1071,6 @@ async fn url_policy_requires_https_outside_loopback() {
             "http://example.com",
             CLIENT_ID,
             REDIRECT,
-            CODE,
             DID,
             space_scope("dev.keytog.castleSpace", "self", "*", &[], &[], &[]).expect("scope"),
         ),

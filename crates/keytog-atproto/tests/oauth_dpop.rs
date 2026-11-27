@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use data_encoding::BASE64URL_NOPAD;
 use keytog_atproto::{
-    DpopKey, DpopSession, OAuthLoginConfig, OAuthSessionRecord, OAuthSessionStore, PdsAuth,
-    PdsTimeouts, ResponseLimits, SpaceConfig, SpacePdsAdapter, StorageError, oauth_login,
-    space_scope,
+    DpopKey, DpopSession, OAuthLoginConfig, OAuthLoginPending, OAuthSessionRecord,
+    OAuthSessionStore, PdsAuth, PdsTimeouts, ResponseLimits, SpaceConfig, SpacePdsAdapter,
+    StorageError, oauth_login_begin, oauth_login_complete, space_scope,
 };
 use serde_json::{Value, json};
 use wiremock::matchers::{header, method, path};
@@ -103,12 +103,50 @@ fn login_config(as_server: &MockServer) -> OAuthLoginConfig {
         &as_server.uri(),
         CLIENT_ID,
         REDIRECT,
-        CODE,
         DID,
         space_scope("dev.keytog.castleSpace", "self", "*", &[], &["read"], &[]).expect("scope"),
     )
     .expect("config")
     .with_timeouts(timeouts())
+}
+
+async fn par_state(as_server: &MockServer) -> String {
+    let par = as_server
+        .received_requests()
+        .await
+        .expect("requests")
+        .into_iter()
+        .find(|request| request.url.path() == "/oauth/par")
+        .expect("par request");
+    form_value(&form_pairs(&par.body), "state")
+        .expect("state")
+        .to_string()
+}
+
+fn callback_url(as_server: &MockServer, state: &str) -> String {
+    format!(
+        "{REDIRECT}?code={CODE}&state={state}&iss={}",
+        as_server.uri()
+    )
+}
+
+async fn complete_login(
+    config: OAuthLoginConfig,
+    as_server: &MockServer,
+) -> Result<PdsAuth, StorageError> {
+    let begin = oauth_login_begin(config, &key()).await?;
+    let state = par_state(as_server).await;
+    let (_, pending) = begin.into_parts();
+    oauth_login_complete(pending, &callback_url(as_server, &state), key()).await
+}
+
+async fn begin_for_callback(as_server: &MockServer) -> (OAuthLoginPending, String) {
+    let begin = oauth_login_begin(login_config(as_server), &key())
+        .await
+        .expect("begin");
+    let state = par_state(as_server).await;
+    let (_, pending) = begin.into_parts();
+    (pending, state)
 }
 
 fn ok_with_nonce(value: Value, nonce: &'static str) -> ResponseTemplate {
@@ -618,19 +656,9 @@ async fn initial_login_with_a_wrong_subject_is_rejected() {
         .expect(1)
         .mount(&as_server)
         .await;
-    let config = OAuthLoginConfig::new(
-        &as_server.uri(),
-        CLIENT_ID,
-        REDIRECT,
-        CODE,
-        DID,
-        space_scope("dev.keytog.castleSpace", "self", "*", &[], &["read"], &[]).expect("scope"),
-    )
-    .expect("config")
-    .with_timeouts(timeouts());
     mount_metadata(&as_server, &format!("{}/oauth/token", as_server.uri())).await;
     assert!(matches!(
-        oauth_login(config, key()).await,
+        complete_login(login_config(&as_server), &as_server).await,
         Err(StorageError::Auth)
     ));
 }
@@ -763,7 +791,7 @@ async fn login_rejects_a_metadata_issuer_mismatch_before_par() {
     )
     .await;
 
-    let error = oauth_login(login_config(&as_server), key())
+    let error = oauth_login_begin(login_config(&as_server), &key())
         .await
         .expect_err("metadata issuer mismatch");
     assert!(matches!(error, StorageError::Config(_)), "{error:?}");
@@ -785,7 +813,7 @@ async fn login_rejects_a_cross_origin_token_endpoint_before_par() {
     )
     .await;
 
-    let error = oauth_login(login_config(&as_server), key())
+    let error = oauth_login_begin(login_config(&as_server), &key())
         .await
         .expect_err("cross-origin token endpoint");
     assert!(matches!(error, StorageError::Config(_)), "{error:?}");
@@ -806,7 +834,7 @@ async fn login_rejects_cross_origin_authorization_and_par_endpoints() {
         }),
     )
     .await;
-    let error = oauth_login(login_config(&as_server), key())
+    let error = oauth_login_begin(login_config(&as_server), &key())
         .await
         .expect_err("cross-origin authorization endpoint");
     assert!(matches!(error, StorageError::Config(_)), "{error:?}");
@@ -824,7 +852,7 @@ async fn login_rejects_cross_origin_authorization_and_par_endpoints() {
         }),
     )
     .await;
-    let error = oauth_login(login_config(&as_server), key())
+    let error = oauth_login_begin(login_config(&as_server), &key())
         .await
         .expect_err("cross-origin PAR endpoint");
     assert!(matches!(error, StorageError::Config(_)), "{error:?}");
@@ -844,7 +872,7 @@ async fn login_rejects_metadata_without_an_issuer() {
     )
     .await;
 
-    let error = oauth_login(login_config(&as_server), key())
+    let error = oauth_login_begin(login_config(&as_server), &key())
         .await
         .expect_err("missing metadata issuer");
     assert!(matches!(error, StorageError::Config(_)), "{error:?}");
@@ -880,7 +908,7 @@ async fn login_rejects_a_token_response_issuer_mismatch() {
         .mount(&as_server)
         .await;
 
-    let error = oauth_login(login_config(&as_server), key())
+    let error = complete_login(login_config(&as_server), &as_server)
         .await
         .expect_err("token issuer mismatch");
     assert!(matches!(error, StorageError::Auth), "{error:?}");
@@ -1396,4 +1424,228 @@ async fn corrupt_or_mismatched_session_store_fails_closed() {
         record.validate_for(DID, None, None, Some("https://other.example/token")),
         Err(StorageError::Config(_))
     ));
+}
+
+#[tokio::test]
+async fn begin_requires_authorization_and_par_metadata() {
+    let as_server = MockServer::start().await;
+    let uri = as_server.uri();
+    mount_metadata_json(
+        &as_server,
+        json!({
+            "issuer": uri,
+            "token_endpoint": format!("{uri}/oauth/token"),
+            "pushed_authorization_request_endpoint": format!("{uri}/oauth/par"),
+        }),
+    )
+    .await;
+    let error = oauth_login_begin(login_config(&as_server), &key())
+        .await
+        .expect_err("missing authorization endpoint");
+    assert!(matches!(error, StorageError::Config(_)), "{error:?}");
+    assert_no_authorization_requests(&as_server).await;
+
+    let as_server = MockServer::start().await;
+    let uri = as_server.uri();
+    mount_metadata_json(
+        &as_server,
+        json!({
+            "issuer": uri,
+            "token_endpoint": format!("{uri}/oauth/token"),
+            "authorization_endpoint": format!("{uri}/oauth/authorize"),
+        }),
+    )
+    .await;
+    let error = oauth_login_begin(login_config(&as_server), &key())
+        .await
+        .expect_err("missing PAR endpoint");
+    assert!(matches!(error, StorageError::Config(_)), "{error:?}");
+    assert_no_authorization_requests(&as_server).await;
+}
+
+#[tokio::test]
+async fn callback_validation_rejects_bad_state_errors_missing_code_and_iss() {
+    let as_server = MockServer::start().await;
+    mount_metadata(&as_server, &format!("{}/oauth/token", as_server.uri())).await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/par"))
+        .respond_with(ok_with_nonce(
+            json!({"request_uri": "urn:ietf:params:oauth:request_uri:test"}),
+            "as-1",
+        ))
+        .mount(&as_server)
+        .await;
+
+    let (pending, _state) = begin_for_callback(&as_server).await;
+    let error = oauth_login_complete(
+        pending,
+        &format!("{REDIRECT}?code={CODE}&state=wrong&iss={}", as_server.uri()),
+        key(),
+    )
+    .await
+    .expect_err("state mismatch");
+    assert!(matches!(error, StorageError::Auth), "{error:?}");
+
+    let (pending, state) = begin_for_callback(&as_server).await;
+    let error = oauth_login_complete(
+        pending,
+        &format!(
+            "{REDIRECT}?error=access_denied&state={state}&iss={}",
+            as_server.uri()
+        ),
+        key(),
+    )
+    .await
+    .expect_err("callback error");
+    assert!(matches!(error, StorageError::Auth), "{error:?}");
+
+    let (pending, _) = begin_for_callback(&as_server).await;
+    let error = oauth_login_complete(
+        pending,
+        &format!("{REDIRECT}?state={state}&iss={}", as_server.uri()),
+        key(),
+    )
+    .await
+    .expect_err("missing code");
+    assert!(matches!(error, StorageError::Auth), "{error:?}");
+
+    let (pending, state) = begin_for_callback(&as_server).await;
+    let error = oauth_login_complete(
+        pending,
+        &format!("{REDIRECT}?code={CODE}&state={state}"),
+        key(),
+    )
+    .await
+    .expect_err("missing issuer");
+    assert!(matches!(error, StorageError::Auth), "{error:?}");
+
+    let (pending, state) = begin_for_callback(&as_server).await;
+    let error = oauth_login_complete(
+        pending,
+        &format!(
+            "{REDIRECT}?code={CODE}&state={state}&state={state}&iss={}",
+            as_server.uri()
+        ),
+        key(),
+    )
+    .await
+    .expect_err("duplicate state");
+    assert!(matches!(error, StorageError::Auth), "{error:?}");
+
+    let (pending, state) = begin_for_callback(&as_server).await;
+    let error = oauth_login_complete(
+        pending,
+        &format!(
+            "{REDIRECT}?code={CODE}&code={CODE}&state={state}&iss={}",
+            as_server.uri()
+        ),
+        key(),
+    )
+    .await
+    .expect_err("duplicate code");
+    assert!(matches!(error, StorageError::Auth), "{error:?}");
+
+    let (pending, state) = begin_for_callback(&as_server).await;
+    let error = oauth_login_complete(
+        pending,
+        &format!("{REDIRECT}?code={CODE}&state={state}&iss=https://other.example"),
+        key(),
+    )
+    .await
+    .expect_err("issuer mismatch");
+    assert!(matches!(error, StorageError::Auth), "{error:?}");
+
+    assert!(
+        as_server
+            .received_requests()
+            .await
+            .expect("requests")
+            .iter()
+            .all(|request| request.url.path() != "/oauth/token")
+    );
+}
+
+async fn login_with_token_scope(scope: Option<&str>) -> Result<PdsAuth, StorageError> {
+    let as_server = MockServer::start().await;
+    mount_metadata(&as_server, &format!("{}/oauth/token", as_server.uri())).await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/par"))
+        .respond_with(ok_with_nonce(
+            json!({"request_uri": "urn:ietf:params:oauth:request_uri:test"}),
+            "as-1",
+        ))
+        .mount(&as_server)
+        .await;
+    let mut body = json!({
+        "access_token": ACCESS,
+        "refresh_token": REFRESH,
+        "token_type": "DPoP",
+        "sub": DID,
+        "iss": as_server.uri(),
+    });
+    if let Some(scope) = scope {
+        body["scope"] = json!(scope);
+    }
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ok_with_nonce(body, "as-2"))
+        .mount(&as_server)
+        .await;
+    complete_login(login_config(&as_server), &as_server).await
+}
+
+#[tokio::test]
+async fn token_scope_must_be_a_requested_superset_of_the_required_scopes() {
+    let space =
+        space_scope("dev.keytog.castleSpace", "self", "*", &[], &["read"], &[]).expect("scope");
+    let blob = "blob:application/octet-stream";
+
+    login_with_token_scope(None)
+        .await
+        .expect("omitted scope uses the requested set");
+    login_with_token_scope(Some(&format!("atproto {space} {blob}")))
+        .await
+        .expect("exact requested scope");
+    for scope in [
+        format!("{space} {blob}"),
+        format!("atproto {blob}"),
+        format!("atproto {space}"),
+        format!("atproto {space} {blob} transition:generic"),
+    ] {
+        let error = login_with_token_scope(Some(&scope))
+            .await
+            .expect_err("invalid granted scope");
+        assert!(matches!(error, StorageError::Auth), "{error:?}");
+    }
+}
+
+#[tokio::test]
+async fn callback_state_is_compared_before_the_token_request() {
+    let as_server = MockServer::start().await;
+    mount_metadata(&as_server, &format!("{}/oauth/token", as_server.uri())).await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/par"))
+        .respond_with(ok_with_nonce(
+            json!({"request_uri": "urn:ietf:params:oauth:request_uri:test"}),
+            "as-1",
+        ))
+        .mount(&as_server)
+        .await;
+    let (pending, _) = begin_for_callback(&as_server).await;
+    let error = oauth_login_complete(
+        pending,
+        &format!("{REDIRECT}?code={CODE}&state=wrong&iss={}", as_server.uri()),
+        key(),
+    )
+    .await
+    .expect_err("state mismatch");
+    assert!(matches!(error, StorageError::Auth), "{error:?}");
+    assert!(
+        as_server
+            .received_requests()
+            .await
+            .expect("requests")
+            .iter()
+            .all(|request| request.url.path() != "/oauth/token")
+    );
 }

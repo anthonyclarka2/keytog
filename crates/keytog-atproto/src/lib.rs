@@ -73,8 +73,9 @@ pub use mime::{
     store_object_with_fixed_mime_attempts,
 };
 pub use oauth::{
-    DpopKey, DpopSession, OAUTH_SESSION_STORE_VERSION, OAuthLoginConfig, OAuthSessionRecord,
-    OAuthSessionStore, PdsAuth, SessionStatus, SessionV2, oauth_login, space_scope,
+    DpopKey, DpopSession, OAUTH_SESSION_STORE_VERSION, OAuthLoginBegin, OAuthLoginConfig,
+    OAuthLoginPending, OAuthSessionRecord, OAuthSessionStore, PdsAuth, SessionStatus, SessionV2,
+    oauth_login_begin, oauth_login_complete, space_scope,
 };
 pub use pds::{PdsConfig, PdsTimeouts, PublicPdsAdapter, ResponseLimits, extract_atproto_repo_key};
 pub use s3::{S3Limits, S3ReplicaAdapter, S3ReplicaConfig, S3Timeouts};
