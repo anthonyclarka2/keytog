@@ -23,6 +23,7 @@ pub struct OAuthInputs {
     pub dpop_key_file: Option<PathBuf>,
     pub token_endpoint: Option<String>,
     pub issuer: Option<String>,
+    pub space_authority: Option<String>,
     pub session_store: Option<PathBuf>,
     pub client_id: Option<String>,
 }
@@ -388,10 +389,15 @@ async fn connect(
             (file.into_auth(dpop), None)
         }
     };
+    let space_authority = oauth
+        .space_authority
+        .clone()
+        .ok_or_else(|| CliError::usage("--space-authority is required for a Space command"))?;
     let limits = ResponseLimits::new(8 * 1024 * 1024, 16 * 1024 * 1024, 512 * 1024 * 1024)?;
     let lock_path = session.config.replica_path.join("space.lock");
     let config = SpaceConfig::new(
         &session.config.pds_url,
+        &space_authority,
         &session.config.repository_did,
         space_ref,
         auth,

@@ -67,7 +67,11 @@ printed or persisted separately.
 Space KEM key extraction for Phase 5 binds the DID document ID and
 verification method controller to the independently authenticated author DID.
 Space record reads verify content CIDs, and individual writes check returned
-CIDs against the intended values.
+CIDs against the intended values. Space OAuth binds the owner PDS and the
+explicitly supplied Space authority separately (#94): `authorizeSpaceSync`
+goes only to the authority, while delegation and record/blob/list/export
+Lexicons stay on the owner PDS. Installed Space credentials authenticate record,
+list, and blob reads with DPoP fallback.
 
 The [isolated AT Protocol test lab](ATPROTO-TEST-LAB.md) tracks the reference
 PDS, Spaces preview, CLI scenarios and independent PDS checks for Phase 6.

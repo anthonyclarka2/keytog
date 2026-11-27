@@ -112,7 +112,16 @@ impl Drop for TempDir {
 }
 
 fn config(server: &MockServer, space_ref: &str, auth: PdsAuth, lock: &Path) -> SpaceConfig {
-    SpaceConfig::new(&server.uri(), DID, space_ref, auth, lock, limits()).expect("config")
+    SpaceConfig::new(
+        &server.uri(),
+        &server.uri(),
+        DID,
+        space_ref,
+        auth,
+        lock,
+        limits(),
+    )
+    .expect("config")
 }
 
 async fn adapter(server: &MockServer, space_ref: &str, lock: &Path) -> SpacePdsAdapter {
@@ -120,6 +129,43 @@ async fn adapter(server: &MockServer, space_ref: &str, lock: &Path) -> SpacePdsA
     SpacePdsAdapter::connect(config(server, space_ref, auth(server), lock))
         .await
         .expect("connect")
+}
+
+fn config_with_authority(
+    owner: &MockServer,
+    authority: &MockServer,
+    space_ref: &str,
+    auth: PdsAuth,
+    lock: &Path,
+) -> SpaceConfig {
+    SpaceConfig::new(
+        &owner.uri(),
+        &authority.uri(),
+        DID,
+        space_ref,
+        auth,
+        lock,
+        limits(),
+    )
+    .expect("config")
+}
+
+async fn adapter_with_authority(
+    owner: &MockServer,
+    authority: &MockServer,
+    space_ref: &str,
+    lock: &Path,
+) -> SpacePdsAdapter {
+    mount_metadata(owner).await;
+    SpacePdsAdapter::connect(config_with_authority(
+        owner,
+        authority,
+        space_ref,
+        auth(owner),
+        lock,
+    ))
+    .await
+    .expect("connect")
 }
 
 async fn mount_members_policy(server: &MockServer, space_ref: &str) {
@@ -164,6 +210,7 @@ async fn connect_rejects_plain_http_outside_loopback() {
     let temp = TempDir::new();
     let result = SpaceConfig::new(
         "http://example.com",
+        "https://example.com",
         DID,
         SPACE_REF,
         PdsAuth::OAuthDpop {
@@ -1105,9 +1152,12 @@ async fn live_space_probe() {
         .try_into()
         .expect("dpop seed");
     let dpop = DpopKey::from_seed(&seed).expect("dpop key");
+    let authority = std::env::var("KEYTOG_TEST_SPACE_AUTHORITY")
+        .unwrap_or_else(|_| "https://bsky.social".to_string());
     let lock = std::env::temp_dir().join(format!("keytog-space-probe-{}.lock", std::process::id()));
     let config = SpaceConfig::new(
         "https://bsky.social",
+        &authority,
         DID,
         &space_ref,
         PdsAuth::OAuthDpop {
@@ -1204,4 +1254,258 @@ async fn a_policy_change_invalidates_the_next_write() {
         .await
         .expect_err("a host-side policy change must invalidate the next write");
     assert!(matches!(error, StorageError::UnsupportedPolicy));
+}
+
+#[tokio::test]
+async fn authorize_space_sync_routes_to_the_authority_and_reads_to_the_owner() {
+    let owner = MockServer::start().await;
+    let authority = MockServer::start().await;
+    let temp = TempDir::new();
+    let adapter = adapter_with_authority(&owner, &authority, SPACE_REF, &temp.lock_path()).await;
+    let credential_key = Arc::new(Mutex::new(None::<String>));
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.space.getDelegationToken"))
+        .and(query_param("space", SPACE_REF))
+        .respond_with(ok(json!({"token": "delegation-token"})))
+        .expect(1)
+        .mount(&owner)
+        .await;
+    let captured = Arc::clone(&credential_key);
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.space.authorizeSpaceSync"))
+        .respond_with(move |request: &Request| {
+            assert!(
+                request.headers.get("authorization").is_none(),
+                "owner PDS credential must not be sent to the Space authority"
+            );
+            let body: Value = serde_json::from_slice(&request.body).expect("body");
+            assert_eq!(body["space"], SPACE_REF);
+            assert_eq!(body["delegationToken"], "delegation-token");
+            let key = body["credentialKey"].as_str().expect("credential key");
+            *captured.lock().expect("lock") = Some(key.to_string());
+            credential_response(key, DID, SPACE_REF, 4_000_000_000)
+        })
+        .expect(1)
+        .mount(&authority)
+        .await;
+
+    let credential = adapter.authorize_space_sync().await.expect("authorize");
+    assert_eq!(credential.space_rev(), Some("rev-1"));
+    let key = credential_key
+        .lock()
+        .expect("lock")
+        .clone()
+        .expect("captured key");
+
+    let uri = record_uri(COLLECTION, RKEY);
+    let value = json!({"$type": COLLECTION, "seq": 1});
+    let verifying = decode_did_key(&key);
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.space.getRecord"))
+        .and(query_param("space", SPACE_REF))
+        .and(query_param("repo", DID))
+        .and(query_param("collection", COLLECTION))
+        .and(query_param("rkey", RKEY))
+        .and(move |request: &Request| verify_space_credential(request, &verifying))
+        .respond_with(ok(json!({"uri": uri, "cid": CID_A, "value": value})))
+        .expect(1)
+        .mount(&owner)
+        .await;
+    let record = adapter
+        .get_record(COLLECTION, RKEY)
+        .await
+        .expect("get record")
+        .expect("present");
+    assert_eq!(record.cid, CID_A);
+    assert_eq!(record.value, value);
+
+    let verifying = decode_did_key(&key);
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.space.listRecords"))
+        .and(query_param("space", SPACE_REF))
+        .and(query_param("repo", DID))
+        .and(query_param("collection", COLLECTION))
+        .and(query_param("limit", "2"))
+        .and(move |request: &Request| verify_space_credential(request, &verifying))
+        .respond_with(ok(json!({
+            "records": [
+                {"collection": COLLECTION, "rkey": "000000000001", "cid": CID_A, "value": value},
+                {"collection": COLLECTION, "rkey": "000000000002", "cid": CID_B,
+                 "value": {"$type": COLLECTION, "seq": 2}},
+            ],
+        })))
+        .expect(1)
+        .mount(&owner)
+        .await;
+    let page = adapter
+        .list_records(COLLECTION, None, 2)
+        .await
+        .expect("list records");
+    assert_eq!(page.records.len(), 2);
+    assert_eq!(page.records[0].cid, CID_A);
+    assert_eq!(page.records[1].cid, CID_B);
+
+    let blob = b"space blob bytes";
+    let blob_cid = atproto_dasl::compute_raw_cid(blob).to_string();
+    let verifying = decode_did_key(&key);
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.space.getBlob"))
+        .and(query_param("space", SPACE_REF))
+        .and(query_param("repo", DID))
+        .and(query_param("cid", blob_cid.as_str()))
+        .and(move |request: &Request| verify_space_credential(request, &verifying))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(blob.to_vec()))
+        .expect(1)
+        .mount(&owner)
+        .await;
+    assert_eq!(adapter.get_blob(&blob_cid).await.expect("blob"), blob);
+
+    let owner_requests = owner.received_requests().await.expect("owner requests");
+    assert!(
+        owner_requests
+            .iter()
+            .any(|request| { request.url.path() == "/xrpc/com.atproto.space.getDelegationToken" })
+    );
+    assert!(
+        owner_requests
+            .iter()
+            .all(|request| { request.url.path() != "/xrpc/com.atproto.space.authorizeSpaceSync" })
+    );
+    let authority_requests = authority
+        .received_requests()
+        .await
+        .expect("authority requests");
+    assert_eq!(authority_requests.len(), 1);
+    assert_eq!(
+        authority_requests[0].url.path(),
+        "/xrpc/com.atproto.space.authorizeSpaceSync"
+    );
+}
+
+#[tokio::test]
+async fn record_reads_fall_back_to_dpop_without_a_credential() {
+    let server = MockServer::start().await;
+    let temp = TempDir::new();
+    let adapter = adapter(&server, SPACE_REF, &temp.lock_path()).await;
+    let uri = record_uri(COLLECTION, RKEY);
+    let value = json!({"$type": COLLECTION, "seq": 1});
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.space.getRecord"))
+        .and(query_param("space", SPACE_REF))
+        .and(query_param("repo", DID))
+        .and(query_param("collection", COLLECTION))
+        .and(query_param("rkey", RKEY))
+        .and(wiremock::matchers::header(
+            "authorization",
+            format!("DPoP {ACCESS}"),
+        ))
+        .and(wiremock::matchers::header_exists("dpop"))
+        .respond_with(ok(json!({"uri": uri, "cid": CID_A, "value": value})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let record = adapter
+        .get_record(COLLECTION, RKEY)
+        .await
+        .expect("get record")
+        .expect("present");
+    assert_eq!(record.cid, CID_A);
+    let requests = server.received_requests().await.expect("requests");
+    let request = requests
+        .iter()
+        .find(|request| request.url.path() == "/xrpc/com.atproto.space.getRecord")
+        .expect("getRecord");
+    assert!(request.headers.get("dpop").is_some());
+}
+
+#[tokio::test]
+async fn space_config_rejects_invalid_authority_endpoints() {
+    let owner = MockServer::start().await;
+    let temp = TempDir::new();
+    for authority in [
+        "http://example.com",
+        "https://user:pass@example.com",
+        "https://example.com/path",
+        "https://example.com/?query=1",
+        "https://example.com/#fragment",
+    ] {
+        let result = SpaceConfig::new(
+            &owner.uri(),
+            authority,
+            DID,
+            SPACE_REF,
+            auth(&owner),
+            temp.lock_path(),
+            limits(),
+        );
+        assert!(
+            matches!(result, Err(StorageError::Config(_))),
+            "{authority}: {result:?}"
+        );
+    }
+}
+
+fn credential_response(
+    credential_key: &str,
+    issuer: &str,
+    subject: &str,
+    expires_at: u64,
+) -> ResponseTemplate {
+    let header = BASE64URL_NOPAD.encode(br#"{"typ":"atproto-space-credential+jwt","alg":"ES256"}"#);
+    let payload = BASE64URL_NOPAD.encode(
+        json!({
+            "iss": issuer,
+            "sub": subject,
+            "cnf": {"kid": credential_key},
+            "exp": expires_at,
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    ok(json!({
+        "credential": format!("{header}.{payload}.{}", BASE64URL_NOPAD.encode(b"sig")),
+        "spaceRev": "rev-1",
+    }))
+}
+
+#[tokio::test]
+async fn authorize_space_sync_rejects_wrong_cnf_and_expired_credentials() {
+    let owner = MockServer::start().await;
+    let authority = MockServer::start().await;
+    let temp = TempDir::new();
+    let adapter = adapter_with_authority(&owner, &authority, SPACE_REF, &temp.lock_path()).await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.space.getDelegationToken"))
+        .and(query_param("space", SPACE_REF))
+        .respond_with(ok(json!({"token": "delegation-token"})))
+        .expect(2)
+        .mount(&owner)
+        .await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.space.authorizeSpaceSync"))
+        .respond_with(move |request: &Request| {
+            let body: Value = serde_json::from_slice(&request.body).expect("body");
+            let key = body["credentialKey"].as_str().expect("credential key");
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                credential_response("did:key:zWrongCredentialKey", DID, SPACE_REF, 4_000_000_000)
+            } else {
+                credential_response(key, DID, SPACE_REF, 1)
+            }
+        })
+        .expect(2)
+        .mount(&authority)
+        .await;
+
+    assert!(matches!(
+        adapter.authorize_space_sync().await,
+        Err(StorageError::Auth)
+    ));
+    assert!(matches!(
+        adapter.authorize_space_sync().await,
+        Err(StorageError::Auth)
+    ));
 }
