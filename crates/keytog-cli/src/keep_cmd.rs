@@ -397,13 +397,19 @@ async fn read(
 async fn recover(session: &VaultSession, args: &KeepRecoverArgs) -> Result<(), CliError> {
     let state = session.keep_state().await?;
     let verified = state.verified_head(&session.keep_pin)?;
-    let mut shares = Vec::new();
-    let mut available = read_share_files(&args.share_dir)?;
     if args.share_ids.is_empty() {
         return Err(CliError::usage(
             "select exactly the threshold number of --share-id values",
         ));
     }
+    let mut selected = std::collections::BTreeSet::new();
+    for id in &args.share_ids {
+        if !selected.insert(*id) {
+            return Err(CliError::config(format!("duplicate --share-id value {id}")));
+        }
+    }
+    let mut available = read_share_files(&args.share_dir)?;
+    let mut shares = Vec::with_capacity(args.share_ids.len());
     for id in &args.share_ids {
         let share = available
             .remove(id)
@@ -415,6 +421,7 @@ async fn recover(session: &VaultSession, args: &KeepRecoverArgs) -> Result<(), C
             "wrong number of shares for the recovery threshold",
         ));
     }
+    ensure_recovery_set(&shares, session.config.recovery_set_id.as_deref())?;
     let recovery_envelope = state
         .envelopes()
         .iter()
@@ -780,9 +787,43 @@ fn read_share_files(
             .decode(text.as_bytes())
             .map_err(|_| CliError::config("recovery share is not base64"))?;
         let share = Share::decode(&decoded)?;
-        shares.insert(share.id(), share);
+        let id = share.id();
+        if shares.contains_key(&id) {
+            return Err(CliError::config(format!(
+                "duplicate recovery share ID {id} in the share directory"
+            )));
+        }
+        shares.insert(id, share);
     }
     Ok(shares)
+}
+
+/// Rejects a selected share set that is mixed or does not match the vault pin.
+///
+/// The set ID is ceremony metadata, not an authenticator: this check fails fast
+/// on an operator mistake, and `combine` still verifies the reconstructed seed
+/// against `pk_recovery`.
+fn ensure_recovery_set(shares: &[Share], configured: Option<&str>) -> Result<(), CliError> {
+    let set_id = shares
+        .first()
+        .map(Share::set_id)
+        .ok_or_else(|| CliError::config("no recovery shares selected"))?;
+    if shares.iter().any(|share| share.set_id() != set_id) {
+        return Err(CliError::config(
+            "recovery shares do not match the configured share set",
+        ));
+    }
+    if let Some(configured) = configured {
+        let expected = data_encoding::BASE64
+            .decode(configured.as_bytes())
+            .map_err(|_| CliError::config("vault recovery set ID is not base64"))?;
+        if expected.as_slice() != set_id {
+            return Err(CliError::config(
+                "recovery shares do not match the configured share set",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn jitter() -> Result<JitterPolicy, CliError> {

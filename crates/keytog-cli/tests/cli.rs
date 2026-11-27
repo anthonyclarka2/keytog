@@ -998,6 +998,123 @@ fn private_reads_emit_only_the_public_rkey_and_preserve_content() {
 }
 
 #[test]
+fn keep_init_labels_each_share_for_its_one_based_holder() {
+    let dir = TestDir::new();
+    let _ = init(&dir);
+    let shares = dir.path().join("shares");
+    for (id, holder) in [(1u8, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e")] {
+        let value: serde_json::Value = serde_json::from_slice(
+            &fs::read(shares.join(format!("share-{id}.json"))).expect("share file"),
+        )
+        .expect("share json");
+        assert_eq!(value["id"], serde_json::json!(id), "share {id} file id");
+        assert_eq!(value["holder"], holder, "share {id} holder label");
+    }
+}
+
+#[test]
+fn keep_recovery_rejects_duplicate_share_ids_in_the_directory() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let shares = dir.path().join("shares");
+    let duplicate = shares.join("duplicate-share.json");
+    fs::copy(shares.join("share-1.json"), &duplicate).expect("copy share");
+    let mut permissions = fs::metadata(&duplicate)
+        .expect("duplicate metadata")
+        .permissions();
+    permissions.set_mode(0o600);
+    fs::set_permissions(&duplicate, permissions).expect("protect duplicate");
+
+    let output = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "recover",
+            "--share-dir",
+            shares.to_str().expect("path"),
+            "--share-id",
+            "1",
+            "--share-id",
+            "2",
+            "--share-id",
+            "3",
+        ],
+    );
+    assert_eq!(code(&output), 2, "{}", stderr(&output));
+    assert!(stderr(&output).contains("duplicate recovery share ID"));
+}
+
+#[test]
+fn keep_recovery_rejects_duplicate_selected_share_ids() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let shares = dir.path().join("shares");
+    let output = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "recover",
+            "--share-dir",
+            shares.to_str().expect("path"),
+            "--share-id",
+            "1",
+            "--share-id",
+            "1",
+            "--share-id",
+            "2",
+        ],
+    );
+    assert_eq!(code(&output), 2, "{}", stderr(&output));
+    assert!(stderr(&output).contains("duplicate --share-id"));
+}
+
+#[test]
+fn keep_recovery_rejects_shares_from_a_different_set() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let other = TestDir::new();
+    let _ = init(&other);
+    let shares = dir.path().join("shares");
+    let foreign = other.path().join("shares/share-3.json");
+    let own: serde_json::Value =
+        serde_json::from_slice(&fs::read(shares.join("share-3.json")).expect("own share"))
+            .expect("own share json");
+    let foreign_value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&foreign).expect("foreign share"))
+            .expect("foreign share json");
+    assert_ne!(own["setId"], foreign_value["setId"], "distinct splits");
+
+    let replaced = shares.join("share-3.json");
+    fs::copy(&foreign, &replaced).expect("replace share");
+    let mut permissions = fs::metadata(&replaced)
+        .expect("replaced metadata")
+        .permissions();
+    permissions.set_mode(0o600);
+    fs::set_permissions(&replaced, permissions).expect("protect replaced share");
+
+    let output = run(
+        &vault,
+        &signer,
+        &[
+            "keep",
+            "recover",
+            "--share-dir",
+            shares.to_str().expect("path"),
+            "--share-id",
+            "1",
+            "--share-id",
+            "2",
+            "--share-id",
+            "3",
+        ],
+    );
+    assert_eq!(code(&output), 2, "{}", stderr(&output));
+    assert!(stderr(&output).contains("recovery shares do not match the configured share set"));
+}
+
+#[test]
 fn space_commands_require_protected_oauth_inputs() {
     let dir = TestDir::new();
     let (vault, signer) = init(&dir);
@@ -1158,7 +1275,7 @@ fn keep_resplit_rotates_recovery_and_writes_a_new_generation() {
     assert_eq!(code(&recover), 0, "{}", stderr(&recover));
     assert!(stdout(&recover).contains("\"epochsRecovered\": 2"));
 
-    // The superseded share set no longer opens the current epoch.
+    // The superseded share set is rejected before key combination.
     let old_recover = run(
         &vault,
         &signer,
@@ -1175,7 +1292,8 @@ fn keep_resplit_rotates_recovery_and_writes_a_new_generation() {
             "3",
         ],
     );
-    assert_eq!(code(&old_recover), 4, "{}", stderr(&old_recover));
+    assert_eq!(code(&old_recover), 2, "{}", stderr(&old_recover));
+    assert!(stderr(&old_recover).contains("recovery shares do not match the configured share set"));
 }
 
 #[test]

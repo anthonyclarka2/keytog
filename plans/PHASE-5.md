@@ -609,7 +609,7 @@ verification consumes read-only storage and checkpoint views.
 **Test (Red):**
 
 - Town publish/verify/list, Castle write (mousehole default vs `--whole-castle`)/add-member/add-device/revoke-member/revoke-device/rotate/grant/verify/list/read, Keep write (updating `keepIndex` via `KeepSessionExecutor`)/add-device/revoke-device/rotate/verify/list/read/recover/rebuild-index/shred, and backup/restore/restore-drill/sync/space commands exercised end-to-end on `LocalReplicaAdapter` + `MemoryAdapter` + mock PDS.
-- `keep recover` requires exactly `k` shares (`WrongShareCount` otherwise); CLI provides an explicit `k`-share subset selector and displays `Share::{set_id, threshold, count, id}`.
+- `keep recover` requires exactly `k` shares (`WrongShareCount` otherwise); CLI provides an explicit `k`-share subset selector and displays `Share::{set_id, threshold, count, id}`. It rejects duplicate share IDs in the share directory, duplicate `--share-id` values, mixed set IDs, and a set ID that differs from the vault's `recoverySetId` with a `config` (exit `2`) error before combining.
 - `keep shred` requires the typed confirmation phrase; without it, no record is deleted. Test scope text, terminal replication fencing and failure recovery before enabling the command.
 - Every mutating command prints its required consequence line (asserted in stdout/stderr capture).
 
