@@ -254,6 +254,10 @@ async fn backup_and_restore_reproduce_every_cid_and_sample() {
         .expect("restore");
     assert_eq!(report.records_restored, manifest.records.len());
     assert_eq!(report.blobs_restored, manifest.blobs.len());
+    assert!(report.generation_equivalent);
+    assert_eq!(report.town_rollback_checked, None);
+    assert_eq!(report.castle_rollback_checked, None);
+    assert_eq!(report.keep_rollback_checked, None);
     assert_eq!(report.verified_samples.len(), 1);
     assert_eq!(report.verified_samples[0].rkey, sample_rkey);
     assert_eq!(report.verified_samples[0].zone, ZoneId::Castle);

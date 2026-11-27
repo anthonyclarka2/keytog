@@ -470,37 +470,35 @@ where
     let _ = verify_town(dest, &verify_ctx.transfer).await?;
     let _ = verify_castle(dest, &verify_ctx.transfer).await?;
     let _ = verify_keep(dest, &verify_ctx.transfer).await?;
-    // A restored zone is checkpointed against the signed head the manifest
-    // inventoried. This proves the destination reproduces that generation; it
-    // is not an external freshness witness.
-    let town_rollback_checked =
-        if let Some(expected) = manifest_cid(manifest, "dev.keytog.townHead") {
-            let (_, head) = TownRepository::read_state(
-                dest,
-                verify_ctx.transfer.town_pin.ok_or(StorageError::Config(
-                    "Town pin is required for a Town restore",
-                ))?,
-                None,
-            )
-            .await?;
-            Some(head.record_cid()?.to_string() == expected)
-        } else {
-            None
-        };
-    let castle_rollback_checked = if let Some(expected) =
-        manifest_cid(manifest, "dev.keytog.castleHead")
-    {
+    // Generation equivalence: the destination reproduces the signed heads and
+    // index the manifest inventoried. This proves the named generation was
+    // restored; it is not an external freshness witness and does not set the
+    // rollback flags.
+    if let Some(expected) = manifest_cid(manifest, "dev.keytog.townHead") {
+        let (_, head) = TownRepository::read_state(
+            dest,
+            verify_ctx.transfer.town_pin.ok_or(StorageError::Config(
+                "Town pin is required for a Town restore",
+            ))?,
+            None,
+        )
+        .await?;
+        if head.record_cid()?.to_string() != expected {
+            return Err(StorageError::CidMismatch);
+        }
+    }
+    if let Some(expected) = manifest_cid(manifest, "dev.keytog.castleHead") {
         let pin = verify_ctx.transfer.castle_pin.ok_or(StorageError::Config(
             "Castle pin is required for a Castle restore",
         ))?;
         let state =
             CastleRepository::load_state(dest, pin, &NullCastleHead, &CastleLoadLimits::default())
                 .await?;
-        Some(state.head_cid() == expected)
-    } else {
-        None
-    };
-    let keep_rollback_checked = match (
+        if state.head_cid() != expected {
+            return Err(StorageError::CidMismatch);
+        }
+    }
+    match (
         manifest_cid(manifest, "dev.keytog.keepHead"),
         manifest_cid(manifest, "dev.keytog.keepIndex"),
     ) {
@@ -516,11 +514,18 @@ where
                 &KeepLoadLimits::default(),
             )
             .await?;
-            Some(state.head_cid() == expected_head && state.index_cid() == expected_index)
+            if state.head_cid() != expected_head || state.index_cid() != expected_index {
+                return Err(StorageError::CidMismatch);
+            }
         }
-        (None, None) => None,
-        _ => Some(false),
-    };
+        (None, None) => {}
+        _ => return Err(StorageError::CidMismatch),
+    }
+    // No protected independent checkpoint evidence is supplied to this restore
+    // path, so freshness remains unchecked.
+    let town_rollback_checked = None;
+    let castle_rollback_checked = None;
+    let keep_rollback_checked = None;
 
     let mut verified_samples = Vec::new();
     if let Some(castle) = &verify_ctx.castle {
@@ -618,6 +623,7 @@ where
     Ok(RestoreReport {
         records_restored: manifest.records.len(),
         blobs_restored: manifest.blobs.len(),
+        generation_equivalent: true,
         town_rollback_checked,
         castle_rollback_checked,
         keep_rollback_checked,

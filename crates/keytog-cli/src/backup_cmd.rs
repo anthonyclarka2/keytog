@@ -39,6 +39,7 @@ struct BackupReport {
 struct RestoreReportView {
     records_restored: usize,
     blobs_restored: usize,
+    generation_equivalent: bool,
     town_rollback_checked: Option<bool>,
     castle_rollback_checked: Option<bool>,
     keep_rollback_checked: Option<bool>,
@@ -337,6 +338,7 @@ async fn run_restore<A: StorageAdapter>(
     print_json(&RestoreReportView {
         records_restored: report.records_restored,
         blobs_restored: report.blobs_restored,
+        generation_equivalent: report.generation_equivalent,
         town_rollback_checked: report.town_rollback_checked,
         castle_rollback_checked: report.castle_rollback_checked,
         keep_rollback_checked: report.keep_rollback_checked,
