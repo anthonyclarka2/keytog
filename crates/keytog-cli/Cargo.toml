@@ -29,6 +29,7 @@ tokio.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 wiremock.workspace = true
 
 [lints]
