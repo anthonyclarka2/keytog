@@ -634,7 +634,7 @@ pub fn verify_space_repo_star<'a>(
 ) -> Result<VerifiedSpaceStar<'a>, StarError>;
 ```
 
-- Parses DASL STAR (`0x2A 0x6C 0x01 0x00`, unsigned varints, `0x01` K/V prefix, `0x00` EOF, size limits), validates canonical DRISL metadata (`atproto-space-repo` / `atproto-space-meta`), verifies RFC 9421 `hmac-sha256` Commit/Record MACs (using HPKE Secret Export `DHKEM(P-256, HKDF-SHA256)`, `info = "atproto-mac"`, `exporter_context = ""`, `L = 32`), signs/verifies RFC 9421 `ecdsa-p256-sha256` Space Credential signatures (accepting both low-S and high-S), streams records in strict lexicographic key order into a 2048-byte BLAKE3-XOF LtHash (`[u16; 1024]` LE wrapping add), and requires `SHA-256(state) == commit.data`. Adds vetted `blake3` and `hmac` crates to `keytog-core`.
+- Parses DASL STAR (`0x2A 0x6C 0x01 0x00`, unsigned varints, `0x01` K/V prefix, `0x00` EOF, size limits), validates canonical DRISL metadata (`atproto-space-repo` / `atproto-space-meta`), verifies RFC 9421 `hmac-sha256` Commit/Record MACs (using HPKE Secret Export `DHKEM(P-256, HKDF-SHA256)`, `info = "atproto-mac"`, `exporter_context = ""`, `L = 32`), signs/verifies RFC 9421 `ecdsa-p256-sha256` Space Credential signatures (accepting both low-S and high-S), streams records in strict lexicographic key order into a 2048-byte BLAKE3-XOF LtHash (`[u16; 1024]` LE wrapping add), and requires `SHA-256(state) == commit.data`. A populated upstream KAT pins the upstream `one`+`two` digest and a complete nonempty repo STAR archive whose digest and MAC were derived independently of the Rust verifier. Adds vetted `blake3` and `hmac` crates to `keytog-core`.
 
 ### CAR verifier (`keytog-core::car`)
 
@@ -832,6 +832,7 @@ verification consumes read-only storage and checkpoint views.
 **Test (Red):**
 
 - `crates/keytog-core/tests/vectors/spaces_vectors.json`: RFC 9180 P-256 export-only HPKE vector, empty LtHash digest (`e5a00aa9991ac8a5ee3109844d84a55583bd20572ad3ffcd42792f3c36b183ad`) and multi-record commutativity, STAR v1 (`atproto-space-repo` & `atproto-space-meta`) fixtures, RFC 9421 `ecdsa-p256-sha256` (accepting both low-S and high-S) and `hmac-sha256` (`;sf` normalized) vectors.
+- `crates/keytog-core/tests/vectors/space_repo_upstream_9ded2074.json`: pinned upstream `one`+`two` LtHash KAT (`ae05cb6d…`), plus a fixed nonempty `atproto-space-repo` STAR archive derived from upstream `CID_A`/`CID_B` record values with expected records, commit data, canonical DRISL metadata, fixed test MAC key, and Commit MAC. The test decodes the pinned bytes; it does not rebuild the positive fixture. Mutated record, digest, frame, header, and MAC cases are rejected.
 - Rejects bad STAR magic, missing `0x01`/`0x00` control bytes, out-of-order or duplicate keys, over-limit metadata/key/value sizes, mismatched Commit/Record MAC, and mismatched LtHash digest.
 - Validates unpublished Space Type Lexicons (`lexicons/dev/keytog/castle_space.json` and `keep_space.json`).
 
