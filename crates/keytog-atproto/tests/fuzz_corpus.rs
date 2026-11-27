@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use keytog_atproto::local::{
     LocalRecordArchive, LocalRecordArchiveFormat, LocalRecordArchiveLimits, LocalReplicaAdapter,
 };
+use keytog_atproto::oauth::parse_token_response;
 use keytog_atproto::space::{CASTLE_SPACE_TYPE, KEEP_SPACE_TYPE, SpaceMember, SpacePolicy};
-use keytog_atproto::space_scope;
+use keytog_atproto::{StorageError, space_scope};
 
 const REPOSITORY_DID: &str = "did:plc:abcdefghijklmnopqrstuvwx";
 const VAULT_ID: &str = "0192f03a-7c8b-7000-8000-112233445566";
@@ -107,10 +108,31 @@ fn space_oauth_json_corpus_replays() {
             let _ = SpaceMember::new(member.did.as_str(), member.read, member.write);
         }
 
+        let parsed_token = parse_token_response(&bytes);
+        if path.file_name().and_then(|name| name.to_str()) == Some("token_response.json") {
+            assert!(
+                parsed_token.is_ok(),
+                "valid token response seed was rejected"
+            );
+        }
+        if path.file_name().and_then(|name| name.to_str()) == Some("malformed_token_response.json")
+        {
+            assert!(matches!(parsed_token, Err(StorageError::Auth)));
+        }
+
         let fields: Vec<&str> = bytes.split(|byte| *byte == 0).map(text).collect();
         if let Some(head) = fields.get(..3) {
             let tail = fields.get(3..).unwrap_or_default();
             let _ = space_scope(head[0], head[1], head[2], tail, tail, tail);
         }
     }
+}
+
+#[test]
+fn token_response_parser_rejects_oversized_input() {
+    let bytes = vec![b' '; 64 * 1024 + 1];
+    assert!(matches!(
+        parse_token_response(&bytes),
+        Err(StorageError::ResourceLimit)
+    ));
 }

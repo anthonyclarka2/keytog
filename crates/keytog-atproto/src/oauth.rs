@@ -51,7 +51,7 @@ use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{Method, Url};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -69,6 +69,7 @@ const DPOP_NONCE: &str = "DPoP-Nonce";
 const USE_DPOP_NONCE: &str = "use_dpop_nonce";
 const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
 const BLOB_SCOPE: &str = "blob:application/octet-stream";
+const TOKEN_RESPONSE_LIMIT_BYTES: usize = 64 * 1024;
 
 /// A zeroizing P-256 signing key with its public ES256 JWK.
 ///
@@ -763,7 +764,12 @@ impl DpopSession {
             let status = response.status();
             let headers = response.headers().clone();
             let body = Zeroizing::new(
-                match read_bounded(response, self.limits.max_json_bytes).await {
+                match read_bounded(
+                    response,
+                    self.limits.max_json_bytes.min(TOKEN_RESPONSE_LIMIT_BYTES),
+                )
+                .await
+                {
                     Ok(body) => body,
                     Err(error) => return Err(error),
                 },
@@ -792,17 +798,21 @@ impl DpopSession {
     }
 
     async fn install_refresh(&self, body: &[u8]) -> Result<(), StorageError> {
-        let tokens: TokenResponse = match serde_json::from_slice(body) {
+        let tokens = match parse_token_response(body) {
             Ok(tokens) => tokens,
             Err(_) => {
                 self.mark_dead().await;
                 return Err(StorageError::Auth);
             }
         };
+        let tokens = tokens.into_values();
         if tokens.access_token.is_empty()
             || !tokens.token_type.eq_ignore_ascii_case("DPoP")
-            || tokens.sub != self.expected_did
-            || tokens.refresh_token.as_deref() == Some("")
+            || tokens.sub.as_str() != self.expected_did.as_str()
+            || tokens
+                .refresh_token
+                .as_deref()
+                .is_some_and(String::is_empty)
         {
             self.mark_dead().await;
             return Err(StorageError::Auth);
@@ -817,9 +827,9 @@ impl DpopSession {
         else {
             return Err(StorageError::Auth);
         };
-        *access_token = Zeroizing::new(tokens.access_token);
+        *access_token = tokens.access_token;
         if let Some(refresh) = tokens.refresh_token {
-            *refresh_token = Zeroizing::new(refresh);
+            *refresh_token = refresh;
         }
         *server_generation = server_generation.saturating_add(1);
         Ok(())
@@ -973,20 +983,22 @@ pub async fn oauth_login(
         ("client_id", config.client_id.as_str()),
         ("code_verifier", verifier.as_str()),
     ];
-    let token_body = as_form_request(
-        &client,
-        &dpop_key,
-        &token_url,
-        &token_form,
-        &mut as_nonce,
-        &[config.authorization_code.as_str(), verifier.as_str()],
-    )
-    .await?;
-    let tokens: TokenResponse =
-        serde_json::from_slice(&token_body).map_err(|_| StorageError::Auth)?;
+    let token_body = Zeroizing::new(
+        as_form_request(
+            &client,
+            &dpop_key,
+            &token_url,
+            &token_form,
+            &mut as_nonce,
+            &[config.authorization_code.as_str(), verifier.as_str()],
+        )
+        .await?,
+    );
+    let tokens = parse_token_response(&token_body)?;
+    let tokens = tokens.into_values();
     if tokens.access_token.is_empty()
         || !tokens.token_type.eq_ignore_ascii_case("DPoP")
-        || tokens.sub != config.expected_did
+        || tokens.sub.as_str() != config.expected_did.as_str()
     {
         return Err(StorageError::Auth);
     }
@@ -998,8 +1010,8 @@ pub async fn oauth_login(
         client_id: config.client_id,
         token_endpoint: token_url.to_string(),
         dpop_key,
-        initial_access_token: Zeroizing::new(tokens.access_token),
-        initial_refresh_token: Zeroizing::new(refresh_token),
+        initial_access_token: tokens.access_token,
+        initial_refresh_token: refresh_token,
         as_nonce,
         pds_nonce: None,
     })
@@ -1069,13 +1081,65 @@ struct ParResponse {
     request_uri: String,
 }
 
+/// Parsed OAuth token response with private, zeroizing token fields.
+///
+/// This opaque value is returned by [`parse_token_response`] so external fuzz
+/// targets can exercise the same bounded parser used by production login and
+/// refresh flows. It intentionally has no `Debug` implementation or public
+/// accessors for token material.
 #[derive(Deserialize)]
-struct TokenResponse {
-    access_token: String,
+pub struct TokenResponse {
+    access_token: SecretJsonString,
     #[serde(default)]
-    refresh_token: Option<String>,
-    token_type: String,
-    sub: String,
+    refresh_token: Option<SecretJsonString>,
+    token_type: SecretJsonString,
+    sub: SecretJsonString,
+}
+
+struct SecretJsonString(Zeroizing<String>);
+
+impl<'de> Deserialize<'de> for SecretJsonString {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        String::deserialize(deserializer).map(|value| Self(Zeroizing::new(value)))
+    }
+}
+
+struct TokenValues {
+    access_token: Zeroizing<String>,
+    refresh_token: Option<Zeroizing<String>>,
+    token_type: Zeroizing<String>,
+    sub: Zeroizing<String>,
+}
+
+impl TokenResponse {
+    fn into_values(self) -> TokenValues {
+        TokenValues {
+            access_token: self.access_token.0,
+            refresh_token: self.refresh_token.map(|value| value.0),
+            token_type: self.token_type.0,
+            sub: self.sub.0,
+        }
+    }
+}
+
+/// Parses an OAuth token response using the same bounded parser as production.
+///
+/// The returned value keeps access and refresh tokens in zeroizing buffers and
+/// exposes no token fields. This entry point supports deterministic and
+/// coverage-guided fuzzing without duplicating the production parser.
+///
+/// # Errors
+///
+/// Returns [`StorageError::Auth`] for malformed JSON and
+/// [`StorageError::ResourceLimit`] when `body` exceeds 64 KiB.
+pub fn parse_token_response(body: &[u8]) -> Result<TokenResponse, StorageError> {
+    if body.len() > TOKEN_RESPONSE_LIMIT_BYTES {
+        return Err(StorageError::ResourceLimit);
+    }
+    serde_json::from_slice(body).map_err(|_| StorageError::Auth)
 }
 
 async fn as_form_request(
@@ -1100,7 +1164,7 @@ async fn as_form_request(
             .map_err(|_| StorageError::Http)?;
         let status = response.status();
         let headers = response.headers().clone();
-        let bytes = read_bounded(response, 64 * 1024).await?;
+        let bytes = read_bounded(response, TOKEN_RESPONSE_LIMIT_BYTES).await?;
         let Some(header_nonce) = nonce_header(&headers) else {
             return Err(StorageError::Auth);
         };

@@ -13,12 +13,15 @@ never contributes to workspace `Cargo.lock`, `cargo deny`, or MSRV checks.
 | `encrypted_headers` | `CKP1`, `KBP1`, and `KIP1` payload headers |
 | `local_archive` | `LocalRecordArchiveV1` import |
 | `backup_manifest` | `BackupManifest` JSON import and validation |
-| `space_oauth_json` | Space policy/member JSON and OAuth scope parsing |
+| `space_oauth_json` | Space policy/member JSON, bounded OAuth token-response parsing, and OAuth scope parsing |
 
 ## Corpora
 
 - `corpus/<target>/` holds small deterministic seed inputs.
 - `regressions/<target>/` holds known bad or edge-shaped inputs found by fuzzing.
+- The `space_oauth_json` corpus includes a valid token response, and its
+  regressions include malformed token JSON; both replay through the bounded
+  parser used by production OAuth login and refresh.
 - `corpus/star_headers/valid_mac_with_record.star` is framed as a big-endian
   `u32` archive length, the archive bytes, then NUL-separated
   `Signature-Input`, `Signature`, and `Atproto-Space-Commit` values. It carries

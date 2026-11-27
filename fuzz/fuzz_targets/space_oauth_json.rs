@@ -1,5 +1,6 @@
 #![no_main]
 
+use keytog_atproto::oauth::parse_token_response;
 use keytog_atproto::space::{CASTLE_SPACE_TYPE, KEEP_SPACE_TYPE, SpaceMember, SpacePolicy};
 use keytog_atproto::space_scope;
 use libfuzzer_sys::fuzz_target;
@@ -9,6 +10,8 @@ fn text(bytes: &[u8]) -> &str {
 }
 
 fuzz_target!(|data: &[u8]| {
+    let _ = parse_token_response(data);
+
     if let Ok(policy) = serde_json::from_slice::<SpacePolicy>(data) {
         let _ = policy.validate_for_type(KEEP_SPACE_TYPE);
         let _ = policy.validate_for_type(CASTLE_SPACE_TYPE);

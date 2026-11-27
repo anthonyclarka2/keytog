@@ -189,9 +189,10 @@ chunked authenticated containers).
   OAuth 2.1/DPoP hardening, `S3ReplicaAdapter`, `pk_recovery` re-split with
   `supersededPkRecovery`, the Space-preferred default, the seven-task usability
   suite, and the release gate are in place. Residual live-profile and follow-up
-  work is tracked by issues #101–#107 (Space host allowlist, OAuth issuer
-  binding, live S3 probe, full-vault S3 batch cap, full PDS CAR harness
-  fidelity, OAuth token-JSON fuzz seam, and S3 open-versus-writer lease). The
+  work is tracked by issues #101–#105 and #107 (Space host allowlist, OAuth
+  issuer binding, live S3 probe, full-vault S3 batch cap, full PDS CAR harness
+  fidelity, and S3 open-versus-writer lease). The bounded production token
+  response parser and malformed-token corpus replay address issue #106. The
   `dev.keytog.*` namespace remains a hard-blocked placeholder: writes require
   `--allow-placeholder-namespace` at `vault init`, warn on every write, and
   release tags stay blocked while the constant is compiled in.

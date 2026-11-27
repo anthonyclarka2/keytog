@@ -20,8 +20,9 @@
   matrix is pinned to `permissioned-data` commit `9ded2074` checked 2026-11-26
   rather than a published 2026-12-01 release tag (issue #101).
 - OAuth does not yet bind the authorization-server `issuer` metadata to the
-  token/PAR origins (issue #102), and token-response JSON has no public parser
-  seam for the fuzz target (issue #106). The S3 adapter has only mock-provider
+  token/PAR origins (issue #102). A bounded production token-response parser
+  now feeds both the OAuth login/refresh paths and the `space_oauth_json`
+  fuzz/corpus replay target (issue #106). The S3 adapter has only mock-provider
   coverage (issue #103).
 
 Carry forward the [Phase 5 transfer safety contract](PHASE-5.md#transfer-safety-contract-5b4).
