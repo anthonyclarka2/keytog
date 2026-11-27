@@ -13,9 +13,9 @@
   axes, not deployment claims (issue #105).
 - S3 retains `max_batch_writes = 16_384` and a 64 MiB journal bound. A
   full-vault sync above that bound can fail after blobs are staged; there is no
-  chunked or resumable path (issue #104). The S3 contract is single-writer per
-  prefix; `open()` has no lease/fencing token and can race an active writer
-  (issue #107).
+  chunked or resumable path (issue #104). Mutating writers now use a leased,
+  fenced journal; a non-cooperating process can still race a check-then-write
+  window because S3 has no cross-object transaction (see `SECURITY.md`).
 - The Space allowlist is `bsky.social` on the default HTTPS port, and the
   matrix is pinned to `permissioned-data` commit `9ded2074` checked 2026-11-26
   rather than a published 2026-12-01 release tag (issue #101).
@@ -311,5 +311,5 @@ All of the following pass:
 
 - Spaces alpha churn: `SpaceCompatStatus::StaleMatrix` ensures an aged-out matrix fails closed rather than silently degrading to public storage.
 - OAuth/DPoP requires operator AS support; operators without OAuth 2.1 use explicit `PdsAuth::AppPassword` (never an automatic downgrade from `OAuthDpop`).
-- S3 conditional writes (`If-Match` / `If-None-Match`) provide single-writer optimistic concurrency and crash rollback via `journal.json`; concurrent multi-writer S3 access returns `StorageError::Conflict`.
+- S3 conditional writes (`If-Match` / `If-None-Match`), a per-prefix lease, and a persisted fencing token provide optimistic concurrency and crash rollback via `journal.json`; an active lease, stale token, or concurrent claim returns `StorageError::Conflict`, and a non-cooperating client can still race a check-then-write window.
 - Compromised old recovery shares remain able to decrypt historical epochs $\le e$ if the attacker also captured the pre-resplit repository ciphertexts; `plan_resplit` rotates to `K_keep_{e+1}` so epochs $\ge e + 1$ are protected (forward-only, documented in `6.C2`/`6.C3`).

@@ -306,10 +306,12 @@ pub async fn replicas_match<A: StorageAdapter, B: StorageAdapter>(
    necessary isolation/atomicity. Generic transfers require an adapter
    that advertises atomic conditional batches and returns a revision before
    preflight. Memory and local replicas compare under their write locks.
-   Public PDS uses `swapCommit`. S3 uses a journal claim and metadata ETag
-   under its single-writer prefix contract (#107 tracks concurrent recovery).
-   Space provides a separate check and write, so generic transfers refuse
-   Space destinations before staging. Record interrupted or ambiguous outcomes
+   Public PDS uses `swapCommit`. S3 uses a per-prefix `lease.json` plus a
+   journal claim and metadata ETag: an active lease blocks recovery, a takeover
+   persists a strictly higher fencing token in `replica.json`, and a stale
+   writer cannot commit or roll back. Space provides a separate check and write,
+   so generic transfers refuse Space destinations before staging. Record
+   interrupted or ambiguous outcomes
    and reconcile using the verified operation identity, destination revision
    and exact operation inventory. Resume safely or use a newly provisioned
    isolated target. Preserve unrelated data and keep partial data inactive.
