@@ -241,6 +241,24 @@ chunked authenticated containers).
   suppressed. A crash before journal removal therefore converges to the
   journal's pre-batch state, and a crash after removal finds the deletions
   already durable.
+- Phase 5 generation staging (#58): `backup create` and `restore` build the
+  generation in an owner-only random sibling `.keytog-staging-<nonce>` carrying
+  an owner-only `.keytog-staging.json` marker with the operation, vault ID,
+  canonical target, and nonce. Records, blobs, manifest bytes, and evidence are
+  validated, then every staged directory is fsynced bottom-up (children before
+  parents, root last) before one atomic directory rename activates the
+  generation. A parent-scoped `.keytog-generation.lock` serializes generation
+  changes. Dry-run backup uses the same read-only destination preflight but
+  takes no lock and creates nothing. Failure removes only marker-matched staging; an unclaimed staging
+  path blocks activation with `conflict`. An existing final generation is
+  accepted only when it verifies against the intended manifest; missing
+  manifest/evidence files are then republished idempotently without rewriting
+  records. Restore seeds the Keep head/index checkpoints only after activation.
+  Residual windows: external metadata publication and checkpoint seeding occur
+  after the directory rename, so a crash can leave a complete generation with
+  missing metadata or missing local checkpoints; a retry repairs metadata and
+  checkpoint prefixes, but restore reports reduced sample evidence on that
+  retry path.
 - Phase 5 signed Keep head history (#57): backup manifests carry an optional,
   bounded `keepHeadChain` of complete signed Keep heads whose tip CID equals
   the manifest `keepHead` record. The chain is not a trust root: every entry is

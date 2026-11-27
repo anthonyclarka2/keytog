@@ -11,6 +11,7 @@ mod cli;
 mod commands;
 mod doctor;
 mod error;
+mod generation;
 mod keep_cmd;
 mod keyring;
 mod session;

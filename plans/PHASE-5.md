@@ -339,9 +339,17 @@ pub async fn replicas_match<A: StorageAdapter, B: StorageAdapter>(
 
 **Backup publication (SM-26).** Keep the previous verified generation intact
 until a new one is complete and durable. Stage records, blobs and the
-inventory as one generation. Flush files and required directories, atomically
-publish the generation, and propagate durability errors. A returned report is
-evidence of the transition. Recovery after interruption must find either the
+inventory as one generation under an owner-only random `.keytog-staging-<nonce>`
+sibling with an owner-only marker binding the operation, vault, canonical
+target, and nonce. Validate the staged replica and evidence, flush every staged
+directory bottom-up (children before parents, root last) and the required
+files, then activate with one atomic directory rename and
+publish the manifest/evidence by no-clobber hard links. Flush required
+directories and propagate durability errors. A returned report is evidence of
+the transition. Failure removes only marker-matched staging; an unclaimed
+staging path is a `conflict`. A retry may finish external metadata publication
+only when the active destination verifies against the intended manifest, and
+must not rewrite records. Recovery after interruption must find either the
 previous verified generation or the fully published one. The inventory remains
 owner-only locally and carries no filenames or plaintext fingerprints. Retain
 the original trust and recovery inputs independently of the source host.
@@ -358,12 +366,18 @@ local state without cached epoch keys.
 **Restore (SM-27).** A fresh target must be empty across all vault collections.
 Apply the above gates and enforce the original DID. A new account with a
 different DID, or a host that cannot provision the original DID, is outside
-Phase 5. A local restore with the original identity must work offline. The
-carried `keepHeadChain` replaces the empty local checkpoint for Keep state and
-sample verification; the restored chain is then seeded into the new machine's
-head (and index) checkpoint. An empty checkpoint accepts the carried chain; a
-non-empty checkpoint must be an exact prefix, and divergence fails closed
-without rewriting existing history. A same-DID remote drill demonstrates only
+Phase 5. A local restore with the original identity must work offline. Restore
+also builds into a marked owner-only sibling staging directory, runs the full
+source/destination, chain, sample, and evidence verification there, and only
+then atomically renames it to `--dest`. A late sample or evidence failure leaves
+no final destination and no staging directory, so the same command retries
+cleanly. An already-active destination is accepted only when it verifies
+against the manifest; that retry path seeds missing checkpoints but reports
+reduced sample evidence. The carried `keepHeadChain` replaces the empty local
+checkpoint for Keep state and sample verification; the restored chain is then
+seeded into the new machine's head (and index) checkpoint after activation. An
+empty checkpoint accepts the carried chain; a non-empty checkpoint must be an
+exact prefix, and divergence fails closed without rewriting existing history. A same-DID remote drill demonstrates only
 the provisioning path actually tested.
 
 **Sync (SM-48).** Validate signed ancestry using the actual per-collection

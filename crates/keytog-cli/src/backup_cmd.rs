@@ -8,7 +8,7 @@ use keytog_atproto::{
     FileKeepHeadStore, FileKeepIndexStore, KeepHeadStore, KeepLoadLimits, KeepRepository,
     KeepRestoreVerify, LocalReplicaAdapter, RestoreVerifyContext, StorageAdapter, StoredKeepHead,
     TransferVerifyContext, backup_vault_with_chain, plan_backup_with_chain, restore_vault,
-    validate_keep_head_chain, verify_backup,
+    validate_keep_head_chain, verify_backup, verify_restored_vault,
 };
 use keytog_core::backup::{BackupLimits, BackupManifest, EvidenceKey};
 use keytog_core::container::ZoneId;
@@ -17,11 +17,11 @@ use serde::{Deserialize, Serialize};
 use crate::cli::{
     BackupCommand, BackupCreateArgs, BackupVerifyArgs, RestoreAction, RestoreDrillArgs,
 };
-use crate::commands::{
-    consequence, print_json, require_typed_confirmation, write_protected_output,
-};
+use crate::commands::{consequence, print_json, require_typed_confirmation};
 use crate::error::CliError;
+use crate::generation::{GenerationLock, StagedGeneration};
 use crate::session::VaultSession;
+use crate::vault::StagedFile;
 
 const EVIDENCE_LIMIT: usize = 1024 * 1024;
 const KEEP_HEAD_COLLECTION: &str = "dev.keytog.keepHead";
@@ -113,13 +113,41 @@ async fn create(
     consequence(
         "Records and content-addressed blobs are copied and CID-verified. Keep the backup manifest, signer file, trust pins, checkpoints, and recovery shares separately.",
     );
+    if args.evidence.as_ref() == Some(&args.manifest) {
+        return Err(CliError::usage(
+            "--manifest and --evidence must be different paths",
+        ));
+    }
     let transfer = transfer_context(session, true, true);
     let limits = BackupLimits::DEFAULT;
     let keep_chain = session_keep_chain(session).await?;
     let manifest =
         plan_backup_with_chain(&session.adapter, &transfer, &limits, &keep_chain).await?;
     if dry_run {
-        ensure_empty_destination(&args.dest)?;
+        // Match the real path without creating the generation lock or any
+        // staging/output files: only an absent destination or a completed
+        // generation that verifies against this manifest is acceptable.
+        match destination_state(&args.dest)? {
+            DestinationState::Absent => {}
+            DestinationState::Directory => {
+                let dest = LocalReplicaAdapter::open_read_only(
+                    &args.dest,
+                    &session.config.repository_did,
+                    &session.config.vault_id,
+                )
+                .await
+                .map_err(|_| {
+                    CliError::conflict("destination is not a completed generation for this backup")
+                })?;
+                verify_backup(&dest, &manifest, &transfer, &limits)
+                    .await
+                    .map_err(|_| {
+                        CliError::conflict(
+                            "destination is not a completed generation for this backup",
+                        )
+                    })?;
+            }
+        }
         return print_json(&BackupReport {
             records: manifest.records.len(),
             blobs: manifest.blobs.len(),
@@ -127,21 +155,94 @@ async fn create(
             dry_run,
         });
     }
-    let dest = LocalReplicaAdapter::open(
-        &args.dest,
-        &session.config.repository_did,
-        &session.config.vault_id,
-    )
-    .await?;
-    let published =
-        backup_vault_with_chain(&session.adapter, &dest, &transfer, &limits, &keep_chain).await?;
-    let mut bytes = published.to_json_bytes()?;
-    bytes.push(b'\n');
-    let manifest_cid = atproto_dasl::compute_raw_cid(&bytes).to_string();
-    crate::vault::write_new_owner_only(&args.manifest, &bytes, "backup manifest")?;
-    if let Some(evidence) = &args.evidence {
-        capture_evidence(session, evidence, &manifest_cid).await?;
-    }
+    let _lock = GenerationLock::acquire(&args.dest)?;
+    let published = match destination_state(&args.dest)? {
+        DestinationState::Absent => {
+            let staged = StagedGeneration::prepare(&args.dest, "backup", &session.config.vault_id)?;
+            let dest = LocalReplicaAdapter::open(
+                staged.path(),
+                &session.config.repository_did,
+                &session.config.vault_id,
+            )
+            .await?;
+            let published =
+                backup_vault_with_chain(&session.adapter, &dest, &transfer, &limits, &keep_chain)
+                    .await?;
+            verify_backup(&dest, &published, &transfer, &limits).await?;
+            drop(dest);
+
+            let mut manifest_bytes = published.to_json_bytes()?;
+            manifest_bytes.push(b'\n');
+            let manifest_cid = atproto_dasl::compute_raw_cid(&manifest_bytes).to_string();
+            let evidence_bytes = match &args.evidence {
+                Some(_) => Some(build_evidence(session, &manifest_cid).await?),
+                None => None,
+            };
+            if let Some(bytes) = &evidence_bytes {
+                let _ = parse_evidence(bytes, &session.config.vault_id, &manifest_cid)?;
+            }
+            let staged_manifest = stage_metadata(
+                &args.manifest,
+                &manifest_bytes,
+                "backup manifest",
+                crate::vault::BACKUP_MANIFEST_LIMIT,
+            )?;
+            let staged_evidence = match (&args.evidence, &evidence_bytes) {
+                (Some(path), Some(bytes)) => {
+                    stage_metadata(path, bytes, "sample evidence", EVIDENCE_LIMIT)?
+                }
+                _ => None,
+            };
+            staged.activate()?;
+            publish_metadata(staged_manifest)?;
+            publish_metadata(staged_evidence)?;
+            published
+        }
+        DestinationState::Directory => {
+            let dest = LocalReplicaAdapter::open_read_only(
+                &args.dest,
+                &session.config.repository_did,
+                &session.config.vault_id,
+            )
+            .await;
+            let completed = match dest {
+                Ok(dest) => verify_backup(&dest, &manifest, &transfer, &limits)
+                    .await
+                    .is_ok(),
+                Err(_) => false,
+            };
+            if !completed {
+                return Err(CliError::conflict(
+                    "destination is not a completed generation for this backup",
+                ));
+            }
+            let mut manifest_bytes = manifest.to_json_bytes()?;
+            manifest_bytes.push(b'\n');
+            let manifest_cid = atproto_dasl::compute_raw_cid(&manifest_bytes).to_string();
+            let evidence_bytes = match &args.evidence {
+                Some(_) => Some(build_evidence(session, &manifest_cid).await?),
+                None => None,
+            };
+            if let Some(bytes) = &evidence_bytes {
+                let _ = parse_evidence(bytes, &session.config.vault_id, &manifest_cid)?;
+            }
+            publish_metadata(stage_metadata(
+                &args.manifest,
+                &manifest_bytes,
+                "backup manifest",
+                crate::vault::BACKUP_MANIFEST_LIMIT,
+            )?)?;
+            if let (Some(path), Some(bytes)) = (&args.evidence, &evidence_bytes) {
+                publish_metadata(stage_metadata(
+                    path,
+                    bytes,
+                    "sample evidence",
+                    EVIDENCE_LIMIT,
+                )?)?;
+            }
+            manifest
+        }
+    };
     print_json(&BackupReport {
         records: published.records.len(),
         blobs: published.blobs.len(),
@@ -288,13 +389,6 @@ async fn run_restore<A: StorageAdapter>(
             "blobs": manifest.blobs.len(),
         }));
     }
-    let dest = LocalReplicaAdapter::open(
-        dest_path,
-        &session.config.repository_did,
-        &session.config.vault_id,
-    )
-    .await?;
-
     let castle_samples = evidence_hmacs(&evidence.castle)?;
     let keep_samples = evidence_hmacs(&evidence.keep)?;
     let castle_state = if castle_samples.is_empty() {
@@ -346,27 +440,49 @@ async fn run_restore<A: StorageAdapter>(
         castle: castle_context,
         keep: keep_context,
     };
-    let report = restore_vault(source, &dest, manifest, &context, &BackupLimits::DEFAULT).await?;
-    for stored in &keep_chain[existing_heads..] {
-        session.keep_head_store.append(stored).await?;
-    }
-    if !keep_chain.is_empty() {
-        // Seed the fresh index checkpoint through the same verified chain so a
-        // restored machine can pass the normal checked-read gate.
-        let temp = TempPath::new("restore-keep-head");
-        let head_store = FileKeepHeadStore::open(&temp.0, &session.keep_pin).await?;
-        for stored in &keep_chain {
-            head_store.append(stored).await?;
+    let _lock = GenerationLock::acquire(dest_path)?;
+    let report = match destination_state(dest_path)? {
+        DestinationState::Absent => {
+            let staged = StagedGeneration::prepare(dest_path, "restore", &session.config.vault_id)?;
+            let dest = LocalReplicaAdapter::open(
+                staged.path(),
+                &session.config.repository_did,
+                &session.config.vault_id,
+            )
+            .await?;
+            let report =
+                restore_vault(source, &dest, manifest, &context, &BackupLimits::DEFAULT).await?;
+            verify_backup(&dest, manifest, &context.transfer, &BackupLimits::DEFAULT).await?;
+            drop(dest);
+            staged.activate()?;
+            report
         }
-        keytog_atproto::KeepRepository::load_state(
-            &dest,
-            &session.keep_pin,
-            &head_store,
-            &session.keep_index_store,
-            &KeepLoadLimits::default(),
-        )
-        .await?;
-    }
+        DestinationState::Directory => {
+            let dest = LocalReplicaAdapter::open_read_only(
+                dest_path,
+                &session.config.repository_did,
+                &session.config.vault_id,
+            )
+            .await
+            .map_err(|_| {
+                CliError::conflict("destination is not a completed generation for this restore")
+            })?;
+            verify_backup(&dest, manifest, &context.transfer, &BackupLimits::DEFAULT)
+                .await
+                .map_err(|_| {
+                    CliError::conflict("destination is not a completed generation for this restore")
+                })?;
+            verify_restored_vault(&dest, manifest, &context, &BackupLimits::DEFAULT).await?
+        }
+    };
+    let dest = LocalReplicaAdapter::open(
+        dest_path,
+        &session.config.repository_did,
+        &session.config.vault_id,
+    )
+    .await?;
+    seed_keep_checkpoints(session, &dest, &keep_chain, existing_heads).await?;
+    drop(dest);
     print_json(&RestoreReportView {
         records_restored: report.records_restored,
         blobs_restored: report.blobs_restored,
@@ -509,16 +625,24 @@ fn read_evidence(
     manifest_cid: &str,
 ) -> Result<EvidenceFile, CliError> {
     let bytes = crate::vault::read_owner_only_bounded(path, "sample evidence", EVIDENCE_LIMIT)?;
-    let version: EvidenceVersion = serde_json::from_slice(bytes.as_slice())
-        .map_err(|_| CliError::config("malformed sample evidence"))?;
+    parse_evidence(bytes.as_slice(), vault_id, manifest_cid)
+}
+
+fn parse_evidence(
+    bytes: &[u8],
+    vault_id: &str,
+    manifest_cid: &str,
+) -> Result<EvidenceFile, CliError> {
+    let version: EvidenceVersion =
+        serde_json::from_slice(bytes).map_err(|_| CliError::config("malformed sample evidence"))?;
     if version.version != EVIDENCE_VERSION {
         return Err(CliError::config(format!(
             "unsupported sample evidence version {}; version {EVIDENCE_VERSION} is required",
             version.version
         )));
     }
-    let evidence: EvidenceFile = serde_json::from_slice(bytes.as_slice())
-        .map_err(|_| CliError::config("malformed sample evidence"))?;
+    let evidence: EvidenceFile =
+        serde_json::from_slice(bytes).map_err(|_| CliError::config("malformed sample evidence"))?;
     if evidence.vault_id != vault_id {
         return Err(CliError::config(
             "sample evidence is bound to a different vault",
@@ -535,11 +659,7 @@ fn read_evidence(
     Ok(evidence)
 }
 
-async fn capture_evidence(
-    session: &VaultSession,
-    path: &Path,
-    manifest_cid: &str,
-) -> Result<(), CliError> {
+async fn build_evidence(session: &VaultSession, manifest_cid: &str) -> Result<Vec<u8>, CliError> {
     let mut castle = Vec::new();
     let mut keep = Vec::new();
     let evidence_key = session.signer.evidence_key()?;
@@ -623,7 +743,7 @@ async fn capture_evidence(
     };
     let mut bytes = serde_json::to_vec_pretty(&evidence)?;
     bytes.push(b'\n');
-    write_protected_output(path, &bytes)
+    Ok(bytes)
 }
 
 async fn castle_rkeys(adapter: &LocalReplicaAdapter) -> Result<Vec<String>, CliError> {
@@ -665,6 +785,93 @@ fn decode_sample_hmac(sample: &EvidenceSample) -> Result<[u8; 32], CliError> {
     bytes
         .try_into()
         .map_err(|_| CliError::config("sample HMAC must be 32 bytes"))
+}
+
+enum DestinationState {
+    Absent,
+    Directory,
+}
+
+fn destination_state(path: &Path) -> Result<DestinationState, CliError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_dir() => {
+            Ok(DestinationState::Directory)
+        }
+        Ok(_) => Err(CliError::conflict(
+            "destination path is not a generation directory",
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(DestinationState::Absent),
+        Err(error) => Err(CliError::internal(format!(
+            "cannot inspect generation destination: {error}"
+        ))),
+    }
+}
+
+/// Stages protected metadata beside its target, accepting an already-published
+/// identical copy so a retry can finish a partial metadata publication.
+fn stage_metadata(
+    path: &Path,
+    bytes: &[u8],
+    label: &str,
+    limit: usize,
+) -> Result<Option<StagedFile>, CliError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(CliError::conflict(format!("{label} is not a regular file")));
+            }
+            let existing = crate::vault::read_owner_only_bounded(path, label, limit)?;
+            if existing.as_slice() == bytes {
+                Ok(None)
+            } else {
+                Err(CliError::conflict(format!(
+                    "{label} already exists with different contents"
+                )))
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(Some(crate::vault::stage_owner_only(path, bytes, label)?))
+        }
+        Err(error) => Err(CliError::internal(format!(
+            "cannot inspect {label}: {error}"
+        ))),
+    }
+}
+
+fn publish_metadata(staged: Option<StagedFile>) -> Result<(), CliError> {
+    if let Some(staged) = staged {
+        staged.publish()?;
+    }
+    Ok(())
+}
+
+async fn seed_keep_checkpoints(
+    session: &VaultSession,
+    dest: &LocalReplicaAdapter,
+    keep_chain: &[StoredKeepHead],
+    existing_heads: usize,
+) -> Result<(), CliError> {
+    for stored in &keep_chain[existing_heads..] {
+        session.keep_head_store.append(stored).await?;
+    }
+    if !keep_chain.is_empty() {
+        // Seed the fresh index checkpoint through the same verified chain so a
+        // restored machine can pass the normal checked-read gate.
+        let temp = TempPath::new("restore-keep-head");
+        let head_store = FileKeepHeadStore::open(&temp.0, &session.keep_pin).await?;
+        for stored in keep_chain {
+            head_store.append(stored).await?;
+        }
+        keytog_atproto::KeepRepository::load_state(
+            dest,
+            &session.keep_pin,
+            &head_store,
+            &session.keep_index_store,
+            &KeepLoadLimits::default(),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 fn ensure_empty_destination(path: &Path) -> Result<(), CliError> {

@@ -775,15 +775,21 @@ pub fn encode_base64(bytes: &[u8]) -> String {
 }
 
 fn sync_parent(path: &Path) -> Result<(), CliError> {
-    let parent = parent_directory(path);
+    sync_directory(&parent_directory(path))
+}
+
+/// Flushes one directory entry set to stable storage.
+pub(crate) fn sync_directory(path: &Path) -> Result<(), CliError> {
     #[cfg(unix)]
     {
-        let directory = std::fs::File::open(parent)
+        let directory = std::fs::File::open(path)
             .map_err(|error| CliError::internal(format!("cannot open directory: {error}")))?;
         directory
             .sync_all()
             .map_err(|error| CliError::internal(format!("cannot sync directory: {error}")))?;
     }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
