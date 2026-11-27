@@ -42,6 +42,7 @@ fn key() -> DpopKey {
 
 fn auth(as_server: &MockServer, pds_nonce: Option<&str>) -> PdsAuth {
     PdsAuth::OAuthDpop {
+        issuer: as_server.uri(),
         client_id: CLIENT_ID.to_string(),
         token_endpoint: format!("{}/oauth/token", as_server.uri()),
         dpop_key: key(),
@@ -52,8 +53,59 @@ fn auth(as_server: &MockServer, pds_nonce: Option<&str>) -> PdsAuth {
     }
 }
 
-fn make_session(server: &MockServer, auth: PdsAuth) -> DpopSession {
-    DpopSession::open(&server.uri(), DID, auth, limits(), timeouts()).expect("session")
+async fn mount_metadata(as_server: &MockServer, token_endpoint: &str) {
+    mount_metadata_json(
+        as_server,
+        json!({
+            "issuer": as_server.uri(),
+            "token_endpoint": token_endpoint,
+            "authorization_endpoint": format!("{}/oauth/authorize", as_server.uri()),
+            "pushed_authorization_request_endpoint": format!("{}/oauth/par", as_server.uri()),
+        }),
+    )
+    .await;
+}
+
+async fn mount_metadata_json(as_server: &MockServer, body: Value) {
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-authorization-server"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(as_server)
+        .await;
+}
+
+async fn assert_no_authorization_requests(as_server: &MockServer) {
+    let requests = as_server.received_requests().await.expect("requests");
+    assert!(
+        requests
+            .iter()
+            .all(|request| !matches!(request.url.path(), "/oauth/par" | "/oauth/token")),
+        "unexpected authorization request before metadata validation"
+    );
+}
+
+async fn make_session(server: &MockServer, as_server: &MockServer, auth: PdsAuth) -> DpopSession {
+    let token_endpoint = match &auth {
+        PdsAuth::OAuthDpop { token_endpoint, .. } => token_endpoint.clone(),
+        PdsAuth::AppPassword { .. } => panic!("app-password auth has no DPoP session"),
+    };
+    mount_metadata(as_server, &token_endpoint).await;
+    DpopSession::open(&server.uri(), DID, auth, limits(), timeouts())
+        .await
+        .expect("session")
+}
+
+fn login_config(as_server: &MockServer) -> OAuthLoginConfig {
+    OAuthLoginConfig::new(
+        &as_server.uri(),
+        CLIENT_ID,
+        REDIRECT,
+        CODE,
+        DID,
+        space_scope("dev.keytog.castleSpace", "self", "*", &[], &["read"], &[]).expect("scope"),
+    )
+    .expect("config")
+    .with_timeouts(timeouts())
 }
 
 fn ok_with_nonce(value: Value, nonce: &'static str) -> ResponseTemplate {
@@ -120,7 +172,7 @@ async fn a_success_nonce_is_reused_and_jti_is_fresh_per_request() {
         .mount(&server)
         .await;
 
-    let session = make_session(&server, auth(&as_server, None));
+    let session = make_session(&server, &as_server, auth(&as_server, None)).await;
     session
         .get(GET_SPACE, &[], limits().max_json_bytes)
         .await
@@ -170,7 +222,7 @@ async fn resource_nonce_challenge_can_be_header_only() {
         .mount(&server)
         .await;
 
-    let session = make_session(&server, auth(&as_server, None));
+    let session = make_session(&server, &as_server, auth(&as_server, None)).await;
     session
         .post_json(CREATE_RECORD, &json!({}))
         .await
@@ -181,7 +233,8 @@ async fn resource_nonce_challenge_can_be_header_only() {
             .received_requests()
             .await
             .expect("requests")
-            .is_empty()
+            .iter()
+            .all(|request| !matches!(request.url.path(), "/oauth/token" | "/oauth/par"))
     );
 }
 
@@ -206,7 +259,7 @@ async fn resource_nonce_text_in_an_unrelated_error_does_not_retry() {
         .mount(&server)
         .await;
 
-    let session = make_session(&server, auth(&as_server, None));
+    let session = make_session(&server, &as_server, auth(&as_server, None)).await;
     assert!(matches!(
         session.post_json(CREATE_RECORD, &json!({})).await,
         Err(StorageError::Xrpc { code, .. }) if code == "OtherError"
@@ -239,13 +292,19 @@ async fn token_nonce_text_in_an_error_description_does_not_retry() {
         .mount(&as_server)
         .await;
 
-    let session = make_session(&server, auth(&as_server, None));
+    let session = make_session(&server, &as_server, auth(&as_server, None)).await;
     assert!(matches!(
         session.get(GET_SPACE, &[], limits().max_json_bytes).await,
         Err(StorageError::Auth)
     ));
     assert_eq!(
-        as_server.received_requests().await.expect("requests").len(),
+        as_server
+            .received_requests()
+            .await
+            .expect("requests")
+            .iter()
+            .filter(|request| request.url.path() == "/oauth/token")
+            .count(),
         1
     );
     assert!(session.is_dead().await);
@@ -277,7 +336,7 @@ async fn a_stale_nonce_challenge_retries_once_with_the_latest_nonce() {
         .mount(&server)
         .await;
 
-    let session = make_session(&server, auth(&as_server, Some("old")));
+    let session = make_session(&server, &as_server, auth(&as_server, Some("old"))).await;
     session
         .get(GET_SPACE, &[], limits().max_json_bytes)
         .await
@@ -314,7 +373,7 @@ async fn a_non_400_client_nonce_challenge_is_still_retried_once() {
             .expect(1)
             .mount(&server)
             .await;
-        let session = make_session(&server, auth(&as_server, None));
+        let session = make_session(&server, &as_server, auth(&as_server, None)).await;
         session
             .get(GET_SPACE, &[], limits().max_json_bytes)
             .await
@@ -375,7 +434,7 @@ async fn a_403_nonce_challenge_during_refresh_is_retried_once() {
         .mount(&as_server)
         .await;
 
-    let session = make_session(&server, auth(&as_server, Some("pds-0")));
+    let session = make_session(&server, &as_server, auth(&as_server, Some("pds-0"))).await;
     session
         .get(GET_SPACE, &[], limits().max_json_bytes)
         .await
@@ -383,7 +442,13 @@ async fn a_403_nonce_challenge_during_refresh_is_retried_once() {
     assert_eq!(session.server_generation().await, 1);
     assert!(!session.is_dead().await);
     assert_eq!(
-        as_server.received_requests().await.expect("requests").len(),
+        as_server
+            .received_requests()
+            .await
+            .expect("requests")
+            .iter()
+            .filter(|request| request.url.path() == "/oauth/token")
+            .count(),
         2
     );
 }
@@ -401,7 +466,7 @@ async fn a_nonce_challenge_without_the_header_is_an_auth_failure_without_retry()
         .expect(1)
         .mount(&server)
         .await;
-    let session = make_session(&server, auth(&as_server, None));
+    let session = make_session(&server, &as_server, auth(&as_server, None)).await;
     assert!(matches!(
         session.get(GET_SPACE, &[], limits().max_json_bytes).await,
         Err(StorageError::Auth)
@@ -431,7 +496,7 @@ async fn a_refresh_nonce_challenge_missing_the_header_marks_the_session_dead() {
         .expect(1)
         .mount(&as_server)
         .await;
-    let session = make_session(&server, auth(&as_server, None));
+    let session = make_session(&server, &as_server, auth(&as_server, None)).await;
     assert!(matches!(
         session.get(GET_SPACE, &[], limits().max_json_bytes).await,
         Err(StorageError::Auth)
@@ -455,7 +520,7 @@ async fn a_bearer_challenge_never_downgrades_a_post_write() {
         .expect(1)
         .mount(&server)
         .await;
-    let session = make_session(&server, auth(&as_server, None));
+    let session = make_session(&server, &as_server, auth(&as_server, None)).await;
     let error = session
         .post_json(
             CREATE_RECORD,
@@ -520,6 +585,7 @@ async fn initial_login_with_a_wrong_subject_is_rejected() {
     )
     .expect("config")
     .with_timeouts(timeouts());
+    mount_metadata(&as_server, &format!("{}/oauth/token", as_server.uri())).await;
     assert!(matches!(
         oauth_login(config, key()).await,
         Err(StorageError::Auth)
@@ -557,6 +623,7 @@ fn space_adapter_config(server: &MockServer, lock: &Path) -> SpaceConfig {
         DID,
         SPACE_REF,
         PdsAuth::OAuthDpop {
+            issuer: server.uri(),
             client_id: CLIENT_ID.to_string(),
             token_endpoint: format!("{}/oauth/token", server.uri()),
             dpop_key: key(),
@@ -615,6 +682,7 @@ async fn mount_credential_exchange(server: &MockServer, iss: &'static str, sub: 
 async fn space_credentials_with_the_wrong_issuer_or_subject_are_rejected() {
     let server = MockServer::start().await;
     let temp = TempDir::new();
+    mount_metadata(&server, &format!("{}/oauth/token", server.uri())).await;
     let adapter = SpacePdsAdapter::connect(space_adapter_config(&server, &temp.lock_path()))
         .await
         .expect("connect");
@@ -635,4 +703,295 @@ async fn space_credentials_with_the_wrong_issuer_or_subject_are_rejected() {
         adapter.authorize_space_sync().await,
         Err(StorageError::Auth)
     ));
+}
+
+#[tokio::test]
+async fn login_rejects_a_metadata_issuer_mismatch_before_par() {
+    let as_server = MockServer::start().await;
+    let uri = as_server.uri();
+    mount_metadata_json(
+        &as_server,
+        json!({
+            "issuer": "https://other.example",
+            "token_endpoint": format!("{uri}/oauth/token"),
+            "authorization_endpoint": format!("{uri}/oauth/authorize"),
+            "pushed_authorization_request_endpoint": format!("{uri}/oauth/par"),
+        }),
+    )
+    .await;
+
+    let error = oauth_login(login_config(&as_server), key())
+        .await
+        .expect_err("metadata issuer mismatch");
+    assert!(matches!(error, StorageError::Config(_)), "{error:?}");
+    assert_no_authorization_requests(&as_server).await;
+}
+
+#[tokio::test]
+async fn login_rejects_a_cross_origin_token_endpoint_before_par() {
+    let as_server = MockServer::start().await;
+    let uri = as_server.uri();
+    mount_metadata_json(
+        &as_server,
+        json!({
+            "issuer": uri,
+            "token_endpoint": "https://other.example/oauth/token",
+            "authorization_endpoint": format!("{uri}/oauth/authorize"),
+            "pushed_authorization_request_endpoint": format!("{uri}/oauth/par"),
+        }),
+    )
+    .await;
+
+    let error = oauth_login(login_config(&as_server), key())
+        .await
+        .expect_err("cross-origin token endpoint");
+    assert!(matches!(error, StorageError::Config(_)), "{error:?}");
+    assert_no_authorization_requests(&as_server).await;
+}
+
+#[tokio::test]
+async fn login_rejects_cross_origin_authorization_and_par_endpoints() {
+    let as_server = MockServer::start().await;
+    let uri = as_server.uri();
+    mount_metadata_json(
+        &as_server,
+        json!({
+            "issuer": uri,
+            "token_endpoint": format!("{uri}/oauth/token"),
+            "authorization_endpoint": "https://other.example/oauth/authorize",
+            "pushed_authorization_request_endpoint": format!("{uri}/oauth/par"),
+        }),
+    )
+    .await;
+    let error = oauth_login(login_config(&as_server), key())
+        .await
+        .expect_err("cross-origin authorization endpoint");
+    assert!(matches!(error, StorageError::Config(_)), "{error:?}");
+    assert_no_authorization_requests(&as_server).await;
+
+    let as_server = MockServer::start().await;
+    let uri = as_server.uri();
+    mount_metadata_json(
+        &as_server,
+        json!({
+            "issuer": uri,
+            "token_endpoint": format!("{uri}/oauth/token"),
+            "authorization_endpoint": format!("{uri}/oauth/authorize"),
+            "pushed_authorization_request_endpoint": "https://other.example/oauth/par",
+        }),
+    )
+    .await;
+    let error = oauth_login(login_config(&as_server), key())
+        .await
+        .expect_err("cross-origin PAR endpoint");
+    assert!(matches!(error, StorageError::Config(_)), "{error:?}");
+    assert_no_authorization_requests(&as_server).await;
+}
+
+#[tokio::test]
+async fn login_rejects_metadata_without_an_issuer() {
+    let as_server = MockServer::start().await;
+    let uri = as_server.uri();
+    mount_metadata_json(
+        &as_server,
+        json!({
+            "token_endpoint": format!("{uri}/oauth/token"),
+            "pushed_authorization_request_endpoint": format!("{uri}/oauth/par"),
+        }),
+    )
+    .await;
+
+    let error = oauth_login(login_config(&as_server), key())
+        .await
+        .expect_err("missing metadata issuer");
+    assert!(matches!(error, StorageError::Config(_)), "{error:?}");
+    assert_no_authorization_requests(&as_server).await;
+}
+
+#[tokio::test]
+async fn login_rejects_a_token_response_issuer_mismatch() {
+    let as_server = MockServer::start().await;
+    mount_metadata(&as_server, &format!("{}/oauth/token", as_server.uri())).await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/par"))
+        .respond_with(ok_with_nonce(
+            json!({"request_uri": "urn:ietf:params:oauth:request_uri:test"}),
+            "as-1",
+        ))
+        .expect(1)
+        .mount(&as_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ok_with_nonce(
+            json!({
+                "access_token": ACCESS,
+                "refresh_token": REFRESH,
+                "token_type": "DPoP",
+                "sub": DID,
+                "iss": "https://other.example",
+            }),
+            "as-2",
+        ))
+        .expect(1)
+        .mount(&as_server)
+        .await;
+
+    let error = oauth_login(login_config(&as_server), key())
+        .await
+        .expect_err("token issuer mismatch");
+    assert!(matches!(error, StorageError::Auth), "{error:?}");
+}
+
+#[tokio::test]
+async fn session_rejects_a_metadata_token_endpoint_mismatch_before_credentials() {
+    let pds = MockServer::start().await;
+    let as_server = MockServer::start().await;
+    mount_metadata(&as_server, &format!("{}/oauth/token", as_server.uri())).await;
+    let oauth = PdsAuth::OAuthDpop {
+        issuer: as_server.uri(),
+        client_id: CLIENT_ID.to_string(),
+        token_endpoint: format!("{}/oauth/other", as_server.uri()),
+        dpop_key: key(),
+        initial_access_token: Zeroizing::new(ACCESS.to_string()),
+        initial_refresh_token: Zeroizing::new(REFRESH.to_string()),
+        as_nonce: None,
+        pds_nonce: None,
+    };
+
+    let error = DpopSession::open(&pds.uri(), DID, oauth, limits(), timeouts())
+        .await
+        .expect_err("token endpoint mismatch");
+    assert!(matches!(error, StorageError::Config(_)), "{error:?}");
+    assert_no_authorization_requests(&as_server).await;
+}
+
+#[tokio::test]
+async fn session_rejects_cross_origin_and_missing_metadata_endpoints() {
+    let pds = MockServer::start().await;
+    let as_server = MockServer::start().await;
+    let uri = as_server.uri();
+    mount_metadata_json(
+        &as_server,
+        json!({
+            "issuer": uri,
+            "token_endpoint": "https://other.example/oauth/token",
+        }),
+    )
+    .await;
+    let oauth = |token_endpoint: String| PdsAuth::OAuthDpop {
+        issuer: as_server.uri(),
+        client_id: CLIENT_ID.to_string(),
+        token_endpoint,
+        dpop_key: key(),
+        initial_access_token: Zeroizing::new(ACCESS.to_string()),
+        initial_refresh_token: Zeroizing::new(REFRESH.to_string()),
+        as_nonce: None,
+        pds_nonce: None,
+    };
+    let error = DpopSession::open(
+        &pds.uri(),
+        DID,
+        oauth(format!("{uri}/oauth/token")),
+        limits(),
+        timeouts(),
+    )
+    .await
+    .expect_err("cross-origin metadata token endpoint");
+    assert!(matches!(error, StorageError::Config(_)), "{error:?}");
+    assert_no_authorization_requests(&as_server).await;
+
+    let as_server = MockServer::start().await;
+    let uri = as_server.uri();
+    mount_metadata_json(
+        &as_server,
+        json!({"issuer": uri, "pushed_authorization_request_endpoint": format!("{uri}/oauth/par")}),
+    )
+    .await;
+    let oauth = |token_endpoint: String| PdsAuth::OAuthDpop {
+        issuer: as_server.uri(),
+        client_id: CLIENT_ID.to_string(),
+        token_endpoint,
+        dpop_key: key(),
+        initial_access_token: Zeroizing::new(ACCESS.to_string()),
+        initial_refresh_token: Zeroizing::new(REFRESH.to_string()),
+        as_nonce: None,
+        pds_nonce: None,
+    };
+    let error = DpopSession::open(
+        &pds.uri(),
+        DID,
+        oauth(format!("{uri}/oauth/token")),
+        limits(),
+        timeouts(),
+    )
+    .await
+    .expect_err("missing metadata token endpoint");
+    assert!(matches!(error, StorageError::Config(_)), "{error:?}");
+    assert_no_authorization_requests(&as_server).await;
+
+    let as_server = MockServer::start().await;
+    let uri = as_server.uri();
+    mount_metadata_json(
+        &as_server,
+        json!({
+            "issuer": "https://other.example",
+            "token_endpoint": format!("{uri}/oauth/token"),
+            "pushed_authorization_request_endpoint": format!("{uri}/oauth/par"),
+        }),
+    )
+    .await;
+    let oauth = PdsAuth::OAuthDpop {
+        issuer: as_server.uri(),
+        client_id: CLIENT_ID.to_string(),
+        token_endpoint: format!("{uri}/oauth/token"),
+        dpop_key: key(),
+        initial_access_token: Zeroizing::new(ACCESS.to_string()),
+        initial_refresh_token: Zeroizing::new(REFRESH.to_string()),
+        as_nonce: None,
+        pds_nonce: None,
+    };
+    let error = DpopSession::open(&pds.uri(), DID, oauth, limits(), timeouts())
+        .await
+        .expect_err("metadata issuer mismatch");
+    assert!(matches!(error, StorageError::Config(_)), "{error:?}");
+    assert_no_authorization_requests(&as_server).await;
+}
+
+#[tokio::test]
+async fn refresh_rejects_a_token_response_issuer_mismatch() {
+    let as_server = MockServer::start().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/xrpc/{GET_SPACE}")))
+        .respond_with(error_with_nonce(
+            401,
+            json!({"error": "AuthMissing"}),
+            "pds-1",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ok_with_nonce(
+            json!({
+                "access_token": "new-opaque-access-token",
+                "refresh_token": "new-opaque-refresh-token",
+                "token_type": "DPoP",
+                "sub": DID,
+                "iss": "https://other.example",
+            }),
+            "as-2",
+        ))
+        .expect(1)
+        .mount(&as_server)
+        .await;
+
+    let session = make_session(&server, &as_server, auth(&as_server, None)).await;
+    assert!(matches!(
+        session.get(GET_SPACE, &[], limits().max_json_bytes).await,
+        Err(StorageError::Auth)
+    ));
+    assert!(session.is_dead().await);
 }

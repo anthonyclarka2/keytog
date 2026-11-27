@@ -22,6 +22,7 @@ pub struct OAuthInputs {
     pub refresh_token_file: Option<PathBuf>,
     pub dpop_key_file: Option<PathBuf>,
     pub token_endpoint: Option<String>,
+    pub issuer: Option<String>,
     pub client_id: Option<String>,
 }
 
@@ -379,6 +380,10 @@ async fn connect(
         .token_endpoint
         .clone()
         .ok_or_else(|| CliError::usage("--token-endpoint is required for a Space command"))?;
+    let issuer = oauth
+        .issuer
+        .clone()
+        .ok_or_else(|| CliError::usage("--issuer is required for a Space command"))?;
     let client_id = oauth
         .client_id
         .clone()
@@ -390,6 +395,7 @@ async fn connect(
         &session.config.repository_did,
         space_ref,
         PdsAuth::OAuthDpop {
+            issuer,
             client_id,
             token_endpoint,
             dpop_key: dpop,

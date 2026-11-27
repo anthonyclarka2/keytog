@@ -37,6 +37,7 @@ pub async fn run(
         refresh_token_file: cli.oauth_refresh_token_file.clone(),
         dpop_key_file: cli.dpop_key_file.clone(),
         token_endpoint: cli.token_endpoint.clone(),
+        issuer: cli.issuer.clone(),
         client_id: cli.client_id.clone(),
     };
     match cli.command {

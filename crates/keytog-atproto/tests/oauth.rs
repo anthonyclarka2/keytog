@@ -42,6 +42,7 @@ fn key() -> DpopKey {
 
 fn auth(as_server: &MockServer, pds_nonce: Option<&str>, access: &str, refresh: &str) -> PdsAuth {
     PdsAuth::OAuthDpop {
+        issuer: as_server.uri(),
         client_id: CLIENT_ID.to_string(),
         token_endpoint: format!("{}/oauth/token", as_server.uri()),
         dpop_key: key(),
@@ -52,8 +53,28 @@ fn auth(as_server: &MockServer, pds_nonce: Option<&str>, access: &str, refresh: 
     }
 }
 
-fn make_session(server: &MockServer, auth: PdsAuth) -> DpopSession {
-    DpopSession::open(&server.uri(), DID, auth, limits(), timeouts()).expect("session")
+async fn mount_metadata(as_server: &MockServer, token_endpoint: &str) {
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-authorization-server"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "issuer": as_server.uri(),
+            "token_endpoint": token_endpoint,
+            "authorization_endpoint": format!("{}/oauth/authorize", as_server.uri()),
+            "pushed_authorization_request_endpoint": format!("{}/oauth/par", as_server.uri()),
+        })))
+        .mount(as_server)
+        .await;
+}
+
+async fn make_session(server: &MockServer, as_server: &MockServer, auth: PdsAuth) -> DpopSession {
+    let token_endpoint = match &auth {
+        PdsAuth::OAuthDpop { token_endpoint, .. } => token_endpoint.clone(),
+        PdsAuth::AppPassword { .. } => panic!("app-password auth has no DPoP session"),
+    };
+    mount_metadata(as_server, &token_endpoint).await;
+    DpopSession::open(&server.uri(), DID, auth, limits(), timeouts())
+        .await
+        .expect("session")
 }
 
 fn ok_with_nonce(value: Value, nonce: &'static str) -> ResponseTemplate {
@@ -186,6 +207,7 @@ async fn par_and_token_use_pkce_s256_and_space_scopes() {
             "refresh_token": REFRESH,
             "token_type": "DPoP",
             "sub": DID,
+            "iss": as_server.uri(),
             "expires_in": 3600,
             "scope": format!("{scope} blob:application/octet-stream"),
         })))
@@ -203,6 +225,7 @@ async fn par_and_token_use_pkce_s256_and_space_scopes() {
     )
     .expect("config")
     .with_timeouts(timeouts());
+    mount_metadata(&as_server, &format!("{}/oauth/token", as_server.uri())).await;
     let auth = oauth_login(config, key()).await.expect("login");
     let PdsAuth::OAuthDpop {
         token_endpoint,
@@ -222,7 +245,11 @@ async fn par_and_token_use_pkce_s256_and_space_scopes() {
     assert_eq!(pds_nonce, None);
 
     let requests = as_server.received_requests().await.expect("requests");
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
+    let metadata_index = requests
+        .iter()
+        .position(|request| request.url.path() == "/.well-known/oauth-authorization-server")
+        .expect("metadata request");
     let par = requests
         .iter()
         .find(|request| request.url.path() == "/oauth/par")
@@ -231,6 +258,15 @@ async fn par_and_token_use_pkce_s256_and_space_scopes() {
         .iter()
         .find(|request| request.url.path() == "/oauth/token")
         .expect("token request");
+    let par_index = requests
+        .iter()
+        .position(|request| request.url.path() == "/oauth/par")
+        .expect("par index");
+    let token_index = requests
+        .iter()
+        .position(|request| request.url.path() == "/oauth/token")
+        .expect("token index");
+    assert!(metadata_index < par_index && metadata_index < token_index);
     let par_form = form_pairs(&par.body);
     let token_form = form_pairs(&token.body);
     assert_eq!(form_value(&par_form, "grant_type"), None);
@@ -287,7 +323,12 @@ async fn dpop_proof_is_a_verifiable_es256_jws_bound_to_the_request() {
         .mount(&server)
         .await;
 
-    let session = make_session(&server, auth(&as_server, Some("pds-0"), ACCESS, REFRESH));
+    let session = make_session(
+        &server,
+        &as_server,
+        auth(&as_server, Some("pds-0"), ACCESS, REFRESH),
+    )
+    .await;
     let body = session
         .get(GET_SPACE, &[("space", SPACE)], limits().max_json_bytes)
         .await
@@ -376,7 +417,7 @@ async fn missing_dpop_nonce_is_rejected_for_success_and_error_responses() {
         .expect(1)
         .mount(&server)
         .await;
-    let session = make_session(&server, auth(&as_server, None, ACCESS, REFRESH));
+    let session = make_session(&server, &as_server, auth(&as_server, None, ACCESS, REFRESH)).await;
     assert!(matches!(
         session
             .get(GET_SPACE, &[("space", SPACE)], limits().max_json_bytes)
@@ -425,7 +466,7 @@ async fn use_dpop_nonce_retries_a_get_once_with_a_fresh_nonce() {
         .mount(&server)
         .await;
 
-    let session = make_session(&server, auth(&as_server, None, ACCESS, REFRESH));
+    let session = make_session(&server, &as_server, auth(&as_server, None, ACCESS, REFRESH)).await;
     let body = session
         .get(GET_SPACE, &[("space", SPACE)], limits().max_json_bytes)
         .await
@@ -475,7 +516,7 @@ async fn use_dpop_nonce_retries_a_post_write_once() {
         .mount(&server)
         .await;
 
-    let session = make_session(&server, auth(&as_server, None, ACCESS, REFRESH));
+    let session = make_session(&server, &as_server, auth(&as_server, None, ACCESS, REFRESH)).await;
     session
         .post_json(CREATE_RECORD, &body)
         .await
@@ -538,14 +579,20 @@ async fn use_dpop_nonce_retries_a_token_refresh_once() {
         .mount(&as_server)
         .await;
 
-    let session = make_session(&server, auth(&as_server, None, ACCESS, REFRESH));
+    let session = make_session(&server, &as_server, auth(&as_server, None, ACCESS, REFRESH)).await;
     session
         .get(GET_SPACE, &[("space", SPACE)], limits().max_json_bytes)
         .await
         .expect("read after refresh");
     assert_eq!(session.server_generation().await, 1);
     assert!(!session.is_dead().await);
-    let token_requests = as_server.received_requests().await.expect("requests");
+    let token_requests: Vec<_> = as_server
+        .received_requests()
+        .await
+        .expect("requests")
+        .into_iter()
+        .filter(|request| request.url.path() == "/oauth/token")
+        .collect();
     assert_eq!(token_requests.len(), 2);
     for request in &token_requests {
         assert!(request.headers.get("authorization").is_none());
@@ -571,7 +618,7 @@ async fn a_repeated_nonce_challenge_is_not_retried_twice() {
         .expect(2)
         .mount(&server)
         .await;
-    let session = make_session(&server, auth(&as_server, None, ACCESS, REFRESH));
+    let session = make_session(&server, &as_server, auth(&as_server, None, ACCESS, REFRESH)).await;
     let error = session
         .get(GET_SPACE, &[], limits().max_json_bytes)
         .await
@@ -592,7 +639,8 @@ async fn a_repeated_nonce_challenge_is_not_retried_twice() {
             .received_requests()
             .await
             .expect("requests")
-            .is_empty()
+            .iter()
+            .all(|request| !matches!(request.url.path(), "/oauth/token" | "/oauth/par"))
     );
 }
 
@@ -633,7 +681,7 @@ async fn refresh_success_increments_the_generation() {
         .mount(&as_server)
         .await;
 
-    let session = make_session(&server, auth(&as_server, None, ACCESS, REFRESH));
+    let session = make_session(&server, &as_server, auth(&as_server, None, ACCESS, REFRESH)).await;
     assert_eq!(session.server_generation().await, 0);
     session
         .get(GET_SPACE, &[("space", SPACE)], limits().max_json_bytes)
@@ -675,7 +723,8 @@ async fn permanent_refresh_failures_mark_the_session_dead() {
             .expect(1)
             .mount(&as_server)
             .await;
-        let session = make_session(&server, auth(&as_server, None, ACCESS, REFRESH));
+        let session =
+            make_session(&server, &as_server, auth(&as_server, None, ACCESS, REFRESH)).await;
         assert!(matches!(
             session.get(GET_SPACE, &[], limits().max_json_bytes).await,
             Err(StorageError::Auth)
@@ -713,7 +762,8 @@ async fn transient_refresh_failures_leave_the_session_active() {
             .expect(1)
             .mount(&as_server)
             .await;
-        let session = make_session(&server, auth(&as_server, None, ACCESS, REFRESH));
+        let session =
+            make_session(&server, &as_server, auth(&as_server, None, ACCESS, REFRESH)).await;
         let error = session
             .get(GET_SPACE, &[], limits().max_json_bytes)
             .await
@@ -766,6 +816,7 @@ async fn token_type_bearer_is_never_accepted() {
         space_scope("dev.keytog.castleSpace", "self", "*", &[], &["read"], &[]).expect("scope"),
     )
     .expect("config");
+    mount_metadata(&as_server, &format!("{}/oauth/token", as_server.uri())).await;
     assert!(matches!(
         oauth_login(config, key()).await,
         Err(StorageError::Auth)
@@ -794,7 +845,7 @@ async fn token_type_bearer_is_never_accepted() {
         ))
         .mount(&as_server)
         .await;
-    let session = make_session(&pds, auth(&as_server, None, ACCESS, REFRESH));
+    let session = make_session(&pds, &as_server, auth(&as_server, None, ACCESS, REFRESH)).await;
     assert!(matches!(
         session.get(GET_SPACE, &[], limits().max_json_bytes).await,
         Err(StorageError::Auth)
@@ -819,7 +870,12 @@ async fn opaque_tokens_are_never_decoded_and_refresh_uses_the_response_sub() {
         .expect(1)
         .mount(&server)
         .await;
-    let session = make_session(&server, auth(&as_server, None, &opaque, REFRESH));
+    let session = make_session(
+        &server,
+        &as_server,
+        auth(&as_server, None, &opaque, REFRESH),
+    )
+    .await;
     session
         .get(GET_SPACE, &[], limits().max_json_bytes)
         .await
@@ -861,7 +917,12 @@ async fn opaque_tokens_are_never_decoded_and_refresh_uses_the_response_sub() {
         .expect(1)
         .mount(&as_server)
         .await;
-    let session = make_session(&server, auth(&as_server, None, &opaque, REFRESH));
+    let session = make_session(
+        &server,
+        &as_server,
+        auth(&as_server, None, &opaque, REFRESH),
+    )
+    .await;
     assert!(matches!(
         session.get(GET_SPACE, &[], limits().max_json_bytes).await,
         Err(StorageError::Auth)
@@ -906,7 +967,8 @@ async fn app_password_auth_keeps_working_for_public_pds_adapters() {
             },
             limits(),
             timeouts(),
-        ),
+        )
+        .await,
         Err(StorageError::Config(_))
     ));
 }
@@ -915,6 +977,7 @@ async fn app_password_auth_keeps_working_for_public_pds_adapters() {
 async fn url_policy_requires_https_outside_loopback() {
     let server = MockServer::start().await;
     let oauth = PdsAuth::OAuthDpop {
+        issuer: server.uri(),
         client_id: CLIENT_ID.to_string(),
         token_endpoint: format!("{}/oauth/token", server.uri()),
         dpop_key: key(),
@@ -924,11 +987,12 @@ async fn url_policy_requires_https_outside_loopback() {
         pds_nonce: None,
     };
     assert!(matches!(
-        DpopSession::open("http://example.com", DID, oauth, limits(), timeouts(),),
+        DpopSession::open("http://example.com", DID, oauth, limits(), timeouts()).await,
         Err(StorageError::Config(_))
     ));
 
     let oauth = PdsAuth::OAuthDpop {
+        issuer: "http://example.com".to_string(),
         client_id: CLIENT_ID.to_string(),
         token_endpoint: "http://example.com/oauth/token".to_string(),
         dpop_key: key(),
@@ -938,7 +1002,7 @@ async fn url_policy_requires_https_outside_loopback() {
         pds_nonce: None,
     };
     assert!(matches!(
-        DpopSession::open(&server.uri(), DID, oauth, limits(), timeouts()),
+        DpopSession::open(&server.uri(), DID, oauth, limits(), timeouts()).await,
         Err(StorageError::Config(_))
     ));
     assert!(matches!(
@@ -952,12 +1016,15 @@ async fn url_policy_requires_https_outside_loopback() {
         ),
         Err(StorageError::Config(_))
     ));
+    let token_endpoint = format!("{}/oauth/token", server.uri());
+    mount_metadata(&server, &token_endpoint).await;
     DpopSession::open(
         &server.uri(),
         DID,
         PdsAuth::OAuthDpop {
+            issuer: server.uri(),
             client_id: CLIENT_ID.to_string(),
-            token_endpoint: format!("{}/oauth/token", server.uri()),
+            token_endpoint,
             dpop_key: key(),
             initial_access_token: Zeroizing::new(ACCESS.to_string()),
             initial_refresh_token: Zeroizing::new(REFRESH.to_string()),
@@ -967,6 +1034,7 @@ async fn url_policy_requires_https_outside_loopback() {
         limits(),
         timeouts(),
     )
+    .await
     .expect("loopback http is allowed");
 }
 

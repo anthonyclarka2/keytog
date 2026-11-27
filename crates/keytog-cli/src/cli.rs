@@ -69,9 +69,12 @@ pub struct Cli {
     /// Protected DPoP P-256 signing seed (standard base64, 32 bytes).
     #[arg(long, global = true, value_name = "PATH")]
     pub dpop_key_file: Option<PathBuf>,
-    /// OAuth token endpoint bound to the Space PDS origin.
+    /// OAuth token endpoint bound to the authorization-server issuer.
     #[arg(long, global = true, value_name = "URL")]
     pub token_endpoint: Option<String>,
+    /// OAuth authorization-server issuer URL pinned for this session.
+    #[arg(long, global = true, value_name = "URL")]
+    pub issuer: Option<String>,
     /// OAuth client identifier bound to the Space PDS origin.
     #[arg(long, global = true, value_name = "ID")]
     pub client_id: Option<String>,

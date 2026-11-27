@@ -98,6 +98,12 @@ Protected outputs (#65) stage complete bytes in an owner-only temporary file,
 never replaced. A failed or abandoned stage removes its temporary file, and
 bare relative names resolve to the current directory.
 
+OAuth sessions bind the PDS and authorization server separately (#93, #102).
+Login and session creation fetch the AS metadata once over HTTPS, require its
+`issuer` to match the pin and its token endpoint to match the configured one,
+and reject cross-origin authorization/PAR endpoints; refresh re-checks the
+issuer binding and any token-response `iss`. The CLI requires `--issuer`.
+
 ## Account access prototype
 
 Use the [three-column sketch](../docs/prototypes/containment/account-levels.svg)

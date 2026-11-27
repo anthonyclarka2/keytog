@@ -21,6 +21,17 @@
 //! `ath` is `base64url_nopad(SHA-256(access_token))` and is present only on
 //! resource requests. `nonce` is present when that origin supplied one.
 //!
+//! # Authorization-server binding
+//!
+//! The PDS origin and authorization server are separate trust roles. The issuer
+//! is pinned by [`OAuthLoginConfig`] or [`PdsAuth::OAuthDpop`]. Login and
+//! session creation fetch `https://{issuer}/.well-known/oauth-authorization-server`
+//! once over HTTPS before sending credentials: the advertised `issuer` must
+//! match the pin, the token endpoint must match the configured endpoint, and
+//! every authorization or PAR endpoint must be same-origin with the issuer.
+//! Refreshes re-check that origin and reject a token response whose optional
+//! `iss` differs from the pin.
+//!
 //! # Nonce and refresh rules
 //!
 //! Every response to a request that carried a DPoP proof must include a
@@ -30,7 +41,8 @@
 //! `WWW-Authenticate` DPoP challenge. Authorization servers use an OAuth JSON
 //! error. A non-nonce `401` on an idempotent read refreshes the
 //! access token once at `token_endpoint`; the refresh response's `sub` must
-//! equal the configured DID. `400`, `401`, and `403` refresh failures mark the
+//! equal the configured DID and an optional `iss` must equal the pinned
+//! authorization-server issuer. `400`, `401`, and `403` refresh failures mark the
 //! session dead, while `429` and `5xx` leave it active. There is no downgrade
 //! to Bearer or app-password auth.
 //!
@@ -63,13 +75,13 @@ use crate::pds::{
 };
 use crate::storage::{StorageError, validate_collection, validate_repository_did, validate_rkey};
 
-const PAR_PATH: &str = "/oauth/par";
-const TOKEN_PATH: &str = "/oauth/token";
+const AS_METADATA_PATH: &str = "/.well-known/oauth-authorization-server";
 const DPOP_NONCE: &str = "DPoP-Nonce";
 const USE_DPOP_NONCE: &str = "use_dpop_nonce";
 const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
 const BLOB_SCOPE: &str = "blob:application/octet-stream";
 const TOKEN_RESPONSE_LIMIT_BYTES: usize = 64 * 1024;
+const AS_METADATA_LIMIT_BYTES: usize = 64 * 1024;
 
 /// A zeroizing P-256 signing key with its public ES256 JWK.
 ///
@@ -181,6 +193,105 @@ impl fmt::Display for DpopKey {
 
 impl ZeroizeOnDrop for DpopKey {}
 
+/// A validated authorization-server metadata document.
+struct AuthorizationServerMetadata {
+    token_endpoint: Url,
+    pushed_authorization_request_endpoint: Option<Url>,
+}
+
+#[derive(Deserialize)]
+struct AuthorizationServerMetadataResponse {
+    issuer: String,
+    token_endpoint: String,
+    #[serde(default)]
+    authorization_endpoint: Option<String>,
+    #[serde(default)]
+    pushed_authorization_request_endpoint: Option<String>,
+}
+
+/// Fetches and validates the authorization-server metadata for `issuer`.
+///
+/// The metadata issuer must match the pinned issuer after trimming trailing
+/// slashes, and every advertised endpoint must be HTTPS outside loopback and
+/// same-origin with the issuer.
+async fn discover_authorization_server(
+    client: &reqwest::Client,
+    issuer: &str,
+    max_bytes: usize,
+) -> Result<AuthorizationServerMetadata, StorageError> {
+    validate_base_url(issuer)?;
+    let issuer_url = Url::parse(issuer)
+        .map_err(|_| StorageError::Config("invalid authorization server issuer"))?;
+    let metadata_url = Url::parse(&format!(
+        "{}{AS_METADATA_PATH}",
+        issuer.trim_end_matches('/')
+    ))
+    .map_err(|_| StorageError::Config("invalid authorization server issuer"))?;
+    let response = client
+        .get(metadata_url)
+        .send()
+        .await
+        .map_err(|_| StorageError::Http)?;
+    if !response.status().is_success() {
+        return Err(StorageError::Config(
+            "authorization server metadata is unavailable",
+        ));
+    }
+    let body = read_bounded(response, max_bytes).await?;
+    let response: AuthorizationServerMetadataResponse = serde_json::from_slice(&body)
+        .map_err(|_| StorageError::Config("malformed authorization server metadata"))?;
+    if !issuer_matches(issuer, &response.issuer) {
+        return Err(StorageError::Config(
+            "authorization server metadata issuer mismatch",
+        ));
+    }
+    let token_endpoint = metadata_endpoint(
+        &issuer_url,
+        &response.token_endpoint,
+        "token endpoint is not bound to the authorization server issuer",
+    )?;
+    if let Some(endpoint) = response.authorization_endpoint.as_deref() {
+        metadata_endpoint(
+            &issuer_url,
+            endpoint,
+            "authorization endpoint is not bound to the authorization server issuer",
+        )?;
+    }
+    let pushed_authorization_request_endpoint = response
+        .pushed_authorization_request_endpoint
+        .as_deref()
+        .map(|endpoint| {
+            metadata_endpoint(
+                &issuer_url,
+                endpoint,
+                "PAR endpoint is not bound to the authorization server issuer",
+            )
+        })
+        .transpose()?;
+    Ok(AuthorizationServerMetadata {
+        token_endpoint,
+        pushed_authorization_request_endpoint,
+    })
+}
+
+fn metadata_endpoint(
+    issuer: &Url,
+    endpoint: &str,
+    unbound_error: &'static str,
+) -> Result<Url, StorageError> {
+    let endpoint = Url::parse(endpoint)
+        .map_err(|_| StorageError::Config("invalid authorization server endpoint"))?;
+    validate_endpoint(&endpoint, true)?;
+    if endpoint.origin() != issuer.origin() {
+        return Err(StorageError::Config(unbound_error));
+    }
+    Ok(endpoint)
+}
+
+fn issuer_matches(configured: &str, advertised: &str) -> bool {
+    configured.trim_end_matches('/') == advertised.trim_end_matches('/')
+}
+
 /// Authentication configured for a PDS session.
 ///
 /// App-password auth remains available for public-repository adapters. Space
@@ -199,9 +310,11 @@ pub enum PdsAuth {
     },
     /// OAuth 2.1 with a DPoP-bound access token.
     OAuthDpop {
+        /// Pinned authorization-server issuer URL.
+        issuer: String,
         /// OAuth client ID.
         client_id: String,
-        /// Absolute token endpoint URL.
+        /// Absolute token endpoint URL bound to `issuer`.
         token_endpoint: String,
         /// DPoP signing key.
         dpop_key: DpopKey,
@@ -228,6 +341,7 @@ impl fmt::Debug for PdsAuth {
                 .field("app_password", &"[redacted]")
                 .finish(),
             Self::OAuthDpop {
+                issuer,
                 client_id,
                 token_endpoint,
                 dpop_key,
@@ -237,6 +351,7 @@ impl fmt::Debug for PdsAuth {
                 pds_nonce,
             } => formatter
                 .debug_struct("PdsAuth::OAuthDpop")
+                .field("issuer", issuer)
                 .field("client_id", client_id)
                 .field("token_endpoint", token_endpoint)
                 .field("dpop_key", dpop_key)
@@ -269,7 +384,9 @@ pub enum SessionV2 {
         access_token: Zeroizing<String>,
         /// Refresh token.
         refresh_token: Zeroizing<String>,
-        /// Absolute OAuth token endpoint.
+        /// Pinned authorization-server issuer URL.
+        issuer: String,
+        /// Absolute OAuth token endpoint bound to `issuer`.
         token_endpoint: String,
         /// DPoP signing key.
         dpop_key: DpopKey,
@@ -300,6 +417,7 @@ impl fmt::Debug for SessionV2 {
             Self::ActiveDpop {
                 access_token: _,
                 refresh_token: _,
+                issuer,
                 token_endpoint,
                 dpop_key,
                 as_nonce,
@@ -309,6 +427,7 @@ impl fmt::Debug for SessionV2 {
                 .debug_struct("SessionV2::ActiveDpop")
                 .field("access_token", &"[redacted]")
                 .field("refresh_token", &"[redacted]")
+                .field("issuer", issuer)
                 .field("token_endpoint", token_endpoint)
                 .field("dpop_key", dpop_key)
                 .field("as_nonce", as_nonce)
@@ -363,16 +482,19 @@ impl fmt::Debug for DpopSession {
 impl DpopSession {
     /// Creates a session from OAuth DPoP auth.
     ///
-    /// The PDS base URL must use HTTPS outside loopback and must not contain
-    /// credentials, a query, or a path. The token endpoint must be absolute and
-    /// use HTTPS outside loopback.
+    /// The PDS base URL and authorization-server issuer must use HTTPS outside
+    /// loopback and must not contain credentials, a query, or a path. The
+    /// issuer metadata is fetched once; its `issuer` must match `issuer`, and
+    /// its `token_endpoint` must equal the configured token endpoint and be
+    /// same-origin with the issuer. Any advertised authorization or PAR
+    /// endpoint must also be same-origin.
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::Config`] for invalid URLs, limits, DID, or auth,
-    /// and for [`PdsAuth::AppPassword`] (which must use
-    /// [`crate::pds::PublicPdsAdapter`]).
-    pub fn open(
+    /// Returns [`StorageError::Config`] for invalid URLs, limits, DID, auth, or
+    /// a metadata binding mismatch, and for [`PdsAuth::AppPassword`] (which
+    /// must use [`crate::pds::PublicPdsAdapter`]).
+    pub async fn open(
         base_url: &str,
         expected_did: &str,
         auth: PdsAuth,
@@ -382,13 +504,20 @@ impl DpopSession {
         validate_base_url(base_url)?;
         validate_repository_did(expected_did)?;
         response_limits.validate()?;
-        let (token_endpoint, dpop_key, access, refresh, as_nonce, pds_nonce) = match auth {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(timeouts.connect())
+            .timeout(timeouts.request())
+            .build()
+            .map_err(|_| StorageError::Http)?;
+        let (issuer, token_endpoint, dpop_key, access, refresh, as_nonce, pds_nonce) = match auth {
             PdsAuth::AppPassword { .. } => {
                 return Err(StorageError::Config(
                     "app-password auth does not create a DPoP session",
                 ));
             }
             PdsAuth::OAuthDpop {
+                issuer,
                 client_id,
                 token_endpoint,
                 dpop_key,
@@ -400,16 +529,38 @@ impl DpopSession {
                 if client_id.is_empty() || client_id.len() > 1024 {
                     return Err(StorageError::Config("invalid OAuth client ID"));
                 }
+                validate_base_url(&issuer)?;
+                let issuer_url = Url::parse(&issuer)
+                    .map_err(|_| StorageError::Config("invalid authorization server issuer"))?;
                 let endpoint = Url::parse(&token_endpoint)
                     .map_err(|_| StorageError::Config("invalid token endpoint"))?;
                 validate_endpoint(&endpoint, true)?;
+                if endpoint.origin() != issuer_url.origin() {
+                    return Err(StorageError::Config(
+                        "token endpoint is not bound to the authorization server issuer",
+                    ));
+                }
                 if initial_access_token.is_empty() || initial_refresh_token.is_empty() {
                     return Err(StorageError::Auth);
                 }
                 if as_nonce.as_deref() == Some("") || pds_nonce.as_deref() == Some("") {
                     return Err(StorageError::Config("DPoP nonces must not be empty"));
                 }
+                // Fetch once at session creation, before any refresh credential
+                // can be sent to the configured endpoint.
+                let metadata = discover_authorization_server(
+                    &client,
+                    &issuer,
+                    response_limits.max_json_bytes.min(AS_METADATA_LIMIT_BYTES),
+                )
+                .await?;
+                if metadata.token_endpoint != endpoint {
+                    return Err(StorageError::Config(
+                        "token endpoint does not match authorization server metadata",
+                    ));
+                }
                 (
+                    issuer,
                     token_endpoint,
                     dpop_key,
                     initial_access_token,
@@ -419,12 +570,6 @@ impl DpopSession {
                 )
             }
         };
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(timeouts.connect())
-            .timeout(timeouts.request())
-            .build()
-            .map_err(|_| StorageError::Http)?;
         Ok(Self {
             client,
             base_url: base_url.trim_end_matches('/').to_string(),
@@ -432,6 +577,7 @@ impl DpopSession {
             state: Mutex::new(SessionV2::ActiveDpop {
                 access_token: access,
                 refresh_token: refresh,
+                issuer,
                 token_endpoint,
                 dpop_key,
                 as_nonce,
@@ -722,15 +868,27 @@ impl DpopSession {
             return Ok(());
         }
 
-        let token_endpoint = {
+        let (issuer, token_endpoint) = {
             let state = self.state.lock().await;
             match &*state {
-                SessionV2::ActiveDpop { token_endpoint, .. } => token_endpoint.clone(),
+                SessionV2::ActiveDpop {
+                    issuer,
+                    token_endpoint,
+                    ..
+                } => (issuer.clone(), token_endpoint.clone()),
                 _ => return Err(StorageError::Auth),
             }
         };
         let url = Url::parse(&token_endpoint)
             .map_err(|_| StorageError::Config("invalid token endpoint"))?;
+        let issuer_url = Url::parse(&issuer)
+            .map_err(|_| StorageError::Config("invalid authorization server issuer"))?;
+        if url.origin() != issuer_url.origin() {
+            self.mark_dead().await;
+            return Err(StorageError::Config(
+                "token endpoint is not bound to the authorization server issuer",
+            ));
+        }
         let mut nonce_retried = false;
         loop {
             let (refresh, proof) = {
@@ -812,6 +970,21 @@ impl DpopSession {
             }
         };
         let tokens = tokens.into_values();
+        let issuer = {
+            let state = self.state.lock().await;
+            match &*state {
+                SessionV2::ActiveDpop { issuer, .. } => issuer.clone(),
+                _ => return Err(StorageError::Auth),
+            }
+        };
+        if tokens
+            .iss
+            .as_deref()
+            .is_some_and(|iss| !issuer_matches(&issuer, iss))
+        {
+            self.mark_dead().await;
+            return Err(StorageError::Auth);
+        }
         if tokens.access_token.is_empty()
             || !tokens.token_type.eq_ignore_ascii_case("DPoP")
             || tokens.sub.as_str() != self.expected_did.as_str()
@@ -853,7 +1026,7 @@ struct DpopReply {
 /// The caller supplies the authorization code that the browser leg would have
 /// delivered. `Debug` redacts the code.
 pub struct OAuthLoginConfig {
-    auth_server_url: String,
+    issuer: String,
     client_id: String,
     redirect_uri: String,
     authorization_code: Zeroizing<String>,
@@ -865,20 +1038,24 @@ pub struct OAuthLoginConfig {
 impl OAuthLoginConfig {
     /// Creates a login configuration.
     ///
+    /// `issuer` is the pinned authorization-server issuer base URL. The login
+    /// helper fetches its metadata once and derives the PAR and token endpoints
+    /// from that document.
+    ///
     /// # Errors
     ///
-    /// Returns [`StorageError::Config`] for an invalid auth-server URL, an
-    /// empty client ID, redirect URI, code, DID, or space scope, or
+    /// Returns [`StorageError::Config`] for an invalid issuer URL, an empty
+    /// client ID, redirect URI, code, DID, or space scope, or
     /// [`StorageError::InvalidPath`] for a malformed DID.
     pub fn new(
-        auth_server_url: &str,
+        issuer: &str,
         client_id: &str,
         redirect_uri: &str,
         authorization_code: impl Into<String>,
         expected_did: &str,
         space_scope: impl Into<String>,
     ) -> Result<Self, StorageError> {
-        validate_base_url(auth_server_url)?;
+        validate_base_url(issuer)?;
         validate_repository_did(expected_did)?;
         let space_scope: String = space_scope.into();
         if client_id.is_empty()
@@ -890,7 +1067,7 @@ impl OAuthLoginConfig {
             return Err(StorageError::Config("invalid OAuth login configuration"));
         }
         let config = Self {
-            auth_server_url: auth_server_url.trim_end_matches('/').to_string(),
+            issuer: issuer.trim_end_matches('/').to_string(),
             client_id: client_id.to_string(),
             redirect_uri: redirect_uri.to_string(),
             authorization_code: Zeroizing::new(authorization_code.into()),
@@ -916,7 +1093,7 @@ impl fmt::Debug for OAuthLoginConfig {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("OAuthLoginConfig")
-            .field("auth_server_url", &self.auth_server_url)
+            .field("issuer", &self.issuer)
             .field("client_id", &self.client_id)
             .field("redirect_uri", &self.redirect_uri)
             .field("authorization_code", &"[redacted]")
@@ -927,17 +1104,20 @@ impl fmt::Debug for OAuthLoginConfig {
     }
 }
 
-/// Runs the test-helper OAuth flow: `/oauth/par` with PKCE `S256`, then
-/// `/oauth/token` with `authorization_code` and the code verifier.
+/// Runs the test-helper OAuth flow: fetches authorization-server metadata at
+/// `issuer`, then `/oauth/par` with PKCE `S256` and `/oauth/token` with
+/// `authorization_code` and the code verifier.
 ///
 /// Both requests carry a DPoP proof. The requested scopes are `space_scope`
 /// followed by the standalone `blob:application/octet-stream` scope. The token
-/// response must have `token_type` `DPoP` and `sub` equal to the expected DID.
+/// response must have `token_type` `DPoP`, `sub` equal to the expected DID, and
+/// an optional `iss` equal to the pinned issuer.
 ///
 /// # Errors
 ///
-/// Returns [`StorageError::Config`] for invalid URLs, [`StorageError::Auth`]
-/// for a missing `DPoP-Nonce`, a wrong `sub`, or a non-DPoP token type, and
+/// Returns [`StorageError::Config`] for invalid URLs or metadata that does not
+/// bind its issuer and endpoints, [`StorageError::Auth`] for a missing
+/// `DPoP-Nonce`, a wrong `sub` or `iss`, or a non-DPoP token type, and
 /// XRPC/transport errors otherwise.
 pub async fn oauth_login(
     config: OAuthLoginConfig,
@@ -949,10 +1129,14 @@ pub async fn oauth_login(
         .timeout(config.timeouts.request())
         .build()
         .map_err(|_| StorageError::Http)?;
-    let par_url = Url::parse(&format!("{}{PAR_PATH}", config.auth_server_url))
-        .map_err(|_| StorageError::Config("invalid authorization server URL"))?;
-    let token_url = Url::parse(&format!("{}{TOKEN_PATH}", config.auth_server_url))
-        .map_err(|_| StorageError::Config("invalid authorization server URL"))?;
+    let metadata =
+        discover_authorization_server(&client, &config.issuer, AS_METADATA_LIMIT_BYTES).await?;
+    let par_url = metadata
+        .pushed_authorization_request_endpoint
+        .ok_or(StorageError::Config(
+            "authorization server metadata has no PAR endpoint",
+        ))?;
+    let token_url = metadata.token_endpoint;
 
     let verifier = Zeroizing::new(random_b64url(32)?);
     let challenge = BASE64URL_NOPAD.encode(&Sha256::digest(verifier.as_bytes()));
@@ -1005,6 +1189,10 @@ pub async fn oauth_login(
     if tokens.access_token.is_empty()
         || !tokens.token_type.eq_ignore_ascii_case("DPoP")
         || tokens.sub.as_str() != config.expected_did.as_str()
+        || tokens
+            .iss
+            .as_deref()
+            .is_some_and(|iss| !issuer_matches(&config.issuer, iss))
     {
         return Err(StorageError::Auth);
     }
@@ -1013,6 +1201,7 @@ pub async fn oauth_login(
         return Err(StorageError::Auth);
     }
     Ok(PdsAuth::OAuthDpop {
+        issuer: config.issuer,
         client_id: config.client_id,
         token_endpoint: token_url.to_string(),
         dpop_key,
@@ -1100,6 +1289,8 @@ pub struct TokenResponse {
     refresh_token: Option<SecretJsonString>,
     token_type: SecretJsonString,
     sub: SecretJsonString,
+    #[serde(default)]
+    iss: Option<SecretJsonString>,
 }
 
 struct SecretJsonString(Zeroizing<String>);
@@ -1118,6 +1309,7 @@ struct TokenValues {
     refresh_token: Option<Zeroizing<String>>,
     token_type: Zeroizing<String>,
     sub: Zeroizing<String>,
+    iss: Option<Zeroizing<String>>,
 }
 
 impl TokenResponse {
@@ -1127,6 +1319,7 @@ impl TokenResponse {
             refresh_token: self.refresh_token.map(|value| value.0),
             token_type: self.token_type.0,
             sub: self.sub.0,
+            iss: self.iss.map(|value| value.0),
         }
     }
 }

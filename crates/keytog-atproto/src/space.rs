@@ -596,7 +596,8 @@ impl SpacePdsAdapter {
             config.auth,
             config.limits,
             config.timeouts,
-        )?;
+        )
+        .await?;
         let credential_client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(config.timeouts.connect())
