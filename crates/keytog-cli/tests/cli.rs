@@ -3771,3 +3771,70 @@ fn space_oauth_requires_an_explicit_authority_endpoint() {
     assert_eq!(code(&output), 1, "{}", stderr(&output));
     assert!(stderr(&output).contains("--space-authority"));
 }
+
+#[test]
+fn backup_dry_run_matches_the_real_destination_preflight() {
+    let dir = TestDir::new();
+    let (vault, signer) = init(&dir);
+    let empty = dir.path().join("empty-destination");
+    fs::create_dir_all(&empty).expect("empty destination");
+    let manifest = dir.path().join("empty.manifest.json");
+    let before = snapshot(dir.path());
+
+    let dry = run(
+        &vault,
+        &signer,
+        &[
+            "--dry-run",
+            "backup",
+            "create",
+            "--dest",
+            empty.to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&dry), 5, "{}", stderr(&dry));
+    assert!(stderr(&dry).contains("not a completed generation for this backup"));
+    assert_eq!(snapshot(dir.path()), before);
+    assert_eq!(fs::read_dir(&empty).expect("empty dir").count(), 0);
+    assert!(!dir.path().join(".keytog-generation.lock").exists());
+    assert!(staging_entries(dir.path()).is_empty());
+
+    let real = run(
+        &vault,
+        &signer,
+        &[
+            "backup",
+            "create",
+            "--dest",
+            empty.to_str().expect("path"),
+            "--manifest",
+            manifest.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&real), 5, "{}", stderr(&real));
+    assert!(stderr(&real).contains("not a completed generation for this backup"));
+    assert_eq!(fs::read_dir(&empty).expect("empty dir").count(), 0);
+    assert!(!manifest.exists());
+
+    let completed = dir.path().join("completed");
+    let completed_manifest = dir.path().join("completed.manifest.json");
+    backup_create(&vault, &signer, &completed, &completed_manifest);
+    let before = snapshot(dir.path());
+    let dry = run(
+        &vault,
+        &signer,
+        &[
+            "--dry-run",
+            "backup",
+            "create",
+            "--dest",
+            completed.to_str().expect("path"),
+            "--manifest",
+            completed_manifest.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code(&dry), 0, "{}", stderr(&dry));
+    assert_eq!(snapshot(dir.path()), before);
+}

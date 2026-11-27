@@ -124,7 +124,30 @@ async fn create(
     let manifest =
         plan_backup_with_chain(&session.adapter, &transfer, &limits, &keep_chain).await?;
     if dry_run {
-        ensure_empty_destination(&args.dest)?;
+        // Match the real path without creating the generation lock or any
+        // staging/output files: only an absent destination or a completed
+        // generation that verifies against this manifest is acceptable.
+        match destination_state(&args.dest)? {
+            DestinationState::Absent => {}
+            DestinationState::Directory => {
+                let dest = LocalReplicaAdapter::open_read_only(
+                    &args.dest,
+                    &session.config.repository_did,
+                    &session.config.vault_id,
+                )
+                .await
+                .map_err(|_| {
+                    CliError::conflict("destination is not a completed generation for this backup")
+                })?;
+                verify_backup(&dest, &manifest, &transfer, &limits)
+                    .await
+                    .map_err(|_| {
+                        CliError::conflict(
+                            "destination is not a completed generation for this backup",
+                        )
+                    })?;
+            }
+        }
         return print_json(&BackupReport {
             records: manifest.records.len(),
             blobs: manifest.blobs.len(),

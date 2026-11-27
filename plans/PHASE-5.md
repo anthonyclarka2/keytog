@@ -341,8 +341,9 @@ pub async fn replicas_match<A: StorageAdapter, B: StorageAdapter>(
 until a new one is complete and durable. Stage records, blobs and the
 inventory as one generation under an owner-only random `.keytog-staging-<nonce>`
 sibling with an owner-only marker binding the operation, vault, canonical
-target, and nonce. Validate the staged replica and evidence, flush files and
-required directories, then activate with one atomic directory rename and
+target, and nonce. Validate the staged replica and evidence, flush every staged
+directory bottom-up (children before parents, root last) and the required
+files, then activate with one atomic directory rename and
 publish the manifest/evidence by no-clobber hard links. Flush required
 directories and propagate durability errors. A returned report is evidence of
 the transition. Failure removes only marker-matched staging; an unclaimed

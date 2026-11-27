@@ -245,9 +245,11 @@ chunked authenticated containers).
   generation in an owner-only random sibling `.keytog-staging-<nonce>` carrying
   an owner-only `.keytog-staging.json` marker with the operation, vault ID,
   canonical target, and nonce. Records, blobs, manifest bytes, and evidence are
-  validated and fsynced before one atomic directory rename activates the
+  validated, then every staged directory is fsynced bottom-up (children before
+  parents, root last) before one atomic directory rename activates the
   generation. A parent-scoped `.keytog-generation.lock` serializes generation
-  changes. Failure removes only marker-matched staging; an unclaimed staging
+  changes. Dry-run backup uses the same read-only destination preflight but
+  takes no lock and creates nothing. Failure removes only marker-matched staging; an unclaimed staging
   path blocks activation with `conflict`. An existing final generation is
   accepted only when it verifies against the intended manifest; missing
   manifest/evidence files are then republished idempotently without rewriting
