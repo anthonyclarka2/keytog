@@ -539,6 +539,8 @@ fn t7_backup_inventory_is_complete_and_the_consequence_is_truthful() {
         &[
             "backup",
             "verify",
+            "--replica",
+            backup.to_str().expect("path"),
             "--manifest",
             manifest.to_str().expect("path"),
         ],

@@ -127,13 +127,13 @@ async fn create(
 async fn verify(session: &VaultSession, args: &BackupVerifyArgs) -> Result<(), CliError> {
     let manifest = read_manifest(&args.manifest)?;
     let transfer = transfer_context(session, true, true);
-    verify_backup(
-        &session.adapter,
-        &manifest,
-        &transfer,
-        &BackupLimits::DEFAULT,
+    let replica = LocalReplicaAdapter::open_read_only(
+        &args.replica,
+        &session.config.repository_did,
+        &session.config.vault_id,
     )
     .await?;
+    verify_backup(&replica, &manifest, &transfer, &BackupLimits::DEFAULT).await?;
     print_json(&serde_json::json!({
         "verified": true,
         "records": manifest.records.len(),
