@@ -14,6 +14,7 @@ mod doctor;
 mod enroll;
 mod error;
 mod generation;
+mod health;
 mod keep_cmd;
 mod keyring;
 mod session;

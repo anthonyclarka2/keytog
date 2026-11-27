@@ -203,6 +203,14 @@ bounty.
   `rollbackChecked` only when the restored signed heads and index CID equal the
   CIDs pinned by the backup manifest. That is generation equivalence, not an
   external freshness witness.
+- Verified backup and drill results are recorded in an owner-only, vault-bound
+  `<vault>.health.json` sidecar with an atomic replacement. It contains public
+  paths, CIDs, counts, timestamps, and missing-blob results only. `doctor` and
+  `status` print an explicit `ok`/`failed`/`absent` state and exit `verification`
+  when a zone, recorded generation, or drill fails. The sidecar is local
+  evidence, not an external witness: an attacker with owner-file access can
+  roll it back or replace it, and it does not prove that the recorded backup
+  replica still exists.
 - `sync_replica` copies missing paths and refuses a conflicting non-singleton
   rewrite; it never infers deletion from absence. Same-rkey Castle/Keep item
   rewrites are accepted only when the source zone head is newer than the

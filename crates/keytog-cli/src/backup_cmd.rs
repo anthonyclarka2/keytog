@@ -19,6 +19,7 @@ use crate::cli::{
 use crate::commands::{consequence, print_json, require_typed_confirmation};
 use crate::error::CliError;
 use crate::generation::{GenerationLock, StagedGeneration};
+use crate::health::HealthRecord;
 use crate::session::VaultSession;
 use crate::temp_owned::OwnedTempDir;
 use crate::vault::StagedFile;
@@ -87,26 +88,28 @@ struct EvidenceVersion {
 }
 
 /// A parsed manifest plus the CID of the exact manifest file bytes.
-struct ParsedManifest {
-    manifest: BackupManifest,
-    cid: String,
+pub(crate) struct ParsedManifest {
+    pub(crate) manifest: BackupManifest,
+    pub(crate) cid: String,
 }
 
 pub async fn backup(
     session: &VaultSession,
     command: BackupCommand,
+    vault_path: &Path,
     dry_run: bool,
     _yes: bool,
 ) -> Result<(), CliError> {
     match command {
-        BackupCommand::Create(args) => create(session, &args, dry_run).await,
-        BackupCommand::Verify(args) => verify(session, &args).await,
+        BackupCommand::Create(args) => create(session, &args, vault_path, dry_run).await,
+        BackupCommand::Verify(args) => verify(session, &args, vault_path, dry_run).await,
     }
 }
 
 async fn create(
     session: &VaultSession,
     args: &BackupCreateArgs,
+    vault_path: &Path,
     dry_run: bool,
 ) -> Result<(), CliError> {
     consequence(
@@ -155,7 +158,7 @@ async fn create(
         });
     }
     let _lock = GenerationLock::acquire(&args.dest)?;
-    let published = match destination_state(&args.dest)? {
+    let (published, manifest_cid) = match destination_state(&args.dest)? {
         DestinationState::Absent => {
             let staged = StagedGeneration::prepare(&args.dest, "backup", &session.config.vault_id)?;
             let dest = LocalReplicaAdapter::open(
@@ -195,7 +198,7 @@ async fn create(
             staged.activate()?;
             publish_metadata(staged_manifest)?;
             publish_metadata(staged_evidence)?;
-            published
+            (published, manifest_cid)
         }
         DestinationState::Directory => {
             let dest = LocalReplicaAdapter::open_read_only(
@@ -239,9 +242,18 @@ async fn create(
                     EVIDENCE_LIMIT,
                 )?)?;
             }
-            manifest
+            (manifest, manifest_cid)
         }
     };
+    HealthRecord::record_backup(
+        vault_path,
+        &session.config.vault_id,
+        &args.manifest,
+        &manifest_cid,
+        published.records.len(),
+        published.blobs.len(),
+        Vec::new(),
+    )?;
     print_json(&BackupReport {
         records: published.records.len(),
         blobs: published.blobs.len(),
@@ -250,7 +262,12 @@ async fn create(
     })
 }
 
-async fn verify(session: &VaultSession, args: &BackupVerifyArgs) -> Result<(), CliError> {
+async fn verify(
+    session: &VaultSession,
+    args: &BackupVerifyArgs,
+    vault_path: &Path,
+    dry_run: bool,
+) -> Result<(), CliError> {
     let manifest = read_manifest(&args.manifest)?;
     let transfer = transfer_context(session, true, true);
     let replica = LocalReplicaAdapter::open_read_only(
@@ -266,6 +283,17 @@ async fn verify(session: &VaultSession, args: &BackupVerifyArgs) -> Result<(), C
         &BackupLimits::DEFAULT,
     )
     .await?;
+    if !dry_run {
+        HealthRecord::record_backup(
+            vault_path,
+            &session.config.vault_id,
+            &args.manifest,
+            &manifest.cid,
+            manifest.manifest.records.len(),
+            manifest.manifest.blobs.len(),
+            Vec::new(),
+        )?;
+    }
     print_json(&serde_json::json!({
         "verified": true,
         "records": manifest.manifest.records.len(),
@@ -282,11 +310,12 @@ pub async fn restore(
     dest: Option<PathBuf>,
     evidence: Option<PathBuf>,
     confirm: Option<String>,
+    vault_path: &Path,
     dry_run: bool,
     _yes: bool,
 ) -> Result<(), CliError> {
     match action {
-        Some(RestoreAction::Drill(args)) => drill(session, &args, dry_run).await,
+        Some(RestoreAction::Drill(args)) => drill(session, &args, vault_path, dry_run).await,
         None => {
             let manifest = manifest.ok_or_else(|| CliError::usage("--manifest is required"))?;
             let dest = dest.ok_or_else(|| CliError::usage("--dest is required"))?;
@@ -332,6 +361,7 @@ pub async fn restore(
 async fn drill(
     session: &VaultSession,
     args: &RestoreDrillArgs,
+    vault_path: &Path,
     dry_run: bool,
 ) -> Result<(), CliError> {
     consequence("The drill leaves the source intact and restores into a fresh destination.");
@@ -355,7 +385,16 @@ async fn drill(
         &evidence,
         dry_run,
     )
-    .await
+    .await?;
+    if !dry_run {
+        HealthRecord::record_restore_drill(
+            vault_path,
+            &session.config.vault_id,
+            &args.manifest,
+            &manifest.cid,
+        )?;
+    }
+    Ok(())
 }
 
 async fn run_restore<A: StorageAdapter>(
@@ -607,7 +646,7 @@ fn transfer_context(
     }
 }
 
-fn read_manifest(path: &Path) -> Result<ParsedManifest, CliError> {
+pub(crate) fn read_manifest(path: &Path) -> Result<ParsedManifest, CliError> {
     let bytes = crate::vault::read_owner_only_bounded(
         path,
         "backup manifest",
