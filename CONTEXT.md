@@ -889,17 +889,22 @@ person identified by an ATProto handle. Several accounts can share one physical
 device. Enrollment is one access check for the selected account.
 
 For the next roadmap, Castle entry requires account verification by the Keep
-owner or an authorized verifier and a Castle permission key issued to that
-account. The key explicitly includes Town entry. Loss of Town entry revokes
-Castle access. Public Town reading stays open. Ordinary Keep entry requires
-active Castle access and independent Keep checks. D3 governs current wrapping.
+owner or a delegated principal and a Castle key issued to that account.
+The delegated principal role combines verification and key issuance. Each
+Castle key explicitly includes Town entry. Revoking Town entry ends access
+to protected Town and Castle items even with a retained credential. The
+status of today's anonymously readable Town feed is an open product decision.
+Ordinary Keep entry requires active Castle access and independent Keep
+checks. D3 governs current wrapping.
 
-The principal is the Keep owner and has full administrative authority. A
-different account can become principal. Possession of any three valid shares
-from the five-share set unlocks every principal function independently of any
-account. Recovery itself leaves prior Castle revocations in place. The
-[planning document](plans/UI-AND-TESTING-ROADMAP-PLANNING.md) tracks the
-remaining decisions on issuance, revocation enforcement and succession.
+Direct handover adds the successor as a full principal alongside the previous
+owner. The successor explicitly revokes the previous owner's account to end
+the overlap. Any three valid shares from the current five-share set unlock
+all principal functions independently of an account. Recovery itself leaves
+prior Castle revocations in place. The old recovery set can be revoked only
+after the replacement shares have been issued and verified to work.
+The [planning document](plans/UI-AND-TESTING-ROADMAP-PLANNING.md) records
+the remaining design questions and the limits of revocation for retained data.
 These are requirements for future implementation.
 
 ## Near-term sequence

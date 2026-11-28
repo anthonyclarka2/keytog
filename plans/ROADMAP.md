@@ -145,7 +145,8 @@ membership blocks ordinary Keep entry. Keep offers a separate recovery route
 using three of five shares. Possession of the quorum unlocks every principal
 function independently of an account. Recovery itself leaves River's Castle
 membership revoked. The [next roadmap planning document](UI-AND-TESTING-ROADMAP-PLANNING.md)
-defines Castle admission, loss of Town entry, and the transferable owner role.
+defines delegated Castle admission, overlapping principals during handover,
+and verification of replacement shares before retiring a recovery set.
 
 This milestone covers SVG prototypes. Enforcing the Castle prerequisite across
 clients and binding displayed handles to verified member identities are future

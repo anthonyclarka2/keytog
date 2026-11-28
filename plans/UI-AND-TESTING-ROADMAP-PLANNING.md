@@ -12,7 +12,7 @@ implemented across clients.
 
 ## 1. Encryption and access
 
-“To enter the Castle, I must pass through Town.” Town has a public audience,
+“To enter the Castle, I must pass through Town.” The existing Town feed has a public audience,
 Castle is for invited family and friends, and Keep is private to the principal.
 Ordinary access proceeds inward. Administrative authority flows outward. The
 two directions answer different questions. Being able to read a Castle item,
@@ -22,10 +22,10 @@ for example, does not authorize its reader to admit someone else.
 
 | Situation | Required outcome |
 | --- | --- |
-| Someone reads a signed public Town entry | Public reading remains available without enrollment. Town entry permission matters for admission to Castle. |
-| A friend enters Castle | The Keep owner or a delegate with verification permission must have verified that account. The account must also have been issued a valid Castle access permission key. Either condition alone is insufficient. |
+| Someone reads a signed public Town entry | Today this works anonymously. Whether the new rule also makes these entries private needs an owner decision. |
+| A friend enters Castle | The Keep owner or a delegated principal must have verified that account. The account must also have been issued a valid Castle access permission key. Either condition alone is insufficient. |
 | A Castle key is issued | Its permission explicitly includes Town entry. Losing Town entry invalidates Castle access, including entry with a previously issued Castle key. A narrower item grant still limits readership. |
-| An account acts as principal | The principal is the Keep owner, with full administrative authority. Another account can become principal. Ordinary entry follows the outer-zone checks and the independent Keep checks. |
+| An account acts as principal | The principal is the Keep owner, with full administrative authority. A direct handover adds a second principal. Both accounts remain principals until the new principal revokes the previous one. Ordinary entry follows the outer-zone checks and the independent Keep checks. |
 | Someone presents recovery shares | Possession of any three distinct valid shares from the same five-share set unlocks all principal functions, even without an account or active Castle membership. Two shares are insufficient. |
 
 A quorum holder can exercise administrative powers, including managing access.
@@ -34,23 +34,39 @@ revocations intact. An explicit administrative grant after recovery is a
 separate action. D3 remains the current key-wrapping decision. The new access
 rules specify who may enter each zone and leave the wire design open.
 
-### Questions that affect the encryption design
+A delegated principal can both verify an account and issue its Castle key.
+Keep ownership and succession are separate from this admission role.
+Once Town entry is revoked, even a retained Castle credential must give no
+access to protected content in either zone, including existing items served
+by the live system. The encryption design must account for historical copies:
+someone who already has plaintext, or both ciphertext and the material needed
+to decrypt it, can still read that copy offline.
 
-1. After Town access is revoked, must the old Castle key also be unable to
-   decrypt **new** Castle items outside keytog? Specify when revocation takes
-   effect for an offline device. Previously delivered plaintext can be retained.
-2. Does permission to verify an account also allow the delegate to issue its
-   Castle key, or can the owner delegate verification and issuance separately?
-   Identify the signer and the membership evidence a reader needs. The draft
-   places Castle permission records in Keep and delegates Town administration
-   outward through Castle. Today's offline Town Authority Key signs Castle
-   membership changes.
-3. Who may appoint a successor principal: the current owner, a three-share
-   quorum, or either? At handover, specify when the former owner's authority
-   ends and whether the existing shares remain valid or must be replaced.
-4. Choose how existing vaults, backups, devices and narrower item grants cross
-   the boundary. Specify supported reads, migration or explicit refusal, and
-   what happens after an interrupted migration.
+A direct handover and a recovery-set replacement are separate operations.
+Keep the old recovery set active until the replacement has been issued and
+verified to work. Only then may a principal retire the old set. After the
+switch, only the new set can recover current principal authority. Account
+revocation alone cannot retire a recovery quorum.
+
+### Remaining design questions
+
+1. Should Town keep an anonymously readable public feed alongside protected
+   Town content, or should all future Town content require entry?
+2. Define freshness for offline readers and the treatment of existing items,
+   backups and item grants. The current epoch rotation preserves historical
+   ciphertext. Identify which material must change for a copied credential to
+   be useless against every item still served by the system.
+3. Define evidence that a replacement set works. Proposed minimum: recover
+   from three distinct **issued** shares against the intended vault and pending
+   generation, independently of the issuing device's existing authority.
+   Decide whether all five holders must also confirm receipt. Define how an
+   interrupted verification resumes and how concurrent replacements are ordered.
+4. Specify the private Castle permission records and member-verifiable proofs,
+   how verification and issuance are signed under today's offline Town Authority
+   Key, and how existing vaults migrate or report an unsupported version.
+
+Use the [red-team scenarios](ACCESS-RED-TEAM.md) as acceptance criteria for
+the encryption handoff and as shared cases for the lab and both interfaces.
 
 ### Implementation and handoff
 
