@@ -7,13 +7,13 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/cli-fixture.sh"
 new_vault did:plc:abcdefghijklmnopqrstuvwx https://example.invalid
 
 jq -cn '{"$type":"dev.keytog.note","text":"lab-public-town"}' >"$fixture/town.json"
-cli town publish --payload-file "$fixture/town.json" >/dev/null
+cli town publish --zone town --payload-file "$fixture/town.json" >/dev/null
 cli town verify | jq -e '.entryCount == 1' >/dev/null
 cli town list | jq -e '.. | strings | select(. == "lab-public-town")' >/dev/null
 
 for zone in castle keep; do
     canary="keytog-lab-private-${zone}-7cf7c653"
-    jq -cj --arg text "$canary" '{"$type":"dev.keytog.note",$text}' >"$fixture/$zone.json"
+    jq -cnj --arg text "$canary" '{"$type":"dev.keytog.note",$text}' >"$fixture/$zone.json"
     extra=()
     if [[ $zone == castle ]]; then
         extra=(--whole-castle)
@@ -24,12 +24,16 @@ for zone in castle keep; do
     cli "$zone" read --rkey "$rkey" --output "$fixture/$zone-out.json" >/dev/null
     cmp "$fixture/$zone.json" "$fixture/$zone-out.json"
 
-    if grep -aRFq -- "$canary" "$fixture/replica"; then
-        fail "$zone plaintext appeared in replica files."
-    elif [[ $? != 1 ]]; then
-        fail "Could not scan replica files for $zone plaintext."
-    fi
+    grep_status=0
+    grep -aRFq -- "$canary" "$fixture/replica" || grep_status=$?
+    case "$grep_status" in
+        0) fail "$zone plaintext appeared in replica files." ;;
+        1) ;;
+        *) fail "Could not scan replica files for $zone plaintext." ;;
+    esac
     expect_exit 7 "$zone" read --rkey aaaaaaaaaaaaaaaaaaaaaaaaaa --output "$fixture/missing.json"
     [[ ! -e $fixture/missing.json ]] || fail "$zone wrote an output for a missing record."
     printf '%s encrypted write/read and missing-record checks passed.\n' "$zone"
 done
+cli doctor >/dev/null
+cli status >/dev/null

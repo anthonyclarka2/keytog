@@ -13,9 +13,9 @@ new_vault() {
     [[ -x $keytog ]] || fail 'Build keytog or set KEYTOG_BIN to the executable.'
     command -v jq >/dev/null || fail 'Missing command: jq'
     fixture=$(mktemp -d)
-    trap 'rm -rf -- "$fixture"' EXIT
+    trap 'rm -rf -- "${fixture:-}"' EXIT
     fixture=$(cd -- "$fixture" && pwd -P)
-    cli vault init --repository-did "$did" --pds-url "$pds" \
+    cli vault init --allow-placeholder-namespace --repository-did "$did" --pds-url "$pds" \
         --replica-path "$fixture/replica" --share-dir "$fixture/shares" \
         --holder alpha --holder bravo --holder charlie --holder delta --holder echo >/dev/null
 }
