@@ -5,7 +5,7 @@
 - **Review base:** `0f133ff`, the code state the plan was checked against.
 - **Phase 2 code:** `1ee12c9..8786fd1`.
 - **Phase 3 code:** `ef489e2..c1c6b1b`.
-- **Report:** `plans/REVIEW-2026-11-08-PHASE-2-3.md`. The review writes and commits it.
+- **Report:** `plans/archive/REVIEW-2026-11-08-PHASE-2-3.md`. The review writes and commits it.
 
 This file is the plan only. Results go in the report. Edit this file only to correct the plan.
 
@@ -25,7 +25,7 @@ The review proves and records defects. It does not fix them.
 
 | Topic | Decision |
 |---|---|
-| Report | `plans/REVIEW-2026-11-08-PHASE-2-3.md`, committed after the review. |
+| Report | `plans/archive/REVIEW-2026-11-08-PHASE-2-3.md`, committed after the review. |
 | Proof standard | Every finding that claims a defect gets a probe that decides it. |
 | Nits | Recorded without probes. |
 | Probes | Throwaway worktrees under `.worktrees/`. Never committed. |
@@ -42,7 +42,7 @@ The review proves and records defects. It does not fix them.
 | `keytog-core` | `src/town/*`, `attest.rs` | `src/castle/*`, `wire.rs` (BlobRef move), `wrap.rs`, `container.rs`, `keys.rs` |
 | `keytog-atproto` | `storage.rs`, `local.rs`, `pds.rs`, `mime.rs`, `anchor_store.rs`, `town_repo.rs`, `hostile.rs` | `castle_repo.rs`, `castle_checkpoint.rs`, `castle_session.rs`, `mime.rs`, `hostile.rs` |
 | Tests | `keytog-core/tests/town.rs`; `keytog-atproto/tests/{pds,town_repo,live_pds}.rs` | `keytog-core/tests/castle*.rs`; `keytog-atproto/tests/castle_*.rs`; `live_pds.rs` |
-| Specs | `plans/PHASE-2.md`, `plans/PHASE-2-SPLIT.md` | `plans/PHASE-3.md`, `plans/PHASE-3-SPLIT.md` |
+| Specs | `plans/archive/PHASE-2.md`, `plans/archive/PHASE-2-SPLIT.md` | `plans/archive/PHASE-3.md`, `plans/archive/PHASE-3-SPLIT.md` |
 
 Phase 1 code is out of scope except the shared primitives Phase 3 changed. Keep and the CLI are out of scope.
 
@@ -137,13 +137,13 @@ A lead is a hypothesis from reading the cited code. Reviewers and the main agent
 
 L20 items:
 
-- `plans/PHASE-2-SPLIT.md` lists `apply_writes` as the only `StorageAdapter` write. The code adds `repo_revision`, `apply_writes_at`, and `StoreRevision`. None of the four phase docs or `CONTEXT.md` records the change. Grep confirms.
-- `plans/PHASE-2-SPLIT.md:47-48` lists a `repo_export` module. No such file exists; export lives in `pds.rs`.
-- `plans/PHASE-3-SPLIT.md:33-34` lists test files `castle_cadence.rs` and `castle_epoch_links.rs`. Neither exists.
-- `plans/PHASE-3-SPLIT.md:156-158` names `remove_member` and `remove_device`. The code and `PHASE-3.md:766` use `revoke_member` and `revoke_device`.
-- `plans/PHASE-3.md:703` names `CastleHead::rotate_epoch`. The code defines it on `VerifiedCastleHead` (`castle/rotation.rs:308`).
-- `plans/PHASE-3.md:703-705` says the white-box `re_sign` fixture is replaced once 3.A5 lands. `castle/envelope.rs:1062,1088` still use it.
-- `plans/ROADMAP.md:198-201` calls SM-16 "Partially fixed". `plans/STATE-MACHINES.md` marks SM-16 "Encoded". `CONTEXT.md:106-107` says SM-16 "remain".
+- `plans/archive/PHASE-2-SPLIT.md` lists `apply_writes` as the only `StorageAdapter` write. The code adds `repo_revision`, `apply_writes_at`, and `StoreRevision`. None of the four phase docs or `CONTEXT.md` records the change. Grep confirms.
+- `plans/archive/PHASE-2-SPLIT.md:47-48` lists a `repo_export` module. No such file exists; export lives in `pds.rs`.
+- `plans/archive/PHASE-3-SPLIT.md:33-34` lists test files `castle_cadence.rs` and `castle_epoch_links.rs`. Neither exists.
+- `plans/archive/PHASE-3-SPLIT.md:156-158` names `remove_member` and `remove_device`. The code and `PHASE-3.md:766` use `revoke_member` and `revoke_device`.
+- `plans/archive/PHASE-3.md:703` names `CastleHead::rotate_epoch`. The code defines it on `VerifiedCastleHead` (`castle/rotation.rs:308`).
+- `plans/archive/PHASE-3.md:703-705` says the white-box `re_sign` fixture is replaced once 3.A5 lands. `castle/envelope.rs:1062,1088` still use it.
+- `plans/archive/ROADMAP.md:198-201` calls SM-16 "Partially fixed". `plans/STATE-MACHINES.md` marks SM-16 "Encoded". `CONTEXT.md:106-107` says SM-16 "remain".
 - `SECURITY.md:86-87` lists "Castle/Keep sender authentication, fixed write cadence, and timing jitter" as a Phase 3 and 4 limitation. Phase 3 ships the Castle part. Keep stays in Phase 4. This matters for Phase 3 completion criterion 11.
 
 Lead-to-worktree assignment: see section 6.4.
@@ -154,7 +154,7 @@ Each reviewer loads the listed skills and reads every file it cites. Reviewer ou
 
 ### R1 Spec conformance
 
-Inputs: `plans/PHASE-2.md` (slices 2.B1 to 2.B5 and 2.A1 to 2.A6; the six attacks at lines 252 to 265; additional assertions at 267 to 298; completion at 622 to 660). `plans/PHASE-2-SPLIT.md`. `plans/PHASE-3.md` (wire shapes 93 to 321; AAD 323 to 361; core flows 382 to 510; freshness 511 to 568; cadence 569 to 622; slices 623 to 1035; completion 1036 to 1079; risks 1081 to 1128). `plans/PHASE-3-SPLIT.md`.
+Inputs: `plans/archive/PHASE-2.md` (slices 2.B1 to 2.B5 and 2.A1 to 2.A6; the six attacks at lines 252 to 265; additional assertions at 267 to 298; completion at 622 to 660). `plans/archive/PHASE-2-SPLIT.md`. `plans/archive/PHASE-3.md` (wire shapes 93 to 321; AAD 323 to 361; core flows 382 to 510; freshness 511 to 568; cadence 569 to 622; slices 623 to 1035; completion 1036 to 1079; risks 1081 to 1128). `plans/archive/PHASE-3-SPLIT.md`.
 
 Checks:
 
@@ -172,7 +172,7 @@ Skills: `atproto`, `code-review` (Spec axis), `review-cheat-sheet`, `review-accu
 
 ### R2 State and commit points
 
-Inputs: `plans/STATE-MACHINES.md`; `plans/REVIEW-2026-11-07-STATE-MACHINES.md`; `.agents/skills/state-machine-review/SKILL.md`; commits `2bbd1c3` and `4fbef3a`; the modules in section 1.
+Inputs: `plans/STATE-MACHINES.md`; `plans/archive/REVIEW-2026-11-07-STATE-MACHINES.md`; `.agents/skills/state-machine-review/SKILL.md`; commits `2bbd1c3` and `4fbef3a`; the modules in section 1.
 
 Checks:
 
@@ -320,7 +320,7 @@ Rules:
 
 ### 6.5 Phase D: report and commit
 
-- Write `plans/REVIEW-2026-11-08-PHASE-2-3.md` using the outline in section 9.
+- Write `plans/archive/REVIEW-2026-11-08-PHASE-2-3.md` using the outline in section 9.
 - Paste gate output with the exact command, the exit status, and the counts. Compare the test count with the 389 reported in commit `c1c6b1b`.
 - Commit the report alone. Follow the `using-git` skill: imperative subject, wrapped body, and the `Co-authored-by` trailer.
 - Registry and doc corrections go in a separate follow-up commit. This review does not edit them.
@@ -372,7 +372,7 @@ Deduplicate by root cause. For example, L1 and L2 may share a fix: the commit pa
 
 ## 9. Report outline
 
-`plans/REVIEW-2026-11-08-PHASE-2-3.md`:
+`plans/archive/REVIEW-2026-11-08-PHASE-2-3.md`:
 
 1. Verdict: one paragraph. Name the highest-impact confirmed issues and state whether the Phase 2 and Phase 3 claims hold.
 2. Scope and method: commit ranges, the six packages, probe counts, and what could not run (live PDS, Semgrep, similarity-rs, and any other missing tool).

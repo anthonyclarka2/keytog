@@ -180,7 +180,7 @@ Added: N-1 through N-6, and O-1.
 
 Cross-document: CONTEXT.md's recovery-shares row (line 114) said "Zeroizing the
 polynomial closes the last heap copy of split material." N-1 showed that was false
-for `split_with_rng`. The N-1 change corrected the row. `plans/ROADMAP.md`
+for `split_with_rng`. The N-1 change corrected the row. `plans/archive/ROADMAP.md`
 (code-quality backlog) matches this review.
 
 ## Detailed Findings
@@ -209,7 +209,7 @@ the break was direct: it violated AGENTS.md's rule to keep secret material in
 zeroizing types. Found by inspection; the freed-memory leak was not reproduced.
 
 The related backend problem was fixed for the vsss-rs polynomial in commit
-`1337657` (`plans/REVIEW-2026-11-04.md`, item 1). The polynomial itself is fine:
+`1337657` (`plans/archive/REVIEW-2026-11-04.md`, item 1). The polynomial itself is fine:
 `Polynomial::create` for `Vec` allocates exact size, and `fill` writes in place
 (`vsss-rs-6.0.1/src/polynomial.rs:119-122`, `:16-42`).
 

@@ -2,19 +2,19 @@
 
 **Status:** Complete 2026-11-03. Both parallel tracks merged: macOS nonce +
 container (PR #1) and Linux adversary inspector + `file-type` oracle (PR #2).
-The split contract is recorded in `plans/PHASE-1-SPLIT.md`.
+The split contract is recorded in `plans/archive/PHASE-1-SPLIT.md`.
 **Seam under test:** Seam 1 (`keytog-core::container` and `keytog-core::adversary`).
 
 ## Goal
 
-Implement the `tck-frame/v1` chunked authenticated container (§5 of `plans/RESEARCH-atproto-keybase.md`) so that any plaintext object is transformed into a bucketed sequence of **exact 1,048,576-byte (1 MiB) ciphertext blobs** with uniform random 24-byte nonce prefixes, 90-byte binary AAD binding, and encrypted header metadata (`true_plaintext_len`, `true_chunk_count`, `padded_chunk_count`).
+Implement the `tck-frame/v1` chunked authenticated container (§5 of `plans/archive/RESEARCH-atproto-keybase.md`) so that any plaintext object is transformed into a bucketed sequence of **exact 1,048,576-byte (1 MiB) ciphertext blobs** with uniform random 24-byte nonce prefixes, 90-byte binary AAD binding, and encrypted header metadata (`true_plaintext_len`, `true_chunk_count`, `padded_chunk_count`).
 
 ## Vertical Slices (Red → Green)
 
 1. **Slice 1.1 — Uniform Nonce Generator (`keytog-core::nonce`):** (corrected 2026-11-03)
    - **Test (Red):** Generate 10,000 nonces; assert every nonce is unique and that first-byte values above `0x1E` occur. The second check guards against a re-introduced first-byte sampler (SPEC P4).
    - **Implementation (Green):** 24 bytes from the OS CSPRNG, no rejection sampling.
-   - **Superseded:** the original slice rejection-sampled `nonce[0] in 0x01..=0x1E` and checked 24-byte nonces with `infer`. The sampler fingerprinted every blob, and a 24-byte input cannot show signatures at offsets 4 and 196 (BDAV). MIME handling moved to upload; see `plans/ROADMAP.md` Phase 2.
+   - **Superseded:** the original slice rejection-sampled `nonce[0] in 0x01..=0x1E` and checked 24-byte nonces with `infer`. The sampler fingerprinted every blob, and a 24-byte input cannot show signatures at offsets 4 and 196 (BDAV). MIME handling moved to upload; see `plans/archive/ROADMAP.md` Phase 2.
 2. **Slice 1.2 — Fixed 1 MiB Chunk Sealer & Opener (`keytog-core::container`):**
    - **Test (Red):** Round-trip plaintexts of `0 B`, `1 B`, `1,048,512 B` (exact 1-chunk boundary), `1,048,513 B` (2 chunks), and `5 MiB` (padded to 8 chunks):
      - Assert every emitted chunk is **exactly `1,048,576` bytes**.
@@ -102,7 +102,7 @@ BDAV rate is about 2^-16, so most samples show zero.
 Sniff rate without the sampler (2^22 uniform 300-byte samples): about 4.2 in
 10,000 blobs match some `file-type` signature. MP3 and AAC sync dominate, and
 MPEG-TS is about 0.3 in 10,000. Phase 2's upload gate is therefore blocking; see
-`plans/RESEARCH-atproto-keybase.md` Revision 2.1.
+`plans/archive/RESEARCH-atproto-keybase.md` Revision 2.1.
 
 Review fixes after the sampler change (2026-11-03):
 
@@ -134,7 +134,7 @@ Review fixes (2026-11-04):
 - `<scripts/file_type_oracle.mjs>` accepts `--fail-on-match` and its usage
   example reads full 1 MiB blobs, not nonces.
 - The per-blob inspector does not test object-level chunk-count buckets. Bucket
-  inference is defined in `plans/RESEARCH-atproto-keybase.md` §5.3.
+  inference is defined in `plans/archive/RESEARCH-atproto-keybase.md` §5.3.
 - `ObjectHeader`'s `Debug` redacts `true_plaintext_len`; `SealedObject` no
   longer exposes the header through a public getter.
 - `mime_label_leaks` was added to the non-exhaustive `InspectionReport`.

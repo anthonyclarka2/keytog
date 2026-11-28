@@ -1,12 +1,12 @@
 # Adversarial Plan Review: Phase 5 (`PHASE-5.md` and `PHASE-5-SPLIT.md`)
 
 **Date:** 2026-11-18
-**Scope:** `plans/PHASE-5.md`, `plans/PHASE-5-SPLIT.md`, `plans/STATE-MACHINES.md` (`SM-25`–`SM-30`), and cross-phase interactions with `28cc75b` (`crates/keytog-core`, `crates/keytog-atproto`, `crates/keytog-cli`, `Cargo.toml`, `deny.toml`), `plans/PHASE-4.md`, `plans/PHASE-6.md`, `plans/USER-MISTAKES.md`, and `plans/SPEC-atproto-town-castle-keep-v0.1.md`.
-**Status:** Resolved in `plans/PHASE-5.md`, `plans/PHASE-5-SPLIT.md`, `plans/STATE-MACHINES.md`, `plans/ROADMAP.md`, and `CONTEXT.md` on 2026-11-18. The [2026-11-22 integrity review](REVIEW-2026-11-22-PHASE-5-INTEGRITY.md) and current Phase 5 plan supersede the affected contracts below.
+**Scope:** `plans/archive/PHASE-5.md`, `plans/archive/PHASE-5-SPLIT.md`, `plans/STATE-MACHINES.md` (`SM-25`–`SM-30`), and cross-phase interactions with `28cc75b` (`crates/keytog-core`, `crates/keytog-atproto`, `crates/keytog-cli`, `Cargo.toml`, `deny.toml`), `plans/archive/PHASE-4.md`, `plans/archive/PHASE-6.md`, `plans/USER-MISTAKES.md`, and `plans/archive/SPEC-atproto-town-castle-keep-v0.1.md`.
+**Status:** Resolved in `plans/archive/PHASE-5.md`, `plans/archive/PHASE-5-SPLIT.md`, `plans/STATE-MACHINES.md`, `plans/archive/ROADMAP.md`, and `CONTEXT.md` on 2026-11-18. The [2026-11-22 integrity review](REVIEW-2026-11-22-PHASE-5-INTEGRITY.md) and current Phase 5 plan supersede the affected contracts below.
 
 ## 1. Verdict
 
-The original 2026-11-09 drafts of `plans/PHASE-5.md` and `plans/PHASE-5-SPLIT.md` contained sixteen critical, high, and medium defects across CAR signature and MST verification (`SM-29`), backup/restore/sync write ordering (`Rule B1`) and verification inputs (`SM-26`, `SM-27`), interprocess locking under `unsafe_code = "forbid"` (`SM-25`), cross-track file ownership collisions, `SpacePdsAdapter` XRPC semantics (`SM-28`), and CLI / `VaultConfig` / exit-code contracts (`SM-30`). All sixteen findings are resolved in the revised Phase 5 plan and split contracts.
+The original 2026-11-09 drafts of `plans/archive/PHASE-5.md` and `plans/archive/PHASE-5-SPLIT.md` contained sixteen critical, high, and medium defects across CAR signature and MST verification (`SM-29`), backup/restore/sync write ordering (`Rule B1`) and verification inputs (`SM-26`, `SM-27`), interprocess locking under `unsafe_code = "forbid"` (`SM-25`), cross-track file ownership collisions, `SpacePdsAdapter` XRPC semantics (`SM-28`), and CLI / `VaultConfig` / exit-code contracts (`SM-30`). All sixteen findings are resolved in the revised Phase 5 plan and split contracts.
 
 ## 2. Adversarial Findings and Implementation Requirements
 

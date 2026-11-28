@@ -233,5 +233,5 @@ ATProto identity, and the PDS sees the network address that made each request.
 - `docs/posture/production-readiness.md`
 - `docs/runbooks/lost-recovery-share.md`
 - `SECURITY.md`
-- `plans/PHASE-6.md`
+- `plans/archive/PHASE-6.md`
 - `plans/USER-MISTAKES.md` section J and section L

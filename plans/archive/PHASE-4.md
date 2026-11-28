@@ -9,7 +9,7 @@ executor).
 **State machines:** SM-19–SM-24 in `plans/STATE-MACHINES.md` (head, envelopes and
 epoch links, index, checkpoints, session cadence, and shred), incorporating the
 SM-37–SM-41 review lessons from Phase 3 and the findings in
-`plans/REVIEW-2026-11-18-PHASE-4-PLAN.md`.
+`plans/archive/REVIEW-2026-11-18-PHASE-4-PLAN.md`.
 
 ## UI prototype follow-up
 
@@ -40,7 +40,7 @@ contract:
    declare `literal:self`. They are not published in this phase.
 7. The ignored live check is the separate `live_pds_keep_smoke` test, which
    shares the existing dedicated-account and password-file preconditions.
-8. `plans/ROADMAP.md` status is updated by the phase-closer, not by this
+8. `plans/archive/ROADMAP.md` status is updated by the phase-closer, not by this
    implementation pass.
 
 ## Goal
@@ -79,7 +79,7 @@ note below).
 | Keep index & cadence | A singleton sealed `tck-frame/v1` object (`KIP1`), encrypted under a fresh random `ObjectDek` wrapped under `K_keep_e`. Not a header scan and not HKDF-derived. Its 16-byte `ObjectContext.object_id` is `b"keepidx1" \|\| index_seq.to_be_bytes()`. Every Keep session ends with 1 trailing `keepIndex` CAS write at `indexSeq + 1` under a fresh DEK (incorporating new `kitem`s if any were written, or re-sealing the existing entry list as a no-op if not). `KeepRepository` provides `append_item`, `delete_item`, `put_index`, `live_object_ids`, and `rebuild_index` (the crash-recovery path when a write stops between `kitem` and `keepIndex`). `MAX_KEEP_INDEX_ENTRIES` (13 443) is the exact capacity of a 1 MiB `KIP1` payload, and `KeepLoadLimits.max_objects` may not be configured below it. |
 | Crypto-shredding | Whole-Keep terminal library operation: `KeepShredPlan` (requiring `confirmed = true`) plus `KeepRepository::shred` (requiring `&CheckedKeepState<'_>` and `&mut KeepKeyring`) deletes all `kenvelope` records, all `keepEpochLink` records, and `keepIndex` for the vault under a head-pinned store-revision CAS, then re-reads every deleted rkey and the index singleton before zeroizing: an adapter that reports success but keeps a record yields `KeepError::DeleteNotApplied` with the keyring intact. The plan and the execution batch share `MAX_KEEP_SHRED_WRITES` (`2 * MAX_KEEP_SHRED_RECORDS + 1`), so a legitimate maximum inventory is not refused at the terminal operation. CLI typed confirmation is Phase 5. Shredding is irreversible by design. |
 | Epoch/key custody | `K_keep_e` lives only in device memory (`EpochKey` bound to `e`, rejecting all-zero bytes) and as wrapped ciphertext. Recovered `K_root` reconstructs `sk_recovery` for unwrapping only and is zeroized immediately; recovery never exposes `K_root` to the PDS. |
-| Work split | **Two tracks**: Track A core (`keytog-core`) and Track B storage/integration (`keytog-atproto`). See `plans/PHASE-4-SPLIT.md`. |
+| Work split | **Two tracks**: Track A core (`keytog-core`) and Track B storage/integration (`keytog-atproto`). See `plans/archive/PHASE-4-SPLIT.md`. |
 
 ## Scope
 

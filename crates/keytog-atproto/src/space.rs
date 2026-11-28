@@ -1812,7 +1812,7 @@ pub const SPACE_MATRIX_MAX_AGE_SECONDS: i64 = 30 * 24 * 60 * 60;
 
 /// PDS hosts that the matrix can treat as Public Beta Spaces hosts.
 ///
-/// The research (`plans/RESEARCH-atproto-spaces-updates.md` §1.1) names the
+/// The research (`plans/archive/RESEARCH-atproto-spaces-updates.md` §1.1) names the
 /// Public Beta launch cohorts — the reference PDS, the Bluesky fleet,
 /// Blacksky, Eurosky, Northsky, and `selfhosted.social` — but only names one
 /// concrete host: the retired alpha host

@@ -42,7 +42,7 @@ No Keep code, server component, or new cryptographic primitive is introduced.
 | Write cadence | An **executable session**: exactly the configured upload requests and citem writes per successful session. Every object uses a fixed MIME-attempt count, even after an attempt passes; no-op rewrites use fresh nonces, and jitter is injectable. |
 | AAD encoding | Castle HPKE and symmetric-wrap AAD use versioned, type-specific fixed-width binary layouts. Field order and encoding are frozen below and pinned by vectors. |
 | Logical metadata | A **per-object encrypted header** inside the ciphertext carries logical timestamps, name, media type, and part links. No separate Castle index record in Phase 3. |
-| Work split | **Two tracks**: Track A core (`keytog-core`) and Track B storage/integration (`keytog-atproto`). See `plans/PHASE-3-SPLIT.md`. |
+| Work split | **Two tracks**: Track A core (`keytog-core`) and Track B storage/integration (`keytog-atproto`). See `plans/archive/PHASE-3-SPLIT.md`. |
 
 ## Scope
 
@@ -1097,8 +1097,8 @@ cargo deny check
 cargo +1.90.0 check --workspace --all-targets --locked
 ```
 
-11. `CONTEXT.md`, `plans/ROADMAP.md`, `ONTOLOGY.md`, `SECURITY.md`,
-    `USER-MISTAKES.md`, `plans/PHASE-3.md`, and `plans/PHASE-3-SPLIT.md` reflect
+11. `CONTEXT.md`, `plans/archive/ROADMAP.md`, `ONTOLOGY.md`, `SECURITY.md`,
+    `USER-MISTAKES.md`, `plans/archive/PHASE-3.md`, and `plans/archive/PHASE-3-SPLIT.md` reflect
     the shipped behavior and limitations.
 
 ## Risks and follow-ups

@@ -1,6 +1,6 @@
 # Incident runbooks
 
-These runbooks cover the five incidents named in `plans/PHASE-6.md` and
+These runbooks cover the five incidents named in `plans/archive/PHASE-6.md` and
 `plans/USER-MISTAKES.md` section L:
 
 | Runbook | Incident |

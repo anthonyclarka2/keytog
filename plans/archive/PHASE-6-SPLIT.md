@@ -2,7 +2,7 @@
 
 **Status:** Executed 2026-11-26. All six branches merged; Phase 6 is implemented.
 **Execution base:** `e8c6834` (`dev` after Phase 5).
-**Plan:** `plans/PHASE-6.md` and `plans/REVIEW-2026-11-18-PHASE-6-PLAN.md`.
+**Plan:** `plans/archive/PHASE-6.md` and `plans/archive/REVIEW-2026-11-18-PHASE-6-PLAN.md`.
 
 ## Execution record (2026-11-26)
 
@@ -62,7 +62,7 @@ Owns:
 - `fuzz/` (new standalone crate: `fuzz/Cargo.toml`, `fuzz/fuzz_targets/*.rs`,
   `fuzz/corpus/*`, `fuzz/regressions/*`)
 - `.github/workflows/harness.yml` (new: harness on merge, fuzz smoke nightly)
-- `plans/PHASE-6.md` harness sections if the design changes
+- `plans/archive/PHASE-6.md` harness sections if the design changes
 
 Implements slices 6.A1–6.A4:
 
@@ -106,8 +106,8 @@ Owns:
 - `crates/keytog-cli/src/vault.rs`, `doctor.rs`, `keep.rs`, `cli.rs`
   (Space-preferred default with `SpaceCompatStatus`, `keep resplit`,
   `--allow-placeholder-namespace` config guard)
-- `plans/BACKUP-KEYS-RESEARCH.md` (new: key-backup methods review)
-- `plans/PHASE-6.md` hardening sections if the design changes
+- `plans/archive/BACKUP-KEYS-RESEARCH.md` (new: key-backup methods review)
+- `plans/archive/PHASE-6.md` hardening sections if the design changes
 
 Implements slices 6.B1–6.B5:
 
@@ -127,7 +127,7 @@ Implements slices 6.B1–6.B5:
    `plan_resplit` (fresh `RootSeed` + mandatory epoch rotation to `e + 1`),
    `check_resplit_successor`, `KeepRepository::resplit_recovery` (head-pinned
    CAS + old recovery-envelope deletion), and `keep resplit` CLI command.
-5. Backup-keys research: `plans/BACKUP-KEYS-RESEARCH.md` comparing Shamir,
+5. Backup-keys research: `plans/archive/BACKUP-KEYS-RESEARCH.md` comparing Shamir,
    encrypted-container, hardware, and network-synced methods.
 
 No new cryptographic primitive and no new external crate required (`reqwest`,
@@ -147,7 +147,7 @@ Owns:
 - `crates/keytog-cli/tests/usability.rs` (new: 7 USER-MISTAKES task harness)
 - `.github/workflows/release.yml` (new: `DEFAULT_NAMESPACE` tag gate,
   `cargo deny`, MSRV 1.90, reproducible-build check)
-- `plans/PHASE-6.md` docs sections if the description changes
+- `plans/archive/PHASE-6.md` docs sections if the description changes
 
 Implements slices 6.C1–6.C5:
 
@@ -368,14 +368,14 @@ one head-pinned store-revision batch.
 
 ## Shared files and merge order
 
-All three tracks may touch `plans/PHASE-6.md`. Commit narrative-only plan edits
+All three tracks may touch `plans/archive/PHASE-6.md`. Commit narrative-only plan edits
 separately; commit a wire or interface change with its plan contract and tests.
 
 1. Track A merges 6.A1: Seam 1 `analyze_view` + Seam 2 `TestDeployment`,
    `simulate_deployment`, `HostileMutation::CorruptBlob`, and `SM-15` log caps.
 2. Track B rebases and merges 6.B1 (`SpaceCompatStatus` + `vault init`
    defaulting + `--allow-placeholder-namespace` CLI guard) and 6.B5
-   (`plans/BACKUP-KEYS-RESEARCH.md`).
+   (`plans/archive/BACKUP-KEYS-RESEARCH.md`).
 3. Track C rebases and merges 6.C1–6.C2: zone-reference docs + leak-assumption
    docs.
 4. Track A rebases and merges 6.A2–6.A4: §17.2/17.3/17.4 matrix, `fuzz/`
@@ -412,8 +412,8 @@ cargo +1.90.0 check --workspace --all-targets --locked
 - Fuzz crashes are checked into `fuzz/regressions/<target>/` and replayed by
   `cargo test --workspace --locked` before the fix lands.
 - If a Space wire method, OAuth token binding, or exit code changes, update
-  `plans/PHASE-6.md`, this split contract, and the affected tests in the same
+  `plans/archive/PHASE-6.md`, this split contract, and the affected tests in the same
   commit.
-- Update `CONTEXT.md` and `plans/ROADMAP.md` when settled behavior changes,
+- Update `CONTEXT.md` and `plans/archive/ROADMAP.md` when settled behavior changes,
   and `plans/STATE-MACHINES.md` for SM-31–SM-36 in the same commit as the
   implementation.

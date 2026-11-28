@@ -2,7 +2,7 @@
 
 **Status:** Planned 2026-11-09; revised 2026-11-22 after the file integrity and security review. Track A 5.A1–5.A6 and Track B 5.B2/5.B4/5.B5 (CAR path)/5.B6 (local drill) are in `opencode-phase-5` as of 2026-11-23; 5.B2b/5.B3 are under review.
 **Execution base:** `dev` containing this revised plan; both worktrees start there.
-**Plan:** `plans/PHASE-5.md` and [the integrity review](REVIEW-2026-11-22-PHASE-5-INTEGRITY.md).
+**Plan:** `plans/archive/PHASE-5.md` and [the integrity review](REVIEW-2026-11-22-PHASE-5-INTEGRITY.md).
 
 ## Tracks
 
@@ -43,7 +43,7 @@ Owns:
   `town.rs`, `castle.rs`, `keep.rs`, `backup.rs`, `space.rs`, `error.rs` (new)
 - `crates/keytog-cli/tests/` (new integration tests: exit codes `0`..`9`,
   non-TTY, `--dry-run`, typed confirmation, lock contention, redaction)
-- `plans/PHASE-5.md` core/CLI sections if the design changes
+- `plans/archive/PHASE-5.md` core/CLI sections if the design changes
 
 Implements slices 5.A1–5.A6:
 
@@ -88,7 +88,7 @@ Owns:
 - `crates/keytog-atproto/src/lib.rs` (module declarations and re-exports)
 - `crates/keytog-atproto/tests/restore_drill.rs` (new)
 - `crates/keytog-atproto/tests/live_pds.rs` (ignored Public + Space drills)
-- `plans/PHASE-5.md` storage sections if the design changes
+- `plans/archive/PHASE-5.md` storage sections if the design changes
 
 Implements slices 5.B1–5.B6 (including `5.B2b` OAuth/DPoP moved from Phase 6 per OD-1):
 
@@ -160,7 +160,7 @@ agree on the following boundaries in those interfaces.
 
 ## Shared files and merge order
 
-Both tracks may touch `plans/PHASE-5.md`. Commit narrative-only plan edits
+Both tracks may touch `plans/archive/PHASE-5.md`. Commit narrative-only plan edits
 separately; commit a wire or interface change with its plan contract and tests.
 The `Cargo.lock` additions are `clap 4.6.7` (`clap_derive`, `heck`) in
 `keytog-cli`, and vetted `blake3` + `hmac` in `keytog-core` (for `keytog-core::star`,
@@ -202,8 +202,8 @@ cargo +1.90.0 check --workspace --all-targets --locked
 - Live Public/Space drills are `#[ignore]`; they never run in CI and never read
   credentials from argv, environment, or shell history. The environment
   supplies paths to protected files for the supported profile.
-- If a Space wire method or CLI exit code changes, update `plans/PHASE-5.md`,
+- If a Space wire method or CLI exit code changes, update `plans/archive/PHASE-5.md`,
   this split contract, and the affected tests in the same commit.
-- Update `CONTEXT.md` and `plans/ROADMAP.md` when settled behavior changes,
+- Update `CONTEXT.md` and `plans/archive/ROADMAP.md` when settled behavior changes,
   and `plans/STATE-MACHINES.md` for SM-25–SM-30 and SM-48 in the same commit as the
   implementation.

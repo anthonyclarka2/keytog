@@ -1,12 +1,12 @@
 # Adversarial Plan Review: Phase 6 (`PHASE-6.md` and `PHASE-6-SPLIT.md`)
 
 **Date:** 2026-11-18
-**Scope:** `plans/PHASE-6.md`, `plans/PHASE-6-SPLIT.md`, `plans/STATE-MACHINES.md` (`SM-31`–`SM-36`), and cross-phase interactions with `fc4ce88` (`crates/keytog-core`, `crates/keytog-atproto`, `crates/keytog-cli`, `Cargo.toml`, `deny.toml`), `plans/PHASE-4.md`, `plans/PHASE-5.md`, `plans/USER-MISTAKES.md`, and `plans/SPEC-atproto-town-castle-keep-v0.1.md`.
-**Status:** Resolved in `plans/PHASE-6.md`, `plans/PHASE-6-SPLIT.md`, `plans/STATE-MACHINES.md`, `plans/ROADMAP.md`, and `CONTEXT.md` on 2026-11-18. Implementers of Phase 6 tracks (`phase-6-harness`, `phase-6-hardening`, and `phase-6-docs`) must enforce every resolution below in code and tests.
+**Scope:** `plans/archive/PHASE-6.md`, `plans/archive/PHASE-6-SPLIT.md`, `plans/STATE-MACHINES.md` (`SM-31`–`SM-36`), and cross-phase interactions with `fc4ce88` (`crates/keytog-core`, `crates/keytog-atproto`, `crates/keytog-cli`, `Cargo.toml`, `deny.toml`), `plans/archive/PHASE-4.md`, `plans/archive/PHASE-5.md`, `plans/USER-MISTAKES.md`, and `plans/archive/SPEC-atproto-town-castle-keep-v0.1.md`.
+**Status:** Resolved in `plans/archive/PHASE-6.md`, `plans/archive/PHASE-6-SPLIT.md`, `plans/STATE-MACHINES.md`, `plans/archive/ROADMAP.md`, and `CONTEXT.md` on 2026-11-18. Implementers of Phase 6 tracks (`phase-6-harness`, `phase-6-hardening`, and `phase-6-docs`) must enforce every resolution below in code and tests.
 
 ## 1. Verdict
 
-The original 2026-11-09 drafts of `plans/PHASE-6.md` and `plans/PHASE-6-SPLIT.md` contained twelve critical, high, and medium defects across the `pk_recovery` re-split ceremony (`SM-35`), ATProto OAuth 2.1 / RFC 9449 DPoP protocol and nonce state machine (`SM-33`), Seam 1 vs. Seam 2 boundary placement of the SPEC §17 adversarial harness (`SM-31`), S3 conditional-write journal semantics and dependency weight (`SM-34`), Space compatibility matrix staleness handling (`SM-36`), fuzz workspace isolation (`SM-32`), placeholder-namespace release gating (`6.C5`), and 3-track file ownership. All twelve findings are resolved in the revised Phase 6 plan and split contracts.
+The original 2026-11-09 drafts of `plans/archive/PHASE-6.md` and `plans/archive/PHASE-6-SPLIT.md` contained twelve critical, high, and medium defects across the `pk_recovery` re-split ceremony (`SM-35`), ATProto OAuth 2.1 / RFC 9449 DPoP protocol and nonce state machine (`SM-33`), Seam 1 vs. Seam 2 boundary placement of the SPEC §17 adversarial harness (`SM-31`), S3 conditional-write journal semantics and dependency weight (`SM-34`), Space compatibility matrix staleness handling (`SM-36`), fuzz workspace isolation (`SM-32`), placeholder-namespace release gating (`6.C5`), and 3-track file ownership. All twelve findings are resolved in the revised Phase 6 plan and split contracts.
 
 ## 2. Adversarial Findings and Implementation Requirements
 

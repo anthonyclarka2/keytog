@@ -1,12 +1,12 @@
 # Adversarial Plan Review: Phase 4 (`PHASE-4.md` and `PHASE-4-SPLIT.md`)
 
 **Date:** 2026-11-18
-**Scope:** `plans/PHASE-4.md`, `plans/PHASE-4-SPLIT.md`, `plans/STATE-MACHINES.md` (`SM-19`–`SM-24`), and cross-phase interactions with `037da41` (`crates/keytog-core`, `crates/keytog-atproto`), `plans/PHASE-3.md`, `plans/PHASE-5.md`, `plans/PHASE-6.md`, and `plans/SPEC-atproto-town-castle-keep-v0.1.md`.
-**Status:** Resolved in `plans/PHASE-4.md`, `plans/PHASE-4-SPLIT.md`, `plans/STATE-MACHINES.md`, `plans/ROADMAP.md`, `CONTEXT.md`, and `plans/PHASE-5.md` on 2026-11-18. Implementers of Phase 4 tracks (`phase-4-keep-core` and `phase-4-keep-storage`) must enforce every resolution below in code and tests.
+**Scope:** `plans/archive/PHASE-4.md`, `plans/archive/PHASE-4-SPLIT.md`, `plans/STATE-MACHINES.md` (`SM-19`–`SM-24`), and cross-phase interactions with `037da41` (`crates/keytog-core`, `crates/keytog-atproto`), `plans/archive/PHASE-3.md`, `plans/archive/PHASE-5.md`, `plans/archive/PHASE-6.md`, and `plans/archive/SPEC-atproto-town-castle-keep-v0.1.md`.
+**Status:** Resolved in `plans/archive/PHASE-4.md`, `plans/archive/PHASE-4-SPLIT.md`, `plans/STATE-MACHINES.md`, `plans/archive/ROADMAP.md`, `CONTEXT.md`, and `plans/archive/PHASE-5.md` on 2026-11-18. Implementers of Phase 4 tracks (`phase-4-keep-core` and `phase-4-keep-storage`) must enforce every resolution below in code and tests.
 
 ## 1. Verdict
 
-The original 2026-11-09 drafts of `plans/PHASE-4.md` and `plans/PHASE-4-SPLIT.md` predated the 2026-11-17 Phase 2/3 review fixes (`037da41`) and contained six critical/high cryptographic and state-machine flaws specific to Keep's TAK-free, indexed, backward-chained architecture, plus ten missing post-review guards from `037da41`. All findings below are folded into the revised Phase 4 plan and split contracts.
+The original 2026-11-09 drafts of `plans/archive/PHASE-4.md` and `plans/archive/PHASE-4-SPLIT.md` predated the 2026-11-17 Phase 2/3 review fixes (`037da41`) and contained six critical/high cryptographic and state-machine flaws specific to Keep's TAK-free, indexed, backward-chained architecture, plus ten missing post-review guards from `037da41`. All findings below are folded into the revised Phase 4 plan and split contracts.
 
 ## 2. Adversarial Findings and Implementation Requirements
 

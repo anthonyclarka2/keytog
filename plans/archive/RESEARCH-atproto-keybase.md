@@ -3,8 +3,8 @@
 **Date:** 2026-11-03 · **Revision:** 2.1 (errata; supersedes `bf7a323` and Revision 2.0 where listed in the errata)
 **Status:** Research, adversarial review of both the v0.1 Spec and the prior model’s plan (`bf7a323`), and revised reference architecture.
 **Inputs reviewed:**
-1. `plans/SPEC-atproto-town-castle-keep-v0.1.md` (the attached `atproto-town-castle-keep.md`, referred to as **the Spec**).
-2. Prior planning commit `bf7a323` (`plans/RESEARCH-atproto-keybase.md`, `plans/ROADMAP.md`, `CONTEXT.md`, referred to as **the Prior Plan**).
+1. `plans/archive/SPEC-atproto-town-castle-keep-v0.1.md` (the attached `atproto-town-castle-keep.md`, referred to as **the Spec**).
+2. Prior planning commit `bf7a323` (`plans/archive/RESEARCH-atproto-keybase.md`, `plans/archive/ROADMAP.md`, `CONTEXT.md`, referred to as **the Prior Plan**).
 3. Local sibling repositories: `../client`, `../saltpack`, `../kbpgp`, `../triplesec`, and `../book-content` (Keybase Book & crypto specs).
 4. Upstream ATProto sources (`bluesky-social/atproto` `main` and `permissioned-data` PR #5187, `bluesky-social/proposals` 0016) and Rust crate sources (`rozbb/rust-hpke`, `blacksky-algorithms/rsky`, `ngerakines.me/atproto-crates`, `mikelodder7/vsss-rs`).
 
@@ -38,7 +38,7 @@ code, tests, and `CONTEXT.md` follow these corrections.
 - **Attested-record hashing (§1.6 item 2, §2 row 7).** Records hash under the
   ATProto data model (`datamodel.rs`): `$link` becomes CID tag 42, and floats are
   rejected. The reference crate hashes raw JSON, so its CIDs differ for `$link`
-  records. Reproduction values are in `plans/PHASE-0.md`. `$bytes` is decoded (base64,
+  records. Reproduction values are in `plans/archive/PHASE-0.md`. `$bytes` is decoded (base64,
   padding optional), and `crates/keytog-core/tests/vectors/atproto_record_cids.json`
   pins the record CIDs to `@atproto/lex-cbor` 0.1.7.
 - **Shamir recovery (§1.3, D8).** Shares carry k, n, and a set ID. `combine` takes
@@ -503,7 +503,7 @@ D6 is flagged as a security warning in `README.md` and `CONTEXT.md`; D10's MSRV
 is corrected to 1.90 for `atproto-attestation` / `atproto-dasl` 0.14.5. D2
 remains the `dev.keytog.*` placeholder until Phase 2.
 
-You do not need to answer these before reading; each question carries a **recommended default** used in `plans/ROADMAP.md` and `plans/PHASE-0.md` / `plans/PHASE-1.md`. Override any default when ready.
+You do not need to answer these before reading; each question carries a **recommended default** used in `plans/archive/ROADMAP.md` and `plans/archive/PHASE-0.md` / `plans/archive/PHASE-1.md`. Override any default when ready.
 
 ### 9.1 Blocking Architecture Decisions (Confirmed 2026-11-03)
 
@@ -524,7 +524,7 @@ You do not need to answer these before reading; each question carries a **recomm
 
 ## 10. Revised Phased Implementation Plan (Vertical TDD Slices)
 
-Unlike the Spec and the Prior Plan—which deferred the adversarial test harness to “Phase 6” (horizontal slicing)—every phase below builds its **positive and adversarial tests first at Seam 1 (`keytog-core`) and Seam 2 (`StorageAdapter` + `HostilePdsAdapter`)**. Details for the initial phases live in `plans/ROADMAP.md`, `plans/PHASE-0.md`, and `plans/PHASE-1.md`.
+Unlike the Spec and the Prior Plan—which deferred the adversarial test harness to “Phase 6” (horizontal slicing)—every phase below builds its **positive and adversarial tests first at Seam 1 (`keytog-core`) and Seam 2 (`StorageAdapter` + `HostilePdsAdapter`)**. Details for the initial phases live in `plans/archive/ROADMAP.md`, `plans/archive/PHASE-0.md`, and `plans/archive/PHASE-1.md`.
 
 | Phase | Vertical Slice | Primary Seam | Exit Criterion (Checkable & Exhaustive) |
 |---|---|---|---|

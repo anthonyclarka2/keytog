@@ -115,7 +115,7 @@ responds or a release fixes a finding.
 ## 7. `atproto-attestation` 0.14.5 rejects P-384, which badge.blue §9 lists
 
 - **Problem:** `normalize_signature` rejects P-384. The research document says
-  badge.blue §9 lists P-256, P-384, and K-256 (`plans/RESEARCH-atproto-keybase.md`
+  badge.blue §9 lists P-256, P-384, and K-256 (`plans/archive/RESEARCH-atproto-keybase.md`
   §1.6 item 3).
 - **Impact:** a P-384 TAK signed by another implementation fails verification in
   this crate. keytog uses P-256 only, so its own records are not affected.
