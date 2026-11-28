@@ -85,3 +85,18 @@ private verification data uses SHA-256 over the existing versioned Shamir share
 encoding. Keep confirmations and verification data on the authority side of
 the trust boundary. The recovery session and its durable activation are
 milestone 3 work.
+
+## Identity-only OAuth
+
+The login library accepts an independently resolved DID document and an
+operator-approved PDS and issuer pair. Before sending PAR, it verifies that
+the DID document identifies the approved PDS and that the PDS metadata
+identifies the approved issuer. Approval of the route keeps someone else's
+DID document from choosing arbitrary destinations for the authority's
+requests. The lab can use its private CA for approved local endpoints.
+
+The callback checks the redirect, issuer, original DPoP key, PKCE, expected
+subject and explicit `atproto` scope. It returns the verified DID and drops
+the OAuth tokens. The authority still needs to obtain the DID document from
+its trusted resolver and link the OAuth exchange to a device enrollment
+request before presenting it for approval.

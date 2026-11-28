@@ -1630,27 +1630,26 @@ struct DpopReply {
 /// redirect URI, expected DID, and requested Space scope. `Debug` omits secret
 /// material.
 pub struct OAuthLoginConfig {
-    issuer: String,
+    target: LoginTarget,
     client_id: String,
     redirect_uri: String,
     expected_did: String,
-    space_scope: String,
     timeouts: PdsTimeouts,
     ca: Option<CaTrust>,
 }
 
+#[derive(Debug)]
+enum LoginTarget {
+    Space { issuer: String, scope: String },
+    Identity { pds: String, issuer: String },
+}
+
 impl OAuthLoginConfig {
-    /// Creates a begin configuration.
-    ///
-    /// `issuer` is the pinned authorization-server issuer base URL. The begin
-    /// transition fetches its metadata once and derives the authorization, PAR,
-    /// and token endpoints from that document.
+    /// Creates a Space login configuration using a pinned issuer.
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::Config`] for an invalid issuer URL, an empty or
-    /// oversized client ID or redirect URI, an empty or multi-token Space
-    /// scope, or [`StorageError::InvalidPath`] for a malformed DID.
+    /// Rejects an invalid issuer, client ID, redirect URI, DID or Space scope.
     pub fn new(
         issuer: &str,
         client_id: &str,
@@ -1659,23 +1658,109 @@ impl OAuthLoginConfig {
         space_scope: impl Into<String>,
     ) -> Result<Self, StorageError> {
         validate_base_url(issuer)?;
+        let scope = space_scope.into();
+        if scope.is_empty() || scope.split_whitespace().count() != 1 {
+            return Err(StorageError::Config("invalid OAuth login configuration"));
+        }
+        Self::with_target(
+            LoginTarget::Space {
+                issuer: issuer.trim_end_matches('/').to_string(),
+                scope,
+            },
+            client_id,
+            redirect_uri,
+            expected_did,
+        )
+    }
+
+    /// Creates an identity-only login from an independently resolved DID document.
+    ///
+    /// The caller must resolve the document for the expected DID through a
+    /// trusted resolver. An applicant-supplied document is not sufficient.
+    /// The PDS and issuer must come from an operator-approved route. The begin
+    /// step verifies the issuer against the PDS metadata over configured TLS
+    /// trust before contacting it. The callback can be completed with [`oauth_identity_complete`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects a mismatched document or a missing, ambiguous or invalid PDS service.
+    pub fn for_identity(
+        approved_pds: &str,
+        approved_issuer: &str,
+        client_id: &str,
+        redirect_uri: &str,
+        expected_did: &str,
+        did_document: &serde_json::Value,
+    ) -> Result<Self, StorageError> {
         validate_repository_did(expected_did)?;
-        let space_scope: String = space_scope.into();
+        if did_document.get("id").and_then(serde_json::Value::as_str) != Some(expected_did) {
+            return Err(StorageError::Auth);
+        }
+
+        let services = did_document
+            .get("service")
+            .and_then(serde_json::Value::as_array)
+            .ok_or(StorageError::Auth)?;
+        let qualified = format!("{expected_did}#atproto_pds");
+        let mut pds_services = services.iter().filter(|service| {
+            service
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| id == "#atproto_pds" || id == qualified)
+        });
+        let service = pds_services.next().ok_or(StorageError::Auth)?;
+        if pds_services.next().is_some()
+            || service.get("type").and_then(serde_json::Value::as_str)
+                != Some("AtprotoPersonalDataServer")
+        {
+            return Err(StorageError::Auth);
+        }
+        let pds = service
+            .get("serviceEndpoint")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(StorageError::Auth)?;
+        validate_base_url(pds)?;
+        validate_base_url(approved_pds)?;
+        validate_base_url(approved_issuer)?;
+        let pds_url = Url::parse(pds).map_err(|_| StorageError::Auth)?;
+        let issuer_url = Url::parse(approved_issuer).map_err(|_| StorageError::Auth)?;
+        if !issuer_matches(pds, approved_pds)
+            || (pds_url.scheme() == "https" && issuer_url.scheme() != "https")
+        {
+            return Err(StorageError::Auth);
+        }
+        let redirect = Url::parse(redirect_uri).map_err(|_| StorageError::Auth)?;
+        validate_endpoint(&redirect, true)?;
+        Self::with_target(
+            LoginTarget::Identity {
+                pds: pds.trim_end_matches('/').to_string(),
+                issuer: approved_issuer.trim_end_matches('/').to_string(),
+            },
+            client_id,
+            redirect_uri,
+            expected_did,
+        )
+    }
+
+    fn with_target(
+        target: LoginTarget,
+        client_id: &str,
+        redirect_uri: &str,
+        expected_did: &str,
+    ) -> Result<Self, StorageError> {
+        validate_repository_did(expected_did)?;
         if client_id.is_empty()
             || client_id.len() > 1024
             || redirect_uri.is_empty()
             || redirect_uri.len() > 2048
-            || space_scope.is_empty()
-            || space_scope.split_whitespace().count() != 1
         {
             return Err(StorageError::Config("invalid OAuth login configuration"));
         }
         Ok(Self {
-            issuer: issuer.trim_end_matches('/').to_string(),
+            target,
             client_id: client_id.to_string(),
             redirect_uri: redirect_uri.to_string(),
             expected_did: expected_did.to_string(),
-            space_scope,
             timeouts: PdsTimeouts::default(),
             ca: None,
         })
@@ -1700,11 +1785,10 @@ impl fmt::Debug for OAuthLoginConfig {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("OAuthLoginConfig")
-            .field("issuer", &self.issuer)
+            .field("target", &self.target)
             .field("client_id", &self.client_id)
             .field("redirect_uri", &self.redirect_uri)
             .field("expected_did", &self.expected_did)
-            .field("space_scope", &self.space_scope)
             .field("timeouts", &self.timeouts)
             .field("ca", &self.ca)
             .finish()
@@ -1758,7 +1842,8 @@ pub struct OAuthLoginPending {
     verifier: Zeroizing<String>,
     state: Zeroizing<String>,
     requested_scope: Zeroizing<String>,
-    space_scope: Zeroizing<String>,
+    space_scope: Option<Zeroizing<String>>,
+    dpop_did: String,
     as_nonce: Option<Zeroizing<String>>,
     timeouts: PdsTimeouts,
     ca: Option<CaTrust>,
@@ -1777,6 +1862,7 @@ impl fmt::Debug for OAuthLoginPending {
             .field("state", &"[redacted]")
             .field("requested_scope", &"[redacted]")
             .field("space_scope", &"[redacted]")
+            .field("dpop_did", &self.dpop_did)
             .field("as_nonce", &self.as_nonce.as_ref().map(|_| "[redacted]"))
             .field("timeouts", &self.timeouts)
             .field("ca", &self.ca)
@@ -1788,7 +1874,7 @@ impl fmt::Debug for OAuthLoginPending {
 ///
 /// The authorization-server metadata is fetched once, then a PAR request is
 /// sent with PKCE `S256`, a random callback state, `login_hint` set to the
-/// expected DID, and the required `atproto`, Space, and blob scopes. The
+/// expected DID, and the scopes for the selected login purpose. The
 /// returned authorization URL contains the PAR `request_uri` and `client_id`.
 ///
 /// # Errors
@@ -1808,8 +1894,14 @@ pub async fn oauth_login_begin(
         builder = ca.apply(builder);
     }
     let client = builder.build().map_err(|_| StorageError::Http)?;
-    let metadata =
-        discover_authorization_server(&client, &config.issuer, AS_METADATA_LIMIT_BYTES).await?;
+    let (issuer, space_scope) = match config.target {
+        LoginTarget::Space { issuer, scope } => (issuer, Some(Zeroizing::new(scope))),
+        LoginTarget::Identity { pds, issuer } => {
+            verify_identity_issuer(&client, &pds, &issuer).await?;
+            (issuer, None)
+        }
+    };
+    let metadata = discover_authorization_server(&client, &issuer, AS_METADATA_LIMIT_BYTES).await?;
     let authorization_endpoint = metadata.authorization_endpoint.ok_or(StorageError::Config(
         "authorization server metadata has no authorization endpoint",
     ))?;
@@ -1820,7 +1912,10 @@ pub async fn oauth_login_begin(
         ))?;
     let token_endpoint = metadata.token_endpoint.to_string();
 
-    let requested_scope = requested_scope(&config.space_scope);
+    let requested_scope = space_scope.as_ref().map_or_else(
+        || Zeroizing::new(ATPROTO_SCOPE.to_owned()),
+        |scope| requested_scope(scope),
+    );
     let verifier = Zeroizing::new(random_b64url(32)?);
     let challenge = BASE64URL_NOPAD.encode(&Sha256::digest(verifier.as_bytes()));
     let state = Zeroizing::new(random_b64url(16)?);
@@ -1858,7 +1953,7 @@ pub async fn oauth_login_begin(
     Ok(OAuthLoginBegin {
         authorization_url: authorization_url.to_string(),
         pending: OAuthLoginPending {
-            issuer: config.issuer,
+            issuer,
             token_endpoint,
             client_id: config.client_id,
             redirect_uri: config.redirect_uri,
@@ -1866,7 +1961,8 @@ pub async fn oauth_login_begin(
             verifier,
             state,
             requested_scope,
-            space_scope: Zeroizing::new(config.space_scope),
+            space_scope,
+            dpop_did: dpop_key.did_key(),
             as_nonce: as_nonce.map(Zeroizing::new),
             timeouts: config.timeouts,
             ca: config.ca,
@@ -1896,6 +1992,79 @@ pub async fn oauth_login_complete(
     callback_url: &str,
     dpop_key: DpopKey,
 ) -> Result<PdsAuth, StorageError> {
+    let scope = pending.space_scope.as_ref().ok_or(StorageError::Auth)?;
+    let (tokens, as_nonce) = exchange_login_code(&pending, callback_url, &dpop_key).await?;
+    validate_granted_scope(
+        tokens.scope.as_deref(),
+        pending.requested_scope.as_str(),
+        scope,
+    )?;
+    let refresh_token = tokens
+        .refresh_token
+        .filter(|token| !token.is_empty())
+        .ok_or(StorageError::Auth)?;
+    Ok(PdsAuth::OAuthDpop {
+        issuer: pending.issuer,
+        client_id: pending.client_id,
+        token_endpoint: pending.token_endpoint,
+        dpop_key,
+        initial_access_token: tokens.access_token,
+        initial_refresh_token: refresh_token,
+        as_nonce,
+        pds_nonce: None,
+    })
+}
+
+/// Account identity established by an identity-only OAuth exchange.
+#[derive(Debug)]
+pub struct VerifiedOAuthAccount {
+    did: String,
+}
+
+impl VerifiedOAuthAccount {
+    /// Returns the verified account DID. Vault admission is a separate decision.
+    #[must_use]
+    pub fn did(&self) -> &str {
+        &self.did
+    }
+}
+
+/// Completes an identity-only login and drops the exchange tokens.
+///
+/// # Errors
+///
+/// Rejects Space flows, mismatched callback or DPoP keys, and a missing or
+/// excessive granted scope.
+pub async fn oauth_identity_complete(
+    pending: OAuthLoginPending,
+    callback_url: &str,
+    dpop_key: DpopKey,
+) -> Result<VerifiedOAuthAccount, StorageError> {
+    if pending.space_scope.is_some() {
+        return Err(StorageError::Auth);
+    }
+    let mut callback = Url::parse(callback_url).map_err(|_| StorageError::Auth)?;
+    callback.set_query(None);
+    if callback != Url::parse(&pending.redirect_uri).map_err(|_| StorageError::Auth)? {
+        return Err(StorageError::Auth);
+    }
+    let (tokens, _) = exchange_login_code(&pending, callback_url, &dpop_key).await?;
+    if tokens.scope.as_deref() != Some(ATPROTO_SCOPE) {
+        return Err(StorageError::Auth);
+    }
+    Ok(VerifiedOAuthAccount {
+        did: pending.expected_did,
+    })
+}
+
+async fn exchange_login_code(
+    pending: &OAuthLoginPending,
+    callback_url: &str,
+    dpop_key: &DpopKey,
+) -> Result<(TokenValues, Option<String>), StorageError> {
+    if pending.dpop_did != dpop_key.did_key() {
+        return Err(StorageError::Auth);
+    }
     let callback = Url::parse(callback_url).map_err(|_| StorageError::Auth)?;
     let mut code: Option<Zeroizing<String>> = None;
     let mut state: Option<Zeroizing<String>> = None;
@@ -1986,7 +2155,7 @@ pub async fn oauth_login_complete(
     let token_body = Zeroizing::new(
         as_form_request(
             &client,
-            &dpop_key,
+            dpop_key,
             &token_url,
             &token_form,
             &mut as_nonce,
@@ -2006,25 +2175,47 @@ pub async fn oauth_login_complete(
     {
         return Err(StorageError::Auth);
     }
-    validate_granted_scope(
-        tokens.scope.as_deref(),
-        pending.requested_scope.as_str(),
-        &pending.space_scope,
-    )?;
-    let refresh_token = tokens.refresh_token.ok_or(StorageError::Auth)?;
-    if refresh_token.is_empty() {
+    Ok((tokens, as_nonce))
+}
+
+#[derive(Deserialize)]
+struct ProtectedResourceMetadata {
+    resource: String,
+    authorization_servers: Vec<String>,
+}
+
+async fn verify_identity_issuer(
+    client: &reqwest::Client,
+    pds: &str,
+    approved_issuer: &str,
+) -> Result<(), StorageError> {
+    let response = client
+        .get(format!("{pds}/.well-known/oauth-protected-resource"))
+        .send()
+        .await
+        .map_err(|_| StorageError::Http)?;
+    if response.status() != reqwest::StatusCode::OK
+        || !response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+    {
         return Err(StorageError::Auth);
     }
-    Ok(PdsAuth::OAuthDpop {
-        issuer: pending.issuer,
-        client_id: pending.client_id,
-        token_endpoint: pending.token_endpoint,
-        dpop_key,
-        initial_access_token: tokens.access_token,
-        initial_refresh_token: refresh_token,
-        as_nonce,
-        pds_nonce: None,
-    })
+    let metadata: ProtectedResourceMetadata =
+        serde_json::from_slice(&read_bounded(response, AS_METADATA_LIMIT_BYTES).await?)
+            .map_err(|_| StorageError::Auth)?;
+    validate_base_url(&metadata.resource)?;
+    let [issuer] = metadata.authorization_servers.as_slice() else {
+        return Err(StorageError::Auth);
+    };
+    validate_base_url(issuer)?;
+    if !issuer_matches(pds, &metadata.resource) || !issuer_matches(approved_issuer, issuer) {
+        return Err(StorageError::Auth);
+    }
+    Ok(())
 }
 
 fn requested_scope(space_scope: &str) -> Zeroizing<String> {

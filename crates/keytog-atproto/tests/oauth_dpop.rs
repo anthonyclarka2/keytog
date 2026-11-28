@@ -1650,3 +1650,239 @@ async fn callback_state_is_compared_before_the_token_request() {
             .all(|request| request.url.path() != "/oauth/token")
     );
 }
+
+#[tokio::test]
+async fn identity_login_requests_only_atproto_and_returns_the_verified_did() {
+    let pds = MockServer::start().await;
+    let issuer = MockServer::start().await;
+    let config = identity_login_fixture(&pds, &issuer).await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("DPoP-Nonce", "token-nonce")
+                .set_body_json(json!({
+                    "access_token": ACCESS,
+                    "token_type": "DPoP",
+                    "sub": DID,
+                    "scope": "atproto"
+                })),
+        )
+        .expect(1)
+        .mount(&issuer)
+        .await;
+    let begin = oauth_login_begin(config, &key()).await.unwrap();
+    let requests = issuer.received_requests().await.unwrap();
+    let par = requests
+        .iter()
+        .find(|request| request.url.path() == "/oauth/par")
+        .unwrap();
+    let pairs = form_pairs(&par.body);
+    assert_eq!(form_value(&pairs, "scope"), Some("atproto"));
+    let state = form_value(&pairs, "state").unwrap();
+
+    let account = keytog_atproto::oauth::oauth_identity_complete(
+        begin.into_parts().1,
+        &callback_url(&issuer, state),
+        key(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(account.did(), DID);
+}
+
+#[tokio::test]
+async fn identity_login_rejects_missing_scope_and_substituted_subject() {
+    for (scope, did) in [(None, DID), (Some("atproto"), OTHER_DID)] {
+        let pds = MockServer::start().await;
+        let issuer = MockServer::start().await;
+        let config = identity_login_fixture(&pds, &issuer).await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("DPoP-Nonce", "token-nonce")
+                    .set_body_json(json!({
+                        "access_token": ACCESS,
+                        "token_type": "DPoP",
+                        "sub": did,
+                        "scope": scope
+                    })),
+            )
+            .expect(1)
+            .mount(&issuer)
+            .await;
+        let begin = oauth_login_begin(config, &key()).await.unwrap();
+        let state = par_state(&issuer).await;
+        let result = keytog_atproto::oauth::oauth_identity_complete(
+            begin.into_parts().1,
+            &callback_url(&issuer, &state),
+            key(),
+        )
+        .await;
+        assert!(matches!(result, Err(StorageError::Auth)));
+    }
+}
+
+async fn identity_login_fixture(pds: &MockServer, issuer: &MockServer) -> OAuthLoginConfig {
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-protected-resource"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "resource": pds.uri(),
+            "authorization_servers": [issuer.uri()]
+        })))
+        .expect(1)
+        .mount(pds)
+        .await;
+    mount_metadata(issuer, &format!("{}/oauth/token", issuer.uri())).await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/par"))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .insert_header("DPoP-Nonce", "par-nonce")
+                .set_body_json(json!({
+                    "request_uri": "urn:ietf:params:oauth:request_uri:identity",
+                    "expires_in": 60
+                })),
+        )
+        .expect(1)
+        .mount(issuer)
+        .await;
+    OAuthLoginConfig::for_identity(
+        &pds.uri(),
+        &issuer.uri(),
+        CLIENT_ID,
+        REDIRECT,
+        DID,
+        &json!({
+            "id": DID,
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": pds.uri()
+            }]
+        }),
+    )
+    .unwrap()
+    .with_timeouts(timeouts())
+}
+
+#[tokio::test]
+async fn identity_login_rejects_an_issuer_outside_the_approved_route() {
+    let pds = MockServer::start().await;
+    let expected = MockServer::start().await;
+    let other = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-protected-resource"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "resource": pds.uri(),
+            "authorization_servers": [other.uri()]
+        })))
+        .mount(&pds)
+        .await;
+    let config = OAuthLoginConfig::for_identity(
+        &pds.uri(),
+        &expected.uri(),
+        CLIENT_ID,
+        REDIRECT,
+        DID,
+        &json!({
+            "id": DID,
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": pds.uri()
+            }]
+        }),
+    )
+    .unwrap()
+    .with_timeouts(timeouts());
+
+    assert!(matches!(
+        oauth_login_begin(config, &key()).await,
+        Err(StorageError::Auth)
+    ));
+    assert!(other.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn identity_callback_rejects_a_different_device_key_or_redirect() {
+    for (different_key, different_redirect) in [(true, false), (false, true)] {
+        let pds = MockServer::start().await;
+        let issuer = MockServer::start().await;
+        let config = identity_login_fixture(&pds, &issuer).await;
+        let begin = oauth_login_begin(config, &key()).await.unwrap();
+        let state = par_state(&issuer).await;
+        let callback = callback_url(&issuer, &state);
+        let callback = if different_redirect {
+            callback.replace("/callback?", "/other?")
+        } else {
+            callback
+        };
+        let callback_key = if different_key {
+            DpopKey::from_seed(&[22; 32]).unwrap()
+        } else {
+            key()
+        };
+        let result = keytog_atproto::oauth::oauth_identity_complete(
+            begin.into_parts().1,
+            &callback,
+            callback_key,
+        )
+        .await;
+        assert!(matches!(result, Err(StorageError::Auth)));
+        assert!(
+            issuer
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|request| request.url.path() != "/oauth/token")
+        );
+    }
+}
+
+#[test]
+fn identity_config_rejects_a_document_for_another_did_or_pds() {
+    let pds = "https://pds.example";
+    let issuer = "https://issuer.example";
+    for (did, endpoint) in [(OTHER_DID, pds), (DID, "https://other.example")] {
+        let config = OAuthLoginConfig::for_identity(
+            pds,
+            issuer,
+            CLIENT_ID,
+            REDIRECT,
+            DID,
+            &json!({
+                "id": did,
+                "service": [{
+                    "id": format!("{did}#atproto_pds"),
+                    "type": "AtprotoPersonalDataServer",
+                    "serviceEndpoint": endpoint
+                }]
+            }),
+        );
+        assert!(matches!(config, Err(StorageError::Auth)));
+    }
+}
+
+#[test]
+fn https_identity_pds_cannot_delegate_to_plain_http() {
+    let pds = "HTTPS://pds.example";
+    let config = OAuthLoginConfig::for_identity(
+        pds,
+        "http://127.0.0.1:12345",
+        CLIENT_ID,
+        REDIRECT,
+        DID,
+        &json!({
+            "id": DID,
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": pds
+            }]
+        }),
+    );
+    assert!(matches!(config, Err(StorageError::Auth)));
+}

@@ -17,7 +17,9 @@ The [beta encryption phase](plans/PHASE-BETA-ENCRYPTION.md) tracks implementatio
 The core policy models approval, admission, role changes and fencing. The
 private local authority store persists permission revisions and fences. The
 recovery verifier checks newly issued files and the replacement quorum.
-These foundations have no beta CLI or protected delivery entry point yet.
+The identity-only OAuth library verifies the DID and approved PDS-to-issuer
+route without keeping resource tokens. Beta device enrollment, CLI and
+protected delivery remain to be wired.
 
 ## Context pointers
 
