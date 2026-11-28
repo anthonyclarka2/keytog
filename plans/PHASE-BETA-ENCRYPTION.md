@@ -97,8 +97,15 @@ requests. The lab can use its private CA for approved local endpoints.
 
 The callback checks the redirect, issuer, original DPoP key, PKCE, expected
 subject and explicit `atproto` scope. It returns the verified DID and drops
-the OAuth tokens. The authority's HTTPS endpoint still needs to obtain the DID document from
-its trusted resolver and retain the opaque pending state through the callback.
+the OAuth tokens. The enrollment resolver fetches a fresh document from the operator's PLC
+directory or the approved origin for a hostname-level did:web account. It
+checks the exact DID and bounds the response. It rejects redirects and
+applicant-provided destinations. The local enrollment registry retains the
+pending exchange and fresh DPoP key behind a random, one-use handle. It
+expires callbacks after ten minutes and caps active exchanges at 64,
+including exchanges in flight. Restart discards pending exchanges. The HTTPS
+handler still needs to return the handle only to the initiating browser and
+keep it out of URLs and logs.
 
 ## Device enrollment binding
 

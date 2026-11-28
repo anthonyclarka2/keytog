@@ -1894,7 +1894,9 @@ fn https_identity_pds_cannot_delegate_to_plain_http() {
 #[tokio::test]
 async fn verified_enrollment_is_bound_to_account_vault_and_revision() {
     use keytog_atproto::beta_access_store::{AccessStore, AccessStoreError, PolicyChange};
-    use keytog_atproto::oauth::{oauth_enrollment_begin, oauth_enrollment_complete};
+    use keytog_atproto::beta_enrollment_sessions::EnrollmentSessions;
+    use keytog_atproto::beta_identity::{EnrollmentOAuthRoute, EnrollmentResolver};
+    use keytog_atproto::oauth::oauth_enrollment_begin;
     use keytog_core::beta_access::{AccessError, Admission, Permission, Revocation, Zone};
     use keytog_core::beta_enrollment::BetaDeviceEnrollment;
     use keytog_core::castle::DeviceSigningKey;
@@ -1902,7 +1904,30 @@ async fn verified_enrollment_is_bound_to_account_vault_and_revision() {
 
     let pds = MockServer::start().await;
     let issuer = MockServer::start().await;
-    let config = identity_login_fixture(&pds, &issuer).await;
+    identity_login_fixture(&pds, &issuer).await;
+    let plc = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/{DID}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": DID,
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": pds.uri()
+            }]
+        })))
+        .expect(1)
+        .mount(&plc)
+        .await;
+    let resolver = EnrollmentResolver::new(&plc.uri(), &[])
+        .unwrap()
+        .with_timeouts(timeouts());
+    let route = EnrollmentOAuthRoute {
+        pds: &pds.uri(),
+        issuer: &issuer.uri(),
+        client_id: CLIENT_ID,
+        redirect_uri: REDIRECT,
+    };
     Mock::given(method("POST"))
         .and(path("/oauth/token"))
         .respond_with(ok_with_nonce(
@@ -1939,14 +1964,21 @@ async fn verified_enrollment_is_bound_to_account_vault_and_revision() {
         Err(StorageError::Auth)
     ));
     let request = BetaDeviceEnrollment::sign("vault", DID, 1, &signer, &wrap_key).unwrap();
-    let (_, pending) = oauth_enrollment_begin(config, request, &key())
-        .await
-        .unwrap()
-        .into_parts();
+    let sessions = EnrollmentSessions::new();
+    let login = sessions.begin(&resolver, &route, request).await.unwrap();
+    assert!(login.authorization_url().contains("request_uri="));
     let state = par_state(&issuer).await;
-    let candidate = oauth_enrollment_complete(pending, &callback_url(&issuer, &state), key())
-        .await
-        .unwrap();
+    let callback = callback_url(&issuer, &state);
+    let (first, second) = tokio::join!(
+        sessions.complete(login.handle(), &callback),
+        sessions.complete(login.handle(), &callback),
+    );
+    let candidate = match (first, second) {
+        (Ok(candidate), Err(StorageError::Auth)) | (Err(StorageError::Auth), Ok(candidate)) => {
+            candidate
+        }
+        _ => panic!("one callback must consume the enrollment"),
+    };
 
     assert!(matches!(
         other

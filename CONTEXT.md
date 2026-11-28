@@ -20,8 +20,10 @@ recovery verifier checks newly issued files and the replacement quorum.
 The identity-only OAuth library verifies the DID and approved PDS-to-issuer
 route without keeping resource tokens. Verified OAuth enrollment binds a signed device request to the vault and
 current revision. The local authority can approve and persist that binding.
-The HTTPS authority endpoint, trusted DID resolution, CLI and protected
-delivery remain to be wired.
+Enrollment can resolve the DID from the configured PLC directory or an
+approved did:web origin before OAuth. The authority library keeps pending
+enrollments in bounded memory and consumes the callback handle once. The
+HTTPS handler, CLI and protected delivery remain to be wired.
 
 ## Context pointers
 
