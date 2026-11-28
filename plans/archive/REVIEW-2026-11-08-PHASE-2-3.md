@@ -183,7 +183,7 @@ Confirmed drift items:
 - `PHASE-3-SPLIT.md:156-158` names `remove_member`/`remove_device`. Code and `PHASE-3.md:766` use `revoke_member`/`revoke_device`.
 - `PHASE-3.md:703` names `CastleHead::rotate_epoch`. Code defines it on `VerifiedCastleHead` (`castle/rotation.rs:308`).
 - `PHASE-3.md:703-705` says `re_sign` fixture replaced once 3.A5 lands. `castle/envelope.rs:1062,1088` still use it.
-- `plans/ROADMAP.md:198-201` calls SM-16 "Partially fixed". `plans/STATE-MACHINES.md` marks SM-16 "Encoded". `CONTEXT.md:106-107` says SM-16 "remain".
+- `plans/archive/ROADMAP.md:198-201` calls SM-16 "Partially fixed". `plans/STATE-MACHINES.md` marks SM-16 "Encoded". `CONTEXT.md:106-107` says SM-16 "remain".
 - `SECURITY.md:86-87` lists "Castle/Keep sender authentication, fixed write cadence, and timing jitter" as a Phase 3/4 limitation. Phase 3 ships the Castle part. Keep stays in Phase 4.
 - `CONTEXT.md:74` reports 243 tests as the Phase 2 completion count; current full workspace lists 390 (all phases). Not drift for Phase 2 itself.
 

@@ -2,7 +2,7 @@
 
 **Status:** Complete 2026-11-06. Both tracks merged; see the Phase 2 work log.
 **Execution base:** `1ee12c9`; both worktrees used the same commit.
-**Plan:** `plans/PHASE-2.md`.
+**Plan:** `plans/archive/PHASE-2.md`.
 
 ## Tracks
 
@@ -27,7 +27,7 @@ Owns:
 - `crates/keytog-core/Cargo.toml` and the workspace dependency entries for
   `time`, `multibase`, and `unsigned-varint`
 - `Cargo.lock` for those core dependency changes
-- `plans/PHASE-2.md` Town sections if the design changes
+- `plans/archive/PHASE-2.md` Town sections if the design changes
 
 Implements slices 2.B1–2.B5:
 
@@ -53,7 +53,7 @@ Owns:
   `async-trait`, and `wiremock`
 - `Cargo.lock` (Track A commits adapter dependencies first; Track B regenerates
   it after rebasing with the complete graph)
-- `plans/PHASE-2.md` storage sections if the design changes
+- `plans/archive/PHASE-2.md` storage sections if the design changes
 
 Implements slices 2.A1–2.A5 before Track B merges, then 2.A6:
 
@@ -261,7 +261,7 @@ adapters never use an unbounded default.
 
 ## Shared files and merge order
 
-Both tracks may touch `plans/PHASE-2.md`. Commit narrative-only plan edits
+Both tracks may touch `plans/archive/PHASE-2.md`. Commit narrative-only plan edits
 separately; commit any wire/interface change with its plan contract and tests.
 Track A owns the workspace dependencies and lock entries for its adapters and
 merges that independent work first. Track B then adds the core dependencies and
@@ -296,6 +296,6 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 - The live PDS smoke test is `#[ignore]`; it never runs in CI and never reads
   the app password from argv, environment, or shell history. The environment
   supplies a path to a protected password file.
-- If a Town wire field changes, update `plans/PHASE-2.md`, the split contract,
+- If a Town wire field changes, update `plans/archive/PHASE-2.md`, the split contract,
   and the affected tests in the same commit. Update `CONTEXT.md` and
-  `plans/ROADMAP.md` when the settled behavior or phase scope changes.
+  `plans/archive/ROADMAP.md` when the settled behavior or phase scope changes.

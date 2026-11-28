@@ -6,7 +6,7 @@ unaudited. The record namespace is still the placeholder `dev.keytog`.
 **Audience:** active Castle members and the principal.
 
 This page answers the operational questions from the document alone. The
-normative decisions are in `CONTEXT.md` and `plans/PHASE-3.md`; where they
+normative decisions are in `CONTEXT.md` and `plans/archive/PHASE-3.md`; where they
 disagree with this page, the decision wins.
 
 ## Answers in one table

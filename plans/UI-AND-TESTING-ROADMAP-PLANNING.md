@@ -1,4 +1,4 @@
-# Planning the Town, Castle and Keep roadmap
+# Planning the beta roadmap
 
 Land the encryption and access rework on `dev` first. Cut `live-testing` and
 `user-interface` from the same verified merge commit. The lab and both interfaces
@@ -152,9 +152,9 @@ accessible names. Document the three clients' equivalent workflows.
 
 ## Roadmap transition and ownership
 
-1. Inventory phases 0–6 against the existing [roadmap](ROADMAP.md). Preserve
-   historical plans and working links. Identify remaining live drills and
-   open issues, and give each a destination before archiving superseded material.
+1. **Complete.** The [alpha inventory](archive/README.md) records phases 0–6
+   and assigns remaining live drills and open issues to beta. The
+   [alpha roadmap](archive/ROADMAP.md) and its supporting plans are archived.
 2. After the creator resolves the access questions, write one phase plan per
    stream with milestones, acceptance cases, dependencies and issue owners.
    Update the roadmap index and record settled behavior in the context.

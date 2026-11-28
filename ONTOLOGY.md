@@ -3,8 +3,8 @@
 **Status:** Living terminology reference, Phase 6 implemented 2026-11-26.
 **Purpose:** One place to answer: what is this term, who holds it, what does it
 protect, and what is it often confused with?
-**Canonical sources:** `CONTEXT.md`, `plans/RESEARCH-atproto-keybase.md`,
-`plans/SPEC-atproto-town-castle-keep-v0.1.md`, `SECURITY.md`, and the code.
+**Canonical sources:** `CONTEXT.md`, `plans/archive/RESEARCH-atproto-keybase.md`,
+`plans/archive/SPEC-atproto-town-castle-keep-v0.1.md`, `SECURITY.md`, and the code.
 Where this document and a settled decision disagree, the decision wins.
 
 ## Contents
@@ -471,8 +471,8 @@ Use these in docs, CLI help, errors, and UI:
 - **Permissions and key paths:** `docs/permissions.html`.
 - **User mistakes and guardrails:** `plans/USER-MISTAKES.md`.
 - **Threat model and limitations:** `SECURITY.md`.
-- **Architecture and corrected key hierarchy:** `plans/RESEARCH-atproto-keybase.md`.
-- **Original requirements and glossary:** `plans/SPEC-atproto-town-castle-keep-v0.1.md`.
+- **Architecture and corrected key hierarchy:** `plans/archive/RESEARCH-atproto-keybase.md`.
+- **Original requirements and glossary:** `plans/archive/SPEC-atproto-town-castle-keep-v0.1.md`.
 - **Settled decisions:** `CONTEXT.md`.
 
 ## 13. Quick index

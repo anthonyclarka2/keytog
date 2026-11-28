@@ -30,7 +30,7 @@ Rules:
   contract (data on stdout, diagnostics on stderr, no prompt when stdin is not a TTY).
 - When creating or modifying Rust, use the rust-skills guidance (tdd, codebase-design);
   before changing public APIs, container arithmetic, or error constructors, read
-  `plans/REVIEW-2026-11-04-RUST-SKILLS.md`. Keep `plans/ROADMAP.md` and
+  `plans/archive/REVIEW-2026-11-04-RUST-SKILLS.md`. Keep `plans/ROADMAP.md` and
   `plans/PHASE-*.md` current when behaviour or a decision changes; record settled
   decisions in `CONTEXT.md` in the same change that makes them true. Every bug fix gets
   a regression test; crypto behaviour gets a known-answer vector from a spec or sibling

@@ -89,7 +89,7 @@ pub struct InspectionReport {
 The adversary inspector consumes raw blobs and metadata. It must not depend on
 `container` internals; feed it bytes. The inspector is per-blob; it cannot test
 object-level chunk-count bucket inference (see
-`plans/RESEARCH-atproto-keybase.md` §5.3).
+`plans/archive/RESEARCH-atproto-keybase.md` §5.3).
 
 ## Shared files and merge order
 

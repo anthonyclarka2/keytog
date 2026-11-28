@@ -8,7 +8,7 @@ unless the vault was initialized with `--allow-placeholder-namespace`.
 **Audience:** the principal, principal devices, and the recovery quorum.
 
 This page answers the operational questions from the document alone. The
-normative decisions are in `CONTEXT.md` and `plans/PHASE-4.md`; where they
+normative decisions are in `CONTEXT.md` and `plans/archive/PHASE-4.md`; where they
 disagree with this page, the decision wins.
 
 ## Answers in one table

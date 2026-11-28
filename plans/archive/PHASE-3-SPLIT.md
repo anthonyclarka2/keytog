@@ -2,7 +2,7 @@
 
 **Status:** Complete 2026-11-08. Track A landed 3.A1–3.A7; Track B landed 3.B1–3.B6, including the repository, object/grant path, session executor, local-replica integration, and ignored live-PDS Castle smoke test.
 **Execution base:** the `main` commit containing this revised plan; both worktrees start there.
-**Plan:** `plans/PHASE-3.md`.
+**Plan:** `plans/archive/PHASE-3.md`.
 
 ## Tracks
 
@@ -35,7 +35,7 @@ Owns:
   `castle_vectors.rs`
 - `crates/keytog-core/tests/vectors/castle_vectors.json`
 - `scripts/castle_vectors.mjs` (or an extension of `scripts/town_vectors.mjs`)
-- `plans/PHASE-3.md` core sections if the design changes
+- `plans/archive/PHASE-3.md` core sections if the design changes
 
 Implements slices 3.A1–3.A7:
 
@@ -65,7 +65,7 @@ Owns:
 - `crates/keytog-atproto/src/lib.rs` (module declarations)
 - `crates/keytog-atproto/tests/castle_repo.rs` (new)
 - `crates/keytog-atproto/tests/live_pds.rs` (ignored Castle smoke test)
-- `plans/PHASE-3.md` storage sections if the design changes
+- `plans/archive/PHASE-3.md` storage sections if the design changes
 
 Implements slices 3.B1–3.B6:
 
@@ -183,7 +183,7 @@ all-generic candidate succeeds. `records_per_session` counts citem creates or
 updates in a successful session. The attempt count is fixed for the session.
 The upload budget must be divisible by the attempt count, yield `1..=64`
 logical chunk slots, and equal a satisfiable sum of real and no-op object costs.
-`plans/PHASE-3.md` freezes the shared versioned binary AAD layouts; both tracks
+`plans/archive/PHASE-3.md` freezes the shared versioned binary AAD layouts; both tracks
 use the same encoder and vectors.
 
 Every Castle record verify/open, `resolve_epoch`/`resolve_puk`, and future
@@ -326,7 +326,7 @@ member receives the current epoch envelope and can follow these links to epoch
 
 ## Shared files and merge order
 
-Both tracks may touch `plans/PHASE-3.md`. Commit narrative-only plan edits
+Both tracks may touch `plans/archive/PHASE-3.md`. Commit narrative-only plan edits
 separately; commit a wire or interface change with its plan contract and tests.
 There are no workspace dependency or `Cargo.lock` changes. The `BlobRef` move is
 Track A's first merge; Track B rebases its imports after that.
@@ -362,7 +362,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 - The live PDS smoke test is `#[ignore]`; it never runs in CI and never reads the
   app password from argv, environment, or shell history. The environment
   supplies a path to a protected password file.
-- If a Castle wire field changes, update `plans/PHASE-3.md`, this split contract,
+- If a Castle wire field changes, update `plans/archive/PHASE-3.md`, this split contract,
   the vector fixture, and the affected tests in the same commit.
-- Update `CONTEXT.md` and `plans/ROADMAP.md` when settled behavior or phase scope
+- Update `CONTEXT.md` and `plans/archive/ROADMAP.md` when settled behavior or phase scope
   changes.

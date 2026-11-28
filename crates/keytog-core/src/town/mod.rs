@@ -1,7 +1,7 @@
 //! Town authenticity records, signing, and verification.
 //!
 //! The Town gate is a pure, incremental verifier for the `dev.keytog.*`
-//! records described in `plans/PHASE-2.md`. It has no I/O: callers deserialize
+//! records described in `plans/archive/PHASE-2.md`. It has no I/O: callers deserialize
 //! untrusted records and feed them to [`TownVerifier`] in sequence order.
 //!
 //! All CIDs are plain JSON strings. Signature bytes use the [`Bytes`] newtype,

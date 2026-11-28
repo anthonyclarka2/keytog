@@ -18,7 +18,7 @@ PDS as a backup.
 This document catalogs plausible user mistakes, the harm each causes, the
 guardrail that should catch it, and whether that guardrail exists today. It is
 about **mistakes**, not adversaries. A hostile PDS, a compromised host, and a
-stolen device are covered by `SECURITY.md` and `plans/RESEARCH-atproto-keybase.md`.
+stolen device are covered by `SECURITY.md` and `plans/archive/RESEARCH-atproto-keybase.md`.
 A user mistake can make those attacks much worse.
 
 The list is broad, not mathematically exhaustive. The categories are intended
@@ -611,13 +611,13 @@ complete the command. Record where they say "private", "revoke", "delete",
 - `ONTOLOGY.md`: canonical term definitions and key hierarchy.
 - `CONTEXT.md`: scope, D1–D10, epoch and key decisions.
 - `SECURITY.md`: threat model, known limitations, reporting.
-- `plans/RESEARCH-atproto-keybase.md`: corrected key hierarchy, Spaces behavior,
+- `plans/archive/RESEARCH-atproto-keybase.md`: corrected key hierarchy, Spaces behavior,
   PDS MIME sniffing, D6 rotation keys.
-- `plans/SPEC-atproto-town-castle-keep-v0.1.md`: zone model, R1/R2, backup,
+- `plans/archive/SPEC-atproto-town-castle-keep-v0.1.md`: zone model, R1/R2, backup,
   metadata hygiene, crypto-shredding.
-- `plans/PHASE-2.md`: Town writer/verifier, six hostile mutations, anchor log,
+- `plans/archive/PHASE-2.md`: Town writer/verifier, six hostile mutations, anchor log,
   local replica, PDS adapter, current limits.
-- `plans/ROADMAP.md`: Phase 3/4/5 gates.
+- `plans/archive/ROADMAP.md`: Phase 3/4/5 gates.
 - `docs/`: the selected concept diagrams and user-facing explanations.
 - Code: `crates/keytog-core/src/{container,keys,shamir,wrap}.rs`,
   `crates/keytog-core/src/town/{pin,writer,verifier,manifest,head,anchor}.rs`,

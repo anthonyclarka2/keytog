@@ -18,7 +18,7 @@ adversarial harness, fuzz-corpus replay, S3 R-2 replica, `pk_recovery` re-split,
 Space compatibility default, task-based usability suite, and release gate have
 landed. The workspace suite is 927 passed plus 3 ignored live-profile tests.
 Residual live-profile and follow-up gaps are tracked in issues #101–#107 and
-recorded in `plans/ROADMAP.md`.
+recorded in `plans/archive/ROADMAP.md`.
 
 The CLI reads and writes a local replica for Town, Castle, and Keep. The PDS and
 Space adapters exist in `keytog-atproto`, but the zone commands do not upload to
@@ -140,21 +140,21 @@ policy. `.github/workflows/advisories.yml` rechecks advisories daily.
   storage, formats, and commonly confused terms, including the session,
   re-split, and S3 replica lifecycles.
 - `CONTEXT.md` — scope, confirmed decisions, non-negotiables.
-- `plans/RESEARCH-atproto-keybase.md` — adversarial review, corrected
+- `plans/archive/RESEARCH-atproto-keybase.md` — adversarial review, corrected
   architecture, and evidence.
-- `plans/ROADMAP.md` — phased vertical slices.
+- [Roadmaps](plans/ROADMAP.md) — alpha archive and beta planning.
 - `plans/USER-MISTAKES.md` — user mistake register and UX guardrails for the
   CLI, recovery, backup, and destructive flows.
 - `plans/UPSTREAM-ISSUES.md` — dependency defects and their filing status.
 - `plans/upstream-reports/` — filed upstream reports, links, and archived bodies.
-- `plans/PHASE-0.md` through `plans/PHASE-5.md` — phase plans;
-  `plans/PHASE-6.md` and `plans/PHASE-6-SPLIT.md` — Phase 6 implementation,
+- `plans/archive/PHASE-0.md` through `plans/archive/PHASE-5.md` — phase plans;
+  `plans/archive/PHASE-6.md` and `plans/archive/PHASE-6-SPLIT.md` — Phase 6 implementation,
   deviations, and the six-branch execution record.
-- `plans/PHASE-2-SPLIT.md` — the Phase 2 two-track split and cross-track
+- `plans/archive/PHASE-2-SPLIT.md` — the Phase 2 two-track split and cross-track
   contracts.
 - `crates/keytog-atproto/tests/live_pds.rs` — ignored live-PDS smoke test; it
   needs a dedicated account and reads the app password from a protected file.
-- `plans/SPEC-atproto-town-castle-keep-v0.1.md` — original input specification,
+- `plans/archive/SPEC-atproto-town-castle-keep-v0.1.md` — original input specification,
   with errata.
 - `SECURITY.md` — threat model, known limitations, and private reporting path.
 

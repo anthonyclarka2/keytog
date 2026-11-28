@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-07
 **Scope:** All Rust under `crates/`, plus the state machines specified in
-`plans/PHASE-2.md`, `plans/PHASE-3.md`, and `plans/PHASE-3-SPLIT.md`.
+`plans/archive/PHASE-2.md`, `plans/archive/PHASE-3.md`, and `plans/archive/PHASE-3-SPLIT.md`.
 **Method:** Three parallel `explore` subagents (core, storage, plan/documented
 state), followed by direct source verification of every high-impact claim.
 **Status:** Most findings fixed 2026-11-08; see Resolution. The living registry
@@ -80,10 +80,10 @@ fully encapsulated verifier loops are excluded.
 | SM-10 | Medium | Direct | `town/manifest.rs:29-42, 86-132` | Manifest revision is relative only to the receiver. `new` accepts any nonzero sequence, and two `revise` calls on one base produce same-sequence forks; only an anchor at that sequence detects equivocation. | **Yes, with SM-5.** Require genesis sequence 1; rely on CAS plus anchors for revision forks. |
 | SM-11 | Medium | Direct | `town/head.rs:65-105` | `TownHead::for_manifest` accepts any `entry_head`/`entry_seq`; the TAK can reissue a valid head that truncates the chain. Anchors catch rollback only if the caller has one. | **Mostly document.** A `VerifiedChainTip` parameter would prevent accidental truncation. |
 | SM-12 | Medium | Direct | `town/writer.rs:149-168`; `town/validate.rs:339-411` | The transition clock is caller-supplied. A revoked publisher can backdate `now_unix` into its old validity window and extend an old head. | **Document only for now.** No trusted time exists. Add monotonic timestamp checks as defense in depth; record the accepted limit in `SECURITY.md`. |
-| SM-13 | Medium | Direct | `castle/envelope.rs:975-1002`; `plans/PHASE-3.md:989-996` | `senderHeadSeq` is self-asserted. A removed device can create a new envelope claiming an old sequence; historical senders verify by design. | **Document only.** The plan already states the write-integrity limit. Surface author/epoch/sequence to readers. |
+| SM-13 | Medium | Direct | `castle/envelope.rs:975-1002`; `plans/archive/PHASE-3.md:989-996` | `senderHeadSeq` is self-asserted. A removed device can create a new envelope claiming an old sequence; historical senders verify by design. | **Document only.** The plan already states the write-integrity limit. Surface author/epoch/sequence to readers. |
 | SM-14 | Low | Direct | `keytog-atproto/src/mime.rs:30-82` | Attempt/reseal is a small state machine whose "fresh nonce every attempt" rule is only a doc comment; the builder may ignore the returned `BlobRef`. | **No change now.** The fixed-attempt session executor (A6) should own sealing and enforce freshness. |
 | SM-15 | Low | Subagent | `keytog-atproto/src/hostile.rs:93-229` | The hostile wrapper keeps mutable observed-head history; `TruncateHead` depends on it, `observe_head` accepts unverified values, and history/recorded bytes grow unbounded. | **Test-only.** Cap history; not production risk. |
-| SM-16 | High (planned) | Direct | `plans/PHASE-3.md:520-616, 855-893`; `plans/PHASE-3-SPLIT.md:278-292` | Castle `rollback_checked`, staged revocation with head CAS, and fixed session cadence are specified but absent. Implementing them ad hoc would recreate exactly the gaps above. | **Yes, by construction in A5/A6.** Use `CastleState<Unchecked>`/`Checked`, a `RevocationPlan` commit function, and a validated `SessionPlan`. |
+| SM-16 | High (planned) | Direct | `plans/archive/PHASE-3.md:520-616, 855-893`; `plans/archive/PHASE-3-SPLIT.md:278-292` | Castle `rollback_checked`, staged revocation with head CAS, and fixed session cadence are specified but absent. Implementing them ad hoc would recreate exactly the gaps above. | **Yes, by construction in A5/A6.** Use `CastleState<Unchecked>`/`Checked`, a `RevocationPlan` commit function, and a validated `SessionPlan`. |
 | SM-17 | Low | Direct | `container.rs`, `shamir.rs`, archive format tags | Container header and Shamir share-set invariants are scattered but fully enforced inside one transition function; archive tags fail closed. | **No action.** |
 
 ## What is already well designed
@@ -113,7 +113,7 @@ fully encapsulated verifier loops are excluded.
 
 **Implemented 2026-11-07:** the living registry is `plans/STATE-MACHINES.md` and
 the skill is `/Users/ajc/.agents/skills/state-machine-review/SKILL.md`. The
-remaining fits are recorded in `plans/ROADMAP.md` under "State-machine review
+remaining fits are recorded in `plans/archive/ROADMAP.md` under "State-machine review
 gate".
 
 ### 1. Keep a living registry

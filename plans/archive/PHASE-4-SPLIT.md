@@ -2,7 +2,7 @@
 
 **Status:** Planned 2026-11-09; revised 2026-11-18 after adversarial review.
 **Execution base:** `037da41` (`dev` after the Phase 2/3 review fixes); both worktrees start from the latest `dev` containing this revised plan.
-**Plan:** `plans/PHASE-4.md`.
+**Plan:** `plans/archive/PHASE-4.md`.
 
 ## Tracks
 
@@ -71,7 +71,7 @@ Owns:
 - `crates/keytog-atproto/src/lib.rs` (module declarations)
 - `crates/keytog-atproto/tests/keep_repo.rs` (new)
 - `crates/keytog-atproto/tests/live_pds.rs` (ignored Keep smoke test)
-- `plans/PHASE-4.md` storage sections if the design changes
+- `plans/archive/PHASE-4.md` storage sections if the design changes
 
 Implements slices 4.B1–4.B6:
 
@@ -253,7 +253,7 @@ executor performs every attempt even after an all-generic candidate succeeds.
 mandatory trailing `keepIndex` CAS write. The attempt count is fixed for the
 session. The upload budget must be divisible by the attempt count, yield
 `1..=64` logical chunk slots, and equal a satisfiable sum of real `kitem`,
-no-op `kitem`, and trailing `keepIndex` costs. `plans/PHASE-4.md` freezes the
+no-op `kitem`, and trailing `keepIndex` costs. `plans/archive/PHASE-4.md` freezes the
 five shared versioned binary AAD layouts and `KeepIndex::object_id`; both
 tracks use the same encoders and vectors.
 
@@ -464,7 +464,7 @@ crash-recovery path are recorded in `plans/STATE-MACHINES.md`.
 
 ## Shared files and merge order
 
-Both tracks may touch `plans/PHASE-4.md`. Commit narrative-only plan edits
+Both tracks may touch `plans/archive/PHASE-4.md`. Commit narrative-only plan edits
 separately; commit a wire or interface change with its plan contract and tests.
 There are no workspace dependency or `Cargo.lock` changes. Shared-primitive
 extraction lands in Track A first.
@@ -500,7 +500,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 - The live PDS smoke test is `#[ignore]`; it never runs in CI and never reads
   the app password from argv, environment, or shell history. The environment
   supplies a path to a protected password file.
-- If a Keep wire field changes, update `plans/PHASE-4.md`, this split
+- If a Keep wire field changes, update `plans/archive/PHASE-4.md`, this split
   contract, the vector fixture, and the affected tests in the same commit.
-- Update `CONTEXT.md` and `plans/ROADMAP.md` when settled behavior or phase
+- Update `CONTEXT.md` and `plans/archive/ROADMAP.md` when settled behavior or phase
   scope changes, and `plans/STATE-MACHINES.md` for every new machine.

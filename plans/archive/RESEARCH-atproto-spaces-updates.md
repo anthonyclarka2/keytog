@@ -1,7 +1,7 @@
 # Research & Integration Plan: ATProto Core & Spaces Specification Updates
 
 **Date:** 2026-11-22  
-**Baseline compared against:** `plans/RESEARCH-atproto-keybase.md` (2026-11-03), `plans/PHASE-5.md` (2026-11-18), `plans/PHASE-6.md` (2026-11-18), `plans/STATE-MACHINES.md` (2026-11-19), `CONTEXT.md`.  
+**Baseline compared against:** `plans/archive/RESEARCH-atproto-keybase.md` (2026-11-03), `plans/archive/PHASE-5.md` (2026-11-18), `plans/archive/PHASE-6.md` (2026-11-18), `plans/STATE-MACHINES.md` (2026-11-19), `CONTEXT.md`.\
 **Primary sources audited:**
 - `bluesky-social/proposals` (`0016-permissioned-data/README.md` at `b54ec685`, 2026-11-12; PRs `#118`, `#131`–`#145`)
 - `bluesky-social/atproto` (`permissioned-data` branch at `9ded2074`, 2026-11-20; PRs `#5187`, `#5953`, `#5961`, `#5974`, `#5975`, `#5981`, `#5982`; `lexicons/com/atproto/{space,personalspace,memberspace,managedspace}/*`; `packages/pds/src/auth-scope.ts` & `packages/pds/src/api/com/atproto/space/*`)
@@ -202,7 +202,7 @@ All items below are settled in [`atproto.com/specs`](https://atproto.com/specs) 
 
 ### 4.1 Confirmed Decisions (`OD-1`–`OD-5`, Confirmed 2026-11-22, Issue #13)
 
-The principal confirmed all five recommended decisions on 2026-11-22 (recorded in GitHub Issue `#13`, `CONTEXT.md`, `plans/ROADMAP.md`, `plans/PHASE-5.md`, `plans/PHASE-6.md`, and `plans/STATE-MACHINES.md`):
+The principal confirmed all five recommended decisions on 2026-11-22 (recorded in GitHub Issue `#13`, `CONTEXT.md`, `plans/archive/ROADMAP.md`, `plans/archive/PHASE-5.md`, `plans/archive/PHASE-6.md`, and `plans/STATE-MACHINES.md`):
 
 | ID | Decision Question | Confirmed Choice | Alternative (Rejected) |
 |---|---|---|---|
@@ -238,7 +238,7 @@ The principal confirmed all five recommended decisions on 2026-11-22 (recorded i
    - Support requesting `space:` scopes (using `authority`, `skey`, `collection`, `action`, `manage`) plus standalone `blob:application/octet-stream` (not inside a permission set, per `5a64fdd`).
    - Enforce `atproto.com/specs/oauth` (`e09d0a89`, `#606`): treat access tokens as opaque, retry `use_dpop_nonce` once on **any HTTP `4xx`** with `DPoP-Nonce`, and **reject responses missing a `DPoP-Nonce` header** when DPoP was sent.
 2. **Update `SpacePdsAdapter` (`5.B3`, `SM-28`):**
-   - **Record `5.B1` Q2 Verification Log** in `plans/PHASE-5.md` using the verified `permissioned-data` commit `9ded2074` (2026-11-20) and Proposal 0016 commit `b54ec685` (2026-11-12), then re-verify on the **2026-12-01 Public Beta tag**.
+   - **Record `5.B1` Q2 Verification Log** in `plans/archive/PHASE-5.md` using the verified `permissioned-data` commit `9ded2074` (2026-11-20) and Proposal 0016 commit `b54ec685` (2026-11-12), then re-verify on the **2026-12-01 Public Beta tag**.
    - **Wire methods to exact 2026-11-12 Lexicons:**
      - Lifecycle: `com.atproto.space.{createSpace, getSpace, updateSpace, deleteSpace, listSpaces, clearRecords, exportSpaceMeta, importSpaceMeta, importRepo}`.
      - Membership (`memberspace`): `com.atproto.memberspace.{putMembers, removeMembers, listMembers}`; `removeMembers` also cleans up the writer set (plus explicit `com.atproto.space.removeWriter` if needed).
@@ -259,7 +259,7 @@ The principal confirmed all five recommended decisions on 2026-11-22 (recorded i
 
 Once OD-1 through OD-5 are confirmed:
 1. Update `CONTEXT.md` (decisions table for Spaces policy mapping, OAuth-in-Phase-5, `blake3`/`hmac` dependency rationale, and Spaces CAS contract).
-2. Update `plans/ROADMAP.md`, `plans/PHASE-5.md`, `plans/PHASE-5-SPLIT.md`, `plans/PHASE-6.md`, and `plans/PHASE-6-SPLIT.md` to reflect moved `OAuthDpop`, new `5.A5` (`keytog-core::star`), updated `5.B1`/`5.B3` Lexicon table, and `atproto#5975` MST checks.
+2. Update `plans/archive/ROADMAP.md`, `plans/archive/PHASE-5.md`, `plans/archive/PHASE-5-SPLIT.md`, `plans/archive/PHASE-6.md`, and `plans/archive/PHASE-6-SPLIT.md` to reflect moved `OAuthDpop`, new `5.A5` (`keytog-core::star`), updated `5.B1`/`5.B3` Lexicon table, and `atproto#5975` MST checks.
 3. Update `plans/STATE-MACHINES.md`:
    - Revise `SM-28` (`SpacePdsAdapter`: `authorizeSpaceSync` + ephemeral `credentialKey` lifecycle + RFC 9421 + non-CAS singleton lock contract).
    - Revise `SM-29` (`verify_repo_car`: add `#5975` pruned-tree & canonical-prefix invariants).

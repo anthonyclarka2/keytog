@@ -3,7 +3,7 @@
 **Status:** Implemented 2026-11-26. All Phase 6 slices 6.A1–6.C5 are merged; the workspace suite is 927 passed plus 3 ignored live-profile tests. The remaining work is live re-verification and the follow-up issues below, not an open code slice.
 **Execution base:** `e8c6834` (`dev` after Phase 5). Six track branches merged in this order: `opencode-phase-6-harness` (6.A1–6.A2), `opencode-phase-6-space` (6.B1, 6.B2, 6.B5), `opencode-phase-6-resplit` (6.B4), `opencode-phase-6-fuzz` (6.A3–6.A4), `opencode-phase-6-s3` (6.B3), `opencode-phase-6-docs` (6.C1–6.C3, 6.C5). The integration branch adds 6.C4, issues #99/#100, and the final reconciliation.
 **Seams under test:** Seam 1 (`keytog-core` adversarial snapshot analyzer + corpus replay), Seam 2 (`keytog-atproto` full deployment simulation, countermeasure ablations, chaos + §17.4 resilience, OAuth/DPoP, `S3ReplicaAdapter`, `KeepRepository::resplit_recovery`), and the `keytog-cli` + docs seam (usability tasks, runbooks, release gate).
-**State machines:** SM-31–SM-36 in `plans/STATE-MACHINES.md` (adversarial harness, fuzz/corpus frame, OAuth/DPoP session with `use_dpop_nonce`, S3 conditional-write journal, `pk_recovery` re-split with mandatory epoch rotation, and Space-preferred default with matrix-staleness check), incorporating the findings in `plans/REVIEW-2026-11-18-PHASE-6-PLAN.md`.
+**State machines:** SM-31–SM-36 in `plans/STATE-MACHINES.md` (adversarial harness, fuzz/corpus frame, OAuth/DPoP session with `use_dpop_nonce`, S3 conditional-write journal, `pk_recovery` re-split with mandatory epoch rotation, and Space-preferred default with matrix-staleness check), incorporating the findings in `plans/archive/REVIEW-2026-11-18-PHASE-6-PLAN.md`.
 
 **Execution deviations and remaining limits (2026-11-26):**
 
@@ -53,8 +53,8 @@ No new cryptographic primitive.
 | `pk_recovery` re-split (`SM-35`) | **Fresh `RootSeed` + mandatory Keep epoch rotation (`e -> e + 1`).** `plan_resplit` requires an active principal device holding `K_keep_e` (never requiring the old `RootSeed`, so re-splitting works when $\ge 3$ shares are lost), generates a fresh non-zero `new_root_seed` (`new_pk_recovery != old_pk_recovery`), rotates the Keep epoch to `e + 1` (`K_keep_{e+1}`), emits one `KeepEpochLink` (`e -> e + 1`), wraps `K_keep_{e+1}` to active devices and to `new_pk_recovery`, deletes old `deviceId == None` recovery `kenvelope`s, and appends the old key to `keepHead.supersededPkRecovery`. |
 | OAuth / DPoP (`SM-33`) | **ATProto OAuth 2.1 + RFC 9449 DPoP (`PdsAuth::OAuthDpop`) alongside `PdsAuth::AppPassword`.** No automatic downgrade from DPoP to Bearer. `SessionV2` maintains separate `as_nonce` and `pds_nonce` values and retries `400/401 use_dpop_nonce` challenges once with a freshly minted DPoP proof before treating an auth error as a token refresh or `Dead` transition. |
 | S3 R-2 (`SM-34`) | **`S3ReplicaAdapter` over `reqwest` + AWS SigV4 (no `aws-sdk-s3` bloat).** Uses S3 conditional writes (`If-None-Match: "*"` on `journal.json` and `create_record`; `If-Match: "<etag>"` on `replica.json` and `put_record`) to match `LocalReplicaAdapter`'s journaled CAS semantics. |
-| Tracks | **Three tracks**: A = adversarial harness + fuzz/chaos, B = hardening (OAuth/DPoP, S3, re-split, backup-keys research, Space default), C = docs/usability/release gate. See `plans/PHASE-6-SPLIT.md`. |
-| Backup manifest + keys | **Implement a robust backup; preserve a user-own-backup path; research and review key-backup methods** across multiple services/devices in `plans/BACKUP-KEYS-RESEARCH.md`. No new backup passphrase KDF is decided without the research. |
+| Tracks | **Three tracks**: A = adversarial harness + fuzz/chaos, B = hardening (OAuth/DPoP, S3, re-split, backup-keys research, Space default), C = docs/usability/release gate. See `plans/archive/PHASE-6-SPLIT.md`. |
+| Backup manifest + keys | **Implement a robust backup; preserve a user-own-backup path; research and review key-backup methods** across multiple services/devices in `plans/archive/BACKUP-KEYS-RESEARCH.md`. No new backup passphrase KDF is decided without the research. |
 
 ## Scope
 
@@ -65,7 +65,7 @@ No new cryptographic primitive.
 - **OAuth/DPoP (`SM-33`)**: `PdsAuth::AppPassword` (legacy `createSession`/`refreshSession` Bearer) remains; adds `PdsAuth::OAuthDpop` (`/oauth/par` with PKCE `S256`, `/oauth/token` code exchange & refresh, `Authorization: DPoP <access_token>`, `DPoP` ES256 proof with `jti`, `htm`, query-stripped `htu`, `iat`, `ath`, `nonce`, and per-origin `as_nonce`/`pds_nonce` `use_dpop_nonce` single retry).
 - **S3-compatible R-2 backend (`SM-34`)**: `S3ReplicaAdapter` behind `StorageAdapter` (records + content-addressed 1 MiB blobs in S3/B2/R2/MinIO) using `reqwest` + AWS SigV4 (verified by official AWS SigV4 KAT vectors) and conditional-PUT journal + ETag CAS.
 - **`pk_recovery` re-split ceremony (`SM-35`)**: `plan_resplit` in `keytog-core::keep::recovery`, `supersededPkRecovery` on `KeepHead`, `VerifiedKeepHead::check_resplit_successor`, `KeepRepository::resplit_recovery` head-pinned CAS commit + old recovery-envelope deletion, and `keep resplit` CLI command with holder roster output.
-- **Backup-keys research + review**: `plans/BACKUP-KEYS-RESEARCH.md` comparing Shamir 3-of-5 distribution, encrypted-container keys, hardware-backed keys, and network-synced key vaults across threat models, UX cost, and ATProto portability.
+- **Backup-keys research + review**: `plans/archive/BACKUP-KEYS-RESEARCH.md` comparing Shamir 3-of-5 distribution, encrypted-container keys, hardware-backed keys, and network-synced key vaults across threat models, UX cost, and ATProto portability.
 - **Space-preferred default (`SM-36`)**: `vault init` uses `space_compat_for(pds_url, now_unix)` (`Supported`, `StaleMatrix`, `UnsupportedHost`) to default to Space on supported hosts, fail closed on a stale matrix, and fall back to public with a warning on unsupported hosts.
 - **Docs + usability + release gate**: zone-reference docs, leak-assumption statements, incident runbooks (lost device, lost share, compromised Publisher, compromised TAK via vault supersession, PDS-in-`rotationKeys`), the 7 USER-MISTAKES task-based usability tests, `--allow-placeholder-namespace` CLI guard, and `.github/workflows/release.yml`.
 
@@ -195,7 +195,7 @@ Pinned in `PHASE-6.md` to the **2026-12-01 Spaces Public Beta** reference PDS re
 
 ### OAuth 2.1 / RFC 9449 DPoP session (`keytog-atproto::pds`, `SM-33`)
 
-> **Moved to Phase 5 (`5.B2b`, 2026-11-22, OD-1):** Because `com.atproto.space.*` enforces `ACCESS_FULL` and rejects app passwords, `DpopKey`, `PdsAuth::OAuthDpop`, and `SessionV2` (including `space:` + standalone `blob:` scopes, `4xx` `use_dpop_nonce` retry, and mandatory `DPoP-Nonce` header validation) moved into Phase 5 (`plans/PHASE-5.md`). Phase 6 slice `6.B2` retains live Public Beta AS/PDS OAuth hardening and adversarial replay/downgrade tests.
+> **Moved to Phase 5 (`5.B2b`, 2026-11-22, OD-1):** Because `com.atproto.space.*` enforces `ACCESS_FULL` and rejects app passwords, `DpopKey`, `PdsAuth::OAuthDpop`, and `SessionV2` (including `space:` + standalone `blob:` scopes, `4xx` `use_dpop_nonce` retry, and mandatory `DPoP-Nonce` header validation) moved into Phase 5 (`plans/archive/PHASE-5.md`). Phase 6 slice `6.B2` retains live Public Beta AS/PDS OAuth hardening and adversarial replay/downgrade tests.
 
 ### S3 replica (`keytog-atproto::s3`, `SM-34`)
 
@@ -219,7 +219,7 @@ pub struct S3ReplicaAdapter { /* reqwest client, config, SigV4 signer, lock */ }
 
 ### `pk_recovery` re-split (`keytog-core::keep` + `keytog-atproto::keep_repo`, `SM-35`)
 
-The [next roadmap](UI-AND-TESTING-ROADMAP-PLANNING.md) adds a prerequisite
+The [next roadmap](../UI-AND-TESTING-ROADMAP-PLANNING.md) adds a prerequisite
 to retiring a recovery set: issue its replacement, verify recovery with three issued
 shares, and obtain confirmation for all five. The Phase 6 behavior below describes the existing ceremony.
 
@@ -272,7 +272,7 @@ pub fn plan_resplit(
 
 ### Backup-keys research deliverable (`6.B5`)
 
-`plans/BACKUP-KEYS-RESEARCH.md` — structured review comparing Shamir 3-of-5 on offline media / non-Castle trustees, encrypted-container keys (`age`/passphrase/hardware-wrapped), hardware-backed keys (TPM/Secure Enclave/YubiKey), and network-synced vaults across a common matrix: key material, quorum model, holder set, loss modes, compromise modes, UX cost, and ATProto portability. Closes with the Phase 6 recommendation before any backup-key code change.
+`plans/archive/BACKUP-KEYS-RESEARCH.md` — structured review comparing Shamir 3-of-5 on offline media / non-Castle trustees, encrypted-container keys (`age`/passphrase/hardware-wrapped), hardware-backed keys (TPM/Secure Enclave/YubiKey), and network-synced vaults across a common matrix: key material, quorum model, holder set, loss modes, compromise modes, UX cost, and ATProto portability. Closes with the Phase 6 recommendation before any backup-key code change.
 
 ## New state machines (registry additions)
 
@@ -287,7 +287,7 @@ pub fn plan_resplit(
 
 ## Three-track work breakdown
 
-Detailed per-track owns and merge order are in `plans/PHASE-6-SPLIT.md`.
+Detailed per-track owns and merge order are in `plans/archive/PHASE-6-SPLIT.md`.
 
 ### Track A — Adversarial harness + fuzz/chaos
 
@@ -300,12 +300,12 @@ Detailed per-track owns and merge order are in `plans/PHASE-6-SPLIT.md`.
 
 - **6.B1 Spaces Public Beta matrix + Space-preferred default (`SM-36`)**: pin 2026-12-01 Public Beta PDS release/commit in `SpaceCompat` (with optional `/xrpc/_health` `spacesMigration` check), implement `space_compat_for` (`Supported`, `StaleMatrix`, `UnsupportedHost`), and wire `vault init` + `doctor`.
 - **6.B2 OAuth 2.1 / DPoP live & adversarial hardening (`SM-33`)**: core `DpopKey`/`PdsAuth`/`SessionV2` landed in Phase 5 (`5.B2b`, OD-1); Phase 6 adds ignored live Public Beta OAuth/DPoP probes and adversarial replay/missing-nonce/downgrade tests.
-  Use the [isolated lab plan](ATPROTO-TEST-LAB.md) for private TLS, PLC,
+  Use the [isolated lab plan](../ATPROTO-TEST-LAB.md) for private TLS, PLC,
   OAuth fixtures and live PDS coverage. The preview capability probe and
   authenticated Public Beta acceptance have separate evidence.
 - **6.B3 S3 R-2 backend (`SM-34`)**: `S3ReplicaAdapter` over `reqwest` + AWS SigV4 (with official AWS SigV4 KAT vectors), conditional-PUT journal + ETag CAS, mock S3/MinIO tests, and `sync_replica` convergence (`Local` ↔ `S3` ↔ `Public`).
 - **6.B4 `pk_recovery` re-split ceremony (`SM-35`)**: `SupersededRecoveryKey`, `ResplitPlan`, `plan_resplit`, `VerifiedKeepHead::check_resplit_successor`, `KeepRepository::resplit_recovery`, and `keep resplit` CLI command with holder roster output.
-- **6.B5 Backup-keys research**: `plans/BACKUP-KEYS-RESEARCH.md` and, only if the research mandates it, a follow-up code change; otherwise documented recommendation.
+- **6.B5 Backup-keys research**: `plans/archive/BACKUP-KEYS-RESEARCH.md` and, only if the research mandates it, a follow-up code change; otherwise documented recommendation.
 
 ### Track C — Docs/usability/production readiness
 
@@ -326,7 +326,7 @@ All of the following pass:
 5. `pk_recovery` re-split (`plan_resplit` + `KeepRepository::resplit_recovery`) rotates the Keep epoch to `e + 1`, deletes old recovery `kenvelope`s, appends the old key to `supersededPkRecovery`, recovers all epochs `1..=e+1` from 3-of-5 of the new share set via the backward `keepEpochLink` chain, rejects the old `pk_recovery` after the head commit, and rejects any `pkRecovery` change that does not rotate the epoch.
 6. `vault init` defaults to `space` when `space_compat_for` returns `Supported`, fails closed (exit `2`) on `StaleMatrix`, and falls back to `public` with a warning on `UnsupportedHost`; `doctor` shows the matrix commit/date and the confidentiality caveat.
 7. CLI writes to `dev.keytog.*` fail closed with exit `2` (`config`) unless `--allow-placeholder-namespace` was set on the vault, and `release.yml` blocks release tags while `DEFAULT_NAMESPACE` is `"dev.keytog"`.
-8. Docs answer "who can read this?" and "what happens if a phone is stolen?" without code; runbooks exist for every incident in USER-MISTAKES §L; `plans/BACKUP-KEYS-RESEARCH.md` is checked in.
+8. Docs answer "who can read this?" and "what happens if a phone is stolen?" without code; runbooks exist for every incident in USER-MISTAKES §L; `plans/archive/BACKUP-KEYS-RESEARCH.md` is checked in.
 9. Full gates pass on `dev`: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, `cargo check --workspace --all-targets --locked`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`, `cargo deny check`, and `cargo +1.90.0 check --workspace --all-targets --locked`.
 
 ## Risks and follow-ups
