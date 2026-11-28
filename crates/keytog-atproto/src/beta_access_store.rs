@@ -178,6 +178,12 @@ impl AccessStore {
         })
     }
 
+    /// Returns the vault this authority serves.
+    #[must_use]
+    pub fn vault_id(&self) -> &str {
+        self.replica.vault_id()
+    }
+
     /// Reads the current committed local policy.
     ///
     /// # Errors

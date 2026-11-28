@@ -21,7 +21,7 @@ use crate::oauth::{
 use crate::storage::StorageError;
 
 const ACTIVE_LIMIT: usize = 64;
-const CALLBACK_LIFETIME: Duration = Duration::from_secs(600);
+pub(crate) const CALLBACK_LIFETIME: Duration = Duration::from_secs(600);
 const HANDLE_BYTES: usize = 32;
 const ENCODED_HANDLE_LENGTH: usize = 43;
 

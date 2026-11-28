@@ -22,8 +22,11 @@ route without keeping resource tokens. Verified OAuth enrollment binds a signed 
 current revision. The local authority can approve and persist that binding.
 Enrollment can resolve the DID from the configured PLC directory or an
 approved did:web origin before OAuth. The authority library keeps pending
-enrollments in bounded memory and consumes the callback handle once. The
-HTTPS handler, CLI and protected delivery remain to be wired.
+enrollments in bounded memory and consumes the callback handle once.
+The HTTPS handler uses Hyper and Tokio Rustls, already present in the
+lockfile, to reuse maintained HTTP parsing and TLS. It sends verified
+candidates to the local approval consumer. CLI integration and protected
+delivery remain to be wired.
 
 ## Context pointers
 

@@ -103,9 +103,17 @@ checks the exact DID and bounds the response. It rejects redirects and
 applicant-provided destinations. The local enrollment registry retains the
 pending exchange and fresh DPoP key behind a random, one-use handle. It
 expires callbacks after ten minutes and caps active exchanges at 64,
-including exchanges in flight. Restart discards pending exchanges. The HTTPS
-handler still needs to return the handle only to the initiating browser and
-keep it out of URLs and logs.
+including exchanges in flight. Restart discards pending exchanges.
+
+The authority exposes `POST /enrollment/begin` on its configured HTTPS
+origin. It accepts a signed device request as JSON from the same origin and
+returns the authorization URL. The handle stays in a host-only, Secure,
+HttpOnly, SameSite=Lax cookie. `GET /enrollment/callback` consumes the cookie
+and sends the verified candidate to a bounded local approval queue. The
+handler checks the vault and its current revision before resolution and
+again before releasing a candidate. The callback clears the cookie after
+exchange. A full queue leaves the callback retryable. Approval requires a separate, authorized local policy commit.
+The browser client and CLI still need to launch and present this flow.
 
 ## Device enrollment binding
 

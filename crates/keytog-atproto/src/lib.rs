@@ -9,6 +9,7 @@ pub mod anchor_store;
 mod append_log;
 pub mod backup;
 pub mod beta_access_store;
+pub mod beta_enrollment_https;
 pub mod beta_enrollment_sessions;
 pub mod beta_identity;
 pub mod castle_checkpoint;
