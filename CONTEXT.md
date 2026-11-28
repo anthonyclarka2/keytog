@@ -892,8 +892,8 @@ For the next roadmap, Castle entry requires account verification by the Keep
 owner or a delegated principal and a Castle key issued to that account.
 The delegated principal role combines verification and key issuance. Each
 Castle key explicitly includes Town entry. Revoking Town entry ends access
-to protected Town and Castle items even with a retained credential. The
-status of today's anonymously readable Town feed is an open product decision.
+to protected Town and Castle items even with a retained credential. Public Town items remain
+anonymously readable. Restricted Town items require active Town admission.
 Ordinary Keep entry requires active Castle access and independent Keep
 checks. D3 governs current wrapping.
 
@@ -902,7 +902,9 @@ owner. The successor explicitly revokes the previous owner's account to end
 the overlap. Any three valid shares from the current five-share set unlock
 all principal functions independently of an account. Recovery itself leaves
 prior Castle revocations in place. The old recovery set can be revoked only
-after the replacement shares have been issued and verified to work.
+after a successful recovery drill using three issued replacement shares and
+confirmation for all five shares. Evidence of confirmation is a future
+ceremony decision.
 The [planning document](plans/UI-AND-TESTING-ROADMAP-PLANNING.md) records
 the remaining design questions and the limits of revocation for retained data.
 These are requirements for future implementation.

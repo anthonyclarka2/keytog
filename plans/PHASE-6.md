@@ -220,8 +220,8 @@ pub struct S3ReplicaAdapter { /* reqwest client, config, SigV4 signer, lock */ }
 ### `pk_recovery` re-split (`keytog-core::keep` + `keytog-atproto::keep_repo`, `SM-35`)
 
 The [next roadmap](UI-AND-TESTING-ROADMAP-PLANNING.md) adds a prerequisite
-to retiring a recovery set: issue its replacement and verify that the issued
-shares work. The Phase 6 behavior below describes the existing ceremony.
+to retiring a recovery set: issue its replacement, verify recovery with three issued
+shares, and obtain confirmation for all five. The Phase 6 behavior below describes the existing ceremony.
 
 
 `dev.keytog.keepHead` adds an optional history array (omitted when empty so Phase 4 vectors remain byte-identical):

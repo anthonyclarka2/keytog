@@ -146,7 +146,8 @@ using three of five shares. Possession of the quorum unlocks every principal
 function independently of an account. Recovery itself leaves River's Castle
 membership revoked. The [next roadmap planning document](UI-AND-TESTING-ROADMAP-PLANNING.md)
 defines delegated Castle admission, overlapping principals during handover,
-and verification of replacement shares before retiring a recovery set.
+public and restricted Town readership, and verification of replacement shares
+with all five confirmations before retiring a recovery set.
 
 This milestone covers SVG prototypes. Enforcing the Castle prerequisite across
 clients and binding displayed handles to verified member identities are future

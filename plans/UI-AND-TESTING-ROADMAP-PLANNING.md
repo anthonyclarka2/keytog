@@ -12,7 +12,7 @@ implemented across clients.
 
 ## 1. Encryption and access
 
-“To enter the Castle, I must pass through Town.” The existing Town feed has a public audience,
+“To enter the Castle, I must pass through Town.” Town supports public and restricted items.
 Castle is for invited family and friends, and Keep is private to the principal.
 Ordinary access proceeds inward. Administrative authority flows outward. The
 two directions answer different questions. Being able to read a Castle item,
@@ -22,7 +22,8 @@ for example, does not authorize its reader to admit someone else.
 
 | Situation | Required outcome |
 | --- | --- |
-| Someone reads a signed public Town entry | Today this works anonymously. Whether the new rule also makes these entries private needs an owner decision. |
+| Someone reads a public Town item | Anyone can read it anonymously, including a former member. |
+| Someone reads a restricted Town item | Current Town admission is required. A Town reader can open it without Castle membership. |
 | A friend enters Castle | The Keep owner or a delegated principal must have verified that account. The account must also have been issued a valid Castle access permission key. Either condition alone is insufficient. |
 | A Castle key is issued | Its permission explicitly includes Town entry. Losing Town entry invalidates Castle access, including entry with a previously issued Castle key. A narrower item grant still limits readership. |
 | An account acts as principal | The principal is the Keep owner, with full administrative authority. A direct handover adds a second principal. Both accounts remain principals until the new principal revokes the previous one. Ordinary entry follows the outer-zone checks and the independent Keep checks. |
@@ -44,24 +45,26 @@ to decrypt it, can still read that copy offline.
 
 A direct handover and a recovery-set replacement are separate operations.
 Keep the old recovery set active until the replacement has been issued and
-verified to work. Only then may a principal retire the old set. After the
+verified to work with a three-share recovery drill and confirmation for each
+of the five issued shares. Only then may a principal retire the old set. After the
 switch, only the new set can recover current principal authority. Account
 revocation alone cannot retire a recovery quorum.
 
 ### Remaining design questions
 
-1. Should Town keep an anonymously readable public feed alongside protected
-   Town content, or should all future Town content require entry?
-2. Define freshness for offline readers and the treatment of existing items,
-   backups and item grants. The current epoch rotation preserves historical
-   ciphertext. Identify which material must change for a copied credential to
-   be useless against every item still served by the system.
-3. Define evidence that a replacement set works. Proposed minimum: recover
-   from three distinct **issued** shares against the intended vault and pending
-   generation, independently of the issuing device's existing authority.
-   Decide whether all five holders must also confirm receipt. Define how an
-   interrupted verification resumes and how concurrent replacements are ordered.
-4. Specify the private Castle permission records and member-verifiable proofs,
+1. Define freshness for offline readers and the treatment of existing items,
+   backups and item grants. For future writes, rotate affected keys and
+   exclude revoked recipients. For a protected item still served under a
+   compromised data key, evaluate re-encryption under a fresh data key.
+   Rewrapping the same data key cannot protect it from someone who retained it.
+   Record where historical ciphertext remains available.
+2. Specify how a three-share drill verifies the intended vault and replacement
+   generation independently of an already authorized device. Expand the five
+   confirmations in a later ceremony design. A confirmation might be a local
+   comparison showing that an issued recovery file matches the copy at its
+   designated backup location. Define acceptable evidence, retry and concurrency
+   without collecting recovery files centrally.
+3. Specify the private Castle permission records and member-verifiable proofs,
    how verification and issuance are signed under today's offline Town Authority
    Key, and how existing vaults migrate or report an unsupported version.
 
@@ -107,7 +110,8 @@ covers a different path.
    preparation can start before the encryption merge. The reproducible Spaces
    fixture has its own [issue #110](https://github.com/anthonyclarka2/keytog/issues/110).
 2. Exercise owner, member and outsider against the merged access matrix.
-   Verify Town signatures, Castle and Keep ciphertext readback, scoped grants,
+   Check anonymous public reads, admitted restricted reads and denial after Town
+   revocation. Verify Town signatures, Castle and Keep ciphertext readback, scoped grants,
    revocation, device removal, recovery and source-loss restore. Check the
    bytes or records at the named destination and check that denied reads emit
    no plaintext.
@@ -129,8 +133,9 @@ workspace suite runnable offline.
 Use the account-level sketch as the starting view. Reading across a row
 answers “where can this account go?” Reading down a column answers “who can
 enter here?” An item view answers a third question, “who can read this item?”
-Show the principal among the readers when appropriate. Show public Town
-readership beyond the displayed accounts.
+Show the principal among the readers when appropriate. Label each Town item’s audience before publishing and when viewing it.
+Describe public items as readable by anyone and restricted items as readable
+by admitted accounts.
 
 Build the same first slice in both clients. Select an account on a shared
 device, inspect a zone and its actual storage location, open an item, and
