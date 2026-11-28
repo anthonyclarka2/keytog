@@ -147,6 +147,23 @@ impl AccessState {
         }
     }
 
+    /// Checks whether a device binding is currently approved for an account.
+    #[must_use]
+    pub fn has_approved_device(&self, account: &str, device: &str) -> bool {
+        self.account_for_device(account, device).is_some()
+    }
+
+    fn account_for_device(&self, account: &str, device: &str) -> Option<&Account> {
+        if self.pending.as_ref().is_some_and(|pending| {
+            pending.account == account && pending.kind == Revocation::Account
+        }) {
+            return None;
+        }
+        self.accounts
+            .get(account)
+            .filter(|entry| entry.devices.contains(device))
+    }
+
     /// Evaluates zone or administrative access for the authenticated device.
     ///
     /// Public Town reading is available independently of these identifiers.
@@ -156,21 +173,14 @@ impl AccessState {
         if permission == Permission::Read(Zone::PublicTown) {
             return true;
         }
-        let Some(entry) = self.accounts.get(account) else {
+        let Some(entry) = self.account_for_device(account, device) else {
             return false;
         };
-        if !entry.devices.contains(device) {
+        if let Some(pending) = &self.pending
+            && let Permission::Read(zone) | Permission::Write(zone) = permission
+            && pending.fences(zone)
+        {
             return false;
-        }
-        if let Some(pending) = &self.pending {
-            if pending.account == account && pending.kind == Revocation::Account {
-                return false;
-            }
-            if let Permission::Read(zone) | Permission::Write(zone) = permission
-                && pending.fences(zone)
-            {
-                return false;
-            }
         }
         let town = entry.admission.is_some();
         let castle = entry.admission == Some(Admission::Castle);

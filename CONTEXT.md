@@ -18,8 +18,10 @@ The core policy models approval, admission, role changes and fencing. The
 private local authority store persists permission revisions and fences. The
 recovery verifier checks newly issued files and the replacement quorum.
 The identity-only OAuth library verifies the DID and approved PDS-to-issuer
-route without keeping resource tokens. Beta device enrollment, CLI and
-protected delivery remain to be wired.
+route without keeping resource tokens. Verified OAuth enrollment binds a signed device request to the vault and
+current revision. The local authority can approve and persist that binding.
+The HTTPS authority endpoint, trusted DID resolution, CLI and protected
+delivery remain to be wired.
 
 ## Context pointers
 

@@ -97,6 +97,21 @@ requests. The lab can use its private CA for approved local endpoints.
 
 The callback checks the redirect, issuer, original DPoP key, PKCE, expected
 subject and explicit `atproto` scope. It returns the verified DID and drops
-the OAuth tokens. The authority still needs to obtain the DID document from
-its trusted resolver and link the OAuth exchange to a device enrollment
-request before presenting it for approval.
+the OAuth tokens. The authority's HTTPS endpoint still needs to obtain the DID document from
+its trusted resolver and retain the opaque pending state through the callback.
+
+## Device enrollment binding
+
+A beta enrollment request signs a versioned canonical DRISL map with the
+existing low-S P-256 device key. The signed fields are the vault ID, account
+DID, authority revision, signing DID key and XWing public wrap key. The signing
+DID key is the device identifier. The map uses the
+`keytog/beta-device-enrollment/v1` domain followed by a zero byte. Encode the
+revision as positive decimal text. Enrollment records are private.
+
+Verify the signed request before starting identity OAuth. Carry that exact
+request through the opaque OAuth pending state. The callback yields a verified
+device candidate for owner or delegate approval. Approval requires the
+candidate's vault and revision to match the authority's current state. Save
+the device approval and its key binding in one journaled write. A successful
+approval advances the revision so replaying it cannot approve another device.

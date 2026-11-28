@@ -1748,6 +1748,10 @@ async fn identity_login_fixture(pds: &MockServer, issuer: &MockServer) -> OAuthL
         .expect(1)
         .mount(issuer)
         .await;
+    identity_login_config(pds, issuer)
+}
+
+fn identity_login_config(pds: &MockServer, issuer: &MockServer) -> OAuthLoginConfig {
     OAuthLoginConfig::for_identity(
         &pds.uri(),
         &issuer.uri(),
@@ -1885,4 +1889,162 @@ fn https_identity_pds_cannot_delegate_to_plain_http() {
         }),
     );
     assert!(matches!(config, Err(StorageError::Auth)));
+}
+
+#[tokio::test]
+async fn verified_enrollment_is_bound_to_account_vault_and_revision() {
+    use keytog_atproto::beta_access_store::{AccessStore, AccessStoreError, PolicyChange};
+    use keytog_atproto::oauth::{oauth_enrollment_begin, oauth_enrollment_complete};
+    use keytog_core::beta_access::{AccessError, Admission, Permission, Revocation, Zone};
+    use keytog_core::beta_enrollment::BetaDeviceEnrollment;
+    use keytog_core::castle::DeviceSigningKey;
+    use keytog_core::keys::{RootSeed, XWingPrivateKey};
+
+    let pds = MockServer::start().await;
+    let issuer = MockServer::start().await;
+    let config = identity_login_fixture(&pds, &issuer).await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ok_with_nonce(
+            json!({
+                "access_token": ACCESS,
+                "token_type": "DPoP",
+                "sub": DID,
+                "scope": "atproto"
+            }),
+            "token-nonce",
+        ))
+        .expect(1)
+        .mount(&issuer)
+        .await;
+    let parent = tempfile::tempdir().unwrap();
+    let vault = parent.path().join("vault");
+    let store = AccessStore::initialize(&vault, OTHER_DID, "vault", "owner-device")
+        .await
+        .unwrap();
+    let other = AccessStore::initialize(
+        &parent.path().join("other"),
+        OTHER_DID,
+        "other",
+        "owner-device",
+    )
+    .await
+    .unwrap();
+    let signer = DeviceSigningKey::from_seed(&[3; 32]).unwrap();
+    let wrap_key = XWingPrivateKey::from_root_seed(&RootSeed::from_bytes([4; 32])).public_key();
+    let wrong_account =
+        BetaDeviceEnrollment::sign("vault", OTHER_DID, 1, &signer, &wrap_key).unwrap();
+    assert!(matches!(
+        oauth_enrollment_begin(identity_login_config(&pds, &issuer), wrong_account, &key()).await,
+        Err(StorageError::Auth)
+    ));
+    let request = BetaDeviceEnrollment::sign("vault", DID, 1, &signer, &wrap_key).unwrap();
+    let (_, pending) = oauth_enrollment_begin(config, request, &key())
+        .await
+        .unwrap()
+        .into_parts();
+    let state = par_state(&issuer).await;
+    let candidate = oauth_enrollment_complete(pending, &callback_url(&issuer, &state), key())
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        other
+            .edit(
+                1,
+                OTHER_DID,
+                "owner-device",
+                PolicyChange::ApproveVerifiedDevice(&candidate)
+            )
+            .await,
+        Err(AccessStoreError::EnrollmentBinding)
+    ));
+    assert!(
+        store
+            .current()
+            .await
+            .unwrap()
+            .device_key(&signer.did_key())
+            .is_none()
+    );
+    store
+        .edit(
+            1,
+            OTHER_DID,
+            "owner-device",
+            PolicyChange::ApproveVerifiedDevice(&candidate),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .edit(
+                2,
+                OTHER_DID,
+                "owner-device",
+                PolicyChange::ApproveVerifiedDevice(&candidate)
+            )
+            .await,
+        Err(AccessStoreError::EnrollmentBinding)
+    ));
+    drop(store);
+    let store = AccessStore::open(&vault, OTHER_DID, "vault").await.unwrap();
+    let snapshot = store.current().await.unwrap();
+    assert_eq!(
+        snapshot.device_key(&signer.did_key()).unwrap().account(),
+        DID
+    );
+    assert_eq!(
+        snapshot
+            .device_key(&signer.did_key())
+            .unwrap()
+            .wrap_key()
+            .unwrap(),
+        wrap_key
+    );
+
+    let admit = PolicyChange::IssueAdmission {
+        account: DID,
+        admission: Admission::Castle,
+    };
+    let admitted = store
+        .edit(snapshot.revision(), OTHER_DID, "owner-device", admit)
+        .await
+        .unwrap();
+    let revoke = PolicyChange::BeginRevocation {
+        account: DID,
+        kind: Revocation::Account,
+    };
+    let fenced = store
+        .edit(admitted.revision(), OTHER_DID, "owner-device", revoke)
+        .await
+        .unwrap();
+    drop(store);
+    let store = AccessStore::open(&vault, OTHER_DID, "vault").await.unwrap();
+    let restarted = store.current().await.unwrap();
+    assert_eq!(restarted.revision(), fenced.revision());
+    assert!(restarted.policy().pending_revocation().is_some());
+    assert!(restarted.device_key(&signer.did_key()).is_none());
+    assert!(
+        !restarted
+            .policy()
+            .allows(OTHER_DID, "owner-device", Permission::Read(Zone::Castle))
+    );
+
+    let issue = || PolicyChange::IssueAdmission {
+        account: DID,
+        admission: Admission::Castle,
+    };
+    let stale = store
+        .edit(admitted.revision(), OTHER_DID, "owner-device", issue())
+        .await;
+    assert!(matches!(stale, Err(AccessStoreError::Conflict)));
+    let current = store
+        .edit(restarted.revision(), OTHER_DID, "owner-device", issue())
+        .await;
+    assert!(matches!(
+        current,
+        Err(AccessStoreError::Policy(AccessError::RevocationPending))
+    ));
+    assert_eq!(store.current().await.unwrap().revision(), fenced.revision());
 }

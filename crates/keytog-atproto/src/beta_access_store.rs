@@ -4,14 +4,17 @@
 //! policy edits and does not provide network authentication or protect against
 //! rollback of the authority's own disk.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use keytog_core::beta_access::{AccessError, AccessState, Admission, Revocation};
+use keytog_core::beta_enrollment::BetaDeviceEnrollment;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
 use crate::local::LocalReplicaAdapter;
+use crate::oauth::VerifiedDeviceEnrollment;
 use crate::storage::{RecordWrite, StorageAdapter, StorageError};
 
 const COLLECTION: &str = "dev.keytog.betaAuthorityState";
@@ -27,6 +30,9 @@ pub enum AccessStoreError {
     /// The directory has no supported beta authority record.
     #[error("unsupported beta authority format")]
     UnsupportedFormat,
+    /// The verified request belongs to another vault or revision.
+    #[error("enrollment does not match this vault and revision")]
+    EnrollmentBinding,
     /// The storage revision cannot be advanced.
     #[error("authority revision exhausted")]
     RevisionExhausted,
@@ -40,20 +46,23 @@ pub enum AccessStoreError {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct StateRecord {
+struct StateRecord<Policy, Keys> {
     #[serde(rename = "$type")]
     record_type: String,
     version: u8,
     revision: String,
     repository_did: String,
     vault_id: String,
-    policy: AccessState,
+    policy: Policy,
+    #[serde(default)]
+    device_keys: Keys,
 }
 
 /// Policy and durable revision read together.
 pub struct AccessSnapshot {
     revision: u64,
     policy: AccessState,
+    device_keys: BTreeMap<String, BetaDeviceEnrollment>,
 }
 
 impl AccessSnapshot {
@@ -70,6 +79,13 @@ impl AccessSnapshot {
     pub fn policy(&self) -> &AccessState {
         &self.policy
     }
+    /// Returns the keys for a currently approved device at this revision.
+    #[must_use]
+    pub fn device_key(&self, device: &str) -> Option<&BetaDeviceEnrollment> {
+        self.device_keys
+            .get(device)
+            .filter(|request| self.policy.has_approved_device(request.account(), device))
+    }
 }
 
 /// A policy operation accepted by the local authority store.
@@ -77,13 +93,8 @@ impl AccessSnapshot {
 /// Cutover is deliberately absent. Reopening delivery requires publication
 /// of a separately verified inventory with the replacement policy.
 pub enum PolicyChange<'a> {
-    /// Record an approved account and device binding.
-    ApproveDevice {
-        /// Previously verified account DID.
-        account: &'a str,
-        /// Previously verified device identifier.
-        device: &'a str,
-    },
+    /// Approve the exact device request authenticated through identity OAuth.
+    ApproveVerifiedDevice(&'a VerifiedDeviceEnrollment),
     /// Issue access to an approved account.
     IssueAdmission {
         /// The recipient's DID.
@@ -132,7 +143,12 @@ impl AccessStore {
 
         let replica = LocalReplicaAdapter::open(root, repository_did, vault_id).await?;
         validate_private_root(root).await?;
-        let record = encode(&replica, 1, AccessState::new(repository_did, owner_device))?;
+        let snapshot = AccessSnapshot {
+            revision: 1,
+            policy: AccessState::new(repository_did, owner_device),
+            device_keys: BTreeMap::new(),
+        };
+        let record = encode(&replica, &snapshot)?;
         replica.create_record(COLLECTION, RKEY, &record).await?;
         Ok(Self {
             replica,
@@ -197,11 +213,18 @@ impl AccessStore {
             .ok_or(AccessStoreError::RevisionExhausted)?;
         let policy = &mut snapshot.policy;
         match change {
-            PolicyChange::ApproveDevice {
-                account,
-                device: recipient_device,
-            } => {
-                policy.approve_device(actor, device, account, recipient_device)?;
+            PolicyChange::ApproveVerifiedDevice(candidate) => {
+                let request = candidate.request();
+                if request.account() != candidate.account()
+                    || request.vault_id() != self.replica.vault_id()
+                    || request.revision() != Ok(expected)
+                {
+                    return Err(AccessStoreError::EnrollmentBinding);
+                }
+                policy.approve_device(actor, device, request.account(), request.signing_key())?;
+                snapshot
+                    .device_keys
+                    .insert(request.signing_key().to_owned(), request.clone());
             }
             PolicyChange::IssueAdmission { account, admission } => {
                 policy.issue_admission(actor, device, account, admission)?;
@@ -219,7 +242,8 @@ impl AccessStore {
                 policy.begin_revocation(actor, device, account, kind)?;
             }
         }
-        let value = encode(&self.replica, revision, snapshot.policy.clone())?;
+        snapshot.revision = revision;
+        let value = encode(&self.replica, &snapshot)?;
         let storage_revision = self.replica.repo_revision().await?;
         self.replica
             .apply_writes_at(
@@ -231,10 +255,7 @@ impl AccessStore {
                 }],
             )
             .await?;
-        Ok(AccessSnapshot {
-            revision,
-            policy: snapshot.policy,
-        })
+        Ok(snapshot)
     }
 }
 
@@ -255,16 +276,16 @@ async fn validate_private_root(root: &Path) -> Result<(), StorageError> {
 
 fn encode(
     replica: &LocalReplicaAdapter,
-    revision: u64,
-    policy: AccessState,
+    snapshot: &AccessSnapshot,
 ) -> Result<serde_json::Value, StorageError> {
     serde_json::to_value(StateRecord {
         record_type: COLLECTION.to_owned(),
         version: VERSION,
-        revision: revision.to_string(),
+        revision: snapshot.revision.to_string(),
         repository_did: replica.repository_did().to_owned(),
         vault_id: replica.vault_id().to_owned(),
-        policy,
+        policy: &snapshot.policy,
+        device_keys: &snapshot.device_keys,
     })
     .map_err(StorageError::from)
 }
@@ -274,7 +295,7 @@ async fn read_snapshot(replica: &LocalReplicaAdapter) -> Result<AccessSnapshot, 
         .get_record(COLLECTION, RKEY)
         .await?
         .ok_or(AccessStoreError::UnsupportedFormat)?;
-    let record: StateRecord =
+    let record: StateRecord<AccessState, BTreeMap<String, BetaDeviceEnrollment>> =
         serde_json::from_value(record.value).map_err(|_| AccessStoreError::UnsupportedFormat)?;
     if record.version != VERSION
         || record.record_type != COLLECTION
@@ -293,5 +314,6 @@ async fn read_snapshot(replica: &LocalReplicaAdapter) -> Result<AccessSnapshot, 
     Ok(AccessSnapshot {
         revision,
         policy: record.policy,
+        device_keys: record.device_keys,
     })
 }

@@ -70,6 +70,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use data_encoding::BASE64URL_NOPAD;
 use getrandom::fill as fill_random;
+use keytog_core::beta_enrollment::BetaDeviceEnrollment;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, WWW_AUTHENTICATE};
@@ -2012,6 +2013,87 @@ pub async fn oauth_login_complete(
         initial_refresh_token: refresh_token,
         as_nonce,
         pds_nonce: None,
+    })
+}
+
+/// Opens an identity OAuth flow for one signed beta device request.
+///
+/// # Errors
+///
+/// Rejects a mismatched account, invalid device request, or Space login
+/// configuration before contacting the identity provider.
+pub async fn oauth_enrollment_begin(
+    config: OAuthLoginConfig,
+    request: BetaDeviceEnrollment,
+    dpop_key: &DpopKey,
+) -> Result<OAuthEnrollmentBegin, StorageError> {
+    if !matches!(config.target, LoginTarget::Identity { .. })
+        || config.expected_did != request.account()
+    {
+        return Err(StorageError::Auth);
+    }
+    request.verify().map_err(|_| StorageError::Auth)?;
+    let (authorization_url, login) = oauth_login_begin(config, dpop_key).await?.into_parts();
+    Ok(OAuthEnrollmentBegin {
+        authorization_url,
+        pending: OAuthEnrollmentPending { login, request },
+    })
+}
+
+/// Browser URL and opaque pending state for a device enrollment.
+pub struct OAuthEnrollmentBegin {
+    authorization_url: String,
+    pending: OAuthEnrollmentPending,
+}
+
+impl OAuthEnrollmentBegin {
+    /// Returns the browser URL and the pending enrollment to retain at the authority.
+    #[must_use]
+    pub fn into_parts(self) -> (String, OAuthEnrollmentPending) {
+        (self.authorization_url, self.pending)
+    }
+}
+
+/// A single OAuth exchange and the signed device request fixed before PAR.
+pub struct OAuthEnrollmentPending {
+    login: OAuthLoginPending,
+    request: BetaDeviceEnrollment,
+}
+
+/// An authenticated account and signed device request awaiting vault approval.
+pub struct VerifiedDeviceEnrollment {
+    account: VerifiedOAuthAccount,
+    request: BetaDeviceEnrollment,
+}
+
+impl VerifiedDeviceEnrollment {
+    /// Returns the DID authenticated through the OAuth exchange.
+    #[must_use]
+    pub fn account(&self) -> &str {
+        self.account.did()
+    }
+
+    /// Returns the verified public device binding.
+    #[must_use]
+    pub fn request(&self) -> &BetaDeviceEnrollment {
+        &self.request
+    }
+}
+
+/// Completes OAuth for the exact signed device request retained at begin.
+///
+/// # Errors
+///
+/// Returns an authentication or transport error if the exchange fails.
+pub async fn oauth_enrollment_complete(
+    pending: OAuthEnrollmentPending,
+    callback_url: &str,
+    dpop_key: DpopKey,
+) -> Result<VerifiedDeviceEnrollment, StorageError> {
+    let account = oauth_identity_complete(pending.login, callback_url, dpop_key).await?;
+    Ok(VerifiedDeviceEnrollment {
+        account,
+        request: pending.request,
     })
 }
 
