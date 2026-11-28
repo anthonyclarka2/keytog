@@ -888,11 +888,19 @@ The prototype presents Town, Castle, and Keep as three columns. Each row is a
 person identified by an ATProto handle. Several accounts can share one physical
 device. Enrollment is one access check for the selected account.
 
-For ordinary Keep access, the planned policy requires active Castle membership
-followed by the independent Keep checks. D3 still governs key wrapping. After
-Castle revocation, three of five recovery shares can recover Keep while Castle
-membership stays revoked. The Castle prerequisite is a design decision for
-future implementation. See the [prototype plan](plans/ROADMAP.md#account-access-prototype).
+For the next roadmap, Castle entry requires account verification by the Keep
+owner or an authorized verifier and a Castle permission key issued to that
+account. The key explicitly includes Town entry. Loss of Town entry revokes
+Castle access. Public Town reading stays open. Ordinary Keep entry requires
+active Castle access and independent Keep checks. D3 governs current wrapping.
+
+The principal is the Keep owner and has full administrative authority. A
+different account can become principal. Possession of any three valid shares
+from the five-share set unlocks every principal function independently of any
+account. Recovery itself leaves prior Castle revocations in place. The
+[planning document](plans/UI-AND-TESTING-ROADMAP-PLANNING.md) tracks the
+remaining decisions on issuance, revocation enforcement and succession.
+These are requirements for future implementation.
 
 ## Near-term sequence
 

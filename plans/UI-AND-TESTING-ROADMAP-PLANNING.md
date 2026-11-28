@@ -18,34 +18,37 @@ Ordinary access proceeds inward. Administrative authority flows outward. The
 two directions answer different questions. Being able to read a Castle item,
 for example, does not authorize its reader to admit someone else.
 
-| Situation | Expected experience | Implementation question |
-| --- | --- | --- |
-| An outsider reads a signed public Town entry | They can read it without enrollment. | What additional fact establishes Town admission for an account entering Castle? |
-| A friend enters Castle | Their Town prerequisite and active Castle membership are checked for the selected account. A narrower item grant still limits readership. | Which credentials and freshness checks establish each prerequisite? |
-| The principal opens Keep | Ordinary entry requires Town, active Castle membership and the independent Keep checks. An authorized principal should pass the outer checks without repeated prompts. | Which outer credentials can the principal obtain or unlock automatically? |
-| A principal administers Castle | The draft places Castle group and permission records in Keep. Members need enough verifiable information to exercise their own grants. | Which records become private, which proofs can members see, and who signs membership changes? |
-| A delegate administers Town | The draft gives Castle authority delegated from Keep to manage Town admission. | Who may delegate, with what scope and lifetime, and how is revocation observed? |
-| A principal loses Castle membership | Ordinary Keep entry closes. Three of five recovery shares can recover Keep independently. Recovery leaves Castle membership revoked. | How does a recovered principal regain ordinary access, if desired? |
+### Access rules for the new roadmap
 
-### Decisions needed from the project creator
+| Situation | Required outcome |
+| --- | --- |
+| Someone reads a signed public Town entry | Public reading remains available without enrollment. Town entry permission matters for admission to Castle. |
+| A friend enters Castle | The Keep owner or a delegate with verification permission must have verified that account. The account must also have been issued a valid Castle access permission key. Either condition alone is insufficient. |
+| A Castle key is issued | Its permission explicitly includes Town entry. Losing Town entry invalidates Castle access, including entry with a previously issued Castle key. A narrower item grant still limits readership. |
+| An account acts as principal | The principal is the Keep owner, with full administrative authority. Another account can become principal. Ordinary entry follows the outer-zone checks and the independent Keep checks. |
+| Someone presents recovery shares | Possession of any three distinct valid shares from the same five-share set unlocks all principal functions, even without an account or active Castle membership. Two shares are insufficient. |
 
-1. Define Town admission separately from public reading and Town publishing.
-   Does Castle require explicit revocable admission, or does a verified account
-   satisfy the Town step?
-2. Choose the enforcement guarantee. Must missing outer credentials prevent
-   decryption of future protected data even outside keytog, or must every
-   supported client enforce admission before using independently wrapped keys?
-   Identify what can still be read with previously retained keys or plaintext.
-   Existing decision D3 wraps Keep keys only to principal devices and recovery.
-   Review any proposed change to D3 explicitly.
-3. Define automatic outer access. Does unlocking a principal device use valid
-   outer admissions silently, or can the principal issue fresh admissions?
-   Specify the result after revocation and when a device is offline.
-4. Confirm the proposed authority and record placement in the table against
-   today's offline Town Authority Key (TAK), which signs Castle membership
-   changes. Define bootstrap for the first principal and first delegate, and
-   what happens to outstanding delegations when their issuer loses authority.
-5. Choose how existing vaults, backups, devices and narrower item grants cross
+A quorum holder can exercise administrative powers, including managing access.
+The existing prototype treats recovery itself as leaving historic Castle
+revocations intact. An explicit administrative grant after recovery is a
+separate action. D3 remains the current key-wrapping decision. The new access
+rules specify who may enter each zone and leave the wire design open.
+
+### Questions that affect the encryption design
+
+1. After Town access is revoked, must the old Castle key also be unable to
+   decrypt **new** Castle items outside keytog? Specify when revocation takes
+   effect for an offline device. Previously delivered plaintext can be retained.
+2. Does permission to verify an account also allow the delegate to issue its
+   Castle key, or can the owner delegate verification and issuance separately?
+   Identify the signer and the membership evidence a reader needs. The draft
+   places Castle permission records in Keep and delegates Town administration
+   outward through Castle. Today's offline Town Authority Key signs Castle
+   membership changes.
+3. Who may appoint a successor principal: the current owner, a three-share
+   quorum, or either? At handover, specify when the former owner's authority
+   ends and whether the existing shares remain valid or must be replaced.
+4. Choose how existing vaults, backups, devices and narrower item grants cross
    the boundary. Specify supported reads, migration or explicit refusal, and
    what happens after an interrupted migration.
 
@@ -55,7 +58,10 @@ Start with a decision table for account, device, admission, membership, item
 scope and recovery state. For each operation record who may perform it, what
 evidence is checked, and which state changes on success. Include switching
 accounts on one device, revocation during a session, stale or unavailable
-membership evidence, recovery, and retry after interruption.
+membership evidence, successor appointment, and retry after interruption. Test
+verification without issuance, issuance without verification, loss of Town
+entry with an old Castle key, and account-free recovery above and below the
+threshold. Exercise an administrative operation after recovery.
 
 Implement one shared application boundary and take the CLI through it first.
 Its callers need the selected account, actual storage location, zone and item

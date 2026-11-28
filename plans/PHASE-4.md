@@ -13,7 +13,7 @@ SM-37–SM-41 review lessons from Phase 3 and the findings in
 
 ## UI prototype follow-up
 
-The account access prototype adds a planned Castle membership check for ordinary Keep entry. Keep keys retain their independent wrapping and quorum recovery remains available after Castle revocation. See the [prototype plan](ROADMAP.md#account-access-prototype).
+The account access prototype adds a planned Castle membership check for ordinary Keep entry. Keep keys retain their independent wrapping and quorum recovery remains available after Castle revocation. The next roadmap requires three valid shares to unlock all principal functionality independently of any account. See the [prototype plan](ROADMAP.md#account-access-prototype).
 
 ## Implementation notes (2026-11-19)
 

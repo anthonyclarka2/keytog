@@ -142,8 +142,10 @@ describes the group or the item.
 
 **Revocation and recovery.** In the planned ordinary flow, revoking River's Castle
 membership blocks ordinary Keep entry. Keep offers a separate recovery route
-using three of five shares. Successful Keep recovery leaves River's Castle
-membership revoked.
+using three of five shares. Possession of the quorum unlocks every principal
+function independently of an account. Recovery itself leaves River's Castle
+membership revoked. The [next roadmap planning document](UI-AND-TESTING-ROADMAP-PLANNING.md)
+defines Castle admission, loss of Town entry, and the transferable owner role.
 
 This milestone covers SVG prototypes. Enforcing the Castle prerequisite across
 clients and binding displayed handles to verified member identities are future
