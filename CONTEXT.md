@@ -13,6 +13,12 @@ The [alpha roadmap](plans/archive/ROADMAP.md) is archived with the
 [beta planning document](plans/UI-AND-TESTING-ROADMAP-PLANNING.md) covers the
 access rework, private PDS testing on sulaco, and the TUI and GUI.
 
+The [beta encryption phase](plans/PHASE-BETA-ENCRYPTION.md) tracks implementation.
+The core policy models approval, admission, role changes and fencing. The
+private local authority store persists permission revisions and fences. The
+recovery verifier checks newly issued files and the replacement quorum.
+These foundations have no beta CLI or protected delivery entry point yet.
+
 ## Context pointers
 
 - **Terminology and the conceptual model:** read `ONTOLOGY.md` for actors,

@@ -1,0 +1,87 @@
+# Beta encryption and permissions
+
+The goal is to ship fresh beta vaults through the Rust application API and CLI.
+Start with the local replica and owner-operated authority. The private PDS and
+UI streams use the verified merge. Track the work in [issue #176](https://github.com/anthonyclarka2/keytog/issues/176).
+
+## Decisions
+
+- Public Town reads work anonymously. Restricted Town reads require active
+  admission. A separately delegated publisher writes Town, and restricted
+  publishing also requires Town admission.
+- Castle eligibility requires an approved account and an issued Castle
+  permission, which includes Town admission. Active Castle members can write.
+  New members can read current group items. Narrow grants preserve their
+  audience and permit a full principal to read and rotate the item.
+- Verify account ownership using AT Protocol OAuth with the identity-only
+  scope, then approve the verified DID and device keys. A delegated principal
+  can verify and issue Town or Castle admission. Full principals manage
+  revocation, delegation, publisher authority and succession.
+- Contact the pinned, owner-operated authority for each protected operation.
+  It serves current protected ciphertext and enforces permission freshness.
+  Replicas hold encrypted artifacts. The public feed stays available when
+  the authority is unreachable.
+- Revoke Town and Castle access together on loss of Town admission. Fence reads
+  and writes in affected protected zones, re-encrypt live items with fresh keys,
+  then publish the new inventory and permissions atomically. The old key must
+  fail against the current revision. Copies already delivered stay readable
+  with their old keys.
+- A successor joins as a full principal before removing the former owner's
+  account, devices, publisher, and protected grants. A current recovery quorum
+  can perform every principal action without an account.
+- A replacement recovery generation requires proof from a three-share drill
+  and five distinct per-file confirmations. Only a successful activation
+  retires the previous generation. The CLI records explicit confirmations after
+  local validation. Later ceremony work can add backup-copy comparisons.
+- Detect alpha vaults before mutation and direct operators to alpha tools.
+  Restore a beta vault in place only against an independently preserved current
+  state reference. Restore older beta data into a fresh vault with fresh keys
+  and an explicitly reviewed roster.
+
+## Milestones
+
+1. Model approval, permission issuance and authorized operations in core.
+   Establish transition tests at the pure policy boundary.
+2. Implement owner authority persistence and authenticated transport, OAuth
+   enrollment, and CLI-backed public and protected data operations. Specify the
+   versioned records before publishing or persisting them. Preserve the public
+   Town authority and Keep key separation.
+3. Integrate durable fencing, ciphertext cutover, principal handover and
+   account-independent recovery. Keep proofs and keys out of redacted results.
+4. Verify all [access red-team cases](ACCESS-RED-TEAM.md), the four workspace
+   checks and CLI startup. Record the merge, fixtures and expected outcomes for
+   the two downstream streams.
+
+## Durable transitions
+
+| State owner | Transition | Commit and restart acceptance |
+| --- | --- | --- |
+| Vault authority | Approve device, then issue role or admission | Recheck actor and recipient at the committed revision. Crash or denial leaves no partial admission. |
+| Protected delivery | Open or publish current item | Check the actor, revision, zone and item scope at delivery or commit. Account switch and loss of authority deny further access. |
+| Vault authority | Active to fenced to rekeyed | Commit the fence before staging. Atomically publish the checked inventory and new grants. Resume a fence after interruption. |
+| Vault authority | One owner to overlap to former owner revoked | Verify successor credentials before overlap. Use a fenced key cutover to remove the former owner. |
+| Recovery authority | Current to pending to replaced | Keep the old quorum active while collecting proof. Switch generations in one conditional commit after the drill and five confirmations. |
+| Restore tooling | Verify replacement state before activation | Refuse stale state for same-vault restore. Use a new vault for older data. |
+
+The pure policy boundary receives identity facts from its caller. The
+authority must verify OAuth, device proof, and recovery evidence before
+using them. Protected storage and CLI acceptance require the authority and
+cryptographic paths as well as the policy matrix.
+
+## Local authority state format
+
+The owner-only authority directory uses the local adapter's durable journal
+and interprocess lock. It is separate from the data replica. Its singleton
+record is `dev.keytog.betaAuthorityState/self`. Version 1 binds the policy to
+the repository DID and vault ID, with a positive decimal revision string.
+The policy contains per-DID device approvals, admission, privileged roles and
+any active revocation fence. None of these records are for publication.
+Policy edits use the stored revision as a precondition. A policy-only edit
+cannot remove a fence. Ciphertext cutover needs an inventory-aware commit.
+
+The foundation tracks verification of replacement share files and counts a
+three-share reconstruction separately from five distinct confirmations. The
+private verification data uses SHA-256 over the existing versioned Shamir share
+encoding. Keep confirmations and verification data on the authority side of
+the trust boundary. The recovery session and its durable activation are
+milestone 3 work.

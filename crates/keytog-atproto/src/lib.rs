@@ -8,6 +8,7 @@
 pub mod anchor_store;
 mod append_log;
 pub mod backup;
+pub mod beta_access_store;
 pub mod castle_checkpoint;
 pub mod castle_repo;
 pub mod castle_session;

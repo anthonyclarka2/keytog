@@ -127,3 +127,12 @@ For each change that adds state:
 
 The full review rationale and fix order live in
 `plans/archive/REVIEW-2026-11-07-STATE-MACHINES.md`.
+
+
+## Beta encryption transitions
+
+| Machine | State and owner | Transition and enforcement |
+| --- | --- | --- |
+| Beta admission and handover | `AccessState` owns approved devices, admissions and roles. | Approval and issuance are distinct. Castle implies Town. A delegate cannot enroll a device into a privileged account. Appointment gives the approved successor independent authority. |
+| Beta local authority revision | `AccessStore` owns the persisted policy and revision. | Read under the edit lock, reject stale revision, apply the named policy transition and journal the new state. A committed fence survives reopening. Policy-only edits cannot clear it. |
+| Beta recovery replacement | `RecoveryReplacement` holds the previous and candidate generations, drill result and confirmed slots. | Match each confirmation to an issued file. Require three-share reconstruction and five distinct confirmations before returning an activation candidate. The durable authority activation remains to be wired. |
