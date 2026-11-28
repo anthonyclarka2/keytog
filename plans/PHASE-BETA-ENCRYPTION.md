@@ -113,7 +113,8 @@ and sends the verified candidate to a bounded local approval queue. The
 handler checks the vault and its current revision before resolution and
 again before releasing a candidate. The callback clears the cookie after
 exchange. A full queue leaves the callback retryable. Approval requires a separate, authorized local policy commit.
-The browser client and CLI still need to launch and present this flow.
+The authority also serves a same-origin page at `/enrollment`. The page
+uploads the signed request and navigates the browser to the issuer.
 
 ## Device enrollment binding
 
@@ -130,3 +131,31 @@ device candidate for owner or delegate approval. Approval requires the
 candidate's vault and revision to match the authority's current state. Save
 the device approval and its key binding in one journaled write. A successful
 approval advances the revision so replaying it cannot approve another device.
+
+## Local enrollment commands
+
+1. The operator runs `keytog beta keygen --out OWNER_KEYS` and
+   `keytog beta init --state-dir STATE --owner OWNER_DID --signer-file OWNER_KEYS`.
+   The initial owner is designated locally. The command reports the new vault ID
+   and revision. This bootstrap does not establish an AT Protocol login.
+2. The applicant runs `keytog beta keygen --out DEVICE_KEYS` and
+   `keytog beta request --vault-id VAULT_ID --account APPLICANT_DID --revision REVISION
+   --signer-file DEVICE_KEYS --out REQUEST`. They convey the reported device DID
+   key to the owner and keep the private key file on their own device.
+3. The operator starts `keytog beta serve` with the state directory, owner,
+   vault ID, listening address, registered HTTPS origin, PEM certificate and
+   protected TLS key, approved PLC/PDS/issuer/client ID, and owner signer file.
+   Set `--approve-account` and `--approve-device` to the exact pair the operator
+   intends to approve. One matching verified callback can advance the policy
+   revision. The process continues serving until stopped. The outbound
+   `--ca-file` option adds trust for lab providers.
+4. The applicant opens the reported `enrollmentUrl`, selects `REQUEST` and
+   completes OAuth. The operator receives an approval event on stdout. Admission
+   remains a separate policy operation. Provision the browser with trust for
+   the authority certificate through the deployment's normal CA setup.
+
+These commands use the existing CLI exit-code table and write JSON data to
+stdout. Serve writes one JSON event per line. Diagnostic text goes to stderr. They run without prompts and refuse to
+overwrite key, request or authority state outputs. Serve keeps the authority
+lock while running. The PEM parser and TLS dependencies are already in the
+workspace lockfile.

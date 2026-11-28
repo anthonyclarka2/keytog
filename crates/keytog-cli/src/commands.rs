@@ -51,6 +51,9 @@ pub async fn run(
         client_id: cli.client_id.clone(),
     };
     match cli.command {
+        Command::Beta { .. } => Err(CliError::internal(
+            "beta dispatch requires local authority context",
+        )),
         Command::Doctor => {
             let config = require_config(config)?;
             crate::doctor::render(&config, &vault_path, production, dry_run, false).await
@@ -271,7 +274,7 @@ fn command_is_mutating(command: &Command) -> bool {
         Command::Vault { command } => {
             matches!(command, VaultCommand::Init(_) | VaultCommand::Checkpoint(_))
         }
-        Command::Doctor | Command::Status => false,
+        Command::Beta { .. } | Command::Doctor | Command::Status => false,
         Command::Town { command } => matches!(command, TownCommand::Publish(_)),
         Command::Castle { command } => matches!(
             command,

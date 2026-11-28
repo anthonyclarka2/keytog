@@ -77,6 +77,28 @@ async fn https_enrollment_releases_a_candidate_only_after_the_browser_callback()
         .build()
         .unwrap();
 
+    let page = client
+        .get(format!("{origin}/enrollment"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), 200);
+    assert_eq!(page.headers()["content-type"], "text/html; charset=utf-8");
+    assert!(
+        page.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'")
+    );
+    assert!(page.text().await.unwrap().contains("Signed request file"));
+    let script = client
+        .get(format!("{origin}/enrollment/client.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(script.status(), 200);
+    assert!(script.text().await.unwrap().contains("/enrollment/begin"));
+
     let signer = DeviceSigningKey::from_seed(&[3; 32]).unwrap();
     let wrap = XWingPrivateKey::from_root_seed(&RootSeed::from_bytes([4; 32])).public_key();
     let request = BetaDeviceEnrollment::sign("vault", DID, 1, &signer, &wrap).unwrap();

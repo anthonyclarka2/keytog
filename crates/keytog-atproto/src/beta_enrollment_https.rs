@@ -156,6 +156,16 @@ impl EnrollmentHttps {
             return error(StatusCode::BAD_REQUEST);
         }
         match (request.method(), request.uri().path()) {
+            (&Method::GET, "/enrollment") => content_response(
+                StatusCode::OK,
+                Bytes::from_static(include_bytes!("enrollment/index.html")),
+                "text/html; charset=utf-8",
+            ),
+            (&Method::GET, "/enrollment/client.js") => content_response(
+                StatusCode::OK,
+                Bytes::from_static(include_bytes!("enrollment/client.js")),
+                "text/javascript; charset=utf-8",
+            ),
             (&Method::POST, BEGIN_PATH) => self.begin(request).await,
             (&Method::GET, CALLBACK_PATH) => self.callback(request).await,
             _ => error(StatusCode::NOT_FOUND),
@@ -276,10 +286,18 @@ fn enrollment_cookie(headers: &HeaderMap) -> Option<&str> {
 }
 
 fn response(status: StatusCode, body: &serde_json::Value) -> HttpResponse {
-    let mut response = Response::new(Full::new(Bytes::from(body.to_string())));
+    content_response(status, Bytes::from(body.to_string()), "application/json")
+}
+
+fn content_response(status: StatusCode, body: Bytes, media_type: &'static str) -> HttpResponse {
+    let mut response = Response::new(Full::new(body));
     *response.status_mut() = status;
     for (name, value) in [
-        (header::CONTENT_TYPE, "application/json"),
+        (header::CONTENT_TYPE, media_type),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+        ),
         (header::CACHE_CONTROL, "no-store"),
         (header::REFERRER_POLICY, "no-referrer"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),

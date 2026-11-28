@@ -25,10 +25,15 @@ rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio.workspace = true
+rustls-pemfile = "2.2.0"
+tokio = { workspace = true, features = ["net"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 zeroize.workspace = true
 
 [dev-dependencies]
+rcgen = "0.13.2"
+reqwest.workspace = true
+tempfile = "3.27.0"
 async-trait.workspace = true
 wiremock.workspace = true
 

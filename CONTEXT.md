@@ -25,8 +25,10 @@ approved did:web origin before OAuth. The authority library keeps pending
 enrollments in bounded memory and consumes the callback handle once.
 The HTTPS handler uses Hyper and Tokio Rustls, already present in the
 lockfile, to reuse maintained HTTP parsing and TLS. It sends verified
-candidates to the local approval consumer. CLI integration and protected
-delivery remain to be wired.
+candidates to the local approval consumer. The beta CLI provisions fresh device
+keys and an authority, writes signed requests, and serves the browser
+enrollment page with one explicit local account-and-device approval per
+process. Protected delivery remains to be wired.
 
 ## Context pointers
 
