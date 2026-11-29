@@ -22,30 +22,43 @@ esac
 
 # Run inside the lab network with its public CA available to keytog.
 # Use a disposable owner whose Keep Space does not already exist.
-for var in PDS_URL OWNER_DID MEMBER_DID TOKEN_ENDPOINT CLIENT_ID ACCESS_FILE REFRESH_FILE DPOP_FILE; do
+for var in PDS_URL OWNER_DID MEMBER_DID TOKEN_ENDPOINT CLIENT_ID CA_FILE ACCESS_FILE REFRESH_FILE DPOP_FILE; do
     name=KEYTOG_SPACE_$var
     [[ -n ${!name:-} ]] || fail "Live Space fixture requires $name."
 done
 origin='https://[a-z0-9-]+\.atmosbox\.test'
+issuer=${KEYTOG_SPACE_ISSUER:-$KEYTOG_SPACE_PDS_URL}
+authority=${KEYTOG_SPACE_AUTHORITY:-$KEYTOG_SPACE_PDS_URL}
 [[ $KEYTOG_SPACE_PDS_URL =~ ^$origin$ &&
-   $KEYTOG_SPACE_TOKEN_ENDPOINT == "$KEYTOG_SPACE_PDS_URL/oauth/token" &&
+   $issuer =~ ^$origin$ &&
+   $authority =~ ^$origin$ &&
+   $KEYTOG_SPACE_TOKEN_ENDPOINT == "$issuer/oauth/token" &&
    $KEYTOG_SPACE_CLIENT_ID =~ ^$origin/[a-zA-Z0-9_./-]+$ ]] ||
     fail 'Live Space URLs must be on the private lab domain.'
 did='^did:plc:[a-z2-7]{24}$'
 [[ $KEYTOG_SPACE_OWNER_DID =~ $did && $KEYTOG_SPACE_MEMBER_DID =~ $did &&
    $KEYTOG_SPACE_OWNER_DID != "$KEYTOG_SPACE_MEMBER_DID" ]] ||
     fail 'Supply two distinct private PLC identities.'
-for path in "$KEYTOG_SPACE_ACCESS_FILE" "$KEYTOG_SPACE_REFRESH_FILE" "$KEYTOG_SPACE_DPOP_FILE"; do
-    [[ -f $path && ! -L $path && -s $path ]] || fail 'Missing protected credential file.'
+for path in "$KEYTOG_SPACE_CA_FILE" "$KEYTOG_SPACE_ACCESS_FILE" "$KEYTOG_SPACE_REFRESH_FILE" "$KEYTOG_SPACE_DPOP_FILE"; do
+    [[ -f $path && ! -L $path && -s $path ]] || fail 'Missing protected credential or CA file.'
 done
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
 
 new_vault "$KEYTOG_SPACE_OWNER_DID" "$KEYTOG_SPACE_PDS_URL"
 space() {
-    cli --oauth-access-token-file "$KEYTOG_SPACE_ACCESS_FILE" \
+    local extra=()
+    if [[ -n ${KEYTOG_SPACE_SESSION_STORE:-} ]]; then
+        extra+=(--session-store "$KEYTOG_SPACE_SESSION_STORE")
+    fi
+    cli --ca-file "$KEYTOG_SPACE_CA_FILE" \
+        --oauth-access-token-file "$KEYTOG_SPACE_ACCESS_FILE" \
         --oauth-refresh-token-file "$KEYTOG_SPACE_REFRESH_FILE" \
-        --dpop-key-file "$KEYTOG_SPACE_DPOP_FILE" --token-endpoint "$KEYTOG_SPACE_TOKEN_ENDPOINT" \
-        --client-id "$KEYTOG_SPACE_CLIENT_ID" space "$@"
+        --dpop-key-file "$KEYTOG_SPACE_DPOP_FILE" \
+        --token-endpoint "$KEYTOG_SPACE_TOKEN_ENDPOINT" \
+        --issuer "$issuer" \
+        --space-authority "$authority" \
+        --client-id "$KEYTOG_SPACE_CLIENT_ID" \
+        ${extra[@]+"${extra[@]}"} space "$@"
 }
 
 key="lab-$(basename "$fixture" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')"

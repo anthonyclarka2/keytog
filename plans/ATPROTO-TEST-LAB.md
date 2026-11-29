@@ -14,8 +14,8 @@ network during execution.
 
 | Project | What to test |
 | --- | --- |
-| Bluesky reference PDS | First lane for public records, blob upload and association, repo CAS, and signed CAR export. Atmosphere in a Box v0.7.3 pins `0.4.5044` by digest. The production installer uses host networking. The private lab uses the upstream application's container image. [Reference PDS](https://github.com/bluesky-social/pds) · [Production Compose](https://github.com/bluesky-social/pds/blob/main/compose.yaml) |
-| Atmosphere in a Box | Sandbox for the Bluesky implementation, with Caddy, CoreDNS, PLC, seeded test accounts and optional lexicon authority. Use the minimal footprint for direct PDS tests. The bundled Spaces alpha digest predates the November 12 contract. The lab accepts an explicit newer preview image digest. [Pinned source](https://tangled.org/kandake.africa/atmosphereinabox/tree/149dd0f57b27eb0b5994459d91ab82222fa93fb0) · [Connectivity](https://tangled.org/kandake.africa/atmosphereinabox/blob/149dd0f57b27eb0b5994459d91ab82222fa93fb0/docs/connectivity.md) |
+| Bluesky reference PDS | First lane for public records, blob upload and association, repo CAS, and signed CAR export. Atmosphere in a Box v0.7.6 pins `0.4.5069` by digest. The production installer uses host networking. The private lab uses the upstream application's container image. [Reference PDS](https://github.com/bluesky-social/pds) · [Production Compose](https://github.com/bluesky-social/pds/blob/main/compose.yaml) |
+| Atmosphere in a Box | Sandbox for the Bluesky implementation, with Caddy, CoreDNS, PLC, seeded test accounts and optional lexicon authority. Use the minimal footprint for direct PDS tests. The bundled Spaces alpha digest predates the November 12 contract. The lab accepts an explicit newer preview image digest. [Pinned source](https://tangled.org/kandake.africa/atmosphereinabox/tree/2e32071102d4c89a8981f2fe592f504848f80799) · [Connectivity](https://tangled.org/kandake.africa/atmosphereinabox/blob/2e32071102d4c89a8981f2fe592f504848f80799/docs/connectivity.md) |
 | Bluesky Spaces preview and Public Beta | The November 24 alpha image reports source revision `1f510f8e36a973f6fd055da349b586918805ae66`. Use it for preview qualification. The December 1 Public Beta is a separate gate for the published image and KEM migration. Use fresh preview and beta state and a disposable stable-to-beta account only for the migration test. [November 12 reference implementation](https://github.com/bluesky-social/atproto/commit/d4def6e9f521896ed8222f576d54923d00b5fbeb) · [Preview source](https://github.com/bluesky-social/atproto/commit/1f510f8e36a973f6fd055da349b586918805ae66) · [Beta announcement](https://atproto.com/blog/getting-ready-for-the-spaces-public-beta) |
 | Cocoon | Independent Go PDS with SQLite, a configurable PLC URL and experimental November 12 Spaces support. First qualify public CRUD, CAS, CAR and blob behavior. For Spaces, check custom lexicon resolution and staged-blob visibility. Its pinned docs describe differences in app-password support and serving staged blobs before a private record associates them. [Configuration](https://github.com/haileyok/cocoon/blob/ec9eb1809820faeb8a991eb2221112a0df8cc289/README.md) · [Spaces notes](https://github.com/haileyok/cocoon/blob/ec9eb1809820faeb8a991eb2221112a0df8cc289/docs/spaces.md) |
 | Tranquil, rsky | Rust alternatives for a future public-repository lane. Tranquil uses Postgres and has an independent OAuth implementation. rsky provides separate PDS and relay components. Qualify capabilities per pinned build. The beta announcement names operators and gives no guarantee about a specific alternative implementation. [Tranquil](https://tangled.org/tranquil.farm/tranquil-pds) · [rsky](https://github.com/blacksky-algorithms/rsky/tree/main/rsky-pds) |
@@ -36,18 +36,24 @@ Compose `--wait` support. Run from the keytog worktree on sulaco.
 ```sh
 scripts/lab/network up
 scripts/lab/network test
+scripts/lab/network status
 scripts/lab/network down
 ```
 
-`up` downloads the pinned sandbox checkout, builds the helper image, waits
-for services, seeds accounts and verifies them. `test` checks the running
-network and uses those accounts for TLS, handle and DID resolution, and a
-synthetic public-record write/read. `down` removes the project's containers
-and network and retains account data for restart. `down --purge` also removes
-project volumes and generated account state. The upstream source, Deno cache,
-images and CA files remain available for repeated runs. Account passwords and
-the CA private key are under the lab's private `atmosphereinabox/state`.
-Failed account operations leave a private log inside the lab directory.
+`up` downloads the pinned sandbox checkout (override the clone URL with
+`KEYTOG_LAB_UPSTREAM`, still verified against the pinned commit), builds the
+helper image, waits for services, seeds accounts and verifies them. `test`
+checks that the private network and required services are running and uses those
+accounts for TLS, handle and DID resolution, and a synthetic public-record
+write/read. `status` reports the lab directory, project name, subnet, profile,
+network state, running containers, and seeded account handles/DIDs without
+printing credentials. `down` removes the project's containers and network and
+retains account data for restart. `down --purge` also removes project volumes,
+generated account state, and wrapper pin/override files. The upstream source,
+Deno cache, images and CA files remain available for repeated runs. Account
+passwords and the CA private key are under the lab's private
+`atmosphereinabox/state`. Failed account operations leave a private log inside
+the lab directory.
 
 The default lab directory is `.keytog-lab` under the worktree. Use a distinct
 `KEYTOG_LAB_DIR` and a free `KEYTOG_LAB_SUBNET` for each concurrent lab on the
@@ -94,7 +100,10 @@ inside the isolated bridge. The client needs keytog with private CA trust
 and jq. Supply the lab PDS URL, two fresh local PLC DIDs, a same-origin
 `/oauth/token` endpoint and the private OAuth client metadata URL through
 `KEYTOG_SPACE_{PDS_URL,OWNER_DID,MEMBER_DID,TOKEN_ENDPOINT,CLIENT_ID}`.
-Supply owner-only files through `KEYTOG_SPACE_{ACCESS_FILE,REFRESH_FILE,DPOP_FILE}`.
+Optionally set `KEYTOG_SPACE_ISSUER` and `KEYTOG_SPACE_AUTHORITY` (both default
+to `KEYTOG_SPACE_PDS_URL`) and `KEYTOG_SPACE_SESSION_STORE` for rotating refresh
+persistence. Supply owner-only files through
+`KEYTOG_SPACE_{CA_FILE,ACCESS_FILE,REFRESH_FILE,DPOP_FILE}`.
 The DPoP file is the base64-encoded 32-byte seed used to obtain the tokens.
 The owner account must have no existing Keep Space. On success the script
 checks Castle and Keep creation, private Castle policy and member add/remove,
@@ -103,18 +112,22 @@ Purge the lab or use a fresh owner account for a clean retry.
 
 ## Verification on sulaco
 
-- The reference lab seeded accounts on both PDSs and verified handle/DID
-  resolution and public XRPC write/read over private HTTPS. It ran against
-  both the host Docker daemon and a temporary rootless daemon.
-- The November 24 preview seeded accounts on all three PDSs. The unauthenticated
-  Spaces list request returned HTTP 401 and the preview account published its
-  KEM key to the private PLC.
-- Both host-Docker profiles had zero published ports, retained account DIDs
-  across stop and restart, and removed their containers, network and volumes
-  on purge.
-- The Linux keytog binary ran the encryption and Space guard scenarios. The
-  authenticated CLI scenario still needs the private CA and OAuth fixtures
-  listed below.
+- On 2026-11-28, the hardened `v0.7.6` (`0.4.5069`) reference lab passed cold
+  `up`, `status`, `test`, idempotent re-`up`, `down`, expected `test`-while-down
+  failure, restart persistence across all four DIDs, subnet-collision rejection,
+  idempotent `down --purge`, and directory reuse.
+- On 2026-11-28, the concurrent Spaces preview (`172.30.248.0/24`) ran alongside
+  the active reference lane (`172.30.249.0/24`), confirmed HTTP 401 on
+  `listSpaces` and `#atproto_kem` in local PLC, preserved all six DIDs across
+  `down`/`up`, rejected a mismatched `KEYTOG_LAB_SPACE_IMAGE` pin, and purged
+  cleanly without disturbing the reference lane.
+- Both profiles had zero published ports, internal-only networks, and zero
+  leftover containers, networks, or volumes after `down --purge`.
+- The Linux `keytog` binary on `sulaco` passed `scripts/lab/test-encryption`
+  (Town, Castle, Keep round-trip, canary scan, missing-record failure, `doctor`,
+  and `status`) and `scripts/lab/test-spaces` guard checks. The authenticated
+  `test-spaces --live` scenario still needs the OAuth/DPoP/lexicon fixture in
+  #110.
 
 ## Next steps
 
