@@ -1,0 +1,98 @@
+services:
+  postgres:
+    image: postgres@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139
+    networks: [lab]
+    environment:
+      POSTGRES_USER: sandbox
+      POSTGRES_PASSWORD: sandbox-local-only
+      POSTGRES_DB: plc
+    volumes:
+      - plc-db:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, sandbox, -d, plc]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+  plc:
+    image: ghcr.io/ashex/atproto-containers/plc@sha256:921ca7f40cb09479b4348bbe0bd3d9459a8e0bb15fa112d7afb4211fd29cd498
+    init: true
+    networks: [lab]
+    environment:
+      PORT: '2582'
+      ENABLE_MIGRATIONS: 'true'
+      DB_CREDS_JSON: '{"username":"sandbox","password":"sandbox-local-only","host":"postgres","port":5432,"database":"plc"}'
+      DB_MIGRATE_CREDS_JSON: '{"username":"sandbox","password":"sandbox-local-only","host":"postgres","port":5432,"database":"plc"}'
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://localhost:2582/_health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+  gateway:
+    image: caddy@sha256:6aeddd44c3078b0f9a35206472a11420648a79c184603ef95957d0a20044cb2b
+    networks:
+      lab:
+        aliases: [cocoon.keytog.test, public.cocoon.keytog.test, plc.keytog.test]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-private:/data
+    healthcheck:
+      test: [CMD, test, -s, /data/caddy/pki/authorities/local/root.crt]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+  cocoon:
+    image: keytog-cocoon:ec9eb1809820
+    networks: [lab]
+    depends_on:
+      plc:
+        condition: service_healthy
+    environment:
+      COCOON_ADDR: ':8080'
+      COCOON_DID: did:web:cocoon.keytog.test
+      COCOON_HOSTNAME: cocoon.keytog.test
+      COCOON_CONTACT_EMAIL: admin@example.invalid
+      COCOON_REQUIRE_INVITE: 'false'
+      COCOON_DB_NAME: /data/cocoon/db.sqlite
+      COCOON_ROTATION_KEY_PATH: /keys/rotation.key
+      COCOON_JWK_PATH: /keys/jwk.key
+      COCOON_PLC_URL: http://plc:2582
+    command:
+      - sh
+      - -ec
+      - |
+        umask 077
+        /init-keys.sh
+        COCOON_SESSION_SECRET="$$(cat /fixture/session)"
+        COCOON_ADMIN_PASSWORD="$$(cat /fixture/admin)"
+        export COCOON_SESSION_SECRET COCOON_ADMIN_PASSWORD
+        exec /cocoon run --log-level warn
+    volumes:
+      - cocoon-data:/data/cocoon
+      - cocoon-keys:/keys
+      - ${KEYTOG_COCOON_FIXTURE:?}:/fixture:ro
+    healthcheck:
+      test: [CMD, curl, -fsS, http://localhost:8080/xrpc/_health]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+  probe:
+    build: .
+    image: keytog-cocoon-probe:local
+    profiles: [probe]
+    networks: [lab]
+    volumes:
+      - ${KEYTOG_COCOON_FIXTURE:?}/ca.crt:/ca.crt:ro
+networks:
+  lab:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${KEYTOG_COCOON_SUBNET:-172.30.247.0/24}
+volumes:
+  plc-db: {}
+  caddy-private: {}
+  cocoon-data: {}
+  cocoon-keys: {}

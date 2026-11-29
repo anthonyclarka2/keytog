@@ -161,4 +161,5 @@ Purge the lab or use a fresh owner account for a clean retry.
    failures, CAS and CAR on the public lane and STAR, private lexicon resolution
    and blob visibility when Spaces is enabled. Record supported, failed and
    blocked scenarios with the exact platform/image revision.
+   [Cocoon runbook and qualification results](COCOON-TEST-LAB.md) ·
    [Independent PDS lane #111](https://github.com/anthonyclarka2/keytog/issues/111)
