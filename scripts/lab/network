@@ -9,12 +9,20 @@ revision=2e32071102d4c89a8981f2fe592f504848f80799
 upstream=${KEYTOG_LAB_UPSTREAM:-https://tangled.org/kandake.africa/atmosphereinabox.git}
 
 die() { printf 'keytog lab: %s\n' "$*" >&2; exit 1; }
-usage() { printf 'Usage: %s {up|test|status|down [--purge]}\n' "$0"; }
+usage() { printf 'Usage: %s {prepare|up [--offline]|test|test-spaces|status|down [--purge]}\n' "$0"; }
 
 action=${1:-}
 purge=false
+offline=false
 case "$action" in
-    up|test|status) [[ $# == 1 ]] || die "$(usage)" ;;
+    prepare|test|test-spaces|status) [[ $# == 1 ]] || die "$(usage)" ;;
+    up)
+        if [[ $# == 2 && $2 == --offline ]]; then
+            offline=true
+        else
+            [[ $# == 1 ]] || die "$(usage)"
+        fi
+        ;;
     down)
         if [[ $# == 2 && $2 == --purge ]]; then
             purge=true
@@ -30,16 +38,21 @@ esac
 unset COMPOSE_FILE COMPOSE_PROFILES COMPOSE_PROJECT_NAME COMPOSE_ENV_FILES
 export COMPOSE_DISABLE_ENV_FILE=1
 root=${KEYTOG_LAB_DIR:-"$repo/.keytog-lab"}
-if [[ $action == up ]]; then
+if [[ $action == prepare || ( $action == up && $offline == false ) ]]; then
     mkdir -p -- "$root"
 elif [[ ! -d $root/atmosphereinabox ]]; then
     [[ $action == down ]] && exit 0
+    if [[ $offline == true ]]; then
+        die 'Run network prepare before starting an offline replay.'
+    fi
     die 'Run network up first.'
 fi
 root=$(cd -- "$root" && pwd -P)
 checkout=$root/atmosphereinabox
 project=keytog-$(printf '%s' "$root" | git hash-object --stdin | cut -c1-16)
 manifest=$checkout/state/manifest.json
+replay_pin=$root/replay-runner
+export KEYTOG_LAB_REPLAY_LEXICONS="$repo/lexicons/dev/keytog"
 
 for tool in deno docker flock git jq; do
     command -v "$tool" >/dev/null || die "Missing command: $tool"
@@ -56,6 +69,9 @@ refresh_compose_files() {
     if [[ -f $root/overrides.yaml ]]; then
         compose_files+=(-f "$root/overrides.yaml")
     fi
+    if [[ -f $root/replay.yaml ]]; then
+        compose_files+=(-f "$root/replay.yaml")
+    fi
 }
 compose() {
     refresh_compose_files
@@ -65,12 +81,44 @@ accounts() {
     local phase=$1
     local log
     log=$(mktemp "$root/$phase.XXXXXXXX.log")
-    if ! compose run --rm --no-deps -T runner \
+    if ! compose run --rm --no-deps --pull never -T runner \
         deno run -A --cached-only runtime/accounts.mjs "$phase" >"$log" 2>&1; then
         die "$phase failed. Inspect the private log at $log."
     fi
     rm -- "$log"
     printf 'Sandbox account %s passed.\n' "$phase"
+}
+space_dns() {
+    local did=${1:-}
+    {
+        cat <<DNS
+keytog.atmosbox.internal:53 {
+  hosts {
+    $gateway_ip keytog.atmosbox.internal
+  }
+}
+DNS
+        if [[ -n $did ]]; then
+            cat <<'DNS'
+keytog.dev:53 {
+  template IN TXT keytog.dev {
+    match ^_lexicon[.]keytog[.]dev[.]$
+DNS
+            printf '    answer "{{ .Name }} 60 IN TXT \\"did=%s\\""\n' "$did"
+            cat <<'DNS'
+  }
+}
+DNS
+        fi
+    } >"$root/space-client.server"
+    # CoreDNS runs unprivileged. These files contain public routing data only.
+    chmod 644 "$root/space-client.server"
+}
+space_lexicons() {
+    compose run --rm --no-deps --pull never -T runner deno run --cached-only \
+        --allow-net=pds1.atmosbox.test,plc.atmosbox.test,_lexicon.keytog.dev,127.0.0.11:53 \
+        --allow-read=/ca/root.crt,/state/accounts.json,/keytog-lexicons - "$1" \
+        <"$lab_scripts/seed-space-lexicons.mjs"
 }
 check_subnet_free() {
     local target=$1
@@ -107,9 +155,23 @@ if [[ -f $root/space-image ]]; then
     [[ -z $space_image || $space_image == "$saved_image" || $action == down || $action == status ]] ||
         die 'Spaces image differs from the saved pin. Choose a new KEYTOG_LAB_DIR.'
     space_image=$saved_image
-elif [[ $action == up && -n $space_image ]]; then
+elif [[ ( $action == up || $action == prepare ) && -n $space_image ]]; then
     [[ ! -f $manifest && ! -f state/pending-create.json ]] ||
         die 'A Spaces image requires a fresh KEYTOG_LAB_DIR.'
+fi
+replay=false
+if [[ $action == prepare || $offline == true || -f $replay_pin ]]; then
+    replay=true
+    [[ -n $space_image ]] || die 'Set KEYTOG_LAB_SPACE_IMAGE to the pinned Spaces PDS digest before preparing.'
+fi
+if [[ $action == prepare && -f $manifest && ! -f $replay_pin && ! -f $root/Runner.Dockerfile ]]; then
+    die 'Prepare the Spaces fixture in a fresh KEYTOG_LAB_DIR.'
+fi
+if [[ $offline == true && ! -s $replay_pin ]]; then
+    die 'Run network prepare before starting an offline replay.'
+fi
+if [[ $action == test-spaces && $replay == false ]]; then
+    die 'The authenticated test requires a prepared offline Spaces fixture.'
 fi
 
 pds_space=()
@@ -130,6 +192,8 @@ if [[ $action == down ]]; then
             compose down --volumes --remove-orphans
         fi
         rm -f -- state/pending-create.json "$root/space-image" "$root/overrides.yaml" \
+            "$replay_pin" "$root/replay.yaml" "$root/Runner.Dockerfile" \
+            "$root/space-client.caddy" "$root/space-client.server" "$root/space-client.json" \
             "$root"/seed.*.log "$root"/smoke.*.log
     else
         if [[ -f $manifest ]]; then
@@ -143,18 +207,28 @@ if [[ $action == down ]]; then
     exit 0
 fi
 
-if [[ $action == up ]]; then
+if [[ $action == prepare || $action == up ]]; then
     docker info --format '{{.ServerVersion}}' >/dev/null
     docker compose version >/dev/null
-    deno cache --frozen bin/sandbox.ts
+    if [[ $action == prepare || $replay == false ]]; then
+        deno cache --frozen bin/sandbox.ts
+    fi
+    if [[ $action == prepare ]]; then
+        # Pin the upstream runtime graph to the linux/amd64 base manifest.
+        sed '1c\
+FROM denoland/deno@sha256:2a5f4be5807036c982cf594ed9e1b3b6a8f8b310fb70e905d127c25a68ed97c5
+' Dockerfile >"$root/Runner.Dockerfile"
+    fi
     requested_subnet=${KEYTOG_LAB_SUBNET:-172.30.249.0/24}
     if [[ ! -f $manifest ]]; then
         check_subnet_free "$requested_subnet"
         if [[ -f state/pending-create.json ]]; then
             sandbox resume
         else
+            users=2
+            [[ $replay == false ]] || users=3
             sandbox create --project "$project" --subnet "$requested_subnet" \
-                --pds 2 --users-per-pds 2 "${pds_space[@]}"
+                --pds 2 --users-per-pds "$users" "${pds_space[@]}"
         fi
     fi
     if [[ -n $space_image && ! -f $root/space-image ]]; then
@@ -179,6 +253,9 @@ if [[ $action == status ]]; then
     fi
     printf 'Lab dir:  %s\nProject:  %s\nSubnet:   %s\nProfile:  %s\nNetwork:  %s\n' \
         "$root" "$project" "$subnet" "$profile" "$net_state"
+    if [[ -s $replay_pin ]]; then
+        printf 'Source:   %s\nRunner:   %s\n' "$revision" "$(<"$replay_pin")"
+    fi
     if [[ -f compose.yaml ]]; then
         compose ps
     fi
@@ -206,6 +283,29 @@ YAML
 YAML
     fi
 } >"$root/overrides.yaml"
+if [[ $replay == true ]]; then
+    gateway_ip=$(docker compose -p "$project" -f compose.yaml config --format json |
+        jq -er '.services.gateway.networks.atmosinabox.ipv4_address')
+    cp -- "$lab_scripts/spaces-client.json" "$root/space-client.json"
+    cat >"$root/space-client.caddy" <<'CADDY'
+https://keytog.atmosbox.internal {
+  tls internal
+  handle /oauth-client-metadata.json {
+    root * /keytog-client
+    file_server
+  }
+  respond 404
+}
+CADDY
+    chmod 644 "$root/space-client.caddy" "$root/space-client.json"
+    authority=
+    if [[ -f state/accounts.json ]]; then
+        authority=$(jq -r '.accounts["user1.pds1.atmosbox.test"] | select(.phase == "ready") | .did' state/accounts.json)
+        [[ -z $authority || $authority =~ ^did:plc:[a-z2-7]{24}$ ]] || die 'Invalid private lexicon authority DID.'
+    fi
+    space_dns "$authority"
+    cp -- "$lab_scripts/spaces-replay.yaml" "$root/replay.yaml"
+fi
 compose --profile tools config --format json | jq -e --arg space_image "$space_image" '
     .networks.atmosinabox.internal == true
     and ((.services["pds-space1"].image // "") == $space_image)
@@ -217,16 +317,43 @@ compose --profile tools config --format json | jq -e --arg space_image "$space_i
         )))
 ' >/dev/null || die 'Compose configuration does not match the pinned PDS and private network.'
 
+if [[ $action == prepare ]]; then
+    compose --profile tools pull --ignore-buildable
+    compose --profile tools build --pull runner
+    docker image inspect --format '{{.Id}}' "${project}-tools:local" >"$replay_pin.tmp"
+    mv -- "$replay_pin.tmp" "$replay_pin"
+    printf 'Prepared the offline Spaces fixture. Run network up --offline.\n'
+    exit 0
+fi
+
+if [[ $replay == true ]]; then
+    [[ -s $replay_pin ]] || die 'Run network prepare before starting an offline replay.'
+    expected=$(<"$replay_pin")
+    [[ $expected =~ ^sha256:[a-f0-9]{64}$ &&
+        $(docker image inspect --format '{{.Id}}' "${project}-tools:local") == "$expected" ]] ||
+        die 'Offline runner image differs from its preparation pin.'
+    images=$(compose --profile tools config --images)
+    while IFS= read -r image; do
+        [[ $image == "${project}-tools:local" || $image =~ @sha256:[a-f0-9]{64}$ ]] ||
+            die "Offline service image is unpinned: $image"
+        docker image inspect "$image" >/dev/null || die "Offline image missing: $image"
+    done <<<"$images"
+fi
+
 if [[ $action == up ]]; then
-    compose build runner
-    compose up -d --wait --wait-timeout 180
+    if [[ $replay == true ]]; then
+        compose up -d --pull never --no-build --wait --wait-timeout 180
+    else
+        compose build runner
+        compose up -d --wait --wait-timeout 180
+    fi
 fi
 
 docker network inspect "${project}_atmosinabox" 2>/dev/null |
     jq -e 'length == 1 and .[0].Internal == true' >/dev/null ||
     die 'Lab is not running or its network is not internal. Run network up first.'
 
-if [[ $action == test ]]; then
+if [[ $action == test || $action == test-spaces ]]; then
     docker image inspect "${project}-tools:local" >/dev/null 2>&1 ||
         die 'Lab runner image is missing. Run network up first.'
     running=$(compose ps --status running --services)
@@ -242,10 +369,45 @@ fi
 
 if [[ $action == up ]]; then
     accounts seed
+    if [[ $replay == true ]]; then
+        space_lexicons seed
+        if [[ -z $authority ]]; then
+            authority=$(jq -er '.accounts["user1.pds1.atmosbox.test"] | select(.phase == "ready") | .did' state/accounts.json)
+            [[ $authority =~ ^did:plc:[a-z2-7]{24}$ ]] || die 'Invalid private lexicon authority DID.'
+            space_dns "$authority"
+        fi
+        compose restart dns
+    fi
 fi
 accounts smoke
 if [[ -n $space_image ]]; then
-    compose run --rm --no-deps -T runner deno run --cached-only \
+    probe_args=()
+    [[ $replay == false ]] || probe_args=(--prepared)
+    compose run --rm --no-deps --pull never -T runner deno run --cached-only \
         --allow-net=pds-space1.atmosbox.test,plc.atmosbox.test --allow-read=/ca/root.crt - \
+        "${probe_args[@]}" \
         <"$lab_scripts/probe-spaces.mjs"
+fi
+if [[ $replay == true ]]; then
+    space_lexicons verify
+fi
+if [[ $action == test-spaces ]]; then
+    star_test=${KEYTOG_LAB_STAR_TEST:-}
+    star_mount=()
+    star_permissions=()
+    star_args=()
+    if [[ -n $star_test ]]; then
+        [[ -f $star_test && -x $star_test ]] || die 'KEYTOG_LAB_STAR_TEST must be an executable Linux test binary.'
+        star_test=$(realpath -- "$star_test")
+        star_mount=(--volume "$star_test:/keytog-star:ro")
+        star_permissions=(--allow-run=/keytog-star)
+        star_args=(--require-star)
+    fi
+    compose run --rm --no-deps --pull never -T \
+        --volume "$lab_scripts:/keytog-scripts:ro" "${star_mount[@]}" \
+        runner deno run --no-config --cached-only \
+        --allow-net=pds-space1.atmosbox.test,keytog.atmosbox.internal \
+        --allow-read=/ca/root.crt,/state/accounts.json,/tmp/keytog-space-matrix \
+        --allow-write=/tmp/keytog-space-matrix "${star_permissions[@]}" \
+        /keytog-scripts/spaces-matrix.mjs /tmp/keytog-space-matrix "${star_args[@]}"
 fi

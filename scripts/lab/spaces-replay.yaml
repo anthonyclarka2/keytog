@@ -1,0 +1,42 @@
+# Linux/amd64 image pins for the isolated reference Spaces fixture.
+services:
+  runner:
+    platform: linux/amd64
+    build:
+      dockerfile: ../Runner.Dockerfile
+    volumes:
+      - type: bind
+        source: ${KEYTOG_LAB_REPLAY_LEXICONS:?set the Keytog lab lexicon directory}
+        target: /keytog-lexicons
+        read_only: true
+        bind:
+          create_host_path: false
+  postgres:
+    platform: linux/amd64
+    image: postgres@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139
+  plc:
+    platform: linux/amd64
+    image: ghcr.io/ashex/atproto-containers/plc@sha256:921ca7f40cb09479b4348bbe0bd3d9459a8e0bb15fa112d7afb4211fd29cd498
+  dns:
+    platform: linux/amd64
+    image: coredns/coredns@sha256:7efd3c635b03efd68c4e8398fc45f0d993d0e9ab016f72c1cefb0fd6d01aa286
+    volumes:
+      - ../space-client.server:/config/zones/keytog.server:ro,z
+  gateway:
+    platform: linux/amd64
+    image: caddy@sha256:6aeddd44c3078b0f9a35206472a11420648a79c184603ef95957d0a20044cb2b
+    volumes:
+      - ../space-client.caddy:/etc/caddy/routes/keytog.caddy:ro,z
+      - ../space-client.json:/keytog-client/oauth-client-metadata.json:ro,z
+  ca-export:
+    platform: linux/amd64
+    image: alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  pds-space1-data-init:
+    platform: linux/amd64
+    image: alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  pds1:
+    platform: linux/amd64
+  pds2:
+    platform: linux/amd64
+  pds-space1:
+    platform: linux/amd64

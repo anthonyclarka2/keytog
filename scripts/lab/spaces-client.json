@@ -1,0 +1,12 @@
+{
+  "client_id": "https://keytog.atmosbox.internal/oauth-client-metadata.json",
+  "client_name": "Keytog private Spaces fixture",
+  "client_uri": "https://keytog.atmosbox.internal/",
+  "redirect_uris": ["https://keytog.atmosbox.internal/oauth/callback"],
+  "application_type": "web",
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none",
+  "dpop_bound_access_tokens": true,
+  "scope": "atproto blob:application/octet-stream space:dev.keytog.castleSpace?authority=self&skey=*&collection=dev.keytog.citem&action=read&action=create&action=delete&manage=create&manage=update&manage=delete space:dev.keytog.keepSpace?authority=self&skey=self&collection=dev.keytog.kitem&action=read&manage=create&manage=update&manage=delete space:dev.keytog.castleSpace?authority=*&skey=*&collection=dev.keytog.citem&action=read"
+}

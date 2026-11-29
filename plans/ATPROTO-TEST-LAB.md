@@ -80,6 +80,43 @@ The preview probe checks that the Spaces XRPC route requires authentication
 and that a test account's local PLC DID document contains `#atproto_kem`.
 Authenticated command execution uses a separate test with scoped tokens.
 
+### Offline reference Spaces replay
+
+Prepare a fresh Linux/amd64 lab directory with a free subnet. Preparation may
+fetch the pinned Atmosphere in a Box source, its locked Deno packages and OCI
+images. The replay uses the cached runner, the preview image by digest and the
+[digest-pinned support images](../scripts/lab/spaces-replay.yaml). A runner
+image ID mismatch or missing image fails before startup. Startup uses
+`--pull never --no-build` and the containers run on an internal-only bridge
+with no published ports.
+
+```sh
+export KEYTOG_LAB_DIR="$PWD/.keytog-lab/spaces-replay"
+export KEYTOG_LAB_SUBNET=172.30.248.0/24
+export KEYTOG_LAB_SPACE_IMAGE=ghcr.io/bluesky-social/atproto@sha256:7edcfdfe1c6e2638de00b1d718d8702bce321389595711aab9f8008b3e269350
+scripts/lab/network prepare
+scripts/lab/network up --offline
+scripts/lab/network test-spaces
+scripts/lab/network down --purge
+```
+
+Replay seeds nine disposable identities across three PDSs. The Space owner,
+member and outsider each have a local PLC identity with a KEM key. The public
+lane hosts the Keytog lexicons under a private DNS delegation. The OAuth
+client metadata is served at `keytog.atmosbox.internal` over the lab CA.
+The runner acquires scoped DPoP tokens using PAR and PKCE S256. Credentials
+are written to owner-only files in its disposable container. The matrix
+creates and deletes its own synthetic Spaces and records. Use a fresh account
+or purge the fixture if an interrupted run leaves a Keep Space behind.
+
+The preview emits `at:space/<did>/<type>/<key>` references. Keytog's current
+adapter accepts the older `at://<did>/space/<type>/<key>` form, so its live
+STAR verification currently fails with `invalid space reference`. To replay
+that compatibility check, build `cargo test --locked -p keytog-atproto
+--test live_space_star --no-run` on Linux, set `KEYTOG_LAB_STAR_TEST` to the
+test executable printed by Cargo, and run `scripts/lab/network test-spaces`
+again. The wrapper fails if that explicitly enabled verification fails.
+
 ### CLI scenarios
 
 ```sh
@@ -125,21 +162,22 @@ Purge the lab or use a fresh owner account for a clean retry.
   leftover containers, networks, or volumes after `down --purge`.
 - The Linux `keytog` binary on `sulaco` passed `scripts/lab/test-encryption`
   (Town, Castle, Keep round-trip, canary scan, missing-record failure, `doctor`,
-  and `status`) and `scripts/lab/test-spaces` guard checks. The authenticated
-  `test-spaces --live` scenario still needs the OAuth/DPoP/lexicon fixture in
-  #110.
+  and `status`) and `scripts/lab/test-spaces` guard checks.
+- On 2026-11-29, the pinned reference replay passed local PLC, KEM and private
+  lexicon verification. Owner, member and outsider completed scoped OAuth.
+  The owner's DPoP refresh rotated the token while preserving its scopes.
+  The member read the exact associated blob bytes with a Space credential.
+  The outsider and wrong proof keys were denied. Anonymous `getBlob` returned
+  `BlobNotFound` at staging, after private association and after deletion.
+  Authenticated STAR media type and framing passed. Cryptographic validation
+  through Keytog remains blocked by the Space reference compatibility issue.
 
 ## Next steps
 
-1. Finish the live fixture lane. Give keytog opt-in trust for the lab CA and
-   verify unknown-root and wrong-host rejection. Run the client on the internal
-   bridge. Use fresh owner, member and outsider identities, seed the Keytog Space
-   Type Lexicons in private DNS and PLC, and acquire scoped tokens through
-   PAR/PKCE and DPoP with protected output files. Current CLI paths need CA
-   trust and a usable authorization flow before authenticated live acceptance.
-   [CA trust #109](https://github.com/anthonyclarka2/keytog/issues/109) ·
-   [Reference Spaces fixture #110](https://github.com/anthonyclarka2/keytog/issues/110) ·
-   [Authorization #83](https://github.com/anthonyclarka2/keytog/issues/83)
+1. Qualify Keytog against the preview's canonical Space reference format.
+   Rerun the CLI and cryptographic STAR verifier on the prepared fixture,
+   including unknown-root and wrong-host rejection.
+   [Reference Spaces fixture #110](https://github.com/anthonyclarka2/keytog/issues/110)
 2. Connect the CLI data path to real replicas and run encryption through the PDS.
    Verify signed public Town records and CID-bound ciphertext for Castle/Keep.
    Exercise member/device removal and rotation, wrong keys, corrupted blobs,
@@ -152,8 +190,7 @@ Purge the lab or use a fresh owner account for a clean retry.
    nonce/read/refresh and credential tests, private record and blob writes, and
    authenticated STAR export with verification. Check public visibility at upload,
    after association, and after deletion. Record the PDS image digest, source
-   revision and outcomes. Digest-lock support images, including the currently
-   floating PLC image, and add a preloaded no-pull/no-build replay mode.
+   revision and outcomes. Use a fresh replay directory for each image.
    [Spaces fixture #110](https://github.com/anthonyclarka2/keytog/issues/110) ·
    [Public Beta matrix #101](https://github.com/anthonyclarka2/keytog/issues/101) ·
    [STAR request context #86](https://github.com/anthonyclarka2/keytog/issues/86)
