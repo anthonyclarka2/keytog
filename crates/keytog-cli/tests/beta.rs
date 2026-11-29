@@ -344,50 +344,293 @@ async fn beta_serve_accepts_the_selected_device_through_the_https_callback() {
         keytog_core::beta_access::Permission::Read(keytog_core::beta_access::Zone::RestrictedTown),
     ));
 
+    assert_ciphertext_cutover(
+        &state,
+        &dir.path().join("replica"),
+        vault,
+        MEMBER,
+        &owner,
+        &device,
+    )
+    .await;
+}
+
+async fn assert_ciphertext_cutover(
+    authority: &keytog_atproto::beta_access_store::AccessStore,
+    root: &Path,
+    vault_text: &str,
+    member: &str,
+    owner_file: &Path,
+    member_file: &Path,
+) {
     use keytog_atproto::beta_access_store::PolicyChange;
-    use keytog_core::beta_access::Admission;
-    use keytog_core::beta_item::ItemAudience;
+    use keytog_atproto::beta_content::{ContentError, LocalDevice, ProtectedContent};
+    use keytog_atproto::local::LocalReplicaAdapter;
+    use keytog_core::beta_access::{Admission, Revocation};
+    use keytog_core::beta_item::{ItemAudience, ItemContext, ProtectedItem};
+    use keytog_core::castle::{DeviceSigningKey, DeviceWrapKey};
+    use keytog_core::container::ObjectId;
+    use keytog_core::town::vault_id_from_string;
+    use zeroize::Zeroizing;
 
-    let owner_device = initialized["device"].as_str().unwrap();
-    let town = snapshot
-        .protected_device_recipients(&ItemAudience::RestrictedTown)
+    fn keys(path: &Path) -> (DeviceSigningKey, DeviceWrapKey) {
+        let bytes = Zeroizing::new(fs::read(path).unwrap());
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Seeds {
+            signing_seed: Zeroizing<String>,
+            wrap_seed: Zeroizing<String>,
+        }
+        let file: Seeds = serde_json::from_slice(&bytes).unwrap();
+        let signing = Zeroizing::new(
+            data_encoding::BASE64
+                .decode(file.signing_seed.as_bytes())
+                .unwrap(),
+        );
+        let wrapping = Zeroizing::new(
+            data_encoding::BASE64
+                .decode(file.wrap_seed.as_bytes())
+                .unwrap(),
+        );
+        (
+            DeviceSigningKey::from_seed(signing.as_slice().try_into().unwrap()).unwrap(),
+            DeviceWrapKey::from_seed(wrapping.as_slice().try_into().unwrap()),
+        )
+    }
+
+    let (owner_sign, owner_wrap) = keys(owner_file);
+    let (member_sign, member_wrap) = keys(member_file);
+    let owner = LocalDevice {
+        account: DID,
+        signer: &owner_sign,
+        wrapping: &owner_wrap,
+    };
+    let reader = LocalDevice {
+        account: member,
+        signer: &member_sign,
+        wrapping: &member_wrap,
+    };
+    let replica = LocalReplicaAdapter::open(root, DID, vault_text)
+        .await
         .unwrap();
-    assert_eq!(
-        town.keys().map(String::as_str).collect::<Vec<_>>(),
-        [owner_device]
-    );
-
-    let admitted = state
-        .edit(
-            snapshot.revision(),
-            DID,
-            owner_device,
+    let content = ProtectedContent::new(authority, &replica).unwrap();
+    let vault = vault_id_from_string(vault_text).unwrap();
+    let mut revision = authority.current().await.unwrap().revision();
+    revision = content
+        .edit_policy(revision, &owner, PolicyChange::AppointPublisher(DID))
+        .await
+        .unwrap();
+    let town = ObjectId::new([1; 16]);
+    let castle = ObjectId::new([2; 16]);
+    let keep = ObjectId::new([3; 16]);
+    for (object, audience) in [
+        (town, ItemAudience::RestrictedTown),
+        (
+            castle,
+            ItemAudience::CastleAccounts(vec![member.to_owned()]),
+        ),
+        (keep, ItemAudience::Keep),
+    ] {
+        let context = ItemContext::new(vault, object, 1, audience.clone()).unwrap();
+        let recipients = authority
+            .current()
+            .await
+            .unwrap()
+            .protected_device_recipients(&audience)
+            .unwrap();
+        let (manifest, sealed) =
+            ProtectedItem::seal(&context, b"secret", &owner_sign, &recipients).unwrap();
+        revision = content
+            .publish(revision, &owner, &manifest, sealed.chunks())
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        content.deliver(&reader, town).await,
+        Err(ContentError::Denied)
+    ));
+    revision = content
+        .edit_policy(
+            revision,
+            &owner,
             PolicyChange::IssueAdmission {
-                account: MEMBER,
+                account: member,
                 admission: Admission::Castle,
             },
         )
         .await
         .unwrap();
-    let castle = admitted
-        .protected_device_recipients(&ItemAudience::Castle)
-        .unwrap();
-    assert!(castle.contains_key(owner_device));
-    assert!(castle.contains_key(device_did));
-    let keep = admitted
+    let current = authority.current().await.unwrap();
+    let keep_set = current
         .protected_device_recipients(&ItemAudience::Keep)
         .unwrap();
     assert_eq!(
-        keep.keys().map(String::as_str).collect::<Vec<_>>(),
-        [owner_device]
+        keep_set.keys().map(String::as_str).collect::<Vec<_>>(),
+        [owner_sign.did_key()]
     );
-    let narrow = admitted
-        .protected_device_recipients(&ItemAudience::CastleAccounts(vec![
-            "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
-        ]))
+    assert!(matches!(
+        content.deliver(&reader, keep).await,
+        Err(ContentError::Denied)
+    ));
+    let old_town = content.deliver(&reader, town).await.unwrap();
+    let old_castle = content.deliver(&reader, castle).await.unwrap();
+    let old_keep = content.deliver(&owner, keep).await.unwrap();
+    revision = content
+        .edit_policy(
+            revision,
+            &owner,
+            PolicyChange::BeginRevocation {
+                account: member,
+                kind: Revocation::Account,
+            },
+        )
+        .await
         .unwrap();
+    assert!(matches!(
+        content.deliver(&owner, town).await,
+        Err(ContentError::Denied)
+    ));
+    assert!(content.deliver(&owner, keep).await.is_ok());
+
+    let missing = root.join("blobs").join(&old_castle.blob_cids()[0]);
+    let saved = root.join("stashed");
+    fs::rename(&missing, &saved).unwrap();
+    assert!(
+        content
+            .finish_revocation(revision, &owner, member, Revocation::Account)
+            .await
+            .is_err()
+    );
+    let still_fenced = authority.current().await.unwrap();
+    assert_eq!(still_fenced.revision(), revision);
+    assert!(still_fenced.policy().pending_revocation().is_some());
+    fs::rename(saved, missing).unwrap();
+
+    content
+        .finish_revocation(revision, &owner, member, Revocation::Account)
+        .await
+        .unwrap();
+    assert!(
+        authority
+            .current()
+            .await
+            .unwrap()
+            .policy()
+            .pending_revocation()
+            .is_none()
+    );
+    let new_town = content.deliver(&owner, town).await.unwrap();
+    let new_castle = content.deliver(&owner, castle).await.unwrap();
+    assert_ne!(new_town.blob_cids(), old_town.blob_cids());
+    assert_ne!(new_castle.blob_cids(), old_castle.blob_cids());
     assert_eq!(
-        narrow.keys().map(String::as_str).collect::<Vec<_>>(),
-        [owner_device]
+        old_keep.blob_cids(),
+        content.deliver(&owner, keep).await.unwrap().blob_cids()
+    );
+    assert_eq!(&*new_castle.open(&owner).unwrap(), b"secret");
+    assert!(matches!(
+        content.deliver(&reader, castle).await,
+        Err(ContentError::Denied)
+    ));
+    assert!(matches!(
+        content.deliver(&reader, town).await,
+        Err(ContentError::Denied)
+    ));
+    assert_eq!(&*old_castle.open(&reader).unwrap(), b"secret");
+}
+
+#[test]
+fn beta_content_publishes_reads_and_recovers_a_keep_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("authority");
+    let replica = dir.path().join("ciphertext");
+    let owner = dir.path().join("owner.json");
+    let input = dir.path().join("input");
+    let output = dir.path().join("output");
+    let shares = dir.path().join("shares");
+    fs::write(&input, b"recovery fixture").unwrap();
+    fs::set_permissions(&input, fs::Permissions::from_mode(0o600)).unwrap();
+    json_output(&run(&["beta", "keygen", "--out", path(&owner)]));
+    let init = json_output(&run(&[
+        "beta",
+        "init",
+        "--state-dir",
+        path(&state),
+        "--owner",
+        DID,
+        "--signer-file",
+        path(&owner),
+    ]));
+    let base = [
+        "beta",
+        "content",
+        "--state-dir",
+        path(&state),
+        "--replica-dir",
+        path(&replica),
+        "--owner",
+        DID,
+        "--vault-id",
+        init["vaultId"].as_str().unwrap(),
+    ];
+    let owner_run = |args: &[&str]| {
+        let mut command = base.to_vec();
+        command.extend(["--signer-file", path(&owner)]);
+        command.extend_from_slice(args);
+        run(&command)
+    };
+
+    let item = json_output(&owner_run(&[
+        "publish",
+        "--zone",
+        "keep",
+        "--input",
+        path(&input),
+    ]));
+    let id = item["item"].as_str().unwrap();
+    let issued = json_output(&owner_run(&["recovery-issue", "--out-dir", path(&shares)]));
+    let paths: Vec<_> = issued["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|path| path.as_str().unwrap())
+        .collect();
+    assert_eq!(paths.len(), 5);
+    let mut drill = base.to_vec();
+    drill.extend([
+        "recovery-drill",
+        "--share",
+        paths[0],
+        "--share",
+        paths[1],
+        "--share",
+        paths[2],
+    ]);
+    json_output(&run(&drill));
+    for share in paths.iter().take(4) {
+        json_output(&owner_run(&["recovery-confirm", "--share", share]));
+    }
+    assert_eq!(owner_run(&["recovery-activate"]).status.code(), Some(4));
+    json_output(&owner_run(&["recovery-confirm", "--share", paths[4]]));
+    json_output(&owner_run(&["recovery-activate"]));
+    let mut recover = base.to_vec();
+    recover.extend([
+        "--recovery-share",
+        paths[0],
+        "--recovery-share",
+        paths[1],
+        "--recovery-share",
+        paths[2],
+        "read",
+        "--item",
+        id,
+        "--out",
+        path(&output),
+    ]);
+    json_output(&run(&recover));
+    assert_eq!(fs::read(&output).unwrap(), b"recovery fixture");
+    assert_eq!(
+        fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+        0o600
     );
 }

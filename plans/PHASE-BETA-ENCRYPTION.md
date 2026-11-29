@@ -83,8 +83,8 @@ The foundation tracks verification of replacement share files and counts a
 three-share reconstruction separately from five distinct confirmations. The
 private verification data uses SHA-256 over the existing versioned Shamir share
 encoding. Keep confirmations and verification data on the authority side of
-the trust boundary. The recovery session and its durable activation are
-milestone 3 work.
+the trust boundary. The protected content application now binds that verification to a durable
+pending record and an account-independent principal credential.
 
 ## Identity-only OAuth
 
@@ -188,6 +188,60 @@ must compute the eligible recipient keys from current approvals and item
 scope, and it must validate sender authorization. The local authority snapshot can
 select device recipients. Bootstrap now stores the initial owner's signed
 device keys. The framing library receives the resulting device-key set
-and the writer identity. Publication still needs to compare the signed
-recipient set against the authority and commit the verified revision
-together with its inventory pointer.
+and the writer identity. Publication compares the signed recipient set against the authority and
+commits the verified revision with its inventory pointer.
+
+## Local protected data and recovery
+
+`keytog beta content` opens the private authority and a separate local
+ciphertext replica. Supply the authority's state directory, replica directory,
+repository DID and vault ID. Use a protected signer file and, for a member,
+`--account`. An active quorum can instead use three `--recovery-share` files.
+Run these local commands with the enrollment listener stopped so they can
+hold the authority lock.
+
+- `publish` seals an initial restricted Town, Castle or Keep item.
+  `publisher` assigns the separately checked Town write role. Narrow Castle
+  publication accepts account DIDs through repeated `--recipient` options.
+- `read` writes the current authorized plaintext to a new protected file.
+  A fenced item, missing wrap, or wrong account scope yields no plaintext.
+- `grant` and `appoint-successor` stage fresh revisions of items that the
+  new reader can open and publish them with the policy change. The local
+  acting device must hold wraps for affected old items. A delegated issuer with
+  no such keys needs the owner's key custody path before it can extend
+  access to that history.
+- `revoke` starts a durable fence and rekeys every item in the affected
+  protected zones. Retry the same account and scope after a failed stage.
+  Unaffected zones retain their current inventory. A removed final narrow
+  recipient leaves an item for principals only.
+- `recovery-issue` creates a pending set and writes all five share files to
+  a new protected directory. `recovery-confirm` checks one issued file.
+  `recovery-drill` independently opens the pending credential using three
+  issued files. `recovery-activate` requires the drill and all five
+  confirmations. `recovery-cancel` discards an incomplete issuance without
+  changing the current set.
+
+The private authority stores the signed protected manifest and ordered raw
+blob CIDs in `dev.keytog.betaProtectedItem/<hex object ID>`. Creator ownership
+and recovery state live in the trusted private authority journal. The
+ciphertext replica cannot supply either record. Publication
+checks current authority, verifies recipient identities and encrypted chunk
+hashes, and reads back staged bytes before committing the inventory and
+revision. An interrupted stage can leave unattached ciphertext. It cannot
+change the served inventory.
+
+The private `dev.keytog.betaRecoveryState/self` record stores current and
+pending generations, exact issued-file commitments, the drill result and
+confirmed slots. Wrap the generation's dedicated principal signing key
+with XWing HPKE. Bind the envelope to the vault ID, positive decimal
+generation and signing DID using the domain
+`keytog/beta-recovery-credential/v1`, a zero byte, and canonical DRISL.
+The signing DID identifies the recovery capability independently of any
+account. Its XWing key receives item wraps as a full principal, including
+in Keep. Activation atomically swaps the capability, protected inventory
+and recovery record. An interrupted activation preserves the previous set.
+
+This delivery path runs in-process. A device holds its signing and wrapping
+keys locally. The HTTPS enrollment listener does not expose protected items.
+Authenticated remote delivery and independent current-reference restore
+remain separate acceptance work.

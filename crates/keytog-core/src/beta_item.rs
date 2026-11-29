@@ -40,7 +40,8 @@ pub enum ItemAudience {
     RestrictedTown,
     /// Active Castle admissions.
     Castle,
-    /// Narrow Castle access, plus authorized full principals.
+    /// Narrow Castle access, plus authorized full principals. An empty list
+    /// means only principals can read the item.
     CastleAccounts(Vec<String>),
     /// Principals and authorized recovery.
     Keep,
@@ -57,8 +58,7 @@ impl ItemAudience {
 
     fn validate(&self) -> Result<(), ProtectedItemError> {
         if let Self::CastleAccounts(accounts) = self
-            && (accounts.is_empty()
-                || accounts.len() > MAX_RECIPIENTS
+            && (accounts.len() > MAX_RECIPIENTS
                 || !accounts.iter().all(|account| valid_account_did(account))
                 || !accounts.windows(2).all(|pair| pair[0] < pair[1]))
         {
@@ -98,6 +98,28 @@ impl ItemContext {
         };
         context.frame()?;
         Ok(context)
+    }
+
+    /// Returns the canonical vault identifier.
+    #[must_use]
+    pub fn vault_id(&self) -> &str {
+        &self.vault_id
+    }
+
+    /// Returns the audience signed into the context.
+    #[must_use]
+    pub fn audience(&self) -> &ItemAudience {
+        &self.audience
+    }
+
+    /// Returns the item identity and revision after checking the context.
+    ///
+    /// # Errors
+    ///
+    /// Rejects malformed or noncanonical context fields.
+    pub fn identity(&self) -> Result<(VaultId, ObjectId, u64), ProtectedItemError> {
+        let frame = self.frame()?;
+        Ok((frame.vault_id, frame.object_id, frame.epoch))
     }
 
     fn frame(&self) -> Result<ObjectContext, ProtectedItemError> {
@@ -158,7 +180,7 @@ pub enum ProtectedItemError {
 }
 
 /// The private signed manifest of a beta item. The encrypted chunks are separate.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProtectedItem {
     version: u8,
@@ -213,6 +235,40 @@ impl ProtectedItem {
                 .to_vec(),
         );
         Ok((item, sealed))
+    }
+
+    /// Returns the signed item context. Verify the manifest before trusting it.
+    #[must_use]
+    pub fn context(&self) -> &ItemContext {
+        &self.context
+    }
+
+    /// Returns the claimed signing device. Verify it against authority evidence.
+    #[must_use]
+    pub fn signer(&self) -> &str {
+        &self.signer
+    }
+
+    /// Lists device identifiers for which the item has wrapped keys.
+    pub fn recipient_ids(&self) -> impl Iterator<Item = &str> {
+        self.recipients.keys().map(String::as_str)
+    }
+
+    /// Checks encrypted chunks against the manifest's ordered hashes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any chunk is missing, moved, or corrupt.
+    pub fn verify_chunks(&self, chunks: &[Vec<u8>]) -> Result<(), ProtectedItemError> {
+        if chunks.len() != self.chunk_hashes.len()
+            || chunks.iter().zip(&self.chunk_hashes).any(|(chunk, hash)| {
+                chunk.len() != CHUNK_TOTAL_LEN
+                    || Sha256::digest(chunk).as_slice() != hash.as_slice()
+            })
+        {
+            return Err(ProtectedItemError::Ciphertext);
+        }
+        Ok(())
     }
 
     /// Authenticates the private manifest against the expected revision and writer.
@@ -274,14 +330,7 @@ impl ProtectedItem {
             .recipients
             .get(device)
             .ok_or(ProtectedItemError::Recipient)?;
-        if chunks.len() != self.chunk_hashes.len()
-            || chunks.iter().zip(&self.chunk_hashes).any(|(chunk, hash)| {
-                chunk.len() != CHUNK_TOTAL_LEN
-                    || Sha256::digest(chunk).as_slice() != hash.as_slice()
-            })
-        {
-            return Err(ProtectedItemError::Ciphertext);
-        }
+        self.verify_chunks(chunks)?;
         let envelope = KeyEnvelope::from_bytes(wrap.as_slice())?;
         let dek = open_key(recipient, &envelope, &wrap_aad(expected, device)?)?;
         Ok(open_object(chunks, &dek, &expected.frame()?)?)

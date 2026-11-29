@@ -31,6 +31,9 @@ use crate::vault::{
     write_new_owner_only,
 };
 
+#[path = "beta_content_cmd.rs"]
+mod content;
+
 const KEY_FILE_LIMIT: usize = 4096;
 const PEM_LIMIT: usize = 64 * 1024;
 
@@ -48,6 +51,8 @@ pub enum BetaCommand {
     Request(RequestArgs),
     /// Serve enrollment and approve one explicit account and device pair.
     Serve(Box<ServeArgs>),
+    /// Publish, read, revoke, or recover local beta content.
+    Content(Box<content::ContentArgs>),
 }
 
 #[derive(Debug, Args)]
@@ -156,6 +161,7 @@ pub async fn run(
 ) -> Result<(), CliError> {
     match command {
         BetaCommand::Keygen { out } => keygen(out),
+        BetaCommand::Content(args) => content::run(args, signer).await,
         BetaCommand::Init(args) => init(args, &read_signer(signer)?).await,
         BetaCommand::Request(args) => request(args, &read_signer(signer)?),
         BetaCommand::Serve(args) => {

@@ -19,6 +19,9 @@ use crate::local::LocalReplicaAdapter;
 use crate::oauth::VerifiedDeviceEnrollment;
 use crate::storage::{RecordWrite, StorageAdapter, StorageError};
 
+#[path = "beta_content.rs"]
+pub mod content;
+
 const COLLECTION: &str = "dev.keytog.betaAuthorityState";
 const RKEY: &str = "self";
 const VERSION: u8 = 1;
@@ -285,7 +288,8 @@ impl AccessStore {
     ///
     /// This seam can publish approval, admission and permission fences. A
     /// protected ciphertext cutover also needs an inventory commit, which this
-    /// method does not perform.
+    /// method does not perform. Use the content application to grant history
+    /// or appoint a successor once the vault has protected items.
     ///
     /// # Errors
     ///
@@ -300,6 +304,18 @@ impl AccessStore {
         let _transaction = self.transaction.lock().await;
         let mut snapshot = self.current().await?;
         if snapshot.revision != expected {
+            return Err(AccessStoreError::Conflict);
+        }
+        if matches!(
+            change,
+            PolicyChange::IssueAdmission { .. } | PolicyChange::AppointSuccessor(_)
+        ) && !self
+            .replica
+            .list_records(content::ITEMS, None, 1)
+            .await?
+            .records
+            .is_empty()
+        {
             return Err(AccessStoreError::Conflict);
         }
         let revision = expected

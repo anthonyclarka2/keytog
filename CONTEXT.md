@@ -31,7 +31,13 @@ enrollment page with one explicit local account-and-device approval per
 process. Beta now seals protected Town, Castle and Keep revisions with fresh
 data keys and verifies independent manifest and key-wrap vectors. The local
 authority selects active enrolled recipients, including the initial owner's
-key. Protected storage, delivery and recovery wrapping remain to be wired.
+key. The local content application stages ciphertext in a separate replica,
+authorizes delivery against current private state, and commits replacement
+manifests and permission changes together. It also persists pending recovery
+ceremonies and activates account-independent wrapping and administration in
+the same commit as the rekeyed inventory. The beta CLI exposes these local
+operations. Remote authenticated content delivery and PDS qualification
+remain open.
 
 ## Context pointers
 

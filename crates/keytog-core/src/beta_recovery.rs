@@ -5,6 +5,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::town::Bytes;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use vsss_rs::subtle::ConstantTimeEq;
@@ -33,10 +35,11 @@ pub enum RecoveryError {
 ///
 /// Commitments bind confirmations and drills to the exact issued files. This
 /// value contains no share, seed, or recovered credential.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct RecoveryGeneration {
     number: u64,
-    key: XWingPublicKey,
+    key: Bytes,
     commitments: BTreeMap<u8, [u8; 32]>,
 }
 
@@ -81,7 +84,7 @@ impl RecoveryGeneration {
         }
         Ok(Self {
             number,
-            key,
+            key: Bytes::new(key.to_bytes().to_vec()),
             commitments,
         })
     }
@@ -104,10 +107,24 @@ impl RecoveryGeneration {
         for share in shares {
             self.verify_file(share)?;
         }
-        shamir::combine(shares, &self.key).map_err(|_| RecoveryError::InvalidShares)
+        shamir::combine(shares, &self.public_key()?).map_err(|_| RecoveryError::InvalidShares)
     }
 
-    fn verify_file(&self, share: &Share) -> Result<(), RecoveryError> {
+    /// Parses the public key of the issued recovery generation.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an invalid stored key.
+    pub fn public_key(&self) -> Result<XWingPublicKey, RecoveryError> {
+        XWingPublicKey::try_from(self.key.as_slice()).map_err(|_| RecoveryError::InvalidGeneration)
+    }
+
+    /// Checks that a local file matches one of the issued shares exactly.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a file from another issuance or a changed share.
+    pub fn verify_file(&self, share: &Share) -> Result<(), RecoveryError> {
         let expected = self
             .commitments
             .get(&share.id())

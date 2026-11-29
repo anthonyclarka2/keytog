@@ -129,6 +129,8 @@ struct Account {
 pub struct AccessState {
     accounts: BTreeMap<String, Account>,
     pending: Option<PendingRevocation>,
+    #[serde(default)]
+    recovery_principal: Option<String>,
 }
 
 impl AccessState {
@@ -144,6 +146,7 @@ impl AccessState {
         Self {
             accounts: BTreeMap::from([(owner.to_owned(), account)]),
             pending: None,
+            recovery_principal: None,
         }
     }
 
@@ -241,6 +244,9 @@ impl AccessState {
         recipient_device: &str,
     ) -> Result<(), AccessError> {
         self.require_change(actor, device, Permission::Admit)?;
+        if self.recovery_principal.as_deref() == Some(recipient) {
+            return Err(AccessError::Denied);
+        }
         let recipient_is_privileged = self
             .accounts
             .get(recipient)
@@ -338,6 +344,45 @@ impl AccessState {
         Ok(())
     }
 
+    /// Prepares the policy for atomic activation of a new recovery principal.
+    ///
+    /// The replacement identifier names a capability and its signing key,
+    /// not an AT Protocol account. Commit this with the new recovery generation
+    /// and protected inventory.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an unauthorized actor, a stale generation, or a busy policy.
+    pub fn replace_recovery_principal(
+        &mut self,
+        actor: &str,
+        device: &str,
+        previous: Option<&str>,
+        replacement: &str,
+    ) -> Result<(), AccessError> {
+        self.require_change(actor, device, Permission::Administer)?;
+        if self.recovery_principal.as_deref() != previous
+            || !replacement.starts_with("did:key:")
+            || self.accounts.contains_key(replacement)
+        {
+            return Err(AccessError::Denied);
+        }
+        if let Some(previous) = previous {
+            self.accounts.remove(previous);
+        }
+        self.accounts.insert(
+            replacement.to_owned(),
+            Account {
+                devices: BTreeSet::from([replacement.to_owned()]),
+                admission: Some(Admission::Castle),
+                principal: true,
+                ..Account::default()
+            },
+        );
+        self.recovery_principal = Some(replacement.to_owned());
+        Ok(())
+    }
+
     /// Starts a fence for an account or its Castle permission.
     ///
     /// # Errors
@@ -352,6 +397,9 @@ impl AccessState {
         kind: Revocation,
     ) -> Result<(), AccessError> {
         self.require_change(actor, device, Permission::Administer)?;
+        if self.recovery_principal.as_deref() == Some(account) {
+            return Err(AccessError::Denied);
+        }
         let entry = self
             .accounts
             .get(account)
@@ -360,7 +408,10 @@ impl AccessState {
             && (kind == Revocation::Castle
                 || actor == account
                 || !self.accounts.iter().any(|(did, candidate)| {
-                    did != account && candidate.principal && !candidate.devices.is_empty()
+                    did != account
+                        && self.recovery_principal.as_ref() != Some(did)
+                        && candidate.principal
+                        && !candidate.devices.is_empty()
                 }))
         {
             return Err(AccessError::SuccessorRequired);
