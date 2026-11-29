@@ -343,4 +343,51 @@ async fn beta_serve_accepts_the_selected_device_through_the_https_callback() {
         device_did,
         keytog_core::beta_access::Permission::Read(keytog_core::beta_access::Zone::RestrictedTown),
     ));
+
+    use keytog_atproto::beta_access_store::PolicyChange;
+    use keytog_core::beta_access::Admission;
+    use keytog_core::beta_item::ItemAudience;
+
+    let owner_device = initialized["device"].as_str().unwrap();
+    let town = snapshot
+        .protected_device_recipients(&ItemAudience::RestrictedTown)
+        .unwrap();
+    assert_eq!(
+        town.keys().map(String::as_str).collect::<Vec<_>>(),
+        [owner_device]
+    );
+
+    let admitted = state
+        .edit(
+            snapshot.revision(),
+            DID,
+            owner_device,
+            PolicyChange::IssueAdmission {
+                account: MEMBER,
+                admission: Admission::Castle,
+            },
+        )
+        .await
+        .unwrap();
+    let castle = admitted
+        .protected_device_recipients(&ItemAudience::Castle)
+        .unwrap();
+    assert!(castle.contains_key(owner_device));
+    assert!(castle.contains_key(device_did));
+    let keep = admitted
+        .protected_device_recipients(&ItemAudience::Keep)
+        .unwrap();
+    assert_eq!(
+        keep.keys().map(String::as_str).collect::<Vec<_>>(),
+        [owner_device]
+    );
+    let narrow = admitted
+        .protected_device_recipients(&ItemAudience::CastleAccounts(vec![
+            "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+        ]))
+        .unwrap();
+    assert_eq!(
+        narrow.keys().map(String::as_str).collect::<Vec<_>>(),
+        [owner_device]
+    );
 }

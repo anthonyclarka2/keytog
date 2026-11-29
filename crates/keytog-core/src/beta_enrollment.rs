@@ -154,7 +154,7 @@ impl BetaDeviceEnrollment {
     }
 }
 
-fn valid_account_did(did: &str) -> bool {
+pub(crate) fn valid_account_did(did: &str) -> bool {
     if did.len() > 256 {
         return false;
     }

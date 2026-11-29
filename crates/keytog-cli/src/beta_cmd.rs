@@ -187,11 +187,20 @@ fn keygen(out: &Path) -> Result<(), CliError> {
 }
 
 async fn init(args: &InitArgs, signer: &KeyFile) -> Result<(), CliError> {
-    let device = signer.signing()?.did_key();
+    let signing = signer.signing()?;
+    let device = signing.did_key();
     let mut random = [0u8; 16];
     getrandom::fill(&mut random).map_err(|_| CliError::internal("entropy unavailable"))?;
     let vault_id = vault_id_to_string(VaultId::new(random));
-    let store = AccessStore::initialize(&args.state_dir, &args.owner, &vault_id, &device)
+    let owner = BetaDeviceEnrollment::sign(
+        &vault_id,
+        &args.owner,
+        1,
+        &signing,
+        &signer.wrapping()?.public_key(),
+    )
+    .map_err(|_| CliError::verification("invalid initial owner binding"))?;
+    let store = AccessStore::initialize_with_owner_keys(&args.state_dir, &owner)
         .await
         .map_err(authority_error)?;
     let revision = store.current().await.map_err(authority_error)?.revision();

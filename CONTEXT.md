@@ -28,7 +28,10 @@ lockfile, to reuse maintained HTTP parsing and TLS. It sends verified
 candidates to the local approval consumer. The beta CLI provisions fresh device
 keys and an authority, writes signed requests, and serves the browser
 enrollment page with one explicit local account-and-device approval per
-process. Protected delivery remains to be wired.
+process. Beta now seals protected Town, Castle and Keep revisions with fresh
+data keys and verifies independent manifest and key-wrap vectors. The local
+authority selects active enrolled recipients, including the initial owner's
+key. Protected storage, delivery and recovery wrapping remain to be wired.
 
 ## Context pointers
 

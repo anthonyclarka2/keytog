@@ -4,11 +4,13 @@
 //! policy edits and does not provide network authentication or protect against
 //! rollback of the authority's own disk.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use keytog_core::beta_access::{AccessError, AccessState, Admission, Revocation};
+use keytog_core::beta_access::{AccessError, AccessState, Admission, Permission, Revocation, Zone};
 use keytog_core::beta_enrollment::BetaDeviceEnrollment;
+use keytog_core::beta_item::ItemAudience;
+use keytog_core::keys::XWingPublicKey;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -86,6 +88,50 @@ impl AccessSnapshot {
             .get(device)
             .filter(|request| self.policy.has_approved_device(request.account(), device))
     }
+
+    /// Selects enrolled device keys allowed in the audience at this snapshot.
+    ///
+    /// A narrow Castle audience includes active full principals. Keep device
+    /// selection remains independent of any separate recovery envelope.
+    /// Writers must commit against this snapshot's durable revision.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a missing or invalid public wrapping key in the authority record.
+    pub fn protected_device_recipients(
+        &self,
+        audience: &ItemAudience,
+    ) -> Result<BTreeMap<String, XWingPublicKey>, AccessStoreError> {
+        let zone = match audience {
+            ItemAudience::RestrictedTown => Zone::RestrictedTown,
+            ItemAudience::Castle | ItemAudience::CastleAccounts(_) => Zone::Castle,
+            ItemAudience::Keep => Zone::Keep,
+        };
+        let narrow: Option<BTreeSet<String>> = match audience {
+            ItemAudience::CastleAccounts(accounts) => Some(accounts.iter().cloned().collect()),
+            _ => None,
+        };
+        self.policy
+            .device_bindings()
+            .filter(|(account, device)| {
+                if let Some(accounts) = &narrow {
+                    self.policy.allows_castle_item(account, device, accounts)
+                } else {
+                    self.policy.allows(account, device, Permission::Read(zone))
+                }
+            })
+            .map(|(account, device)| {
+                let request = self
+                    .device_key(device)
+                    .filter(|request| request.account() == account)
+                    .ok_or(AccessStoreError::UnsupportedFormat)?;
+                let key = request
+                    .wrap_key()
+                    .map_err(|_| AccessStoreError::UnsupportedFormat)?;
+                Ok((device.to_owned(), key))
+            })
+            .collect()
+    }
 }
 
 /// A policy operation accepted by the local authority store.
@@ -135,6 +181,48 @@ impl AccessStore {
         vault_id: &str,
         owner_device: &str,
     ) -> Result<Self, AccessStoreError> {
+        Self::initialize_bound(
+            root,
+            repository_did,
+            vault_id,
+            owner_device,
+            BTreeMap::new(),
+        )
+        .await
+    }
+
+    /// Creates a fresh authority with the locally designated owner's signed keys.
+    ///
+    /// The operator is responsible for the initial owner designation.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an invalid owner request or one for a revision other than 1.
+    pub async fn initialize_with_owner_keys(
+        root: &Path,
+        owner: &BetaDeviceEnrollment,
+    ) -> Result<Self, AccessStoreError> {
+        if owner.revision() != Ok(1) || owner.verify().is_err() {
+            return Err(AccessStoreError::EnrollmentBinding);
+        }
+        let keys = BTreeMap::from([(owner.signing_key().to_owned(), owner.clone())]);
+        Self::initialize_bound(
+            root,
+            owner.account(),
+            owner.vault_id(),
+            owner.signing_key(),
+            keys,
+        )
+        .await
+    }
+
+    async fn initialize_bound(
+        root: &Path,
+        repository_did: &str,
+        vault_id: &str,
+        owner_device: &str,
+        device_keys: BTreeMap<String, BetaDeviceEnrollment>,
+    ) -> Result<Self, AccessStoreError> {
         match tokio::fs::symlink_metadata(root).await {
             Ok(_) => return Err(AccessStoreError::Conflict),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -146,7 +234,7 @@ impl AccessStore {
         let snapshot = AccessSnapshot {
             revision: 1,
             policy: AccessState::new(repository_did, owner_device),
-            device_keys: BTreeMap::new(),
+            device_keys,
         };
         let record = encode(&replica, &snapshot)?;
         replica.create_record(COLLECTION, RKEY, &record).await?;

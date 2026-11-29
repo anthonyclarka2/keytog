@@ -159,3 +159,35 @@ stdout. Serve writes one JSON event per line. Diagnostic text goes to stderr. Th
 overwrite key, request or authority state outputs. Serve keeps the authority
 lock while running. The PEM parser and TLS dependencies are already in the
 workspace lockfile.
+
+## Protected item framing
+
+Use a fresh 32-byte data key for each protected item revision. Reuse
+`tck-frame/v1` and its established Castle and Keep zones. Restricted Town
+uses zone byte 4, reserved for beta. The frame binds the vault ID, item ID,
+zone and revision, with the revision in the existing epoch slot.
+
+The private version-1 manifest is DRISL-CBOR signed with the established
+low-S P-256 device signature. Sign the domain
+`keytog/beta-protected-item/v1` followed by a zero byte and the canonical
+unsigned manifest. It includes the vault ID, item ID, positive decimal
+revision, exact audience, ordered chunk hashes, and recipient envelopes.
+Restricted Town, whole Castle, narrow Castle, and Keep have distinct
+audience values. A narrow Castle audience lists sorted unique account DIDs.
+
+XWing HPKE wraps the data key independently for each device. Bind the wrap
+to the vault, item, revision, audience, and recipient signing DID using
+the domain `keytog/beta-protected-wrap/v1`, a zero byte, and a canonical
+DRISL map. Verify the expected signing device and manifest signature before
+unwrapping. Advancing a revision requires a fresh data key, including
+during ciphertext cutover.
+
+Replicas receive the encrypted chunks. The authority retains the signed
+manifest, including audiences and recipient envelopes. Its delivery path
+must compute the eligible recipient keys from current approvals and item
+scope, and it must validate sender authorization. The local authority snapshot can
+select device recipients. Bootstrap now stores the initial owner's signed
+device keys. The framing library receives the resulting device-key set
+and the writer identity. Publication still needs to compare the signed
+recipient set against the authority and commit the verified revision
+together with its inventory pointer.

@@ -147,6 +147,19 @@ impl AccessState {
         }
     }
 
+    /// Lists recorded account and device bindings for authority-side policy checks.
+    ///
+    /// An entry in this inventory does not grant access. Check the requested
+    /// operation against the current policy before using the binding.
+    pub fn device_bindings(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.accounts.iter().flat_map(|(account, entry)| {
+            entry
+                .devices
+                .iter()
+                .map(|device| (account.as_str(), device.as_str()))
+        })
+    }
+
     /// Checks whether a device binding is currently approved for an account.
     #[must_use]
     pub fn has_approved_device(&self, account: &str, device: &str) -> bool {

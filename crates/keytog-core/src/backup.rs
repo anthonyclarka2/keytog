@@ -1616,11 +1616,7 @@ fn evidence_mac(
     mac.update(&[0]);
     update_len_prefixed(&mut mac, vault_id.as_bytes())?;
     update_len_prefixed(&mut mac, manifest_cid.as_bytes())?;
-    mac.update(&[match zone {
-        ZoneId::Castle => 1,
-        ZoneId::Keep => 2,
-        ZoneId::Guild => 3,
-    }]);
+    mac.update(&[zone.wire_byte()]);
     update_len_prefixed(&mut mac, rkey.as_bytes())?;
     mac.update(content_sha256);
     Ok(mac)
