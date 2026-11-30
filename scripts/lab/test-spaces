@@ -33,7 +33,8 @@ authority=${KEYTOG_SPACE_AUTHORITY:-$KEYTOG_SPACE_PDS_URL}
    $issuer =~ ^$origin$ &&
    $authority =~ ^$origin$ &&
    $KEYTOG_SPACE_TOKEN_ENDPOINT == "$issuer/oauth/token" &&
-   $KEYTOG_SPACE_CLIENT_ID =~ ^$origin/[a-zA-Z0-9_./-]+$ ]] ||
+   ( $KEYTOG_SPACE_CLIENT_ID =~ ^$origin/[a-zA-Z0-9_./-]+$ ||
+     $KEYTOG_SPACE_CLIENT_ID == https://keytog.atmosbox.internal/oauth-client-metadata.json ) ]] ||
     fail 'Live Space URLs must be on the private lab domain.'
 did='^did:plc:[a-z2-7]{24}$'
 [[ $KEYTOG_SPACE_OWNER_DID =~ $did && $KEYTOG_SPACE_MEMBER_DID =~ $did &&
