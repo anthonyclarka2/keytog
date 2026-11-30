@@ -1,0 +1,14 @@
+{
+  skip_install_trust
+  auto_https disable_redirects
+}
+
+cocoon.keytog.test, public.cocoon.keytog.test {
+  tls internal
+  reverse_proxy cocoon:8080
+}
+
+plc.keytog.test {
+  tls internal
+  reverse_proxy plc:2582
+}

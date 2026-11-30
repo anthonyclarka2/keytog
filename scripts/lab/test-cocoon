@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+lab_scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+revision=ec9eb1809820faeb8a991eb2221112a0df8cc289
+image=keytog-cocoon:ec9eb1809820
+upstream=https://github.com/haileyok/cocoon.git
+
+die() { printf 'Cocoon lab: %s\n' "$*" >&2; exit 1; }
+action=${1:-}
+[[ $# == 1 && ( $action == prepare || $action == test ) ]] ||
+    die "Usage: $0 {prepare|test}"
+unset COMPOSE_FILE COMPOSE_PROFILES COMPOSE_PROJECT_NAME COMPOSE_ENV_FILES
+export COMPOSE_DISABLE_ENV_FILE=1
+export KEYTOG_COCOON_FIXTURE
+KEYTOG_COCOON_FIXTURE=$(mktemp -d)
+project=keytog-cocoon-$(basename -- "$KEYTOG_COCOON_FIXTURE" | git hash-object --stdin | cut -c1-12)
+
+compose() {
+    docker compose -p "$project" -f "$lab_scripts/cocoon/compose.yaml" "$@"
+}
+
+if [[ $action == prepare ]]; then
+    trap 'rm -rf -- "$KEYTOG_COCOON_FIXTURE"' EXIT
+    git init --quiet "$KEYTOG_COCOON_FIXTURE/source"
+    git -C "$KEYTOG_COCOON_FIXTURE/source" fetch --depth 1 "$upstream" "$revision"
+    git -C "$KEYTOG_COCOON_FIXTURE/source" checkout --quiet --detach FETCH_HEAD
+    [[ $(git -C "$KEYTOG_COCOON_FIXTURE/source" rev-parse HEAD) == "$revision" ]] ||
+        die 'Cocoon revision does not match its pin.'
+    docker build --label "org.opencontainers.image.revision=$revision" \
+        --tag "$image" "$KEYTOG_COCOON_FIXTURE/source"
+    compose pull postgres plc gateway
+    compose --profile probe build probe
+    exit 0
+fi
+
+cleanup() {
+    local status=$?
+    if ! compose down --volumes --remove-orphans >/dev/null; then
+        printf 'Cocoon lab: cleanup failed for %s\n' "$project" >&2
+        status=1
+    fi
+    rm -rf -- "$KEYTOG_COCOON_FIXTURE"
+    exit "$status"
+}
+
+if [[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image") != "$revision" ]]; then
+    rm -rf -- "$KEYTOG_COCOON_FIXTURE"
+    die 'Missing pinned Cocoon build. Run test-cocoon prepare first.'
+fi
+
+trap cleanup EXIT
+openssl rand -hex 32 >"$KEYTOG_COCOON_FIXTURE/session"
+openssl rand -hex 32 >"$KEYTOG_COCOON_FIXTURE/admin"
+touch "$KEYTOG_COCOON_FIXTURE/ca.crt"
+chmod 644 "$KEYTOG_COCOON_FIXTURE/ca.crt"
+
+compose --profile probe config --format json | jq -e '
+    .networks.lab.internal == true
+    and all(.services[]; ((.ports // []) | length == 0)
+        and (.networks | keys == ["lab"]) and (.network_mode == null))
+' >/dev/null || die 'Compose services must use only the internal bridge.'
+compose up --detach --wait --wait-timeout 120 --pull never --no-build
+docker network inspect "${project}_lab" |
+    jq -e 'length == 1 and .[0].Internal == true' >/dev/null ||
+    die 'Cocoon lab bridge is not internal.'
+compose exec -T gateway cat /data/caddy/pki/authorities/local/root.crt >"$KEYTOG_COCOON_FIXTURE/ca.crt"
+
+printf 'Cocoon source %s; image %s\n' "$revision" "$(docker image inspect --format '{{.Id}}' "$image")"
+compose run --rm --no-deps -T --pull never probe
