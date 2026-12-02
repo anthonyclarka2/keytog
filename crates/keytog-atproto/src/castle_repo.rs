@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+use async_trait::async_trait;
 use keytog_core::castle::{
     CASTLE_BLOB_LEN, CASTLE_EPOCH_LINK_TYPE, CASTLE_HEAD_TYPE, CENVELOPE_TYPE, CITEM_TYPE,
     CastleAuditReport, CastleAuditor, CastleCheckpointStatus, CastleEpochLink, CastleHead,
@@ -19,12 +20,16 @@ use keytog_core::castle::{
 use keytog_core::container::{ContainerError, ObjectContext, ObjectId, ZoneId, open_object};
 use keytog_core::datamodel;
 use keytog_core::keys::{EpochKey, ObjectDek};
+use keytog_core::publication::{
+    AuthorizationCheckResult, AuthorizationSnapshot, EvidenceItem, PreparedPublication,
+};
 use keytog_core::town::TownTrustPin;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::castle_checkpoint::{CastleHeadStore, StoredCastleHead};
+use crate::publication_outbox::AuthorizationEvaluator;
 use crate::storage::{
     RecordRef, RecordWrite, StorageAdapter, StorageError, StoredRecord, check_record_limits,
     validate_limit,
@@ -810,6 +815,62 @@ impl CastleRepository {
         ))
     }
 
+    /// Verifies `citem` and `grant` against `state`, then builds an immutable
+    /// [`PreparedPublication`] binding the grant payload, `citem` + blob
+    /// evidence, and current Castle head authorization snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Castle`] if `citem` or `grant` fails
+    /// verification, or [`StorageError::Publication`] / [`StorageError::Json`]
+    /// if encoding fails.
+    pub fn prepare_grant_publication(
+        trust_pin: &TownTrustPin,
+        state: &CheckedCastleState<'_>,
+        citem: &Citem,
+        grant: &Grant,
+    ) -> Result<PreparedPublication, StorageError> {
+        let head = state.head().verified(trust_pin)?;
+        citem.verify(trust_pin, &head)?;
+        grant.verify(trust_pin, &head, citem)?;
+
+        let citem_value = serde_json::to_value(citem)?;
+        let citem_cid = datamodel::record_cid(&citem_value)?.to_string();
+        let grant_value = serde_json::to_value(grant)?;
+        let grant_cid = datamodel::record_cid(&grant_value)?.to_string();
+
+        let mut evidence = Vec::with_capacity(1 + citem.blobs().len());
+        evidence.push(EvidenceItem::record(
+            CITEM_TYPE,
+            citem.rkey().to_text(),
+            citem_value,
+        )?);
+        for blob in citem.blobs() {
+            evidence.push(EvidenceItem::blob(
+                blob.cid.clone(),
+                blob.mime_type.clone(),
+                blob.size,
+            )?);
+        }
+
+        let auth = castle_grant_authorization_snapshot(
+            trust_pin,
+            state.head_cid(),
+            &citem_cid,
+            &grant_cid,
+            grant,
+        )?;
+
+        Ok(PreparedPublication::new(
+            trust_pin.repository_did(),
+            GRANT_TYPE,
+            grant.rkey().to_text(),
+            grant_value,
+            evidence,
+            auth,
+        )?)
+    }
+
     /// Lists and verifies every citem under the configured item cap.
     ///
     /// # Errors
@@ -1215,4 +1276,124 @@ fn parse_castle_record<T: DeserializeOwned>(
         return Err(StorageError::CidMismatch);
     }
     serde_json::from_value(record.value.clone()).map_err(StorageError::Json)
+}
+
+/// Evaluates live Castle head and recipient authorization for a prepared grant
+/// publication (`SM-49`).
+#[derive(Debug)]
+pub struct CastleGrantAuthorizationEvaluator<'a, A> {
+    adapter: &'a A,
+    trust_pin: &'a TownTrustPin,
+    limits: CastleLoadLimits,
+}
+
+impl<'a, A: StorageAdapter> CastleGrantAuthorizationEvaluator<'a, A> {
+    /// Creates an evaluator backed by `adapter`, `trust_pin`, and `limits`.
+    #[must_use]
+    pub fn new(adapter: &'a A, trust_pin: &'a TownTrustPin, limits: CastleLoadLimits) -> Self {
+        Self {
+            adapter,
+            trust_pin,
+            limits,
+        }
+    }
+}
+
+#[async_trait]
+impl<A: StorageAdapter> AuthorizationEvaluator for CastleGrantAuthorizationEvaluator<'_, A> {
+    async fn evaluate(
+        &self,
+        prepared: &PreparedPublication,
+    ) -> Result<AuthorizationCheckResult, StorageError> {
+        let Some(stored_head) = self
+            .adapter
+            .get_record(CASTLE_HEAD_TYPE, SINGLETON_RKEY)
+            .await?
+        else {
+            return Ok(AuthorizationCheckResult::MissingEvidence);
+        };
+
+        let head: CastleHead = match parse_castle_record(
+            self.adapter,
+            &stored_head,
+            CASTLE_HEAD_TYPE,
+            Some(SINGLETON_RKEY),
+            false,
+            self.trust_pin,
+            &self.limits,
+        ) {
+            Ok(head) => head,
+            Err(_) => return Ok(AuthorizationCheckResult::LostAuthority),
+        };
+        let Ok(verified_head) = head.verified(self.trust_pin) else {
+            return Ok(AuthorizationCheckResult::LostAuthority);
+        };
+
+        let Ok(grant) = serde_json::from_value::<Grant>(prepared.payload().clone()) else {
+            return Ok(AuthorizationCheckResult::LostAuthority);
+        };
+        let Some((citem_cid, citem_value)) =
+            prepared.evidence().iter().find_map(|item| match item {
+                EvidenceItem::Record {
+                    collection,
+                    cid,
+                    value,
+                    ..
+                } if collection == CITEM_TYPE => Some((cid.as_str(), value)),
+                _ => None,
+            })
+        else {
+            return Ok(AuthorizationCheckResult::MissingEvidence);
+        };
+        let Ok(citem) = serde_json::from_value::<Citem>(citem_value.clone()) else {
+            return Ok(AuthorizationCheckResult::LostAuthority);
+        };
+
+        if citem.verify(self.trust_pin, &verified_head).is_err()
+            || grant
+                .verify(self.trust_pin, &verified_head, &citem)
+                .is_err()
+        {
+            return Ok(AuthorizationCheckResult::LostAuthority);
+        }
+        let recipient_active = verified_head
+            .member(grant.member_id())
+            .is_some_and(|member| member.is_active_at(verified_head.head_seq()));
+        if !recipient_active {
+            return Ok(AuthorizationCheckResult::LostAuthority);
+        }
+
+        let snapshot = castle_grant_authorization_snapshot(
+            self.trust_pin,
+            &stored_head.cid,
+            citem_cid,
+            prepared.identity().cid(),
+            &grant,
+        )?;
+        Ok(AuthorizationCheckResult::Ready(snapshot))
+    }
+}
+
+fn castle_grant_authorization_snapshot(
+    trust_pin: &TownTrustPin,
+    head_cid: &str,
+    citem_cid: &str,
+    grant_cid: &str,
+    grant: &Grant,
+) -> Result<AuthorizationSnapshot, StorageError> {
+    let vault_id = data_encoding::HEXLOWER.encode(trust_pin.vault_id().as_bytes());
+    let member_id = grant.member_id().to_text();
+    let puk_generation = grant.puk_generation().to_string();
+    let digest = AuthorizationSnapshot::compute_digest(
+        "keytog/castle-grant-auth/v1",
+        &[
+            &vault_id,
+            head_cid,
+            citem_cid,
+            grant_cid,
+            &member_id,
+            &puk_generation,
+        ],
+    );
+    Ok(AuthorizationSnapshot::new(vault_id, head_cid, digest)?)
 }
