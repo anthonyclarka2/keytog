@@ -19,8 +19,10 @@ tokio.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+rcgen = "0.13.2"
 reqwest.workspace = true
 tempfile = "3.27.0"
+tokio-rustls = "0.26.6"
 wiremock.workspace = true
 
 [lints]

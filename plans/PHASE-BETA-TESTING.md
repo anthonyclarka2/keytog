@@ -17,13 +17,16 @@ Track this stream in [issue #183](https://github.com/anthonyclarka2/keytog/issue
 
 ### Milestone 2 — Unified beta live matrix on `sulaco` (branches from `#176` merge commit)
 
-1. Reproduce the isolated public baseline on `sulaco` with fresh synthetic accounts, recording source revision, image digests, and profile.
-2. Exercise owner, member, delegate, successor, and outsider against the merged `keytog-app` + `beta serve` + PDS/Space replica stack across all 10 [access red-team cases](ACCESS-RED-TEAM.md):
-   - Public Town anonymous read vs. restricted Town admitted-only read.
-   - Revocation of Town entry invalidating retained Castle credentials against live ciphertext.
-   - Authority-unreachable fail-closed behavior for protected zones while Public Town stays readable.
-   - OAuth identity-only enrollment, delegate admission without historical DEK escrow, principal handover + former-owner revocation, and 3-of-5 recovery + 5-confirmation replacement.
-   - Source-loss restore (current-state pin in place, `--new-vault` for older backups), verifying destination bytes/records and confirming denied reads emit zero plaintext.
+1. Reproduced the isolated public baseline (`Atmosphere in a Box v0.7.6`, Bluesky reference PDS `0.4.5069`, `172.30.249.0/24`) on `sulaco` on 2026-12-02 via `scripts/lab/network up` and `KEYTOG_LAB_BETA_TEST=... scripts/lab/network test-beta` (`crates/keytog-app/tests/live_beta_lab.rs`).
+2. Verified owner, member (`TOWN_READER`), delegate, successor, and outsider against live `AccessStore` + `ProtectedContent` + `BetaContentHttps` (`RemoteBetaClient` P-256 signed requests) + `PublicPdsAdapter` (`pds1` for Public Town, `pds2` for protected ciphertext replica and destination restore) across all 10 [access red-team cases](ACCESS-RED-TEAM.md):
+   - **S1:** Anonymous Public Town HTTP readback from `pds1`; Restricted Town read via remote P-256 HTTPS; Castle denied to Town-only reader with uniform `ItemUnavailableOrDenied` (zero plaintext).
+   - **S2 & S3:** Two-step fenced revocation (`409` while fenced, `403` / `ItemUnavailableOrDenied` after live PDS rekey) and mid-session open-buffer wipe.
+   - **S3 offline:** Unreachable authority keeps Public Town readable on `pds1` (`"Authority unreachable — public Town only"`) while protected zones fail closed (`AuthorityUnreachable`).
+   - **S4 & source-loss restore:** Stale `CurrentStatePin` rejected (`StaleRestoreState`); `restore_beta_in_place` and `restore_beta_new_vault` restored live encrypted items onto destination PDS account `user2.pds2.atmosbox.test` with exact decrypted readback.
+   - **S5:** Ordinary member admission rejected; delegate approved and admitted forward without historical DEK escrow; verified-but-unadmitted account denied Castle (`TownAdmissionRevoked`).
+   - **S6:** Successor handover (`AppointSuccessor`) and former-owner revocation verified over live PDS + HTTPS.
+   - **S7–S10:** 3-of-5 account-free recovery, 5-confirmation replacement, old-share retirement, and post-incident principal auditability.
+   - **Canary scan:** Scanned 6 PDS `dev.keytog.citem` records and 6 ciphertext blobs on `pds2`; zero plaintext found.
 
 ### Milestone 3 — Independent storage providers
 

@@ -9,13 +9,13 @@ revision=2e32071102d4c89a8981f2fe592f504848f80799
 upstream=${KEYTOG_LAB_UPSTREAM:-https://tangled.org/kandake.africa/atmosphereinabox.git}
 
 die() { printf 'keytog lab: %s\n' "$*" >&2; exit 1; }
-usage() { printf 'Usage: %s {prepare|up [--offline]|test|test-spaces|status|down [--purge]}\n' "$0"; }
+usage() { printf 'Usage: %s {prepare|up [--offline]|test|test-spaces|test-beta|status|down [--purge]}\n' "$0"; }
 
 action=${1:-}
 purge=false
 offline=false
 case "$action" in
-    prepare|test|test-spaces|status) [[ $# == 1 ]] || die "$(usage)" ;;
+    prepare|test|test-spaces|test-beta|status) [[ $# == 1 ]] || die "$(usage)" ;;
     up)
         if [[ $# == 2 && $2 == --offline ]]; then
             offline=true
@@ -353,7 +353,7 @@ docker network inspect "${project}_atmosinabox" 2>/dev/null |
     jq -e 'length == 1 and .[0].Internal == true' >/dev/null ||
     die 'Lab is not running or its network is not internal. Run network up first.'
 
-if [[ $action == test || $action == test-spaces ]]; then
+if [[ $action == test || $action == test-spaces || $action == test-beta ]]; then
     docker image inspect "${project}-tools:local" >/dev/null 2>&1 ||
         die 'Lab runner image is missing. Run network up first.'
     running=$(compose ps --status running --services)
@@ -410,4 +410,18 @@ if [[ $action == test-spaces ]]; then
         --allow-read=/ca/root.crt,/state/accounts.json,/tmp/keytog-space-matrix \
         --allow-write=/tmp/keytog-space-matrix "${star_permissions[@]}" \
         /keytog-scripts/spaces-matrix.mjs /tmp/keytog-space-matrix "${star_args[@]}"
+fi
+if [[ $action == test-beta ]]; then
+    beta_test=${KEYTOG_LAB_BETA_TEST:-}
+    [[ -n $beta_test && -f $beta_test && -x $beta_test ]] ||
+        die 'KEYTOG_LAB_BETA_TEST must be an executable Linux test binary.'
+    beta_test=$(realpath -- "$beta_test")
+    compose run --rm --no-deps --pull never -T \
+        --user "$(id -u):$(id -g)" \
+        --volume "$beta_test:/keytog-beta:ro" \
+        --env KEYTOG_BETA_LAB_STATE=/state/accounts.json \
+        --env KEYTOG_BETA_LAB_CA_FILE=/ca/root.crt \
+        --env KEYTOG_BETA_LAB_PLC_URL=https://plc.atmosbox.test \
+        --entrypoint /keytog-beta \
+        runner --ignored --exact live_beta_red_team_matrix --nocapture
 fi

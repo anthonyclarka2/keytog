@@ -179,6 +179,16 @@ Purge the lab or use a fresh owner account for a clean retry.
   `live_space_star` verified the STAR commit MAC, LtHash, and `dev.keytog.citem`
   record and rejected a corrupted archive (`1 passed; 0 failed`), followed by
   clean `down --purge`.
+- On 2026-12-02, the unified beta live red-team matrix (`#183` Milestone 2,
+  `crates/keytog-app/tests/live_beta_lab.rs`) passed on `sulaco` against the
+  isolated `Atmosphere in a Box v0.7.6` (`0.4.5069`) reference lab
+  (`172.30.249.0/24`) via `KEYTOG_LAB_BETA_TEST=... scripts/lab/network test-beta`:
+  Public Town anonymous read (`pds1`), `ProtectedContent` + `BetaContentHttps`
+  over `PublicPdsAdapter` (`pds2`), all 10 `ACCESS-RED-TEAM.md` scenarios
+  (`S1`–`S10`), offline Public-Town-only degradation, `restore_beta_in_place` +
+  `restore_beta_new_vault` onto destination PDS `user2.pds2.atmosbox.test`, and
+  a zero-plaintext canary scan across 6 PDS records and 6 ciphertext blobs
+  (`1 passed; 0 failed`, 6.53s), followed by clean `down --purge`.
 
 ## Next steps
 
