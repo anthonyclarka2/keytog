@@ -6,6 +6,11 @@
 pub mod adversary;
 pub mod attest;
 pub mod backup;
+pub mod beta_access;
+pub mod beta_enrollment;
+pub mod beta_item;
+pub mod beta_recovery;
+pub mod beta_transport;
 pub mod car;
 pub mod castle;
 pub mod container;

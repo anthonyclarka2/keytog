@@ -1650,3 +1650,433 @@ async fn callback_state_is_compared_before_the_token_request() {
             .all(|request| request.url.path() != "/oauth/token")
     );
 }
+
+#[tokio::test]
+async fn identity_login_requests_only_atproto_and_returns_the_verified_did() {
+    let pds = MockServer::start().await;
+    let issuer = MockServer::start().await;
+    let config = identity_login_fixture(&pds, &issuer).await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("DPoP-Nonce", "token-nonce")
+                .set_body_json(json!({
+                    "access_token": ACCESS,
+                    "token_type": "DPoP",
+                    "sub": DID,
+                    "scope": "atproto"
+                })),
+        )
+        .expect(1)
+        .mount(&issuer)
+        .await;
+    let begin = oauth_login_begin(config, &key()).await.unwrap();
+    let requests = issuer.received_requests().await.unwrap();
+    let par = requests
+        .iter()
+        .find(|request| request.url.path() == "/oauth/par")
+        .unwrap();
+    let pairs = form_pairs(&par.body);
+    assert_eq!(form_value(&pairs, "scope"), Some("atproto"));
+    let state = form_value(&pairs, "state").unwrap();
+
+    let account = keytog_atproto::oauth::oauth_identity_complete(
+        begin.into_parts().1,
+        &callback_url(&issuer, state),
+        key(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(account.did(), DID);
+}
+
+#[tokio::test]
+async fn identity_login_rejects_missing_scope_and_substituted_subject() {
+    for (scope, did) in [(None, DID), (Some("atproto"), OTHER_DID)] {
+        let pds = MockServer::start().await;
+        let issuer = MockServer::start().await;
+        let config = identity_login_fixture(&pds, &issuer).await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("DPoP-Nonce", "token-nonce")
+                    .set_body_json(json!({
+                        "access_token": ACCESS,
+                        "token_type": "DPoP",
+                        "sub": did,
+                        "scope": scope
+                    })),
+            )
+            .expect(1)
+            .mount(&issuer)
+            .await;
+        let begin = oauth_login_begin(config, &key()).await.unwrap();
+        let state = par_state(&issuer).await;
+        let result = keytog_atproto::oauth::oauth_identity_complete(
+            begin.into_parts().1,
+            &callback_url(&issuer, &state),
+            key(),
+        )
+        .await;
+        assert!(matches!(result, Err(StorageError::Auth)));
+    }
+}
+
+async fn identity_login_fixture(pds: &MockServer, issuer: &MockServer) -> OAuthLoginConfig {
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-protected-resource"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "resource": pds.uri(),
+            "authorization_servers": [issuer.uri()]
+        })))
+        .expect(1)
+        .mount(pds)
+        .await;
+    mount_metadata(issuer, &format!("{}/oauth/token", issuer.uri())).await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/par"))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .insert_header("DPoP-Nonce", "par-nonce")
+                .set_body_json(json!({
+                    "request_uri": "urn:ietf:params:oauth:request_uri:identity",
+                    "expires_in": 60
+                })),
+        )
+        .expect(1)
+        .mount(issuer)
+        .await;
+    identity_login_config(pds, issuer)
+}
+
+fn identity_login_config(pds: &MockServer, issuer: &MockServer) -> OAuthLoginConfig {
+    OAuthLoginConfig::for_identity(
+        &pds.uri(),
+        &issuer.uri(),
+        CLIENT_ID,
+        REDIRECT,
+        DID,
+        &json!({
+            "id": DID,
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": pds.uri()
+            }]
+        }),
+    )
+    .unwrap()
+    .with_timeouts(timeouts())
+}
+
+#[tokio::test]
+async fn identity_login_rejects_an_issuer_outside_the_approved_route() {
+    let pds = MockServer::start().await;
+    let expected = MockServer::start().await;
+    let other = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-protected-resource"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "resource": pds.uri(),
+            "authorization_servers": [other.uri()]
+        })))
+        .mount(&pds)
+        .await;
+    let config = OAuthLoginConfig::for_identity(
+        &pds.uri(),
+        &expected.uri(),
+        CLIENT_ID,
+        REDIRECT,
+        DID,
+        &json!({
+            "id": DID,
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": pds.uri()
+            }]
+        }),
+    )
+    .unwrap()
+    .with_timeouts(timeouts());
+
+    assert!(matches!(
+        oauth_login_begin(config, &key()).await,
+        Err(StorageError::Auth)
+    ));
+    assert!(other.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn identity_callback_rejects_a_different_device_key_or_redirect() {
+    for (different_key, different_redirect) in [(true, false), (false, true)] {
+        let pds = MockServer::start().await;
+        let issuer = MockServer::start().await;
+        let config = identity_login_fixture(&pds, &issuer).await;
+        let begin = oauth_login_begin(config, &key()).await.unwrap();
+        let state = par_state(&issuer).await;
+        let callback = callback_url(&issuer, &state);
+        let callback = if different_redirect {
+            callback.replace("/callback?", "/other?")
+        } else {
+            callback
+        };
+        let callback_key = if different_key {
+            DpopKey::from_seed(&[22; 32]).unwrap()
+        } else {
+            key()
+        };
+        let result = keytog_atproto::oauth::oauth_identity_complete(
+            begin.into_parts().1,
+            &callback,
+            callback_key,
+        )
+        .await;
+        assert!(matches!(result, Err(StorageError::Auth)));
+        assert!(
+            issuer
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|request| request.url.path() != "/oauth/token")
+        );
+    }
+}
+
+#[test]
+fn identity_config_rejects_a_document_for_another_did_or_pds() {
+    let pds = "https://pds.example";
+    let issuer = "https://issuer.example";
+    for (did, endpoint) in [(OTHER_DID, pds), (DID, "https://other.example")] {
+        let config = OAuthLoginConfig::for_identity(
+            pds,
+            issuer,
+            CLIENT_ID,
+            REDIRECT,
+            DID,
+            &json!({
+                "id": did,
+                "service": [{
+                    "id": format!("{did}#atproto_pds"),
+                    "type": "AtprotoPersonalDataServer",
+                    "serviceEndpoint": endpoint
+                }]
+            }),
+        );
+        assert!(matches!(config, Err(StorageError::Auth)));
+    }
+}
+
+#[test]
+fn https_identity_pds_cannot_delegate_to_plain_http() {
+    let pds = "HTTPS://pds.example";
+    let config = OAuthLoginConfig::for_identity(
+        pds,
+        "http://127.0.0.1:12345",
+        CLIENT_ID,
+        REDIRECT,
+        DID,
+        &json!({
+            "id": DID,
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": pds
+            }]
+        }),
+    );
+    assert!(matches!(config, Err(StorageError::Auth)));
+}
+
+#[tokio::test]
+async fn verified_enrollment_is_bound_to_account_vault_and_revision() {
+    use keytog_atproto::beta_access_store::{AccessStore, AccessStoreError, PolicyChange};
+    use keytog_atproto::beta_enrollment_sessions::EnrollmentSessions;
+    use keytog_atproto::beta_identity::{EnrollmentOAuthRoute, EnrollmentResolver};
+    use keytog_atproto::oauth::oauth_enrollment_begin;
+    use keytog_core::beta_access::{AccessError, Admission, Permission, Revocation, Zone};
+    use keytog_core::beta_enrollment::BetaDeviceEnrollment;
+    use keytog_core::castle::DeviceSigningKey;
+    use keytog_core::keys::{RootSeed, XWingPrivateKey};
+
+    let pds = MockServer::start().await;
+    let issuer = MockServer::start().await;
+    identity_login_fixture(&pds, &issuer).await;
+    let plc = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/{DID}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": DID,
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": pds.uri()
+            }]
+        })))
+        .expect(1)
+        .mount(&plc)
+        .await;
+    let resolver = EnrollmentResolver::new(&plc.uri(), &[])
+        .unwrap()
+        .with_timeouts(timeouts());
+    let route = EnrollmentOAuthRoute {
+        pds: &pds.uri(),
+        issuer: &issuer.uri(),
+        client_id: CLIENT_ID,
+        redirect_uri: REDIRECT,
+    };
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ok_with_nonce(
+            json!({
+                "access_token": ACCESS,
+                "token_type": "DPoP",
+                "sub": DID,
+                "scope": "atproto"
+            }),
+            "token-nonce",
+        ))
+        .expect(1)
+        .mount(&issuer)
+        .await;
+    let parent = tempfile::tempdir().unwrap();
+    let vault = parent.path().join("vault");
+    let store = AccessStore::initialize(&vault, OTHER_DID, "vault", "owner-device")
+        .await
+        .unwrap();
+    let other = AccessStore::initialize(
+        &parent.path().join("other"),
+        OTHER_DID,
+        "other",
+        "owner-device",
+    )
+    .await
+    .unwrap();
+    let signer = DeviceSigningKey::from_seed(&[3; 32]).unwrap();
+    let wrap_key = XWingPrivateKey::from_root_seed(&RootSeed::from_bytes([4; 32])).public_key();
+    let wrong_account =
+        BetaDeviceEnrollment::sign("vault", OTHER_DID, 1, &signer, &wrap_key).unwrap();
+    assert!(matches!(
+        oauth_enrollment_begin(identity_login_config(&pds, &issuer), wrong_account, &key()).await,
+        Err(StorageError::Auth)
+    ));
+    let request = BetaDeviceEnrollment::sign("vault", DID, 1, &signer, &wrap_key).unwrap();
+    let sessions = EnrollmentSessions::new();
+    let login = sessions.begin(&resolver, &route, request).await.unwrap();
+    assert!(login.authorization_url().contains("request_uri="));
+    let state = par_state(&issuer).await;
+    let callback = callback_url(&issuer, &state);
+    let (first, second) = tokio::join!(
+        sessions.complete(login.handle(), &callback),
+        sessions.complete(login.handle(), &callback),
+    );
+    let candidate = match (first, second) {
+        (Ok(candidate), Err(StorageError::Auth)) | (Err(StorageError::Auth), Ok(candidate)) => {
+            candidate
+        }
+        _ => panic!("one callback must consume the enrollment"),
+    };
+
+    assert!(matches!(
+        other
+            .edit(
+                1,
+                OTHER_DID,
+                "owner-device",
+                PolicyChange::ApproveVerifiedDevice(&candidate)
+            )
+            .await,
+        Err(AccessStoreError::EnrollmentBinding)
+    ));
+    assert!(
+        store
+            .current()
+            .await
+            .unwrap()
+            .device_key(&signer.did_key())
+            .is_none()
+    );
+    store
+        .edit(
+            1,
+            OTHER_DID,
+            "owner-device",
+            PolicyChange::ApproveVerifiedDevice(&candidate),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .edit(
+                2,
+                OTHER_DID,
+                "owner-device",
+                PolicyChange::ApproveVerifiedDevice(&candidate)
+            )
+            .await,
+        Err(AccessStoreError::EnrollmentBinding)
+    ));
+    drop(store);
+    let store = AccessStore::open(&vault, OTHER_DID, "vault").await.unwrap();
+    let snapshot = store.current().await.unwrap();
+    assert_eq!(
+        snapshot.device_key(&signer.did_key()).unwrap().account(),
+        DID
+    );
+    assert_eq!(
+        snapshot
+            .device_key(&signer.did_key())
+            .unwrap()
+            .wrap_key()
+            .unwrap(),
+        wrap_key
+    );
+
+    let admit = PolicyChange::IssueAdmission {
+        account: DID,
+        admission: Admission::Castle,
+    };
+    let admitted = store
+        .edit(snapshot.revision(), OTHER_DID, "owner-device", admit)
+        .await
+        .unwrap();
+    let revoke = PolicyChange::BeginRevocation {
+        account: DID,
+        kind: Revocation::Account,
+    };
+    let fenced = store
+        .edit(admitted.revision(), OTHER_DID, "owner-device", revoke)
+        .await
+        .unwrap();
+    drop(store);
+    let store = AccessStore::open(&vault, OTHER_DID, "vault").await.unwrap();
+    let restarted = store.current().await.unwrap();
+    assert_eq!(restarted.revision(), fenced.revision());
+    assert!(restarted.policy().pending_revocation().is_some());
+    assert!(restarted.device_key(&signer.did_key()).is_none());
+    assert!(
+        !restarted
+            .policy()
+            .allows(OTHER_DID, "owner-device", Permission::Read(Zone::Castle))
+    );
+
+    let issue = || PolicyChange::IssueAdmission {
+        account: DID,
+        admission: Admission::Castle,
+    };
+    let stale = store
+        .edit(admitted.revision(), OTHER_DID, "owner-device", issue())
+        .await;
+    assert!(matches!(stale, Err(AccessStoreError::Conflict)));
+    let current = store
+        .edit(restarted.revision(), OTHER_DID, "owner-device", issue())
+        .await;
+    assert!(matches!(
+        current,
+        Err(AccessStoreError::Policy(AccessError::RevocationPending))
+    ));
+    assert_eq!(store.current().await.unwrap().revision(), fenced.revision());
+}

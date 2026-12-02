@@ -124,6 +124,12 @@ pub struct Cli {
 /// Top-level commands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Provision a beta authority and enroll a device.
+    Beta {
+        /// The beta operation.
+        #[command(subcommand)]
+        command: crate::beta_cmd::BetaCommand,
+    },
     /// Create, inspect, or checkpoint the local vault.
     Vault {
         /// The vault operation.

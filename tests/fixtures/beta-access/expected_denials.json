@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "offlineBanner": "Authority unreachable — public Town only",
+  "denialReasons": {
+    "unverifiedAccount": "unverifiedAccount",
+    "missingCastleKey": "missingCastleKey",
+    "townAdmissionRevoked": "townAdmissionRevoked",
+    "authorityUnreachable": "authorityUnreachable",
+    "revocationFenceActive": "revocationFenceActive",
+    "insufficientRecoveryShares": "insufficientRecoveryShares",
+    "wrongAccountForDevice": "wrongAccountForDevice",
+    "alphaVaultUnsupported": "alphaVaultUnsupported",
+    "itemUnavailableOrDenied": "itemUnavailableOrDenied"
+  },
+  "scenarios": [
+    "town_audiences",
+    "retained_castle_key_after_town_revocation",
+    "tablet_open_session_switch_and_offline",
+    "stale_replica_and_restore_pin",
+    "ordinary_member_admission_and_delegated_role",
+    "handover_overlap_and_former_owner_revocation",
+    "account_free_recovery_shares",
+    "replacement_set_drill_and_five_confirmations",
+    "old_shares_rejected_after_retirement",
+    "compromised_quorum_audit_and_revocation"
+  ]
+}

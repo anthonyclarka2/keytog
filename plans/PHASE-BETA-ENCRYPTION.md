@@ -1,16 +1,15 @@
 # Beta encryption and permissions
 
-The goal is to ship fresh beta vaults through the shared Rust application boundary (`crates/keytog-app`), localhost TCP API (`crates/keytog-api`), and CLI. Start with the local replica and owner-operated authority, then add authenticated remote delivery over `beta serve`. The private PDS testing ([issue #183](https://github.com/anthonyclarka2/keytog/issues/183)) and UI ([issue #184](https://github.com/anthonyclarka2/keytog/issues/184)) streams cut from the verified merge commit. Track this stream in [issue #176](https://github.com/anthonyclarka2/keytog/issues/176) and draft PR #177.
+The goal is to ship fresh beta vaults through the shared Rust application boundary (`crates/keytog-app`), localhost TCP API (`crates/keytog-api`), and CLI. Start with the local replica and owner-operated authority, then add authenticated remote delivery over `beta serve`. The private PDS testing ([issue #183](https://github.com/anthonyclarka2/keytog/issues/183)) and UI ([issue #184](https://github.com/anthonyclarka2/keytog/issues/184)) streams cut from the verified merge commit. Track this stream in [issue #176](https://github.com/anthonyclarka2/keytog/issues/176) and PR #177.
 
 ## Implementation status (2026-12-02)
 
-- **Drafted in PR #177 (`codex/beta-encryption`, not yet merged to `dev`):** core policy (`beta_access`), versioned local authority journal and fencing (`beta_access_store`), replacement-share verification (`beta_recovery`, `beta_recovery_store`), identity-only OAuth and HTTPS browser enrollment (`beta_identity`, `beta_enrollment`, `beta_enrollment_sessions`, `beta_enrollment_https`), protected item framing (`beta_item`), local protected content delivery and cutover (`beta_content`), and `keytog beta` / `keytog beta content` CLI commands.
-- **Remaining before merging PR #177 to `dev`:**
-  1. Rebase `codex/beta-encryption` onto `dev` after #110 (`at:space/` URI migration) and #101 (`@atproto/pds@0.6.1` capability matrix) land.
-  2. Add `crates/keytog-app` (shared application boundary, Public Town via `TownRepository`, two-tier anti-oracle `DenialReason`, single-active-session zeroization) and `crates/keytog-api` (`hyper` loopback TCP API + metadata-only SSE `GET /v1/events`), and route `keytog beta` CLI commands through `keytog-app`.
-  3. Implement authenticated remote content transport on `beta serve` (per-request P-256 device signatures proxying protected ciphertext to/from `StorageAdapter`).
-  4. Implement alpha-vault detection before mutation, offline/unreachable-authority fail-closed handling, and current-reference restore (`--new-vault` for older backups).
-  5. Verify all 10 [access red-team cases](ACCESS-RED-TEAM.md), checked-in offline parity fixtures (`tests/fixtures/beta-access/`), workspace gates, and CLI startup.
+- **Implemented and verified on PR #177 (`codex/beta-encryption`, ready for review/merge to `dev`):**
+  - Core policy (`beta_access`), versioned local authority journal and fencing (`beta_access_store`), replacement-share verification (`beta_recovery`, `beta_recovery_store`), identity-only OAuth and HTTPS browser enrollment (`beta_identity`, `beta_enrollment`, `beta_enrollment_sessions`, `beta_enrollment_https`), protected item framing (`beta_item`), and local protected content delivery and cutover (`beta_content`).
+  - Alpha-vault detection before mutation (`ensure_not_alpha_vault`) and current-reference / `--new-vault` beta restore (`beta_restore.rs`).
+  - Per-request P-256 signed HTTPS content transport (`beta_transport.rs`, `beta_content_https.rs`) with replay protection, fence `409` handling, and anti-oracle `403` responses.
+  - Shared Rust application boundary (`crates/keytog-app`: Public Town via `TownRepository`, two-tier anti-oracle `DenialReason`, single-active-session zeroization, offline/alpha/restore guards) and loopback HTTP/JSON + metadata-only SSE TCP API (`crates/keytog-api`).
+  - CLI subcommands (`keytog beta matrix`, `keytog beta zone`, `keytog beta app-serve`) routed through `keytog-app`/`keytog-api`, checked-in offline parity fixture (`tests/fixtures/beta-access/expected_denials.json`), and all 10 [access red-team cases](ACCESS-RED-TEAM.md) (`crates/keytog-app/tests/red_team.rs`).
 
 ## Decisions
 
@@ -26,11 +25,11 @@ The goal is to ship fresh beta vaults through the shared Rust application bounda
 
 ## Milestones
 
-1. Model approval, permission issuance, and authorized operations in core. Establish transition tests at the pure policy boundary. *(Drafted in PR #177.)*
-2. Implement owner authority persistence, OAuth enrollment, protected framing, and local protected content operations. *(Drafted in PR #177.)*
-3. Add `crates/keytog-app` (routing `TownRepository` for Public Town, `DenialReason`, single-active-session zeroization, and offline/alpha/restore guards) and `crates/keytog-api` (`hyper` loopback TCP API + metadata-only SSE `GET /v1/events`), and route `keytog beta` CLI commands through `keytog-app`.
-4. Add per-request P-256 signed remote HTTPS content transport on `beta serve`, current-reference restore, and alpha-vault detection.
-5. Verify all 10 [access red-team cases](ACCESS-RED-TEAM.md), checked-in offline fixtures (`tests/fixtures/beta-access/`), the four workspace checks, and CLI startup. Record the merge commit, fixture versions, and expected outcomes in [issue #183](https://github.com/anthonyclarka2/keytog/issues/183) and [issue #184](https://github.com/anthonyclarka2/keytog/issues/184).
+1. Model approval, permission issuance, and authorized operations in core. Establish transition tests at the pure policy boundary. *(Done in PR #177.)*
+2. Implement owner authority persistence, OAuth enrollment, protected framing, and local protected content operations. *(Done in PR #177.)*
+3. Add `crates/keytog-app` (routing `TownRepository` for Public Town, `DenialReason`, single-active-session zeroization, and offline/alpha/restore guards) and `crates/keytog-api` (`hyper` loopback TCP API + metadata-only SSE `GET /v1/events`), and route `keytog beta` CLI commands through `keytog-app`. *(Done in PR #177.)*
+4. Add per-request P-256 signed remote HTTPS content transport on `beta serve`, current-reference restore, and alpha-vault detection. *(Done in PR #177.)*
+5. Verify all 10 [access red-team cases](ACCESS-RED-TEAM.md), checked-in offline fixtures (`tests/fixtures/beta-access/`), the four workspace checks, and CLI startup. Record the merge commit, fixture versions, and expected outcomes in [issue #183](https://github.com/anthonyclarka2/keytog/issues/183) and [issue #184](https://github.com/anthonyclarka2/keytog/issues/184). *(Verified on PR #177; issue #183 and #184 follow-on streams cut after PR #177 merges.)*
 
 ## Durable transitions
 

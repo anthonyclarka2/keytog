@@ -6,6 +6,7 @@
 
 mod authority;
 mod backup_cmd;
+mod beta_cmd;
 mod castle_cmd;
 mod checkpoint;
 mod cli;
@@ -72,6 +73,21 @@ fn main() -> ProcessExitCode {
 }
 
 async fn run(cli: Cli) -> Result<(), CliError> {
+    if let Command::Beta { command } = &cli.command {
+        if cli.vault.is_some() || cli.production || cli.dry_run {
+            return Err(CliError::usage(
+                "beta enrollment requires fresh local authority state and has no dry-run or production mode",
+            ));
+        }
+        return beta_cmd::run(
+            command,
+            cli.signer_file.as_deref(),
+            cli.ca_file.as_deref(),
+            cli.issuer.as_deref(),
+            cli.client_id.as_deref(),
+        )
+        .await;
+    }
     let vault_path = resolve_vault_path(cli.vault.as_ref())?;
     let config = match vault::open_vault(&vault_path) {
         Ok(config) => Some(config),

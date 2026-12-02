@@ -1,0 +1,33 @@
+[package]
+name = "keytog-api"
+description = "Loopback HTTP/JSON and SSE TCP boundary over keytog-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+data-encoding.workspace = true
+getrandom.workspace = true
+http-body-util = "0.1.5"
+hyper = { version = "1.12.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+keytog-app.workspace = true
+keytog-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "sync"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+keytog-atproto.workspace = true
+reqwest.workspace = true
+tempfile = "3.27.0"
+wiremock.workspace = true
+
+[lints]
+workspace = true

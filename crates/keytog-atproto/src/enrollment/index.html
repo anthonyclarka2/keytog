@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Enroll a keytog device</title>
+  <script src="/enrollment/client.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>Enroll a keytog device</h1>
+    <p>Choose the signed request created by <code>keytog beta request</code>.
+      Sign in to the account named in that request. The vault owner must
+      approve the device before it can receive access.</p>
+    <form id="enrollment">
+      <label for="request">Signed request file</label>
+      <input id="request" name="request" type="file" accept=".json,application/json" required>
+      <button type="submit">Continue to sign-in</button>
+    </form>
+    <p id="status" role="status"></p>
+    <noscript>Enable JavaScript to submit the signed request.</noscript>
+  </main>
+</body>
+</html>

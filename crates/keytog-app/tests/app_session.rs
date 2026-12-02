@@ -1,0 +1,420 @@
+//! Tests for `keytog-app` shared boundary, single-active-session zeroization,
+//! anti-oracle denials, and offline Public Town behavior.
+
+use std::sync::Arc;
+
+use keytog_app::{
+    AppError, AppEvent, AppSession, DenialReason, StorageLocationView, ZoneAccessLevel,
+};
+use keytog_atproto::beta_access_store::content::ProtectedContent;
+use keytog_atproto::beta_access_store::{AccessStore, PolicyChange};
+use keytog_atproto::beta_enrollment_sessions::EnrollmentSessions;
+use keytog_atproto::beta_identity::{EnrollmentOAuthRoute, EnrollmentResolver};
+use keytog_atproto::oauth::VerifiedDeviceEnrollment;
+use keytog_atproto::{MemoryAdapter, StorageAdapter};
+use keytog_core::beta_access::{Admission, Revocation, Zone};
+use keytog_core::beta_enrollment::BetaDeviceEnrollment;
+use keytog_core::beta_item::{ItemAudience, ItemContext, ProtectedItem};
+use keytog_core::castle::{DeviceSigningKey, DeviceWrapKey};
+use keytog_core::container::ObjectId;
+use keytog_core::town::vault_id_from_string;
+use serde_json::json;
+use tempfile::TempDir;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const OWNER_DID: &str = "did:plc:owneraaaaaaaaaaaaaaaaaaa";
+const MEMBER_DID: &str = "did:plc:memberaaaaaaaaaaaaaaaaaa";
+const TOWN_DID: &str = "did:plc:townaaaaaaaaaaaaaaaaaaaa";
+const OUTSIDER_DID: &str = "did:plc:outsideraaaaaaaaaaaaaaaa";
+const VAULT_ID: &str = "11111111-1111-1111-1111-111111111111";
+
+async fn verify_enrollment(request: BetaDeviceEnrollment) -> VerifiedDeviceEnrollment {
+    let did = request.account().to_owned();
+    let plc = MockServer::start().await;
+    let pds = MockServer::start().await;
+    let issuer = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path(format!("/{did}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": did,
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": pds.uri()
+            }]
+        })))
+        .mount(&plc)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-protected-resource"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "resource": pds.uri(),
+            "authorization_servers": [issuer.uri()]
+        })))
+        .mount(&pds)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-authorization-server"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "issuer": issuer.uri(),
+            "token_endpoint": format!("{}/token", issuer.uri()),
+            "authorization_endpoint": format!("{}/authorize", issuer.uri()),
+            "pushed_authorization_request_endpoint": format!("{}/oauth/par", issuer.uri())
+        })))
+        .mount(&issuer)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/par"))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .insert_header("DPoP-Nonce", "par-nonce")
+                .set_body_json(json!({"request_uri": "urn:ietf:params:oauth:request_uri:f"})),
+        )
+        .mount(&issuer)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("DPoP-Nonce", "tok-nonce")
+                .set_body_json(json!({
+                    "access_token": "tok",
+                    "token_type": "DPoP",
+                    "sub": did,
+                    "scope": "atproto"
+                })),
+        )
+        .mount(&issuer)
+        .await;
+
+    let resolver = EnrollmentResolver::new(&plc.uri(), &[]).expect("resolver");
+    let route = EnrollmentOAuthRoute {
+        pds: &pds.uri(),
+        issuer: &issuer.uri(),
+        client_id: "https://client.example/client.json",
+        redirect_uri: "https://authority.example/enrollment/callback",
+    };
+    let sessions = EnrollmentSessions::new();
+    let login = sessions
+        .begin(&resolver, &route, request)
+        .await
+        .expect("begin");
+    let requests = issuer.received_requests().await.expect("requests");
+    let par = requests
+        .iter()
+        .find(|r| r.url.path() == "/oauth/par")
+        .expect("par");
+    let mut url = reqwest::Url::parse("https://fixture.example").expect("url");
+    url.set_query(Some(std::str::from_utf8(&par.body).expect("utf8")));
+    let state = url
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .expect("state")
+        .1
+        .into_owned();
+    let mut form = reqwest::Url::parse("https://fixture.example").expect("url");
+    form.query_pairs_mut().append_pair("v", &issuer.uri());
+    let iss_enc = form.query().expect("q").strip_prefix("v=").expect("v");
+    let callback =
+        format!("https://authority.example/enrollment/callback?code=c&state={state}&iss={iss_enc}");
+    sessions
+        .complete(login.handle(), &callback)
+        .await
+        .expect("complete")
+}
+
+#[tokio::test]
+async fn app_session_enforces_matrix_switching_anti_oracle_and_mid_session_revocation() {
+    let temp = TempDir::new().expect("temp");
+    let auth_dir = temp.path().join("authority");
+    let owner_signer = DeviceSigningKey::from_seed(&[0x11; 32]).expect("owner");
+    let owner_wrap = DeviceWrapKey::from_seed(&[0x12; 32]);
+    let owner_req = BetaDeviceEnrollment::sign(
+        VAULT_ID,
+        OWNER_DID,
+        1,
+        &owner_signer,
+        &owner_wrap.public_key(),
+    )
+    .expect("owner req");
+    let authority = Arc::new(
+        AccessStore::initialize_with_owner_keys(&auth_dir, &owner_req)
+            .await
+            .expect("init"),
+    );
+
+    let member_signer = DeviceSigningKey::from_seed(&[0x21; 32]).expect("member");
+    let member_wrap = DeviceWrapKey::from_seed(&[0x22; 32]);
+    let member_req = BetaDeviceEnrollment::sign(
+        VAULT_ID,
+        MEMBER_DID,
+        1,
+        &member_signer,
+        &member_wrap.public_key(),
+    )
+    .expect("member req");
+    let snap = authority
+        .edit(
+            1,
+            OWNER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::ApproveVerifiedDevice(&verify_enrollment(member_req).await),
+        )
+        .await
+        .expect("approve member");
+    let snap = authority
+        .edit(
+            snap.revision(),
+            OWNER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::IssueAdmission {
+                account: MEMBER_DID,
+                admission: Admission::Castle,
+            },
+        )
+        .await
+        .expect("admit member");
+
+    let town_signer = DeviceSigningKey::from_seed(&[0x31; 32]).expect("town");
+    let town_wrap = DeviceWrapKey::from_seed(&[0x32; 32]);
+    let town_req = BetaDeviceEnrollment::sign(
+        VAULT_ID,
+        TOWN_DID,
+        snap.revision(),
+        &town_signer,
+        &town_wrap.public_key(),
+    )
+    .expect("town req");
+    let snap = authority
+        .edit(
+            snap.revision(),
+            OWNER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::ApproveVerifiedDevice(&verify_enrollment(town_req).await),
+        )
+        .await
+        .expect("approve town");
+    let snap = authority
+        .edit(
+            snap.revision(),
+            OWNER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::IssueAdmission {
+                account: TOWN_DID,
+                admission: Admission::Town,
+            },
+        )
+        .await
+        .expect("admit town");
+
+    let replica = Arc::new(
+        MemoryAdapter::new(OWNER_DID)
+            .expect("mem")
+            .with_vault_id(VAULT_ID)
+            .expect("vault"),
+    );
+    let content = ProtectedContent::new(&authority, replica.as_ref()).expect("content");
+    let owner_local = keytog_atproto::beta_access_store::content::LocalDevice {
+        account: OWNER_DID,
+        signer: &owner_signer,
+        wrapping: &owner_wrap,
+    };
+    let obj_id = ObjectId::new([0x55; 16]);
+    let ctx = ItemContext::new(
+        vault_id_from_string(VAULT_ID).expect("vid"),
+        obj_id,
+        1,
+        ItemAudience::CastleAccounts(vec![MEMBER_DID.to_owned(), OWNER_DID.to_owned()]),
+    )
+    .expect("ctx");
+    let recipients = authority
+        .current()
+        .await
+        .expect("cur")
+        .protected_device_recipients(ctx.audience())
+        .expect("recips");
+    let (manifest, sealed) =
+        ProtectedItem::seal(&ctx, b"secret for castle", &owner_signer, &recipients).expect("seal");
+    let rev = content
+        .publish(snap.revision(), &owner_local, &manifest, sealed.chunks())
+        .await
+        .expect("publish");
+
+    let mut session = AppSession::new(
+        VAULT_ID,
+        OWNER_DID,
+        Some(Arc::clone(&authority)),
+        replica.clone(),
+        None,
+        StorageLocationView::LocalReplica {
+            path: "/tmp/replica".to_owned(),
+        },
+    );
+    let mut rx = session.subscribe_events();
+
+    let matrix = session.account_matrix().await.expect("matrix");
+    assert!(matrix.authority_reachable);
+    let town_row = matrix
+        .rows
+        .iter()
+        .find(|r| r.account == TOWN_DID)
+        .expect("town row");
+    assert_eq!(town_row.town_restricted, ZoneAccessLevel::Admitted);
+    assert_eq!(
+        town_row.castle,
+        ZoneAccessLevel::Denied {
+            reason: DenialReason::MissingCastleKey
+        }
+    );
+
+    // Wrong account for device is rejected.
+    let err = session
+        .select_account(
+            OUTSIDER_DID,
+            DeviceSigningKey::from_seed(&[0x21; 32]).expect("member"),
+            DeviceWrapKey::from_seed(&[0x22; 32]),
+        )
+        .await
+        .expect_err("wrong account");
+    assert!(matches!(
+        err,
+        AppError::Denied(DenialReason::WrongAccountForDevice)
+    ));
+    let _ = rx.recv().await.expect("event");
+
+    // Select member, open item, then switch to town-only account -> clears open item.
+    session
+        .select_account(MEMBER_DID, member_signer, member_wrap)
+        .await
+        .expect("select member");
+    assert!(matches!(
+        rx.recv().await.expect("ev"),
+        AppEvent::SessionSwitched { account: Some(_) }
+    ));
+    let (detail, plaintext) = session.open_item(obj_id).await.expect("open");
+    assert_eq!(&*plaintext, b"secret for castle");
+    assert_eq!(detail.readers.as_ref().expect("readers").len(), 2);
+
+    // Town-only account gets MissingCastleKey on Castle zone and uniform ItemUnavailableOrDenied on item.
+    session
+        .select_account(TOWN_DID, town_signer, town_wrap)
+        .await
+        .expect("select town");
+    let _ = rx.recv().await.expect("ev");
+    let castle_view = session.inspect_zone(Zone::Castle).await.expect("castle");
+    assert_eq!(castle_view.denial, Some(DenialReason::MissingCastleKey));
+    let err_unauth = session.open_item(obj_id).await.expect_err("unauth");
+    let err_missing = session
+        .open_item(ObjectId::new([0x99; 16]))
+        .await
+        .expect_err("missing");
+    assert!(matches!(
+        err_unauth,
+        AppError::Denied(DenialReason::ItemUnavailableOrDenied)
+    ));
+    assert!(matches!(
+        err_missing,
+        AppError::Denied(DenialReason::ItemUnavailableOrDenied)
+    ));
+
+    // Re-select member, open item, then revoke member mid-session -> freshness check wipes & emits SessionRevoked.
+    let member_signer2 = DeviceSigningKey::from_seed(&[0x21; 32]).expect("member");
+    let member_wrap2 = DeviceWrapKey::from_seed(&[0x22; 32]);
+    session
+        .select_account(MEMBER_DID, member_signer2, member_wrap2)
+        .await
+        .expect("select member2");
+    let _ = rx.recv().await.expect("ev");
+    let _ = session.open_item(obj_id).await.expect("open2");
+
+    authority
+        .edit(
+            rev,
+            OWNER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::BeginRevocation {
+                account: MEMBER_DID,
+                kind: Revocation::Account,
+            },
+        )
+        .await
+        .expect("begin revocation");
+    let revoked_err = session
+        .check_open_item_freshness()
+        .await
+        .expect_err("revoked");
+    assert!(matches!(
+        revoked_err,
+        AppError::Denied(DenialReason::RevocationFenceActive)
+    ));
+    assert!(matches!(
+        rx.recv().await.expect("ev"),
+        AppEvent::SessionRevoked {
+            reason: DenialReason::RevocationFenceActive
+        }
+    ));
+}
+
+#[tokio::test]
+async fn unreachable_authority_leaves_public_town_readable_and_fails_closed_on_protected_zones() {
+    let public_town = Arc::new(
+        MemoryAdapter::new(OWNER_DID)
+            .expect("mem")
+            .with_vault_id(VAULT_ID)
+            .expect("vault"),
+    );
+    public_town
+        .create_record(
+            "dev.keytog.townEntry",
+            "000000000001",
+            &json!({"$type": "dev.keytog.townEntry", "seq": 1}),
+        )
+        .await
+        .expect("create town entry");
+    let protected = Arc::new(
+        MemoryAdapter::new(OWNER_DID)
+            .expect("mem")
+            .with_vault_id(VAULT_ID)
+            .expect("vault"),
+    );
+
+    let mut session = AppSession::new(
+        VAULT_ID,
+        OWNER_DID,
+        None,
+        protected,
+        Some(public_town),
+        StorageLocationView::PublicPds {
+            origin: "https://pds.example".to_owned(),
+        },
+    );
+
+    let matrix = session.account_matrix().await.expect("matrix");
+    assert!(!matrix.authority_reachable);
+    assert_eq!(
+        matrix.offline_banner.as_deref(),
+        Some("Authority unreachable — public Town only")
+    );
+
+    let town_view = session
+        .inspect_zone(Zone::PublicTown)
+        .await
+        .expect("public town");
+    assert_eq!(town_view.denial, None);
+    assert_eq!(town_view.items.len(), 1);
+
+    let castle_view = session.inspect_zone(Zone::Castle).await.expect("castle");
+    assert_eq!(castle_view.denial, Some(DenialReason::AuthorityUnreachable));
+    assert!(castle_view.items.is_empty());
+
+    let err = session
+        .open_item(ObjectId::new([0x11; 16]))
+        .await
+        .expect_err("offline open");
+    assert!(matches!(
+        err,
+        AppError::Denied(DenialReason::AuthorityUnreachable)
+    ));
+}

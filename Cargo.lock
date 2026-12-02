@@ -1441,6 +1441,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "keytog-api"
+version = "0.1.0"
+dependencies = [
+ "data-encoding",
+ "getrandom 0.4.3",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "keytog-app",
+ "keytog-atproto",
+ "keytog-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "wiremock",
+ "zeroize",
+]
+
+[[package]]
+name = "keytog-app"
+version = "0.1.0"
+dependencies = [
+ "data-encoding",
+ "keytog-atproto",
+ "keytog-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "wiremock",
+ "zeroize",
+]
+
+[[package]]
 name = "keytog-atproto"
 version = "0.1.0"
 dependencies = [
@@ -1451,6 +1491,9 @@ dependencies = [
  "hex",
  "hmac",
  "http-auth",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "keytog-core",
  "libc",
  "multibase",
@@ -1482,14 +1525,21 @@ dependencies = [
  "data-encoding",
  "getrandom 0.4.3",
  "hkdf",
+ "keytog-api",
+ "keytog-app",
  "keytog-atproto",
  "keytog-core",
  "libc",
+ "rcgen",
+ "reqwest",
  "rustix",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
+ "tokio-rustls",
  "wiremock",
  "zeroize",
 ]

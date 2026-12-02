@@ -15,6 +15,9 @@ data-encoding.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
 http-auth.workspace = true
+http-body-util = "0.1.5"
+hyper = { version = "1.12.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 keytog-core.workspace = true
 libc.workspace = true
 multibase.workspace = true
@@ -27,7 +30,8 @@ subtle.workspace = true
 tempfile = "3.27.0"
 thiserror.workspace = true
 time.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "net"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
@@ -37,7 +41,6 @@ rustix.workspace = true
 hex.workspace = true
 rcgen = "0.13.2"
 rustls-pemfile = "2.2.0"
-tokio = { workspace = true, features = ["net"] }
 tokio-rustls = "0.26.6"
 wiremock.workspace = true
 

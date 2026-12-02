@@ -580,6 +580,7 @@ async fn run_restore<A: StorageAdapter>(
                     ZoneId::Castle => "castle",
                     ZoneId::Keep => "keep",
                     ZoneId::Guild => "guild",
+                    ZoneId::RestrictedTown => "restrictedTown",
                 },
                 rkey: sample.rkey,
                 object_id: sample.object_id,

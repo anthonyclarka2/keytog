@@ -59,6 +59,8 @@ pub enum ZoneId {
     Keep = 2,
     /// Guild or other scoped shared zone.
     Guild = 3,
+    /// Restricted Town zone for beta items.
+    RestrictedTown = 4,
 }
 
 impl ZoneId {
@@ -71,6 +73,7 @@ impl ZoneId {
             Self::Castle => 1,
             Self::Keep => 2,
             Self::Guild => 3,
+            Self::RestrictedTown => 4,
         }
     }
 }
