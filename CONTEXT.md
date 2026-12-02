@@ -10,8 +10,14 @@ chunked authenticated containers).
 
 The [alpha roadmap](plans/archive/ROADMAP.md) is archived with the
 [phase 0–6 inventory](plans/archive/README.md). The
-[beta planning document](plans/UI-AND-TESTING-ROADMAP-PLANNING.md) covers the
-access rework, private PDS testing on sulaco, and the TUI and GUI.
+[beta planning document](plans/UI-AND-TESTING-ROADMAP-PLANNING.md) and the
+three beta phase plans define the active roadmap:
+
+- [Beta encryption and permissions](plans/PHASE-BETA-ENCRYPTION.md) (`#176`,
+  draft PR #177 — not yet merged to `dev`)
+- [Beta live testing on sulaco](plans/PHASE-BETA-TESTING.md) (`#183`,
+  including `#110`, `#101`, `#182`, and `#103`)
+- [Beta user interfaces](plans/PHASE-BETA-UI.md) (`#184`)
 
 ## Context pointers
 
@@ -913,8 +919,24 @@ after a successful recovery drill using three issued replacement shares and
 confirmation for all five shares. Evidence of confirmation is a future
 ceremony decision.
 The [planning document](plans/UI-AND-TESTING-ROADMAP-PLANNING.md) records
-the remaining design questions and the limits of revocation for retained data.
-These are requirements for future implementation.
+the original handoff rationale. The settled beta architecture decisions below
+govern `#176`, `#183`, and `#184` (code for `#176` remains in draft PR #177 until
+merged to `dev`).
+
+### Beta architecture decisions (settled 2026-12-02)
+
+| Area | Settled decision | Rationale |
+| --- | --- | --- |
+| Authority + PDS/Space topology | Unified beta model: the owner-operated private authority (`AccessStore` / `beta serve`) owns policy, fences, freshness, and signed protected item manifests; PDSes, Spaces, S3, and local directories plug into `ProtectedContent` strictly as untrusted ciphertext replicas. | Avoids maintaining two incompatible PDS-backed zone stacks while enforcing revocation freshness at one gate. |
+| Public Town format | `keytog-app` reuses the audited alpha `TownRepository` format (`badge.blue` TAK/Publisher signing + `TownHead` + local anchors) directly against the public PDS, enforcing beta's `publisher` role on writes and remaining readable when the authority is offline. | Prevents wire-format duplication and keeps public Town independent of authority availability. |
+| Spaces Public Beta (`@atproto/pds@0.6.1`) | Migrate Space refs/URIs to `at:space/{spaceDid}/{spaceType}/{skey}[/{authorDid}/{collection}/{rkey}]` (`#110`), re-pin the matrix to `@atproto/pds@0.6.1` (`fe4a2fe44c68`), and replace the static `SPACE_PUBLIC_BETA_HOSTS` list with runtime capability verification (`#atproto_kem` + `/xrpc/_health` `spacesMigration` + HTTPS/non-loopback + `--ca-file` opt-in for labs) while keeping retired alpha hosts blocked and `StaleMatrix` fail-closed (`#101`). | Supports the 1,300+ federated Spaces hosts and private labs without weakening staleness or alpha-host blocking. |
+| Delegated custody boundary | Delegated principals verify accounts and grant forward Town/Castle admission immediately; historical item backfill requires an actor already holding those wraps (full principal / owner device or recovery quorum). | Keeps delegates out of historical DEK escrow while keeping admission immediate for new items. |
+| Remote protected transport | `beta serve` authenticates remote devices with per-request P-256 device signatures (bound to `vaultId`, method, path, body digest, and replay-protected timestamp/nonce; OAuth stays identity-only at enrollment) and proxies protected ciphertext to/from `StorageAdapter`. | Enforces freshness and revocation fencing on every protected read/write without exposing OAuth tokens on content routes. |
+| Shared app boundary & TCP API | Add `crates/keytog-app` (view models, commands, `DenialReason`, single-active-session zeroization) and `crates/keytog-api` (`hyper` loopback `127.0.0.1`, per-launch 256-bit bearer token, strict `Host`/`Origin`, metadata-only SSE `GET /v1/events`) and route `keytog beta` CLI through `keytog-app` before `#177` merges. | Prevents behavioral drift across CLI, TUI, Web, and Tauri while protecting localhost TCP listeners from CSRF/DNS rebinding. |
+| Anti-oracle `DenialReason` | Account/zone denials return explicit reasons (`UnverifiedAccount`, `MissingCastleKey`, `TownAdmissionRevoked`, `AuthorityUnreachable`, `RevocationFenceActive`, `InsufficientRecoveryShares`, `WrongAccountForDevice`); unauthorized per-item lookups collapse uniformly to `ItemUnavailableOrDenied`. | Gives clear operator feedback at zone level without creating an existence oracle for private items or narrow grants. |
+| Session, offline, alpha, & restore | Single active session in `keytog-app` (zeroize keys/plaintext and wipe open views on switch or revocation); unreachable authority leaves Public Town readable (`"Authority unreachable — public Town only"`) and fails closed on protected zones; alpha vaults fail closed before mutation; same-vault beta restore requires a current-state pin (`vaultId`, `revision`, `authorityStateCid`), while older backups require `--new-vault`. | Prevents stale-session leaks, silent downgrade to historical state, or accidental mutation of alpha vaults. |
+| UI & parity layout | `crates/keytog-tui` (Ratatui, in-process + optional `--api-url`) in root workspace; `apps/web` (minimal strict TS + semantic HTML/CSS + Vite over HTTP/JSON); `apps/keytog-gui` (thin Tauri v2 wrapper excluded from root Cargo workspace with its own CI job). Verified by shared `tests/fixtures/beta-access/` parity and Playwright/Ratatui a11y gates. | Makes web first-class, keeps Tauri and Web identical, and isolates desktop WebView dependencies from headless Rust CI. |
+| Execution sequence | Land `#110` and `#101` on `dev` first, then finish and merge `#176` / PR `#177` before cutting `live-testing` (`#183`) and `user-interface` (`#184`). | Ensures Spaces compatibility and the shared `keytog-app`/`keytog-api` contract are stable on `dev` before downstream branches start. |
 
 ## Alpha implementation sequence
 
