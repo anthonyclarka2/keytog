@@ -111,7 +111,7 @@ const MAX_MEMBERS: usize = 100;
 const MAX_MEMBER_PAGES: usize = 100;
 const MAX_SPACES: usize = 100;
 
-/// A parsed `at://{spaceDid}/space/{spaceType}/{skey}` reference.
+/// A parsed `at:space/{spaceDid}/{spaceType}/{skey}` reference.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SpaceRef {
     did: String,
@@ -122,13 +122,10 @@ struct SpaceRef {
 impl SpaceRef {
     fn parse(value: &str) -> Result<Self, StorageError> {
         let path = value
-            .strip_prefix("at://")
+            .strip_prefix("at:space/")
             .ok_or(StorageError::Config("invalid space reference"))?;
         let mut parts = path.split('/');
         let did = parts
-            .next()
-            .ok_or(StorageError::Config("invalid space reference"))?;
-        let kind = parts
             .next()
             .ok_or(StorageError::Config("invalid space reference"))?;
         let space_type = parts
@@ -137,7 +134,7 @@ impl SpaceRef {
         let skey = parts
             .next()
             .ok_or(StorageError::Config("invalid space reference"))?;
-        if kind != "space" || parts.next().is_some() {
+        if parts.next().is_some() {
             return Err(StorageError::Config("invalid space reference"));
         }
         validate_repository_did(did).map_err(|_| StorageError::Config("invalid space DID"))?;
@@ -151,7 +148,7 @@ impl SpaceRef {
     }
 
     fn as_string(&self) -> String {
-        format!("at://{}/space/{}/{}", self.did, self.space_type, self.skey)
+        format!("at:space/{}/{}/{}", self.did, self.space_type, self.skey)
     }
 }
 
@@ -300,7 +297,7 @@ impl SpacePolicy {
 /// A Space description returned by lifecycle calls.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpaceInfo {
-    /// Canonical `at://{spaceDid}/space/{spaceType}/{skey}` reference.
+    /// Canonical `at:space/{spaceDid}/{spaceType}/{skey}` reference.
     pub space: String,
     /// Policy when the response supplied one.
     pub policy: Option<SpacePolicy>,
@@ -1789,49 +1786,38 @@ fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Branch commit of the reference PDS Spaces implementation verified by the
-/// matrix (`atproto#5187`, synced 2026-11-20). The matrix targets the
-/// 2026-12-01 Public Beta release but ages from its verification instant.
-pub const SPACE_MATRIX_BRANCH_COMMIT: &str = "9ded2074";
+/// Release commit of the reference PDS Spaces implementation verified by the
+/// matrix (`@atproto/pds@0.6.1`, `fe4a2fe44c68303678977f40a54aa5656421ab9a`,
+/// merged via `atproto#6031` `209184efa72f`). The matrix targets the
+/// 2026-12-01 Public Beta release and ages from its verification instant.
+pub const SPACE_MATRIX_BRANCH_COMMIT: &str = "fe4a2fe4";
 
 /// The Public Beta release date the matrix targets. Informational only: it is
 /// deliberately not the staleness clock, because the facts were verified
-/// earlier and must age from verification.
+/// separately and must age from verification.
 pub const SPACE_MATRIX_TARGET_RELEASE_DATE: &str = "2026-12-01";
 
 /// Date the matrix facts were actually verified.
-pub const SPACE_MATRIX_CHECKED_DATE: &str = "2026-11-26";
+pub const SPACE_MATRIX_CHECKED_DATE: &str = "2026-12-02";
 
-/// `2026-11-26T00:00:00Z` as Unix seconds: the real verification instant.
-pub const SPACE_MATRIX_CHECKED_UNIX: i64 = 1_795_651_200;
+/// `2026-12-02T00:00:00Z` as Unix seconds: the real verification instant.
+pub const SPACE_MATRIX_CHECKED_UNIX: i64 = 1_796_169_600;
 
-/// A pinned matrix ages out 30 days after verification. The Public Beta
-/// surface changed repeatedly during 2026; re-verify before trusting an older
-/// matrix.
+/// A pinned matrix ages out 30 days after verification. Re-verify before
+/// trusting an older matrix.
 pub const SPACE_MATRIX_MAX_AGE_SECONDS: i64 = 30 * 24 * 60 * 60;
-
-/// PDS hosts that the matrix can treat as Public Beta Spaces hosts.
-///
-/// The research (`plans/archive/RESEARCH-atproto-spaces-updates.md` §1.1) names the
-/// Public Beta launch cohorts — the reference PDS, the Bluesky fleet,
-/// Blacksky, Eurosky, Northsky, and `selfhosted.social` — but only names one
-/// concrete host: the retired alpha host
-/// (`spaces-alpha.host.bsky.network`). `bsky.social` is the reference PDS used
-/// by the ignored live probe and is the one host this build documents as
-/// supported. Every other host is reported as
-/// [`SpaceCompatStatus::UnsupportedHost`] rather than guessed into support.
-/// Extend this constant only with a cited Public Beta hostname.
-pub const SPACE_PUBLIC_BETA_HOSTS: &[&str] = &["bsky.social"];
 
 /// Hosted alpha PDSes retired by the Public Beta rollout.
 pub const SPACE_RETIRED_ALPHA_HOSTS: &[&str] = &["spaces-alpha.host.bsky.network"];
 
-/// Maximum lifetime of a `com.atproto.space.authorizeSpaceSync` credential
-/// (default 10 minutes, maximum 60 minutes). Delegation tokens are 60 seconds.
-pub const SPACE_TOKEN_LIFETIME_SECONDS: u64 = 3_600;
+/// Lifetime of a `com.atproto.space.authorizeSpaceSync` credential in
+/// `@atproto/pds@0.6.1` (`packages/space/src/credential.ts`, `expiresInSec = 600`).
+/// Delegation tokens and client attestations expire in 60 seconds with 5-second
+/// clock skew (`CLOCK_SKEW_SEC = 5`).
+pub const SPACE_TOKEN_LIFETIME_SECONDS: u64 = 600;
 
-/// XRPC methods verified on 2026-11-26 against the 2026-12-01 Public Beta
-/// target Lexicons.
+/// XRPC methods verified on 2026-12-02 against `@atproto/pds@0.6.1`
+/// (`fe4a2fe44c68303678977f40a54aa5656421ab9a`).
 pub static SPACE_MATRIX_METHODS: &[&str] = &[
     "com.atproto.space.createSpace",
     "com.atproto.space.getSpace",
@@ -1853,8 +1839,12 @@ pub static SPACE_MATRIX_METHODS: &[&str] = &[
     "com.atproto.space.listRepoOps",
     "com.atproto.space.getDelegationToken",
     "com.atproto.space.authorizeSpaceSync",
+    "com.atproto.space.confirmRegistration",
     "com.atproto.space.listWriters",
     "com.atproto.space.removeWriter",
+    "com.atproto.space.notifyCredentialsRevoked",
+    "com.atproto.space.notifyRepoUpdate",
+    "com.atproto.space.notifySpaceUpdate",
     "com.atproto.space.exportSpaceMeta",
     "com.atproto.space.importSpaceMeta",
     "com.atproto.repo.uploadBlob",
@@ -1866,13 +1856,13 @@ pub static SPACE_MATRIX_METHODS: &[&str] = &[
 /// Pinned Spaces Public Beta compatibility facts (SM-36).
 ///
 /// The fields are deliberately static: they describe what this build checked,
-/// not what a live PDS advertises. The matrix targets the 2026-12-01 Public
-/// Beta release but ages from [`SPACE_MATRIX_CHECKED_UNIX`] (2026-11-26), the
-/// instant the facts were verified. Age the matrix out with
+/// not what a live PDS advertises. The matrix targets `@atproto/pds@0.6.1`
+/// (2026-12-01 Public Beta) and ages from [`SPACE_MATRIX_CHECKED_UNIX`]
+/// (2026-12-02), the instant the facts were verified. Age the matrix out with
 /// [`SpaceCompatStatus::StaleMatrix`] instead of claiming live compatibility.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpaceCompat {
-    /// Branch commit of the reference PDS implementation.
+    /// Release or branch commit of the reference PDS implementation.
     pub branch_commit: &'static str,
     /// Checked date (`YYYY-MM-DD`).
     pub checked_date: &'static str,
@@ -1888,23 +1878,23 @@ pub struct SpaceCompat {
     pub publish_members_default: bool,
     /// Confirmed `space_record_blob` isolation from public sync blob methods.
     pub blob_isolation_verified: bool,
-    /// Maximum Space credential lifetime in seconds.
+    /// Space credential lifetime in seconds.
     pub token_lifetime_seconds: u64,
 }
 
 /// The compatibility verdict for one PDS origin and instant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpaceCompatStatus {
-    /// The host is documented as supported and the matrix is fresh.
+    /// The origin (and capabilities, when probed) is eligible and the matrix is fresh.
     Supported(SpaceCompat),
-    /// The host is documented as supported but the matrix has aged out.
+    /// The origin is eligible but the matrix has aged out.
     StaleMatrix(SpaceCompat),
-    /// The origin is not a documented Public Beta Spaces host.
+    /// The origin or runtime capabilities do not support Public Beta Spaces.
     UnsupportedHost,
 }
 
 impl SpaceCompatStatus {
-    /// Returns the pinned matrix, when the host is in the supported set.
+    /// Returns the pinned matrix, when the host is eligible.
     #[must_use]
     pub fn compat(&self) -> Option<SpaceCompat> {
         match self {
@@ -1919,13 +1909,13 @@ impl SpaceCompatStatus {
         matches!(self, Self::Supported(_))
     }
 
-    /// Reports whether the host is supported but the matrix has aged out.
+    /// Reports whether the host is eligible but the matrix has aged out.
     #[must_use]
     pub fn is_stale(&self) -> bool {
         matches!(self, Self::StaleMatrix(_))
     }
 
-    /// Reports whether the origin is outside the documented host set.
+    /// Reports whether the origin or capabilities failed eligibility.
     #[must_use]
     pub fn is_unsupported_host(&self) -> bool {
         matches!(self, Self::UnsupportedHost)
@@ -1948,16 +1938,28 @@ pub fn space_compat() -> SpaceCompat {
     }
 }
 
-/// Evaluates the pinned matrix against `pds_url` at `now_unix`.
+/// Evaluates the pinned matrix against `pds_url` at `now_unix` using public
+/// origin rules (`allow_private_ca = false`).
 ///
-/// The function performs no I/O. A host outside the documented Public Beta set
-/// is [`SpaceCompatStatus::UnsupportedHost`]; a supported host whose matrix is
+/// The function performs no I/O. An ineligible origin is
+/// [`SpaceCompatStatus::UnsupportedHost`]; an eligible origin whose matrix is
 /// older than `checked_unix + max_age_seconds` is
 /// [`SpaceCompatStatus::StaleMatrix`]. The boundary instant itself is still
 /// supported; staleness requires the clock to be strictly later.
 #[must_use]
 pub fn space_compat_for(pds_url: &str, now_unix: i64) -> SpaceCompatStatus {
-    if space_unsupported_reason(pds_url).is_some() {
+    space_compat_for_with_ca(pds_url, false, now_unix)
+}
+
+/// Evaluates the pinned matrix against `pds_url` at `now_unix`, optionally
+/// permitting private-CA lab TLDs when `allow_private_ca` is true.
+#[must_use]
+pub fn space_compat_for_with_ca(
+    pds_url: &str,
+    allow_private_ca: bool,
+    now_unix: i64,
+) -> SpaceCompatStatus {
+    if space_origin_unsupported_reason(pds_url, allow_private_ca).is_some() {
         return SpaceCompatStatus::UnsupportedHost;
     }
     let compat = space_compat();
@@ -1968,22 +1970,31 @@ pub fn space_compat_for(pds_url: &str, now_unix: i64) -> SpaceCompatStatus {
     }
 }
 
-/// Reports whether `pds_url` is in the documented Public Beta host set.
+/// Reports whether `pds_url` passes public Spaces origin validation.
 #[must_use]
 pub fn space_host_supported(pds_url: &str) -> bool {
     space_unsupported_reason(pds_url).is_none()
 }
 
-/// Returns the reason `pds_url` is outside the supported Public Beta set.
-///
-/// Supported-host policy: an absolute `https` origin on the default HTTPS port
-/// with no credentials, query, fragment, or path; a non-loopback host; not a
-/// retired alpha host; and an exact (case-insensitive,
-/// trailing-dot-insensitive) member of [`SPACE_PUBLIC_BETA_HOSTS`]. The policy
-/// is intentionally an allow-list so an unknown PDS or unverified non-default
-/// origin fails closed instead of inheriting alpha-era assumptions.
+/// Returns the reason `pds_url` fails public Spaces origin validation.
 #[must_use]
 pub fn space_unsupported_reason(pds_url: &str) -> Option<&'static str> {
+    space_origin_unsupported_reason(pds_url, false)
+}
+
+/// Returns the reason `pds_url` fails Spaces origin validation.
+///
+/// Origin policy: an absolute `https` origin on the default HTTPS port with no
+/// credentials, query, fragment, or path; a non-loopback host; not a retired
+/// alpha host; and not `.invalid`. When `allow_private_ca` is false, RFC 2606
+/// documentation/test domains (`.example`, `example.com`, `example.net`,
+/// `example.org`, `.test`) are also rejected; private labs opt in via
+/// `--ca-file`.
+#[must_use]
+pub fn space_origin_unsupported_reason(
+    pds_url: &str,
+    allow_private_ca: bool,
+) -> Option<&'static str> {
     let Ok(url) = Url::parse(pds_url) else {
         return Some("PDS URL is not an absolute URL");
     };
@@ -2009,7 +2020,11 @@ pub fn space_unsupported_reason(pds_url: &str) -> Option<&'static str> {
         .trim_end_matches(']')
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    if host.eq_ignore_ascii_case("localhost")
+    if host.is_empty() {
+        return Some("PDS URL has no host");
+    }
+    if host == "localhost"
+        || host.ends_with(".localhost")
         || host
             .parse::<std::net::IpAddr>()
             .is_ok_and(|address| address.is_loopback())
@@ -2019,17 +2034,50 @@ pub fn space_unsupported_reason(pds_url: &str) -> Option<&'static str> {
     if SPACE_RETIRED_ALPHA_HOSTS.contains(&host.as_str()) {
         return Some("the hosted Spaces alpha PDS is retired");
     }
-    if !SPACE_PUBLIC_BETA_HOSTS.contains(&host.as_str()) {
-        return Some("PDS host is outside the documented Spaces Public Beta supported set");
+    if host == "invalid" || host.ends_with(".invalid") {
+        return Some("documentation or reserved PDS hosts cannot host Spaces");
+    }
+    if !allow_private_ca && is_reserved_non_public_host(&host) {
+        return Some("reserved test or example PDS hosts require a private CA opt-in");
     }
     None
 }
 
+fn is_reserved_non_public_host(host: &str) -> bool {
+    host == "example"
+        || host.ends_with(".example")
+        || matches!(host, "example.com" | "example.net" | "example.org")
+        || host.ends_with(".example.com")
+        || host.ends_with(".example.net")
+        || host.ends_with(".example.org")
+        || host == "test"
+        || host.ends_with(".test")
+}
+
+/// Typed `spacesMigration` object emitted by `/xrpc/_health` in `@atproto/pds@0.6.1`
+/// (`atproto#5981`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpacesMigrationHealth {
+    /// Publisher migration state (always emitted by `@atproto/pds@0.6.1`).
+    pub publisher: String,
+    /// Total accounts tracked by the migration, while migration is in progress.
+    pub total: Option<u64>,
+    /// Accounts whose actor store migration is complete.
+    pub stores_migrated: Option<u64>,
+    /// Accounts whose `#atproto_kem` key has been published.
+    pub keys_published: Option<u64>,
+    /// Accounts whose `#atproto_kem` key cannot be published.
+    pub unpublishable: Option<u64>,
+    /// Deactivated accounts parked until reactivation.
+    pub deactivated: Option<u64>,
+    /// Accounts whose last key-publication attempt failed.
+    pub failing: Option<u64>,
+    /// Accounts whose actor-store sweep is failing.
+    pub sweep_failing: Option<u64>,
+}
+
 /// Raw `/xrpc/_health` fields relevant to Spaces (`atproto#5981`).
-///
-/// `spacesMigration` is intentionally kept as an opaque JSON value because the
-/// pinned research does not define its final shape. Callers must treat it as
-/// informational; it never upgrades an [`SpaceCompatStatus`] verdict.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct SpaceHealth {
     /// `spacesMigration` field, when the host reports one.
@@ -2037,11 +2085,70 @@ pub struct SpaceHealth {
     pub spaces_migration: Option<Value>,
 }
 
+impl SpaceHealth {
+    /// Parses the `spacesMigration` payload when present and valid.
+    #[must_use]
+    pub fn migration(&self) -> Option<SpacesMigrationHealth> {
+        let value = self.spaces_migration.as_ref()?;
+        let parsed: SpacesMigrationHealth = serde_json::from_value(value.clone()).ok()?;
+        if parsed.publisher.trim().is_empty() {
+            return None;
+        }
+        Some(parsed)
+    }
+
+    /// Reports whether `/xrpc/_health` advertises Spaces support.
+    #[must_use]
+    pub fn supports_spaces(&self) -> bool {
+        self.migration().is_some()
+    }
+}
+
+/// Runtime capabilities gathered from a DID document and PDS `/xrpc/_health`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpaceCapabilities {
+    /// Whether the account's DID document publishes a valid `#atproto_kem` key.
+    pub has_atproto_kem: bool,
+    /// Parsed `/xrpc/_health` response from the PDS.
+    pub health: SpaceHealth,
+}
+
+impl SpaceCapabilities {
+    /// Extracts `#atproto_kem` presence from `did_document` for `expected_did`
+    /// and pairs it with the PDS `health` response.
+    #[must_use]
+    pub fn from_did_document(
+        did_document: &Value,
+        expected_did: &str,
+        health: SpaceHealth,
+    ) -> Self {
+        Self {
+            has_atproto_kem: keytog_core::star::extract_atproto_kem_key(did_document, expected_did)
+                .is_ok(),
+            health,
+        }
+    }
+}
+
+/// Evaluates origin policy, runtime `#atproto_kem` + `/xrpc/_health`
+/// capabilities, and matrix freshness at `now_unix`.
+#[must_use]
+pub fn space_compat_for_capabilities(
+    pds_url: &str,
+    capabilities: &SpaceCapabilities,
+    allow_private_ca: bool,
+    now_unix: i64,
+) -> SpaceCompatStatus {
+    if !capabilities.has_atproto_kem || !capabilities.health.supports_spaces() {
+        return SpaceCompatStatus::UnsupportedHost;
+    }
+    space_compat_for_with_ca(pds_url, allow_private_ca, now_unix)
+}
+
 /// Probes `/xrpc/_health` for the optional `spacesMigration` signal.
 ///
-/// This is a separate helper rather than part of the pure
-/// [`space_compat_for`] decision. It sends no credentials, follows no
-/// redirects, and bounds the response by `max_bytes`.
+/// This helper sends no credentials, follows no redirects, and bounds the
+/// response by `max_bytes`.
 ///
 /// # Errors
 ///
@@ -2054,13 +2161,33 @@ pub async fn probe_space_health(
     timeouts: PdsTimeouts,
     max_bytes: usize,
 ) -> Result<SpaceHealth, StorageError> {
+    probe_space_health_with_ca(pds_url, timeouts, max_bytes, None).await
+}
+
+/// Probes `/xrpc/_health` with an optional private CA trust bundle.
+///
+/// # Errors
+///
+/// Returns [`StorageError::Config`] for an invalid base URL,
+/// [`StorageError::Http`] for transport failures, [`StorageError::Xrpc`] for a
+/// non-success response, and [`StorageError::InvalidRecord`] for malformed
+/// JSON.
+pub async fn probe_space_health_with_ca(
+    pds_url: &str,
+    timeouts: PdsTimeouts,
+    max_bytes: usize,
+    ca_trust: Option<&CaTrust>,
+) -> Result<SpaceHealth, StorageError> {
     crate::pds::validate_base_url(pds_url)?;
-    let client = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(timeouts.connect())
-        .timeout(timeouts.request())
-        .build()
-        .map_err(|_| StorageError::Http)?;
+        .timeout(timeouts.request());
+    let builder = match ca_trust {
+        Some(trust) => trust.apply(builder),
+        None => builder,
+    };
+    let client = builder.build().map_err(|_| StorageError::Http)?;
     let url = format!("{}/xrpc/_health", pds_url.trim_end_matches('/'));
     let response = client
         .get(url)
@@ -2078,6 +2205,32 @@ pub async fn probe_space_health(
         });
     }
     serde_json::from_slice(&bytes).map_err(|_| StorageError::InvalidRecord)
+}
+
+/// Probes `/xrpc/_health` and evaluates full runtime Spaces compatibility
+/// against `did_document`, `expected_did`, origin policy, and `now_unix`.
+///
+/// # Errors
+///
+/// Propagates HTTP, XRPC, and JSON decoding errors from
+/// [`probe_space_health_with_ca`].
+pub async fn probe_space_capabilities(
+    pds_url: &str,
+    did_document: &Value,
+    expected_did: &str,
+    timeouts: PdsTimeouts,
+    max_bytes: usize,
+    ca_trust: Option<&CaTrust>,
+    now_unix: i64,
+) -> Result<SpaceCompatStatus, StorageError> {
+    let health = probe_space_health_with_ca(pds_url, timeouts, max_bytes, ca_trust).await?;
+    let capabilities = SpaceCapabilities::from_did_document(did_document, expected_did, health);
+    Ok(space_compat_for_capabilities(
+        pds_url,
+        &capabilities,
+        ca_trust.is_some(),
+        now_unix,
+    ))
 }
 
 #[derive(Deserialize)]

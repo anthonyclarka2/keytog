@@ -315,7 +315,7 @@ pub enum RecordRoute {
         /// Repository DID that owns the record.
         repository_did: String,
     },
-    /// `at://{space_did}/space/{space_type}/{skey}/{repository_did}/{collection}/{rkey}`.
+    /// `at:space/{space_did}/{space_type}/{skey}/{repository_did}/{collection}/{rkey}`.
     Space {
         /// Space DID.
         space_did: String,
@@ -406,7 +406,7 @@ impl RecordRoute {
                 skey,
                 repository_did,
             } => format!(
-                "at://{space_did}/space/{space_type}/{skey}/{repository_did}/{collection}/{rkey}"
+                "at:space/{space_did}/{space_type}/{skey}/{repository_did}/{collection}/{rkey}"
             ),
         })
     }
@@ -418,13 +418,13 @@ impl RecordRoute {
     /// Returns [`StorageError::InvalidPath`] for a malformed URI, a URI from
     /// another route, or a malformed collection/record key.
     pub fn parse_record_uri(&self, uri: &str) -> Result<(String, String), StorageError> {
-        let path = uri.strip_prefix("at://").ok_or(StorageError::InvalidPath)?;
-        let parts: Vec<&str> = path.split('/').collect();
-        if parts.iter().any(|part| part.is_empty()) {
-            return Err(StorageError::InvalidPath);
-        }
         match self {
             Self::Public { repository_did } => {
+                let path = uri.strip_prefix("at://").ok_or(StorageError::InvalidPath)?;
+                let parts: Vec<&str> = path.split('/').collect();
+                if parts.iter().any(|part| part.is_empty()) {
+                    return Err(StorageError::InvalidPath);
+                }
                 let [repository, collection, rkey] = parts.as_slice() else {
                     return Err(StorageError::InvalidPath);
                 };
@@ -440,20 +440,18 @@ impl RecordRoute {
                 skey,
                 repository_did,
             } => {
-                let [
-                    did,
-                    kind,
-                    record_type,
-                    space_key,
-                    repository,
-                    collection,
-                    rkey,
-                ] = parts.as_slice()
+                let path = uri
+                    .strip_prefix("at:space/")
+                    .ok_or(StorageError::InvalidPath)?;
+                let parts: Vec<&str> = path.split('/').collect();
+                if parts.iter().any(|part| part.is_empty()) {
+                    return Err(StorageError::InvalidPath);
+                }
+                let [did, record_type, space_key, repository, collection, rkey] = parts.as_slice()
                 else {
                     return Err(StorageError::InvalidPath);
                 };
                 if *did != space_did.as_str()
-                    || *kind != "space"
                     || *record_type != space_type.as_str()
                     || *space_key != skey.as_str()
                     || *repository != repository_did.as_str()
@@ -1420,7 +1418,7 @@ mod tests {
         let space_uri = space.record_uri(COLLECTION, "self").expect("space uri");
         assert_eq!(
             space_uri,
-            format!("at://{space_did}/space/{space_type}/self/{REPOSITORY}/{COLLECTION}/self")
+            format!("at:space/{space_did}/{space_type}/self/{REPOSITORY}/{COLLECTION}/self")
         );
         assert_eq!(
             space.parse_record_uri(&space_uri).expect("space parse"),
@@ -1429,22 +1427,21 @@ mod tests {
         assert!(public.parse_record_uri(&space_uri).is_err());
         assert!(space.parse_record_uri(&public_uri).is_err());
         for bad in [
-            format!("at://{space_did}/space/{space_type}/self/{REPOSITORY}/{COLLECTION}"),
+            format!("at:space/{space_did}/{space_type}/self/{REPOSITORY}/{COLLECTION}"),
+            format!("at:space/{space_did}/{space_type}/self/{REPOSITORY}/{COLLECTION}/self/extra"),
             format!(
-                "at://{space_did}/space/{space_type}/self/{REPOSITORY}/{COLLECTION}/self/extra"
-            ),
-            format!(
-                "at://did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/space/{space_type}/self/{REPOSITORY}/{COLLECTION}/self"
+                "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/{space_type}/self/{REPOSITORY}/{COLLECTION}/self"
             ),
             format!("at://{space_did}/repo/{space_type}/self/{REPOSITORY}/{COLLECTION}/self"),
             format!(
-                "at://{space_did}/space/dev.keytog.keepSpace/self/{REPOSITORY}/{COLLECTION}/self"
+                "at:space/{space_did}/dev.keytog.keepSpace/self/{REPOSITORY}/{COLLECTION}/self"
             ),
-            format!("at://{space_did}/space/{space_type}/other/{REPOSITORY}/{COLLECTION}/self"),
+            format!("at:space/{space_did}/{space_type}/other/{REPOSITORY}/{COLLECTION}/self"),
             format!(
-                "at://{space_did}/space/{space_type}/self/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/{COLLECTION}/self"
+                "at:space/{space_did}/{space_type}/self/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/{COLLECTION}/self"
             ),
-            format!("at://{space_did}/space/{space_type}/self/{REPOSITORY}/{COLLECTION}/"),
+            format!("at:space/{space_did}/{space_type}/self/{REPOSITORY}/{COLLECTION}/"),
+            format!("at://{space_did}/space/{space_type}/self/{REPOSITORY}/{COLLECTION}/self"),
         ] {
             assert!(
                 space.parse_record_uri(&bad).is_err(),

@@ -369,12 +369,26 @@ three beta phase plans define the active roadmap:
   the pinned window is not observable unless the adapter's revision moves, and
   a destination that consistently returns altered bytes with a matching
   revision is indistinguishable from an honest one.
+- Spaces Public Beta compatibility (#110, #101): Space references and
+  `RecordRoute::Space` record URIs now use the finalized `@atproto/pds@0.6.1`
+  `at:space/{spaceDid}/{spaceType}/{skey}[/{repoDid}/{collection}/{rkey}]`
+  syntax across `keytog-core::star`, `SpacePdsAdapter`, `RecordRoute`,
+  `keytog-cli`, the `fe4a2fe4` STAR vector, and the `valid_mac_with_record.star`
+  fuzz seed (#110). The compatibility matrix is re-pinned to `@atproto/pds@0.6.1`
+  (`fe4a2fe4`, checked `2026-12-02`, `SPACE_TOKEN_LIFETIME_SECONDS = 600`, plus
+  the 4 `com.atproto.space.*` notification methods), and the static
+  `SPACE_PUBLIC_BETA_HOSTS` list is replaced by origin validation
+  (`space_origin_unsupported_reason`, with `allow_private_ca` opt-in for lab
+  TLDs) plus runtime capability verification (`SpacesMigrationHealth`,
+  `SpaceCapabilities`, `probe_space_capabilities`) requiring both
+  `#atproto_kem` and `/xrpc/_health` `spacesMigration`, while keeping retired
+  alpha hosts blocked and `StaleMatrix` fail-closed (#101).
 - Phase 5 placement-aware record routes and transfer identity (#62):
   `StorageAdapter` exposes `Placement` (`Local`, `Public`, `Space`) and a
   validated `RecordRoute` that builds and parses public
   `at://{repoDid}/{collection}/{rkey}` and Space-qualified
-  `at://{spaceDid}/space/{spaceType}/{skey}/{repoDid}/{collection}/{rkey}`
-  paths. Default trait methods route through the adapter; `capture_view`,
+  `at:space/{spaceDid}/{spaceType}/{skey}/{repoDid}/{collection}/{rkey}`
+  paths (migrated from `at://{spaceDid}/space/...` in #110). Default trait methods route through the adapter; `capture_view`,
   destination indexing, Town/Castle/Keep loaders, the local archive importer,
   and public PDS responses use the route instead of a repository-prefix check.
   Backup, restore, sync, and verification require a non-missing repository DID,

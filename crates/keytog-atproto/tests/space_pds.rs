@@ -24,8 +24,8 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use zeroize::Zeroizing;
 
 const DID: &str = "did:plc:abcdefghijklmnopqrstuvwx";
-const SPACE_REF: &str = "at://did:plc:abcdefghijklmnopqrstuvwx/space/dev.keytog.castleSpace/self";
-const KEEP_REF: &str = "at://did:plc:abcdefghijklmnopqrstuvwx/space/dev.keytog.keepSpace/self";
+const SPACE_REF: &str = "at:space/did:plc:abcdefghijklmnopqrstuvwx/dev.keytog.castleSpace/self";
+const KEEP_REF: &str = "at:space/did:plc:abcdefghijklmnopqrstuvwx/dev.keytog.keepSpace/self";
 const ACCESS: &str = "opaque-access-token";
 const REFRESH: &str = "opaque-refresh-token";
 const CLIENT_ID: &str = "https://keytog.example/client.json";
@@ -84,11 +84,11 @@ fn error(status: u16, code: &str) -> ResponseTemplate {
 }
 
 fn record_uri(collection: &str, rkey: &str) -> String {
-    format!("at://{DID}/space/dev.keytog.castleSpace/self/{DID}/{collection}/{rkey}")
+    format!("at:space/{DID}/dev.keytog.castleSpace/self/{DID}/{collection}/{rkey}")
 }
 
 fn keep_record_uri(collection: &str, rkey: &str) -> String {
-    format!("at://{DID}/space/dev.keytog.keepSpace/self/{DID}/{collection}/{rkey}")
+    format!("at:space/{DID}/dev.keytog.keepSpace/self/{DID}/{collection}/{rkey}")
 }
 
 struct TempDir(PathBuf);
@@ -182,7 +182,7 @@ async fn space_record_routes_round_trip_and_reject_public_paths() {
     let uri = adapter.record_uri(COLLECTION, RKEY).expect("space uri");
     assert_eq!(
         uri,
-        format!("at://{DID}/space/dev.keytog.castleSpace/self/{DID}/{COLLECTION}/{RKEY}")
+        format!("at:space/{DID}/dev.keytog.castleSpace/self/{DID}/{COLLECTION}/{RKEY}")
     );
     assert_eq!(
         adapter.parse_record_uri(&uri).expect("space parse"),
@@ -197,7 +197,7 @@ async fn space_record_routes_round_trip_and_reject_public_paths() {
     assert!(
         adapter
             .parse_record_uri(&format!(
-                "at://{DID}/space/dev.keytog.castleSpace/other/{DID}/{COLLECTION}/{RKEY}"
+                "at:space/{DID}/dev.keytog.castleSpace/other/{DID}/{COLLECTION}/{RKEY}"
             ))
             .is_err(),
         "wrong space key was accepted"

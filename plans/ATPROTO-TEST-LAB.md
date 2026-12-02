@@ -109,13 +109,14 @@ are written to owner-only files in its disposable container. The matrix
 creates and deletes its own synthetic Spaces and records. Use a fresh account
 or purge the fixture if an interrupted run leaves a Keep Space behind.
 
-The preview emits `at:space/<did>/<type>/<key>` references. Keytog's current
-adapter accepts the older `at://<did>/space/<type>/<key>` form, so its live
-STAR verification currently fails with `invalid space reference`. To replay
-that compatibility check, build `cargo test --locked -p keytog-atproto
---test live_space_star --no-run` on Linux, set `KEYTOG_LAB_STAR_TEST` to the
-test executable printed by Cargo, and run `scripts/lab/network test-spaces`
-again. The wrapper fails if that explicitly enabled verification fails.
+The preview and Public Beta (`@atproto/pds@0.6.1`, `fe4a2fe44c68`) emit
+`at:space/<did>/<type>/<key>` references, which Keytog now parses and formats
+across `keytog-core::star`, `SpacePdsAdapter`, `RecordRoute::Space`, and
+`keytog space`. To run the live STAR compatibility gate on `sulaco`, build
+`cargo test --locked -p keytog-atproto --test live_space_star --no-run` on
+Linux, set `KEYTOG_LAB_STAR_TEST` to the test executable printed by Cargo, and
+run `scripts/lab/network test-spaces`. The wrapper fails if that explicitly
+enabled verification fails.
 
 ### CLI scenarios
 

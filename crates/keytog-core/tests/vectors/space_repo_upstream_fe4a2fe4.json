@@ -1,10 +1,11 @@
 {
   "source": {
     "repository": "https://github.com/bluesky-social/atproto",
-    "commit": "9ded2074",
+    "commit": "fe4a2fe44c68303678977f40a54aa5656421ab9a",
+    "tag": "@atproto/pds@0.6.1",
     "lthash_test": "packages/space/src/lthash.test.ts#L68-L74",
     "repo_commit_test": "packages/space/src/repo-commit.test.ts",
-    "extracted": "2026-11-27",
+    "extracted": "2026-12-02",
     "star_framing": "packages/star/tests/interop/README.md"
   },
   "lt_hash_one_two": {
@@ -24,14 +25,14 @@
     "meta_archive": "No byte-exact atproto-space-meta fixture is published at 9ded2074; existing generated meta tests remain the coverage."
   },
   "repo": "did:example:alice",
-  "space": "at://did:example:space/space/app.bsky.group/test",
+  "space": "at:space/did:example:space/app.bsky.group/test",
   "rev": "3kbcq3p7ad4a2",
   "data_hex": "26eec0e0c075d590b312bedd29fb5b781ac252053ddde94d36c1be67c56a7bb3",
   "shared_secret_hex": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
-  "commit_header": "ver=1, repo=\"did:example:alice\", space=\"at://did:example:space/space/app.bsky.group/test\", rev=\"3kbcq3p7ad4a2\", data=:Ju7A4MB11ZCzEr7dKftbeBrCUgU93elNNsG+Z8Vqe7M=:",
+  "commit_header": "ver=1, repo=\"did:example:alice\", space=\"at:space/did:example:space/app.bsky.group/test\", rev=\"3kbcq3p7ad4a2\", data=:Ju7A4MB11ZCzEr7dKftbeBrCUgU93elNNsG+Z8Vqe7M=:",
   "signature_input": "mac=(\"atproto-space-commit\";sf);tag=\"atproto-space-commit\"",
   "signature_params": "(\"atproto-space-commit\";sf);tag=\"atproto-space-commit\"",
-  "signature": "mac=:vrgSDfFy7O0EtivpUDG629lX75EszKNRTq+5RcZy4Og=:",
+  "signature": "mac=:b0M06gVVgh36DasStbFSszB/me2DiBAkUc7J62YWJsc=:",
   "records": [
     {
       "key": "n.c.a/1",
@@ -44,7 +45,7 @@
       "value_base64": "oWR0ZXh0ZXdvcmxk"
     }
   ],
-  "metadata_base64": "pmNyZXZtM2tiY3EzcDdhZDRhMmN2ZXIBZGRhdGFYICbuwODAddWQsxK+3Sn7W3gawlIFPd3pTTbBvmfFanuzZHJlcG9xZGlkOmV4YW1wbGU6YWxpY2VlJHR5cGVyYXRwcm90by1zcGFjZS1yZXBvZXNwYWNleDBhdDovL2RpZDpleGFtcGxlOnNwYWNlL3NwYWNlL2FwcC5ic2t5Lmdyb3VwL3Rlc3Q=",
-  "archive_base64": "KmwBAKcBpmNyZXZtM2tiY3EzcDdhZDRhMmN2ZXIBZGRhdGFYICbuwODAddWQsxK+3Sn7W3gawlIFPd3pTTbBvmfFanuzZHJlcG9xZGlkOmV4YW1wbGU6YWxpY2VlJHR5cGVyYXRwcm90by1zcGFjZS1yZXBvZXNwYWNleDBhdDovL2RpZDpleGFtcGxlOnNwYWNlL3NwYWNlL2FwcC5ic2t5Lmdyb3VwL3Rlc3QBB24uYy5hLzEMoWR0ZXh0ZWhlbGxvAQduLmMuYi8yDKFkdGV4dGV3b3JsZAA=",
-  "archive_hex": "2a6c0100a701a6637265766d336b626371337037616434613263766572016464617461582026eec0e0c075d590b312bedd29fb5b781ac252053ddde94d36c1be67c56a7bb3647265706f716469643a6578616d706c653a616c69636565247479706572617470726f746f2d73706163652d7265706f657370616365783061743a2f2f6469643a6578616d706c653a73706163652f73706163652f6170702e62736b792e67726f75702f7465737401076e2e632e612f310ca164746578746568656c6c6f01076e2e632e622f320ca1647465787465776f726c6400"
+  "metadata_base64": "pmNyZXZtM2tiY3EzcDdhZDRhMmN2ZXIBZGRhdGFYICbuwODAddWQsxK+3Sn7W3gawlIFPd3pTTbBvmfFanuzZHJlcG9xZGlkOmV4YW1wbGU6YWxpY2VlJHR5cGVyYXRwcm90by1zcGFjZS1yZXBvZXNwYWNleC5hdDpzcGFjZS9kaWQ6ZXhhbXBsZTpzcGFjZS9hcHAuYnNreS5ncm91cC90ZXN0",
+  "archive_base64": "KmwBAKUBpmNyZXZtM2tiY3EzcDdhZDRhMmN2ZXIBZGRhdGFYICbuwODAddWQsxK+3Sn7W3gawlIFPd3pTTbBvmfFanuzZHJlcG9xZGlkOmV4YW1wbGU6YWxpY2VlJHR5cGVyYXRwcm90by1zcGFjZS1yZXBvZXNwYWNleC5hdDpzcGFjZS9kaWQ6ZXhhbXBsZTpzcGFjZS9hcHAuYnNreS5ncm91cC90ZXN0AQduLmMuYS8xDKFkdGV4dGVoZWxsbwEHbi5jLmIvMgyhZHRleHRld29ybGQA",
+  "archive_hex": "2a6c0100a501a6637265766d336b626371337037616434613263766572016464617461582026eec0e0c075d590b312bedd29fb5b781ac252053ddde94d36c1be67c56a7bb3647265706f716469643a6578616d706c653a616c69636565247479706572617470726f746f2d73706163652d7265706f657370616365782e61743a73706163652f6469643a6578616d706c653a73706163652f6170702e62736b792e67726f75702f7465737401076e2e632e612f310ca164746578746568656c6c6f01076e2e632e622f320ca1647465787465776f726c6400"
 }
