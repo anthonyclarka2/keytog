@@ -20,6 +20,8 @@ getrandom.workspace = true
 hkdf.workspace = true
 keytog-core.workspace = true
 keytog-atproto.workspace = true
+keytog-app.workspace = true
+keytog-api = { path = "../keytog-api" }
 libc.workspace = true
 rustix.workspace = true
 serde.workspace = true

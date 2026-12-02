@@ -14,7 +14,7 @@ The [alpha roadmap](plans/archive/ROADMAP.md) is archived with the
 three beta phase plans define the active roadmap:
 
 - [Beta encryption and permissions](plans/PHASE-BETA-ENCRYPTION.md) (`#176`,
-  draft PR #177 — not yet merged to `dev`)
+  PR #177 — ready for review/merge to `dev`)
 - [Beta live testing on sulaco](plans/PHASE-BETA-TESTING.md) (`#183`,
   including `#110`, `#101`, `#182`, and `#103`)
 - [Beta user interfaces](plans/PHASE-BETA-UI.md) (`#184`)
@@ -42,8 +42,14 @@ authorizes delivery against current private state, and commits replacement
 manifests and permission changes together. It also persists pending recovery
 ceremonies and activates account-independent wrapping and administration in
 the same commit as the rekeyed inventory. The beta CLI exposes these local
-operations. Remote authenticated content delivery and PDS qualification
-remain open.
+operations plus `keytog beta matrix`, `keytog beta zone`, and `keytog beta app-serve`.
+PR #177 also delivers `beta_restore` (alpha-vault detection and current-reference /
+`--new-vault` restore), per-request P-256 signed HTTPS content transport
+(`beta_transport`, `beta_content_https`), the shared Rust application boundary
+(`crates/keytog-app`), the loopback HTTP/JSON + metadata-only SSE TCP API
+(`crates/keytog-api`), the checked-in `tests/fixtures/beta-access/` parity fixture,
+and the 10-case `plans/ACCESS-RED-TEAM.md` acceptance suite. Live PDS qualification
+(`#183`) and UI implementation (`#184`) cut after PR #177 merges.
 
 ## Context pointers
 

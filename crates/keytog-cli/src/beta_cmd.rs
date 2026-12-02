@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::{Args, Subcommand};
+use keytog_api::{AppApiConfig, AppApiServer};
+use keytog_app::{AppSession, StorageLocationView};
 use keytog_atproto::CaTrust;
 use keytog_atproto::beta_access_store::{AccessStore, AccessStoreError, PolicyChange};
 use keytog_atproto::beta_enrollment_https::EnrollmentHttps;
@@ -53,6 +55,84 @@ pub enum BetaCommand {
     Serve(Box<ServeArgs>),
     /// Publish, read, revoke, or recover local beta content.
     Content(Box<content::ContentArgs>),
+    /// Print the shared account-level access matrix JSON from `keytog-app`.
+    Matrix(MatrixArgs),
+    /// Inspect one zone's access, storage location, and denial reason via `keytog-app`.
+    Zone(ZoneInspectArgs),
+    /// Serve the loopback `keytog-api` HTTP/JSON and SSE TCP boundary.
+    AppServe(AppServeArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct MatrixArgs {
+    /// Existing authority directory (omit to model unreachable authority).
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+    /// Protected ciphertext replica directory.
+    #[arg(long)]
+    replica_dir: PathBuf,
+    /// Optional public Town replica directory.
+    #[arg(long)]
+    public_town_dir: Option<PathBuf>,
+    /// Owner/repository DID.
+    #[arg(long)]
+    owner: String,
+    /// Vault identifier.
+    #[arg(long)]
+    vault_id: String,
+    /// Selected account DID on this shared device.
+    #[arg(long)]
+    account: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ZoneInspectArgs {
+    /// Existing authority directory (omit to model unreachable authority).
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+    /// Protected ciphertext replica directory.
+    #[arg(long)]
+    replica_dir: PathBuf,
+    /// Optional public Town replica directory.
+    #[arg(long)]
+    public_town_dir: Option<PathBuf>,
+    /// Owner/repository DID.
+    #[arg(long)]
+    owner: String,
+    /// Vault identifier.
+    #[arg(long)]
+    vault_id: String,
+    /// Target zone (`public-town`, `restricted-town`, `castle`, or `keep`).
+    #[arg(long)]
+    zone: String,
+    /// Selected account DID on this shared device.
+    #[arg(long)]
+    account: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct AppServeArgs {
+    /// Existing authority directory.
+    #[arg(long)]
+    state_dir: PathBuf,
+    /// Protected ciphertext replica directory.
+    #[arg(long)]
+    replica_dir: PathBuf,
+    /// Owner/repository DID.
+    #[arg(long)]
+    owner: String,
+    /// Vault identifier.
+    #[arg(long)]
+    vault_id: String,
+    /// Loopback socket address to bind (e.g. `127.0.0.1:0`).
+    #[arg(long)]
+    listen: SocketAddr,
+    /// Allowed exact `Origin` header values.
+    #[arg(long = "allow-origin")]
+    allowed_origins: Vec<String>,
+    /// Protected file path to write the per-launch 256-bit bearer token.
+    #[arg(long)]
+    token_out: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -169,11 +249,154 @@ pub async fn run(
             let client_id = client_id.ok_or_else(|| CliError::usage("--client-id is required"))?;
             serve(args, &read_signer(signer)?, ca, issuer, client_id).await
         }
+        BetaCommand::Matrix(args) => matrix(args, signer).await,
+        BetaCommand::Zone(args) => zone_inspect(args, signer).await,
+        BetaCommand::AppServe(args) => app_serve(args, signer).await,
     }
 }
 
 fn read_signer(path: Option<&Path>) -> Result<KeyFile, CliError> {
     KeyFile::read(path.ok_or_else(|| CliError::usage("--signer-file is required"))?)
+}
+
+async fn build_app_session(
+    state_dir: Option<&Path>,
+    replica_dir: &Path,
+    public_town_dir: Option<&Path>,
+    owner: &str,
+    vault_id: &str,
+    account: Option<&str>,
+    signer: Option<&Path>,
+) -> Result<AppSession, CliError> {
+    let authority = match state_dir {
+        Some(dir) => Some(std::sync::Arc::new(
+            AccessStore::open(dir, owner, vault_id)
+                .await
+                .map_err(authority_error)?,
+        )),
+        None => None,
+    };
+    let protected = std::sync::Arc::new(
+        keytog_atproto::LocalReplicaAdapter::open_read_only(replica_dir, owner, vault_id).await?,
+    );
+    let public_town = match public_town_dir {
+        Some(dir) => Some(std::sync::Arc::new(
+            keytog_atproto::LocalReplicaAdapter::open_read_only(dir, owner, vault_id).await?,
+        )
+            as std::sync::Arc<dyn keytog_atproto::StorageAdapter + Send + Sync>),
+        None => None,
+    };
+    let mut session = AppSession::new(
+        vault_id,
+        owner,
+        authority,
+        protected,
+        public_town,
+        StorageLocationView::LocalReplica {
+            path: replica_dir.display().to_string(),
+        },
+    );
+    if let Some(signer_path) = signer {
+        let key_file = KeyFile::read(signer_path)?;
+        let acct = account.unwrap_or(owner);
+        session
+            .select_account(acct, key_file.signing()?, key_file.wrapping()?)
+            .await
+            .map_err(app_error)?;
+    }
+    Ok(session)
+}
+
+async fn matrix(args: &MatrixArgs, signer: Option<&Path>) -> Result<(), CliError> {
+    let session = build_app_session(
+        args.state_dir.as_deref(),
+        &args.replica_dir,
+        args.public_town_dir.as_deref(),
+        &args.owner,
+        &args.vault_id,
+        args.account.as_deref(),
+        signer,
+    )
+    .await?;
+    let view = session.account_matrix().await.map_err(app_error)?;
+    print_json(&view)
+}
+
+async fn zone_inspect(args: &ZoneInspectArgs, signer: Option<&Path>) -> Result<(), CliError> {
+    let target = match args.zone.as_str() {
+        "public-town" => keytog_core::beta_access::Zone::PublicTown,
+        "restricted-town" => keytog_core::beta_access::Zone::RestrictedTown,
+        "castle" => keytog_core::beta_access::Zone::Castle,
+        "keep" => keytog_core::beta_access::Zone::Keep,
+        _ => return Err(CliError::usage("unknown zone")),
+    };
+    let session = build_app_session(
+        args.state_dir.as_deref(),
+        &args.replica_dir,
+        args.public_town_dir.as_deref(),
+        &args.owner,
+        &args.vault_id,
+        args.account.as_deref(),
+        signer,
+    )
+    .await?;
+    let view = session.inspect_zone(target).await.map_err(app_error)?;
+    print_json(&view)
+}
+
+async fn app_serve(args: &AppServeArgs, signer: Option<&Path>) -> Result<(), CliError> {
+    let session = build_app_session(
+        Some(&args.state_dir),
+        &args.replica_dir,
+        None,
+        &args.owner,
+        &args.vault_id,
+        None,
+        signer,
+    )
+    .await?;
+    let listener = TcpListener::bind(args.listen)
+        .await
+        .map_err(|error| CliError::config(error.to_string()))?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|error| CliError::internal(error.to_string()))?;
+    let server = std::sync::Arc::new(
+        AppApiServer::new(
+            AppApiConfig {
+                bind_addr: args.listen,
+                allowed_origins: args.allowed_origins.clone(),
+            },
+            local_addr.port(),
+            std::sync::Arc::new(tokio::sync::Mutex::new(session)),
+        )
+        .map_err(|error| CliError::config(error.to_string()))?,
+    );
+    write_new_owner_only(
+        &args.token_out,
+        server.bearer_token().as_bytes(),
+        "bearer token file",
+    )?;
+    print_json(&json!({
+        "listen": local_addr.to_string(),
+        "tokenFile": args.token_out,
+    }))?;
+    server
+        .serve(listener)
+        .await
+        .map_err(|error| CliError::internal(error.to_string()))
+}
+
+fn app_error(error: keytog_app::AppError) -> CliError {
+    match error {
+        keytog_app::AppError::Denied(reason) => CliError::new(
+            ExitCode::Auth,
+            serde_json::to_string(&reason).unwrap_or_else(|_| "denied".to_owned()),
+        ),
+        keytog_app::AppError::Authority(err) => authority_error(err),
+        keytog_app::AppError::Storage(err) => err.into(),
+        keytog_app::AppError::Content(err) => CliError::verification(err.to_string()),
+    }
 }
 
 fn keygen(out: &Path) -> Result<(), CliError> {

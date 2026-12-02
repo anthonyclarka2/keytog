@@ -634,3 +634,137 @@ fn beta_content_publishes_reads_and_recovers_a_keep_item() {
         0o600
     );
 }
+
+#[test]
+fn beta_matrix_zone_and_app_serve_enforce_offline_parity_and_loopback_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("authority");
+    let replica = dir.path().join("replica");
+    let input = dir.path().join("input");
+    let owner = dir.path().join("owner.json");
+    fs::write(&input, b"parity fixture").unwrap();
+    fs::set_permissions(&input, fs::Permissions::from_mode(0o600)).unwrap();
+
+    json_output(&run(&["beta", "keygen", "--out", path(&owner)]));
+    let initialized = json_output(&run(&[
+        "beta",
+        "init",
+        "--state-dir",
+        path(&state),
+        "--owner",
+        DID,
+        "--signer-file",
+        path(&owner),
+    ]));
+    let vault = initialized["vaultId"].as_str().unwrap();
+
+    json_output(&run(&[
+        "beta",
+        "content",
+        "--state-dir",
+        path(&state),
+        "--replica-dir",
+        path(&replica),
+        "--owner",
+        DID,
+        "--vault-id",
+        vault,
+        "--signer-file",
+        path(&owner),
+        "publish",
+        "--zone",
+        "keep",
+        "--input",
+        path(&input),
+    ]));
+
+    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/beta-access/expected_denials.json");
+    let fixture: Value = serde_json::from_slice(&fs::read(&fixture_path).unwrap()).unwrap();
+    let expected_banner = fixture["offlineBanner"].as_str().unwrap();
+
+    let online_matrix = json_output(&run(&[
+        "beta",
+        "matrix",
+        "--state-dir",
+        path(&state),
+        "--replica-dir",
+        path(&replica),
+        "--owner",
+        DID,
+        "--vault-id",
+        vault,
+    ]));
+    assert_eq!(online_matrix["authorityReachable"], true);
+    assert!(online_matrix["offlineBanner"].is_null());
+    assert_eq!(online_matrix["rows"][0]["account"], DID);
+    assert_eq!(online_matrix["rows"][0]["castle"]["level"], "member");
+    assert_eq!(online_matrix["rows"][0]["keep"]["level"], "principal");
+
+    let offline_matrix = json_output(&run(&[
+        "beta",
+        "matrix",
+        "--replica-dir",
+        path(&replica),
+        "--owner",
+        DID,
+        "--vault-id",
+        vault,
+    ]));
+    assert_eq!(offline_matrix["authorityReachable"], false);
+    assert_eq!(offline_matrix["offlineBanner"], expected_banner);
+
+    let offline_town = json_output(&run(&[
+        "beta",
+        "zone",
+        "--replica-dir",
+        path(&replica),
+        "--owner",
+        DID,
+        "--vault-id",
+        vault,
+        "--zone",
+        "public-town",
+    ]));
+    assert_eq!(offline_town["zone"], "publicTown");
+    assert_eq!(offline_town["authorityReachable"], false);
+    assert_eq!(offline_town["offlineBanner"], expected_banner);
+
+    let offline_castle = json_output(&run(&[
+        "beta",
+        "zone",
+        "--replica-dir",
+        path(&replica),
+        "--owner",
+        DID,
+        "--vault-id",
+        vault,
+        "--zone",
+        "castle",
+    ]));
+    assert_eq!(offline_castle["zone"], "castle");
+    assert_eq!(offline_castle["authorityReachable"], false);
+    assert_eq!(offline_castle["offlineBanner"], expected_banner);
+    assert_eq!(
+        offline_castle["denial"],
+        fixture["denialReasons"]["authorityUnreachable"]
+    );
+    assert_eq!(offline_castle["allowedActions"], serde_json::json!([]));
+    assert_eq!(offline_castle["items"], serde_json::json!([]));
+
+    let non_loopback = run(&[
+        "beta",
+        "app-serve",
+        "--state-dir",
+        path(&state),
+        "--replica-dir",
+        path(&replica),
+        "--owner",
+        DID,
+        "--vault-id",
+        vault,
+        "--listen",
+        "0.0.0.0:0",
+    ]);
+    assert!(!non_loopback.status.success());
+}

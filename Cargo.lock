@@ -1525,6 +1525,8 @@ dependencies = [
  "data-encoding",
  "getrandom 0.4.3",
  "hkdf",
+ "keytog-api",
+ "keytog-app",
  "keytog-atproto",
  "keytog-core",
  "libc",
