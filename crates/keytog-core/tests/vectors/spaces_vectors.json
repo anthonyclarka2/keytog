@@ -41,10 +41,10 @@
     },
     "hmac_sha256_sf": {
       "secret_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-      "header_value": "ver=1, repo=\"did:example:alice\", space=\"at://did:example:forum/space/com.atmoboards.forum/general\", rev=\"3mwcj3b6uak2f\", data=:jPg31b8ZlPD6w+4fqmcdB+mji39hU727ima5AVnvfRM=:",
-      "dirty_header_value": "  ver=1,   repo=\"did:example:alice\",space=\"at://did:example:forum/space/com.atmoboards.forum/general\",  rev=\"3mwcj3b6uak2f\" , data=:jPg31b8ZlPD6w+4fqmcdB+mji39hU727ima5AVnvfRM=:  ",
+      "header_value": "ver=1, repo=\"did:example:alice\", space=\"at:space/did:example:forum/com.atmoboards.forum/general\", rev=\"3mwcj3b6uak2f\", data=:jPg31b8ZlPD6w+4fqmcdB+mji39hU727ima5AVnvfRM=:",
+      "dirty_header_value": "  ver=1,   repo=\"did:example:alice\",space=\"at:space/did:example:forum/com.atmoboards.forum/general\",  rev=\"3mwcj3b6uak2f\" , data=:jPg31b8ZlPD6w+4fqmcdB+mji39hU727ima5AVnvfRM=:  ",
       "signature_input": "mac=(\"atproto-space-commit\";sf);keyid=\"did:key:zDnaerDaTF5BXEavCrfRZEk316dpbLsfPDZ3WJ5hRTPFU2169\";tag=\"atproto-space-commit\"",
-      "signature": "mac=:3F4FgQceVyO2xBjc1I1zT3cEZC1T5drYIIMwFoc2NLk=:"
+      "signature": "mac=:9aA7+jTrRkeGofVXeE/xP2Q10SdjfLbdX/cI1GMm95U=:"
     },
     "ecdsa_p256_sha256": {
       "public_key_sec1": "04a885586552c2acf6471878cfd7b0935b4ffe0fd2dfc341248ea17bc41e058af031ce2737d2d30ce0617e851e83c61ef5679d151867657649035d90a74cd9e85d",

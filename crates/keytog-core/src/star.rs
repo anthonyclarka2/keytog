@@ -1667,7 +1667,7 @@ fn parse_record_header(value: &str) -> Result<RecordHeader, StarError> {
     }
     let uri = uri.ok_or(StarError::InvalidMacHeader)?;
     let cid = cid.ok_or(StarError::InvalidMacHeader)?;
-    if !uri.starts_with("at://") || cid.is_empty() {
+    if (!uri.starts_with("at://") && !uri.starts_with("at:space/")) || cid.is_empty() {
         return Err(StarError::InvalidMacHeader);
     }
     Ok(RecordHeader { uri, cid })
@@ -2010,17 +2010,18 @@ fn validate_record_path(key: &str) -> Result<(&str, &str), StarError> {
     Ok((collection, rkey))
 }
 
-/// Checks an `at://{did}/space/{nsid}/{skey}` Space ref.
+/// Checks an `at:space/{did}/{nsid}/{skey}` Space ref.
 fn is_valid_space_ref(value: &str) -> bool {
-    let Some(rest) = value.strip_prefix("at://") else {
+    let Some(rest) = value.strip_prefix("at:space/") else {
         return false;
     };
-    let parts: Vec<&str> = rest.split('/').collect();
-    parts.len() == 4
-        && parts[1] == "space"
-        && is_valid_did(parts[0])
-        && is_valid_nsid(parts[2])
-        && is_valid_rkey(parts[3])
+    let mut parts = rest.split('/');
+    let (Some(did), Some(nsid), Some(skey), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    is_valid_did(did) && is_valid_nsid(nsid) && is_valid_rkey(skey)
 }
 
 /// Checks a TID: 13 base32-sortable characters.

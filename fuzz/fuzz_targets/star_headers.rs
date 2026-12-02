@@ -8,7 +8,7 @@ use libfuzzer_sys::fuzz_target;
 use zeroize::Zeroizing;
 
 const REPOSITORY_DID: &str = "did:plc:alice00000000000000000";
-const SPACE: &str = "at://did:web:forum.example/space/com.example.forum/general";
+const SPACE: &str = "at:space/did:web:forum.example/com.example.forum/general";
 const SECRET: [u8; 32] = [0x11; 32];
 const EXPECTED_RECORD_URI: &str =
     "at://did:plc:alice00000000000000000/dev.keytog.citem/aaaaaaaaaaaaaaaaaaaaaaaaaa";

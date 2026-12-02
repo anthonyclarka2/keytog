@@ -1019,8 +1019,8 @@ fn vault_init_defaults_to_public_with_a_recorded_fallback() {
     let doctor = run(&vault, &signer, &["doctor"]);
     assert_eq!(code(&doctor), 0, "{}", stderr(&doctor));
     let report = stdout(&doctor);
-    assert!(report.contains("\"branchCommit\": \"9ded2074\""));
-    assert!(report.contains("\"checkedDate\": \"2026-11-26\""));
+    assert!(report.contains("\"branchCommit\": \"fe4a2fe4\""));
+    assert!(report.contains("\"checkedDate\": \"2026-12-02\""));
     assert!(report.contains("\"storage\": \"public\""));
     assert!(report.contains("storageFallbackReason"));
     assert!(report.contains("unsupportedReason"));
@@ -4136,7 +4136,7 @@ fn space_commands_require_protected_oauth_inputs() {
             "--zone",
             "keep",
             "--space-ref",
-            "at://did:plc:abcdefghijklmnopqrstuvwx/space/dev.keytog.keepSpace/self",
+            "at:space/did:plc:abcdefghijklmnopqrstuvwx/dev.keytog.keepSpace/self",
         ],
     );
     assert_eq!(code(&policy), 2, "{}", stderr(&policy));
@@ -4147,8 +4147,8 @@ fn space_commands_bind_zone_type_and_authority_before_network() {
     let dir = TestDir::new();
     let (vault, signer) = init(&dir);
     let repository = "did:plc:abcdefghijklmnopqrstuvwx";
-    let keep_ref = format!("at://{repository}/space/dev.keytog.keepSpace/self");
-    let foreign_ref = "at://did:plc:otherrepository00000000/space/dev.keytog.keepSpace/self";
+    let keep_ref = format!("at:space/{repository}/dev.keytog.keepSpace/self");
+    let foreign_ref = "at:space/did:plc:otherrepository00000000/dev.keytog.keepSpace/self";
 
     let wrong_zone = run(
         &vault,
@@ -4266,7 +4266,7 @@ fn space_commands_bind_zone_type_and_authority_before_network() {
             "--space-type",
             "dev.keytog.keepSpace",
             "--space-ref",
-            &format!("at://{repository}/space/dev.keytog.castleSpace/self"),
+            &format!("at:space/{repository}/dev.keytog.castleSpace/self"),
         ],
     );
     assert_eq!(
@@ -6557,7 +6557,7 @@ async fn space_oauth_session_store_rotates_across_two_invocations() {
     let server = MockServer::start().await;
     let issuer = server.uri();
     let token_endpoint = format!("{issuer}/oauth/token");
-    let space_ref = "at://did:plc:abcdefghijklmnopqrstuvwx/space/dev.keytog.castleSpace/self";
+    let space_ref = "at:space/did:plc:abcdefghijklmnopqrstuvwx/dev.keytog.castleSpace/self";
 
     Mock::given(method("GET"))
         .and(path("/.well-known/oauth-authorization-server"))
@@ -6770,7 +6770,7 @@ async fn space_dry_run_does_not_write_the_session_store() {
     let server = MockServer::start().await;
     let issuer = server.uri();
     let token_endpoint = format!("{issuer}/oauth/token");
-    let space_ref = "at://did:plc:abcdefghijklmnopqrstuvwx/space/dev.keytog.castleSpace/self";
+    let space_ref = "at:space/did:plc:abcdefghijklmnopqrstuvwx/dev.keytog.castleSpace/self";
     Mock::given(method("GET"))
         .and(path("/.well-known/oauth-authorization-server"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -6912,7 +6912,7 @@ fn space_session_store_corruption_fails_closed() {
             "--zone",
             "castle",
             "--space-ref",
-            "at://did:plc:abcdefghijklmnopqrstuvwx/space/dev.keytog.castleSpace/self",
+            "at:space/did:plc:abcdefghijklmnopqrstuvwx/dev.keytog.castleSpace/self",
         ])
         .output()
         .expect("run space policy");
@@ -7043,7 +7043,7 @@ fn space_oauth_requires_an_explicit_authority_endpoint() {
             "--zone",
             "castle",
             "--space-ref",
-            "at://did:plc:abcdefghijklmnopqrstuvwx/space/dev.keytog.castleSpace/self",
+            "at:space/did:plc:abcdefghijklmnopqrstuvwx/dev.keytog.castleSpace/self",
         ])
         .output()
         .expect("run space policy");

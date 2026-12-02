@@ -87,9 +87,11 @@ pub use s3::{
 pub use space::{
     CASTLE_SPACE_TYPE, KEEP_SPACE_TYPE, SPACE_MATRIX_BRANCH_COMMIT, SPACE_MATRIX_CHECKED_DATE,
     SPACE_MATRIX_CHECKED_UNIX, SPACE_MATRIX_MAX_AGE_SECONDS, SPACE_MATRIX_TARGET_RELEASE_DATE,
-    SpaceCommitMacHeaders, SpaceCompat, SpaceCompatStatus, SpaceConfig, SpaceCredential,
-    SpaceHealth, SpaceInfo, SpaceMacContext, SpaceMember, SpacePdsAdapter, SpacePolicy,
-    probe_space_health, space_compat, space_compat_for, space_host_supported,
+    SpaceCapabilities, SpaceCommitMacHeaders, SpaceCompat, SpaceCompatStatus, SpaceConfig,
+    SpaceCredential, SpaceHealth, SpaceInfo, SpaceMacContext, SpaceMember, SpacePdsAdapter,
+    SpacePolicy, SpacesMigrationHealth, probe_space_capabilities, probe_space_health,
+    probe_space_health_with_ca, space_compat, space_compat_for, space_compat_for_capabilities,
+    space_compat_for_with_ca, space_host_supported, space_origin_unsupported_reason,
     space_unsupported_reason,
 };
 pub use storage::{
