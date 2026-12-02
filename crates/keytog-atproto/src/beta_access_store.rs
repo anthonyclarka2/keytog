@@ -22,8 +22,8 @@ use crate::storage::{RecordWrite, StorageAdapter, StorageError};
 #[path = "beta_content.rs"]
 pub mod content;
 
-const COLLECTION: &str = "dev.keytog.betaAuthorityState";
-const RKEY: &str = "self";
+pub(crate) const COLLECTION: &str = "dev.keytog.betaAuthorityState";
+pub(crate) const RKEY: &str = "self";
 const VERSION: u8 = 1;
 
 /// A failed authority store operation.
@@ -275,6 +275,25 @@ impl AccessStore {
         self.replica.vault_id()
     }
 
+    /// Returns the repository DID this authority serves.
+    #[must_use]
+    pub fn repository_did(&self) -> &str {
+        self.replica.repository_did()
+    }
+
+    pub(crate) fn replica(&self) -> &LocalReplicaAdapter {
+        &self.replica
+    }
+
+    pub(crate) async fn state_cid(&self) -> Result<String, AccessStoreError> {
+        let record = self
+            .replica
+            .get_record(COLLECTION, RKEY)
+            .await?
+            .ok_or(AccessStoreError::UnsupportedFormat)?;
+        Ok(record.cid)
+    }
+
     /// Reads the current committed local policy.
     ///
     /// # Errors
@@ -369,7 +388,7 @@ impl AccessStore {
     }
 }
 
-async fn validate_private_root(root: &Path) -> Result<(), StorageError> {
+pub(crate) async fn validate_private_root(root: &Path) -> Result<(), StorageError> {
     let metadata = tokio::fs::symlink_metadata(root).await?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(StorageError::InvalidPath);
@@ -384,7 +403,7 @@ async fn validate_private_root(root: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn encode(
+pub(crate) fn encode(
     replica: &LocalReplicaAdapter,
     snapshot: &AccessSnapshot,
 ) -> Result<serde_json::Value, StorageError> {

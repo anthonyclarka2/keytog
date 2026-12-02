@@ -339,7 +339,10 @@ fn read_shares(paths: &[PathBuf]) -> Result<Vec<Share>, CliError> {
 fn content_error(error: ContentError) -> CliError {
     match error {
         ContentError::Denied => CliError::new(ExitCode::Auth, error.to_string()),
-        ContentError::Conflict => CliError::conflict(error.to_string()),
+        ContentError::Conflict | ContentError::StaleRestoreState => {
+            CliError::conflict(error.to_string())
+        }
+        ContentError::AlphaVaultUnsupported => CliError::config(error.to_string()),
         ContentError::Binding | ContentError::Crypto(_) | ContentError::Recovery(_) => {
             CliError::verification(error.to_string())
         }

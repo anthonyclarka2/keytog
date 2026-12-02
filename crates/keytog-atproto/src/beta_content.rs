@@ -34,6 +34,12 @@ pub enum ContentError {
     /// The record, replica, or recipient set does not match the authority.
     #[error("protected content binding does not match")]
     Binding,
+    /// An alpha vault was opened with a beta-only command or helper.
+    #[error("alpha vault detected; use alpha commands instead of beta commands")]
+    AlphaVaultUnsupported,
+    /// The restore source does not match the independent current-state reference.
+    #[error("restore source does not match the independent current-state reference")]
+    StaleRestoreState,
     /// A local authority operation failed.
     #[error(transparent)]
     Authority(#[from] AccessStoreError),
@@ -60,12 +66,12 @@ pub struct LocalDevice<'a> {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StoredItem {
+pub(crate) struct StoredItem {
     #[serde(rename = "$type")]
-    record_type: String,
-    creator: String,
-    manifest: ProtectedItem,
-    blobs: Vec<String>,
+    pub(crate) record_type: String,
+    pub(crate) creator: String,
+    pub(crate) manifest: ProtectedItem,
+    pub(crate) blobs: Vec<String>,
 }
 
 /// A current ciphertext revision delivered to an authorized local device.
@@ -135,16 +141,35 @@ impl<'a> ProtectedContent<'a> {
         manifest: &ProtectedItem,
         chunks: &[Vec<u8>],
     ) -> Result<u64, ContentError> {
+        let signer = {
+            let snapshot = self.snapshot(expected).await?;
+            authenticate(&snapshot, device)?
+        };
+        self.publish_verified(expected, device.account, &signer, manifest, chunks)
+            .await
+    }
+
+    pub(crate) async fn publish_verified(
+        &self,
+        expected: u64,
+        account: &str,
+        signer: &str,
+        manifest: &ProtectedItem,
+        chunks: &[Vec<u8>],
+    ) -> Result<u64, ContentError> {
         let (mut snapshot, creator, is_new) = {
             let _transaction = self.authority.transaction.lock().await;
             let snapshot = self.snapshot(expected).await?;
             let context = manifest.context();
             self.check_vault(context)?;
-            let signer = authenticate(&snapshot, device)?;
+            if !snapshot.policy.has_approved_device(account, signer) || manifest.signer() != signer
+            {
+                return Err(ContentError::Denied);
+            }
             let audience = context.audience();
             if !snapshot
                 .policy
-                .allows(device.account, &signer, Permission::Write(zone(audience)))
+                .allows(account, signer, Permission::Write(zone(audience)))
             {
                 return Err(ContentError::Denied);
             }
@@ -155,7 +180,9 @@ impl<'a> ProtectedContent<'a> {
             {
                 return Err(ContentError::Binding);
             }
-            manifest.verify(context, &device.signer.public_key())?;
+            let signer_key =
+                DevicePublicKey::from_did_key(signer).map_err(|_| ContentError::Binding)?;
+            manifest.verify(context, &signer_key)?;
             manifest.verify_chunks(chunks)?;
             let (_, object, revision) = context.identity()?;
             let old = self.load(object).await?;
@@ -168,16 +195,16 @@ impl<'a> ProtectedContent<'a> {
                     {
                         return Err(ContentError::Conflict);
                     }
-                    if old.creator != device.account
+                    if old.creator != account
                         && !snapshot
                             .policy
-                            .allows(device.account, &signer, Permission::Administer)
+                            .allows(account, signer, Permission::Administer)
                     {
                         return Err(ContentError::Denied);
                     }
                     (old.creator, false)
                 }
-                None if revision == 1 => (device.account.to_owned(), true),
+                None if revision == 1 => (account.to_owned(), true),
                 None => return Err(ContentError::Conflict),
             };
             (snapshot, creator, is_new)
@@ -206,6 +233,30 @@ impl<'a> ProtectedContent<'a> {
             }
         };
         self.commit(expected, &mut snapshot, vec![write]).await
+    }
+
+    /// Lists protected items visible to the authenticated local device.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContentError::Denied`] if the device is not enrolled or active.
+    pub async fn list_for(
+        &self,
+        device: &LocalDevice<'_>,
+    ) -> Result<Vec<ProtectedItem>, ContentError> {
+        let _transaction = self.authority.transaction.lock().await;
+        let snapshot = self.authority.current().await?;
+        let recipient = authenticate(&snapshot, device)?;
+        let items = self.list_stored_items().await?;
+        Ok(items
+            .into_iter()
+            .filter(|record| {
+                let audience = record.manifest.context().audience();
+                can_read(&snapshot.policy, device.account, &recipient, audience)
+                    && record.manifest.recipient_ids().any(|id| id == recipient)
+            })
+            .map(|record| record.manifest)
+            .collect())
     }
 
     /// Checks current access and delivers the authenticated current ciphertext.
@@ -460,7 +511,29 @@ impl<'a> ProtectedContent<'a> {
         Ok(())
     }
 
-    async fn load(&self, object: ObjectId) -> Result<Option<StoredItem>, ContentError> {
+    pub(crate) async fn list_stored_items(&self) -> Result<Vec<StoredItem>, ContentError> {
+        let mut cursor: Option<String> = None;
+        let mut items = Vec::new();
+        loop {
+            let page = self
+                .authority
+                .replica
+                .list_records(ITEMS, cursor.as_deref(), 100)
+                .await?;
+            for entry in page.records {
+                let (_, rkey) =
+                    crate::storage::parse_at_uri(&entry.uri, self.authority.repository_did())?;
+                items.push(self.decode_record(&rkey, entry.value)?);
+            }
+            if page.cursor.is_none() {
+                break;
+            }
+            cursor = page.cursor;
+        }
+        Ok(items)
+    }
+
+    pub(crate) async fn load(&self, object: ObjectId) -> Result<Option<StoredItem>, ContentError> {
         let key = object_key(object);
         self.authority
             .replica
@@ -501,7 +574,10 @@ impl<'a> ProtectedContent<'a> {
         Ok(cids)
     }
 
-    async fn read_chunks(&self, record: &StoredItem) -> Result<Vec<Vec<u8>>, ContentError> {
+    pub(crate) async fn read_chunks(
+        &self,
+        record: &StoredItem,
+    ) -> Result<Vec<Vec<u8>>, ContentError> {
         let signer = DevicePublicKey::from_did_key(record.manifest.signer())
             .map_err(|_| ContentError::Binding)?;
         record.manifest.verify(record.manifest.context(), &signer)?;
@@ -528,7 +604,7 @@ fn authenticate(
     Ok(signer)
 }
 
-fn zone(audience: &ItemAudience) -> Zone {
+pub(crate) fn zone(audience: &ItemAudience) -> Zone {
     match audience {
         ItemAudience::RestrictedTown => Zone::RestrictedTown,
         ItemAudience::Castle | ItemAudience::CastleAccounts(_) => Zone::Castle,
@@ -536,7 +612,7 @@ fn zone(audience: &ItemAudience) -> Zone {
     }
 }
 
-fn can_read(
+pub(crate) fn can_read(
     policy: &keytog_core::beta_access::AccessState,
     account: &str,
     device: &str,
@@ -550,7 +626,7 @@ fn can_read(
     }
 }
 
-fn open_record(
+pub(crate) fn open_record(
     record: &StoredItem,
     chunks: &[Vec<u8>],
     device: &LocalDevice<'_>,
