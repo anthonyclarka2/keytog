@@ -160,6 +160,9 @@ pub enum StorageError {
     /// Space STAR, LtHash, HPKE-MAC, or RFC 9421 verification failed.
     #[error(transparent)]
     Star(#[from] keytog_core::star::StarError),
+    /// A publication outbox state-machine transition failed.
+    #[error(transparent)]
+    Publication(#[from] keytog_core::publication::PublicationError),
 }
 
 impl StorageError {

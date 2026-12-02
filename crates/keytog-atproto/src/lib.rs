@@ -21,6 +21,7 @@ pub mod lock;
 pub mod mime;
 pub mod oauth;
 pub mod pds;
+pub mod publication_outbox;
 pub mod s3;
 pub mod space;
 pub mod storage;
@@ -38,8 +39,8 @@ pub use castle_checkpoint::{
     CastleHeadStore, FileCastleHeadStore, MAX_CASTLE_HEAD_LOG_BYTES, StoredCastleHead,
 };
 pub use castle_repo::{
-    CastleKeySource, CastleLoadLimits, CastleObject, CastleRepository, CastleState, CastleUpdate,
-    CheckedCastleState, StoredCitem,
+    CastleGrantAuthorizationEvaluator, CastleKeySource, CastleLoadLimits, CastleObject,
+    CastleRepository, CastleState, CastleUpdate, CheckedCastleState, StoredCitem,
 };
 pub use castle_session::{
     CastleExistingObject, CastleRealObject, CastleSessionExecutor, SessionDelay, SessionOutcome,
@@ -80,6 +81,10 @@ pub use oauth::{
     oauth_login_begin, oauth_login_complete, space_scope,
 };
 pub use pds::{PdsConfig, PdsTimeouts, PublicPdsAdapter, ResponseLimits, extract_atproto_repo_key};
+pub use publication_outbox::{
+    AuthorizationEvaluator, FilePublicationOutbox, MAX_PUBLICATION_OUTBOX_BYTES,
+    MemoryPublicationOutbox, PublicationExecutor, PublicationOutboxStore,
+};
 pub use s3::{
     S3_LEASE_FORMAT_VERSION, S3_LEASE_MAX_SKEW, S3_LEASE_TTL, S3Clock, S3LeasePolicy, S3Limits,
     S3ReplicaAdapter, S3ReplicaConfig, S3Timeouts,

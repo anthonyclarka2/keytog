@@ -78,6 +78,10 @@ three beta phase plans define the active roadmap:
   container arithmetic, or error constructors.
 - **Upstream defects found in dependencies (not filed):** read
   `plans/UPSTREAM-ISSUES.md` before reporting or working around one.
+- **External comparison (`pfrazee/nbd`, reviewed 2026-12-02):** read
+  `plans/RESEARCH-pfrazee-nbd.md` for the comparison against `pfrazee/nbd`
+  (pinned at `1427b4b`), what was adapted (`SM-49`), and the evolution tracking
+  checklist.
 
 ## Status
 
@@ -221,6 +225,16 @@ three beta phase plans define the active roadmap:
   `dev.keytog.*` namespace remains a hard-blocked placeholder: writes require
   `--allow-placeholder-namespace` at `vault init`, warn on every write, and
   release tags stay blocked while the constant is compiled in.
+- Durable P1–P8 publication outbox (`SM-49`, 2026-12-02, adapted from
+  `pfrazee/nbd` — see `plans/RESEARCH-pfrazee-nbd.md`): `keytog-core::publication`
+  provides the pure P1–P8 state machine (`PublicationRecord`,
+  `PreparedPublication`, `EvidenceItem`, `AuthorizationSnapshot`) with
+  invariant and monotonic-successor checks; `keytog-atproto::publication_outbox`
+  provides `PublicationOutboxStore` (`MemoryPublicationOutbox`,
+  `FilePublicationOutbox` over `FileLock` + `append_log`) and
+  `PublicationExecutor`; `CastleRepository::prepare_grant_publication` and
+  `CastleGrantAuthorizationEvaluator` wire Castle mousehole grants through the
+  outbox.
 - Phase 5 transfer publication (#51): backup, restore, and sync pin the
   destination revision before preflight and use it for the guarded record
   batch. Generic transfers require an atomic conditional batch. Memory,
