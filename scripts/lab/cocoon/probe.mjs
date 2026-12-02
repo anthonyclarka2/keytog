@@ -4,7 +4,7 @@ import { readCar, verifyRepo } from 'npm:@atproto/repo@0.11.8';
 import { CID } from 'npm:multiformats@13.4.2/cid';
 import { sha256 } from 'npm:multiformats@13.4.2/hashes/sha2';
 import * as raw from 'npm:multiformats@13.4.2/codecs/raw';
-import { authorize, rejectUnresolvableScope } from './oauth.mjs';
+import { authorize, authorizeWithGrant, rejectUnresolvableScope } from './oauth.mjs';
 
 const pds = 'https://cocoon.keytog.test';
 const plc = 'https://plc.keytog.test';
@@ -48,16 +48,50 @@ async function rejects(responsePromise, status, error) {
   if (error) assert.equal((await response.json()).error, error);
 }
 
-const { did } = await json('com.atproto.server.createAccount', {
-  json: { handle, email: 'public@example.invalid', password },
-});
-assert.match(did, /^did:plc:[a-z2-7]{24}$/);
-const { did: sessionDid, accessJwt: token } = await json(
-  'com.atproto.server.createSession',
-  { json: { identifier: handle, password } },
-);
-assert.equal(sessionDid, did);
-assert.ok(typeof token === 'string' && token.length > 0);
+const seedOnly = Deno.args.includes('--seed-lexicons');
+let did, token, sessionDid;
+if (seedOnly) {
+  ({ did } = await json('com.atproto.server.createAccount', {
+    json: { handle, email: 'public@example.invalid', password },
+  }));
+  assert.match(did, /^did:plc:[a-z2-7]{24}$/);
+  ({ did: sessionDid, accessJwt: token } = await json(
+    'com.atproto.server.createSession',
+    { json: { identifier: handle, password } },
+  ));
+  assert.equal(sessionDid, did);
+  assert.ok(typeof token === 'string' && token.length > 0);
+  const schemaCollection = 'com.atproto.lexicon.schema';
+  let seeded = 0;
+  for await (const entry of Deno.readDir('/keytog-lexicons')) {
+    if (entry.isFile && /^[a-z][a-z_]+\.json$/.test(entry.name)) {
+      const lexicon = JSON.parse(await Deno.readTextFile(`/keytog-lexicons/${entry.name}`));
+      await json('com.atproto.repo.putRecord', {
+        token,
+        json: {
+          repo: did,
+          collection: schemaCollection,
+          rkey: lexicon.id,
+          record: { ...lexicon, $type: schemaCollection },
+          validate: false,
+        },
+      });
+      seeded++;
+    }
+  }
+  await Deno.writeTextFile('/fixture/lexicon.did', `${did}\n`, { mode: 0o644 });
+  await Deno.writeTextFile('/fixture/lexicon.creds.json', JSON.stringify({ did, handle, password, token }), { mode: 0o600 });
+  console.log(`PASS Cocoon lexicon authority ${did} seeded ${seeded} schema records`);
+  Deno.exit(0);
+}
+
+const seededCreds = JSON.parse(await Deno.readTextFile('/fixture/lexicon.creds.json'));
+did = seededCreds.did;
+token = seededCreds.token;
+const ownerPassword = seededCreds.password;
+const health = await xrpc('_health');
+const healthBody = await health.json().catch(() => ({}));
+console.log(`OBSERVED Cocoon /xrpc/_health HTTP ${health.status} ${JSON.stringify(healthBody)}`);
 const doc = await (await ok(request(plc, `/${did}`), 'PLC DID document')).json();
 assert.equal(doc.id, did);
 assert.ok(doc.alsoKnownAs.includes(`at://${handle}`));
@@ -104,8 +138,7 @@ assert.equal(car.headers.get('content-type'), 'application/vnd.ipld.car');
 const { roots, blocks } = await readCar(new Uint8Array(await car.arrayBuffer()));
 assert.deepEqual(roots.map(String), [commit]);
 const verified = await verifyRepo(blocks, roots[0], did, `did:key:${signingKey}`);
-assert.equal(verified.creates.length, 1);
-assert.equal(verified.creates[0].cid.toString(), after);
+assert.ok(verified.creates.some((entry) => entry.cid.toString() === after));
 console.log('PASS CAR root, commit signature and MST record inclusion verified with @atproto/repo');
 
 async function deleteRecord(target, cid) {
@@ -225,8 +258,18 @@ const starBytes = new Uint8Array(await star.arrayBuffer());
 assert.deepEqual(starBytes.subarray(0, 4), Uint8Array.of(0x2a, 0x6c, 0x01, 0x00));
 console.log('PASS owner STAR export media type and stream signature, anonymous export denied');
 
-await rejectUnresolvableScope(pds, handle, `atproto space:${spaceType}?authority=*&action=read`);
-console.log('PASS Cocoon rejects a concrete Space OAuth scope when its declaration is unavailable');
+await rejectUnresolvableScope(pds, handle, 'atproto space:dev.keytog.unregisteredSpace?authority=*&action=read');
+console.log('PASS Cocoon rejects an unregistered Space OAuth scope');
+
+const concreteScope = `atproto space:${spaceType}?authority=${did}&skey=*&action=read`;
+const concreteAuth = await authorizeWithGrant(pds, { did, handle, password: ownerPassword }, concreteScope);
+console.log('PASS Cocoon resolved private DNS lexicon delegation and issued concrete Space OAuth scope');
+
+const keepType = 'dev.keytog.keepSpace';
+const keepScope = `atproto space:${keepType}?authority=${did}&skey=self&action=read`;
+const keepAuth = await authorizeWithGrant(pds, { did, handle, password: ownerPassword }, keepScope);
+assert.ok(keepAuth.grant.scope.includes(`space:${keepType}`), `keepSpace scope missing: ${keepAuth.grant.scope}`);
+console.log(`PASS Cocoon issued concrete dev.keytog.keepSpace OAuth scope (${keepAuth.grant.scope})`);
 
 async function createActor(role) {
   const actorHandle = `${role}.cocoon.keytog.test`;
@@ -238,7 +281,7 @@ async function createActor(role) {
 }
 
 const scope = `atproto space:*?authority=${did}&skey=*&action=read`;
-const ownerOAuth = await authorize(pds, { did, handle, password }, scope);
+const ownerOAuth = await authorize(pds, { did, handle, password: ownerPassword }, scope);
 const member = await createActor('member');
 const outsider = await createActor('outsider');
 await json('com.atproto.memberspace.putMembers', {
@@ -275,3 +318,29 @@ const oauthExport = await ok(ownerOAuth(oauthStar), 'OAuth owner STAR export');
 assert.equal(oauthExport.headers.get('content-type'), 'application/vnd.dasl.star');
 assert.deepEqual(new Uint8Array(await oauthExport.arrayBuffer()), starBytes);
 console.log('PASS owner OAuth STAR bytes match the independent password-session export');
+
+const hasKeytogStar = await Deno.stat('/keytog-star').then(() => true, () => false);
+if (hasKeytogStar) {
+  const starDir = '/tmp/star';
+  await Deno.mkdir(`${starDir}/owner`, { recursive: true, mode: 0o700 });
+  await Deno.writeTextFile(`${starDir}/owner/did`, `${did}\n`, { mode: 0o600 });
+  await Deno.writeTextFile(`${starDir}/owner/dpop-key`, `${concreteAuth.dpopBase64}\n`, { mode: 0o600 });
+  await Deno.writeTextFile(`${starDir}/owner/access-token`, `${concreteAuth.grant.access_token}\n`, { mode: 0o600 });
+  await Deno.writeTextFile(`${starDir}/owner/refresh-token`, `${concreteAuth.grant.refresh_token ?? ''}\n`, { mode: 0o600 });
+  await Deno.writeTextFile(`${starDir}/space-ref`, `${space}\n`, { mode: 0o600 });
+  await Deno.writeTextFile(`${starDir}/record-key`, `private\n`, { mode: 0o600 });
+  const verifier = new Deno.Command('/keytog-star', {
+    args: ['--ignored', '--exact', 'live_space_star', '--nocapture'],
+    env: {
+      KEYTOG_SPACE_STAR_FIXTURE: starDir,
+      KEYTOG_SPACE_STAR_PDS_URL: pds,
+      KEYTOG_SPACE_STAR_PLC_URL: plc,
+      KEYTOG_SPACE_STAR_CLIENT_ID: concreteAuth.clientId,
+      KEYTOG_SPACE_STAR_CA_FILE: '/ca.crt',
+    },
+    stdout: 'inherit',
+    stderr: 'inherit',
+  });
+  const starStatus = await verifier.spawn().status;
+  console.log(`OBSERVED Keytog live_space_star against Cocoon exit=${starStatus.code} space=${space}`);
+}

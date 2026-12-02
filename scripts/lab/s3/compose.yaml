@@ -1,0 +1,60 @@
+services:
+  rustfs:
+    image: ghcr.io/rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+    networks: [lab]
+    environment:
+      RUSTFS_ADDRESS: ':9000'
+      RUSTFS_CONSOLE_ENABLE: 'false'
+      RUSTFS_ACCESS_KEY: ${KEYTOG_S3_ACCESS_KEY:-}
+      RUSTFS_SECRET_KEY: ${KEYTOG_S3_SECRET_KEY:-}
+    volumes:
+      - rustfs-data:/data
+    command: [/data]
+    healthcheck:
+      test: [CMD-SHELL, "nc -z 127.0.0.1 9000 || exit 1"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+  gateway:
+    image: caddy@sha256:6aeddd44c3078b0f9a35206472a11420648a79c184603ef95957d0a20044cb2b
+    networks:
+      lab:
+        aliases: [s3.keytog.test]
+    depends_on:
+      rustfs:
+        condition: service_healthy
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-private:/data
+    healthcheck:
+      test: [CMD, test, -s, /data/caddy/pki/authorities/local/root.crt]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+  probe:
+    image: denoland/deno@sha256:2a5f4be5807036c982cf594ed9e1b3b6a8f8b310fb70e905d127c25a68ed97c5
+    profiles: [probe]
+    networks: [lab]
+    user: "${KEYTOG_S3_UID_GID:-0:0}"
+    entrypoint:
+      - deno
+      - run
+      - --cached-only
+      - --allow-net=s3.keytog.test:443
+      - --allow-read=/fixture,/keytog-s3
+      - --allow-run=/keytog-s3
+      - --cert=/fixture/ca.crt
+      - /scripts/run.mjs
+    volumes:
+      - ./run.mjs:/scripts/run.mjs:ro
+      - ${KEYTOG_S3_FIXTURE:?}:/fixture:ro
+      - ${KEYTOG_LAB_S3_TEST:-/dev/null}:/keytog-s3:ro
+networks:
+  lab:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${KEYTOG_S3_SUBNET:-172.30.246.0/24}
+volumes:
+  caddy-private: {}
+  rustfs-data: {}

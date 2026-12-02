@@ -42,17 +42,27 @@ async fn live_space_star() -> Result<(), Box<dyn Error>> {
         .as_slice()
         .try_into()
         .map_err(|_| "wrong ES256 key length")?;
+    let pds = std::env::var("KEYTOG_SPACE_STAR_PDS_URL").unwrap_or_else(|_| PDS.to_owned());
+    let issuer = std::env::var("KEYTOG_SPACE_STAR_ISSUER").unwrap_or_else(|_| pds.clone());
+    let plc = std::env::var("KEYTOG_SPACE_STAR_PLC_URL").unwrap_or_else(|_| PLC.to_owned());
+    let client_id =
+        std::env::var("KEYTOG_SPACE_STAR_CLIENT_ID").unwrap_or_else(|_| CLIENT.to_owned());
+    let ca_file = std::env::var_os("KEYTOG_SPACE_STAR_CA_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/ca/root.crt"));
+    let collection = std::env::var("KEYTOG_SPACE_STAR_COLLECTION")
+        .unwrap_or_else(|_| "dev.keytog.citem".to_owned());
     let auth = PdsAuth::OAuthDpop {
-        issuer: PDS.into(),
-        client_id: CLIENT.into(),
-        token_endpoint: format!("{PDS}/oauth/token"),
+        issuer,
+        client_id,
+        token_endpoint: format!("{pds}/oauth/token"),
         dpop_key: DpopKey::from_seed(seed)?,
         initial_access_token: read_secret(&owner.join("access-token"))?,
         initial_refresh_token: read_secret(&owner.join("refresh-token"))?,
         as_nonce: None,
         pds_nonce: None,
     };
-    let ca = CaTrust::from_pem(&std::fs::read("/ca/root.crt")?)?;
+    let ca = CaTrust::from_pem(&std::fs::read(&ca_file)?)?;
     let client = ca
         .apply(reqwest::Client::builder())
         .redirect(reqwest::redirect::Policy::none())
@@ -60,7 +70,7 @@ async fn live_space_star() -> Result<(), Box<dyn Error>> {
         .timeout(Duration::from_secs(10))
         .build()?;
     let doc: Value = client
-        .get(format!("{PLC}/{did}"))
+        .get(format!("{plc}/{did}"))
         .send()
         .await?
         .error_for_status()?
@@ -71,8 +81,8 @@ async fn live_space_star() -> Result<(), Box<dyn Error>> {
     let limits = ResponseLimits::new(1024 * 1024, 1024 * 1024, 1024 * 1024)?;
     let adapter = SpacePdsAdapter::connect(
         SpaceConfig::new(
-            PDS,
-            PDS,
+            &pds,
+            &pds,
             did,
             space,
             auth,
@@ -89,7 +99,7 @@ async fn live_space_star() -> Result<(), Box<dyn Error>> {
         archive
             .records
             .iter()
-            .any(|record| { record.collection == "dev.keytog.citem" && record.rkey == rkey }),
+            .any(|record| { record.collection == collection && record.rkey == rkey }),
         "fixture record must appear in the verified STAR"
     );
     let mut corrupt = bytes;

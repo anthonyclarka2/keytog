@@ -43,12 +43,24 @@ services:
       interval: 2s
       timeout: 2s
       retries: 30
+  dns:
+    image: coredns/coredns@sha256:7efd3c635b03efd68c4e8398fc45f0d993d0e9ab016f72c1cefb0fd6d01aa286
+    networks:
+      lab:
+        ipv4_address: ${KEYTOG_COCOON_DNS_IP:-172.30.247.53}
+    command: [-conf, /etc/coredns/Corefile]
+    volumes:
+      - ./Corefile:/etc/coredns/Corefile:ro
+      - ${KEYTOG_COCOON_FIXTURE:?}/dns:/dns:ro
   cocoon:
     image: keytog-cocoon:ec9eb1809820
     networks: [lab]
+    dns: ["${KEYTOG_COCOON_DNS_IP:-172.30.247.53}"]
     depends_on:
       plc:
         condition: service_healthy
+      dns:
+        condition: service_started
     environment:
       COCOON_ADDR: ':8080'
       COCOON_DID: did:web:cocoon.keytog.test
@@ -83,8 +95,11 @@ services:
     image: keytog-cocoon-probe:local
     profiles: [probe]
     networks: [lab]
+    dns: ["${KEYTOG_COCOON_DNS_IP:-172.30.247.53}"]
     volumes:
       - ${KEYTOG_COCOON_FIXTURE:?}/ca.crt:/ca.crt:ro
+      - ${KEYTOG_COCOON_FIXTURE:?}:/fixture
+      - ../../../lexicons/dev/keytog:/keytog-lexicons:ro
 networks:
   lab:
     internal: true

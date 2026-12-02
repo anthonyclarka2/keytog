@@ -1,0 +1,7 @@
+.:53 {
+  hosts /dns/lab.hosts {
+    fallthrough
+  }
+}
+
+import /dns/lexicon.server

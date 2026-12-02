@@ -51,10 +51,12 @@ if [[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainer
 fi
 
 trap cleanup EXIT
+mkdir -p "$KEYTOG_COCOON_FIXTURE/dns"
+chmod 755 "$KEYTOG_COCOON_FIXTURE" "$KEYTOG_COCOON_FIXTURE/dns"
 openssl rand -hex 32 >"$KEYTOG_COCOON_FIXTURE/session"
 openssl rand -hex 32 >"$KEYTOG_COCOON_FIXTURE/admin"
-touch "$KEYTOG_COCOON_FIXTURE/ca.crt"
-chmod 644 "$KEYTOG_COCOON_FIXTURE/ca.crt"
+touch "$KEYTOG_COCOON_FIXTURE/ca.crt" "$KEYTOG_COCOON_FIXTURE/dns/lab.hosts" "$KEYTOG_COCOON_FIXTURE/dns/lexicon.server"
+chmod 644 "$KEYTOG_COCOON_FIXTURE/ca.crt" "$KEYTOG_COCOON_FIXTURE/dns/lab.hosts" "$KEYTOG_COCOON_FIXTURE/dns/lexicon.server"
 
 compose --profile probe config --format json | jq -e '
     .networks.lab.internal == true
@@ -65,7 +67,47 @@ compose up --detach --wait --wait-timeout 120 --pull never --no-build
 docker network inspect "${project}_lab" |
     jq -e 'length == 1 and .[0].Internal == true' >/dev/null ||
     die 'Cocoon lab bridge is not internal.'
+
+service_ip() {
+    local cid
+    cid=$(compose ps -q "$1")
+    docker inspect -f "{{with index .NetworkSettings.Networks \"${project}_lab\"}}{{.IPAddress}}{{end}}" "$cid"
+}
+
+gateway_ip=$(service_ip gateway)
+plc_ip=$(service_ip plc)
+cocoon_ip=$(service_ip cocoon)
+postgres_ip=$(service_ip postgres)
+cat >"$KEYTOG_COCOON_FIXTURE/dns/lab.hosts" <<HOSTS
+$gateway_ip cocoon.keytog.test public.cocoon.keytog.test plc.keytog.test
+$plc_ip plc
+$cocoon_ip cocoon
+$postgres_ip postgres
+HOSTS
+chmod 644 "$KEYTOG_COCOON_FIXTURE/dns/lab.hosts"
+compose restart dns >/dev/null
 compose exec -T gateway cat /data/caddy/pki/authorities/local/root.crt >"$KEYTOG_COCOON_FIXTURE/ca.crt"
 
 printf 'Cocoon source %s; image %s\n' "$revision" "$(docker image inspect --format '{{.Id}}' "$image")"
-compose run --rm --no-deps -T --pull never probe
+compose run --rm --no-deps -T --pull never probe --seed-lexicons
+lexicon_did=$(<"$KEYTOG_COCOON_FIXTURE/lexicon.did")
+[[ $lexicon_did =~ ^did:plc:[a-z2-7]{24}$ ]] || die "Invalid Cocoon lexicon authority DID: $lexicon_did"
+cat >"$KEYTOG_COCOON_FIXTURE/dns/lexicon.server" <<DNS
+keytog.dev:53 {
+  template IN TXT keytog.dev {
+    match ^_lexicon[.]keytog[.]dev[.]$
+    answer "{{ .Name }} 60 IN TXT \"did=$lexicon_did\""
+  }
+}
+DNS
+chmod 644 "$KEYTOG_COCOON_FIXTURE/dns/lexicon.server"
+compose restart dns >/dev/null
+
+star_mount=()
+if [[ -n ${KEYTOG_LAB_STAR_TEST:-} ]]; then
+    [[ -f $KEYTOG_LAB_STAR_TEST && -x $KEYTOG_LAB_STAR_TEST ]] ||
+        die 'KEYTOG_LAB_STAR_TEST must be an executable Linux test binary.'
+    star_bin=$(realpath -- "$KEYTOG_LAB_STAR_TEST")
+    star_mount=(--volume "$star_bin:/keytog-star:ro")
+fi
+compose run --rm --no-deps -T --pull never "${star_mount[@]}" probe
