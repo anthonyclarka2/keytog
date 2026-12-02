@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::storage::{RecordWrite, StorageAdapter, StorageError};
+use crate::storage::{Placement, RecordWrite, StorageAdapter, StorageError};
 
 use super::{AccessSnapshot, AccessStore, AccessStoreError, COLLECTION, RKEY, encode};
 
@@ -576,16 +576,7 @@ impl<'a> ProtectedContent<'a> {
     async fn stage(&self, chunks: &[Vec<u8>]) -> Result<Vec<String>, ContentError> {
         let mut cids = Vec::with_capacity(chunks.len());
         for chunk in chunks {
-            let expected = atproto_dasl::compute_raw_cid(chunk).to_string();
-            let uploaded = self.replica.upload_blob(chunk, BLOB_MIME).await?;
-            if uploaded.cid != expected
-                || uploaded.size != chunk.len() as u64
-                || uploaded.mime_type != BLOB_MIME
-                || self.replica.get_blob(&expected).await? != *chunk
-            {
-                return Err(ContentError::Binding);
-            }
-            cids.push(expected);
+            cids.push(stage_ciphertext_blob(self.replica, chunk).await?);
         }
         Ok(cids)
     }
@@ -618,6 +609,42 @@ fn authenticate(
         return Err(ContentError::Denied);
     }
     Ok(signer)
+}
+
+pub(crate) async fn stage_ciphertext_blob(
+    replica: &dyn StorageAdapter,
+    chunk: &[u8],
+) -> Result<String, ContentError> {
+    let expected = atproto_dasl::compute_raw_cid(chunk).to_string();
+    let uploaded = replica.upload_blob(chunk, BLOB_MIME).await?;
+    if uploaded.cid != expected
+        || uploaded.size != chunk.len() as u64
+        || uploaded.mime_type != BLOB_MIME
+    {
+        return Err(ContentError::Binding);
+    }
+    if matches!(replica.placement(), Placement::Public | Placement::Space) {
+        let anchor = serde_json::json!({
+            "$type": "dev.keytog.citem",
+            "blob": {
+                "$type": "blob",
+                "ref": { "$link": expected },
+                "mimeType": BLOB_MIME,
+                "size": chunk.len(),
+            }
+        });
+        match replica
+            .create_record("dev.keytog.citem", &expected, &anchor)
+            .await
+        {
+            Ok(_) | Err(StorageError::AlreadyExists) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if replica.get_blob(&expected).await? != *chunk {
+        return Err(ContentError::Binding);
+    }
+    Ok(expected)
 }
 
 pub(crate) fn zone(audience: &ItemAudience) -> Zone {

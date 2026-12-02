@@ -48,8 +48,11 @@ PR #177 also delivers `beta_restore` (alpha-vault detection and current-referenc
 (`beta_transport`, `beta_content_https`), the shared Rust application boundary
 (`crates/keytog-app`), the loopback HTTP/JSON + metadata-only SSE TCP API
 (`crates/keytog-api`), the checked-in `tests/fixtures/beta-access/` parity fixture,
-and the 10-case `plans/ACCESS-RED-TEAM.md` acceptance suite. Live PDS qualification
-(`#183`) and UI implementation (`#184`) cut after PR #177 merges.
+the 10-case `plans/ACCESS-RED-TEAM.md` acceptance suite (`crates/keytog-app/tests/red_team.rs`),
+and the live `sulaco` Milestone 2 PDS matrix (`crates/keytog-app/tests/live_beta_lab.rs` via
+`scripts/lab/network test-beta`, passing all 10 red-team scenarios, source-loss PDS restore,
+and zero-plaintext canary scan on 2026-12-02). Live PDS qualification
+(`#183` Milestone 1 & 2 complete; `#182` Cocoon `at:space/` tracked upstream) and UI implementation (`#184`) follow.
 
 ## Context pointers
 

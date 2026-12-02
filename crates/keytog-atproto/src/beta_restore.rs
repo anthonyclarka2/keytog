@@ -8,7 +8,9 @@ use keytog_core::beta_item::{ItemAudience, ItemContext, ProtectedItem};
 use keytog_core::container::ObjectId;
 use serde::{Deserialize, Serialize};
 
-use crate::beta_access_store::content::{ContentError, LocalDevice, ProtectedContent, open_record};
+use crate::beta_access_store::content::{
+    ContentError, LocalDevice, ProtectedContent, open_record, stage_ciphertext_blob,
+};
 use crate::beta_access_store::{
     AccessStore, AccessStoreError, COLLECTION as AUTHORITY_COLLECTION, RKEY as AUTHORITY_RKEY,
     validate_private_root,
@@ -24,7 +26,6 @@ const ALPHA_HEADS: [&str; 3] = [
 const RECOVERY_COLLECTION: &str = "dev.keytog.betaRecoveryState";
 const RECOVERY_RKEY: &str = "self";
 const PROTECTED_ITEM_COLLECTION: &str = "dev.keytog.betaProtectedItem";
-const BLOB_MIME: &str = "application/octet-stream";
 
 /// Independently preserved reference for same-vault in-place beta restore.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,12 +137,8 @@ pub async fn restore_beta_in_place(
     for item in &stored_items {
         let chunks = content.read_chunks(item).await?;
         for (chunk, expected_cid) in chunks.iter().zip(item.blobs.iter()) {
-            let computed = atproto_dasl::compute_raw_cid(chunk).to_string();
-            if &computed != expected_cid {
-                return Err(ContentError::Binding);
-            }
-            let uploaded = dest_replica.upload_blob(chunk, BLOB_MIME).await?;
-            if uploaded.cid != *expected_cid || uploaded.size != chunk.len() as u64 {
+            let staged_cid = stage_ciphertext_blob(dest_replica, chunk).await?;
+            if &staged_cid != expected_cid {
                 return Err(ContentError::Binding);
             }
         }
