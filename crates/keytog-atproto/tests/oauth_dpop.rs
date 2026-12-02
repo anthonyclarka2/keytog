@@ -29,7 +29,7 @@ const REDIRECT: &str = "http://127.0.0.1:9999/callback";
 const CODE: &str = "authorization-code";
 const GET_SPACE: &str = "com.atproto.space.getSpace";
 const CREATE_RECORD: &str = "com.atproto.space.createRecord";
-const SPACE_REF: &str = "at://did:plc:abcdefghijklmnopqrstuvwx/space/dev.keytog.castleSpace/self";
+const SPACE_REF: &str = "at:space/did:plc:abcdefghijklmnopqrstuvwx/dev.keytog.castleSpace/self";
 
 fn limits() -> ResponseLimits {
     ResponseLimits::new(64 * 1024, 64 * 1024, 64 * 1024).expect("limits")
@@ -768,7 +768,7 @@ async fn space_credentials_with_the_wrong_issuer_or_subject_are_rejected() {
     mount_credential_exchange(
         &server,
         DID,
-        "at://did:plc:other/space/dev.keytog.castleSpace/self",
+        "at:space/did:plc:other/dev.keytog.castleSpace/self",
     )
     .await;
     assert!(matches!(

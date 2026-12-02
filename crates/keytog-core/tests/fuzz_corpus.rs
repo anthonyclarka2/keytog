@@ -27,7 +27,7 @@ use zeroize::Zeroizing;
 const REPOSITORY_DID: &str = "did:plc:abcdefghijklmnopqrstuvwx";
 const REPO_DID_KEY: &str = "did:key:zDnaerDaTF5BXEavCrfRZEk316dpbLsfPDZ3WJ5hRTPFU2169";
 const STAR_REPO: &str = "did:plc:alice00000000000000000";
-const STAR_SPACE: &str = "at://did:web:forum.example/space/com.example.forum/general";
+const STAR_SPACE: &str = "at:space/did:web:forum.example/com.example.forum/general";
 const STAR_SECRET: [u8; 32] = [0x11; 32];
 const EXPECTED_RECORD_URI: &str =
     "at://did:plc:alice00000000000000000/dev.keytog.citem/aaaaaaaaaaaaaaaaaaaaaaaaaa";

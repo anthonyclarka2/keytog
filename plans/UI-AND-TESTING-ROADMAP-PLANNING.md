@@ -155,9 +155,12 @@ accessible names. Document the three clients' equivalent workflows.
 1. **Complete.** The [alpha inventory](archive/README.md) records phases 0–6
    and assigns remaining live drills and open issues to beta. The
    [alpha roadmap](archive/ROADMAP.md) and its supporting plans are archived.
-2. After the creator resolves the access questions, write one phase plan per
-   stream with milestones, acceptance cases, dependencies and issue owners.
-   Update the roadmap index and record settled behavior in the context.
+2. **Settled (2026-12-02).** Access, transport, capability, and UI architecture
+   decisions are recorded in [CONTEXT.md](../CONTEXT.md) and materialized in
+   [PHASE-BETA-ENCRYPTION.md](PHASE-BETA-ENCRYPTION.md) (#176),
+   [PHASE-BETA-TESTING.md](PHASE-BETA-TESTING.md) (#183), and
+   [PHASE-BETA-UI.md](PHASE-BETA-UI.md) (#184). Land #110 and #101 on `dev`
+   ahead of the #176 / PR #177 merge.
 3. Develop the encryption stream in a task worktree off current `dev`. Before
    its merge, lab work can prepare fixtures and UI work can validate sketches.
    Defer integration branches and client implementations until the shared

@@ -20,6 +20,7 @@ pub mod keep;
 pub mod keys;
 mod nonce;
 mod p256;
+pub mod publication;
 pub mod shamir;
 pub mod star;
 pub mod town;

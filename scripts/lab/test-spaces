@@ -12,7 +12,7 @@ case "${1:-}" in
         grep -Fq 'protected OAuth access token file' "$fixture/stderr"
         expect_exit 2 space members --zone keep
         expect_exit 1 space delete --zone castle \
-            --space-ref 'at://did:plc:abcdefghijklmnopqrstuvwx/space/dev.keytog.castleSpace/lab'
+            --space-ref 'at:space/did:plc:abcdefghijklmnopqrstuvwx/dev.keytog.castleSpace/lab'
         printf 'Space CLI zone, credential-file and deletion guards passed.\n'
         exit 0
         ;;
@@ -33,7 +33,8 @@ authority=${KEYTOG_SPACE_AUTHORITY:-$KEYTOG_SPACE_PDS_URL}
    $issuer =~ ^$origin$ &&
    $authority =~ ^$origin$ &&
    $KEYTOG_SPACE_TOKEN_ENDPOINT == "$issuer/oauth/token" &&
-   $KEYTOG_SPACE_CLIENT_ID =~ ^$origin/[a-zA-Z0-9_./-]+$ ]] ||
+   ( $KEYTOG_SPACE_CLIENT_ID =~ ^$origin/[a-zA-Z0-9_./-]+$ ||
+     $KEYTOG_SPACE_CLIENT_ID == https://keytog.atmosbox.internal/oauth-client-metadata.json ) ]] ||
     fail 'Live Space URLs must be on the private lab domain.'
 did='^did:plc:[a-z2-7]{24}$'
 [[ $KEYTOG_SPACE_OWNER_DID =~ $did && $KEYTOG_SPACE_MEMBER_DID =~ $did &&
@@ -62,8 +63,8 @@ space() {
 }
 
 key="lab-$(basename "$fixture" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')"
-castle="at://$KEYTOG_SPACE_OWNER_DID/space/dev.keytog.castleSpace/$key"
-keep="at://$KEYTOG_SPACE_OWNER_DID/space/dev.keytog.keepSpace/self"
+castle="at:space/$KEYTOG_SPACE_OWNER_DID/dev.keytog.castleSpace/$key"
+keep="at:space/$KEYTOG_SPACE_OWNER_DID/dev.keytog.keepSpace/self"
 for zone in castle keep; do
     case "$zone" in
         castle) ref=$castle; kind=dev.keytog.castleSpace; skey=$key ;;

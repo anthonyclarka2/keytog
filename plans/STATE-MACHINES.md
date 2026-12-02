@@ -1,7 +1,7 @@
 # State Machines: Registry and Enforcement Status
 
 **Created:** 2026-11-07
-**Updated:** 2026-11-26
+**Updated:** 2026-12-02
 **Source review:** `plans/archive/REVIEW-2026-11-07-STATE-MACHINES.md`
 **Scope:** Cross-call state in `keytog-core`, `keytog-atproto`, the local
 journals/checkpoints, and the planned Castle lifecycle.
@@ -97,6 +97,7 @@ rows make each explicit.
 | ID | Machine / code seam | State tuple | Legal transitions / enforcement | Status |
 | --- | --- | --- | --- | --- |
 | SM-48 | Replica sync publication (`sync_replica`) | (trusted source view, expected destination revision, per-record continuity, staged dependencies and related pointers) | Validate identity and pin a destination with atomic conditional batch support → reject divergence, revision drift, unsafe placement or terminal Keep → stage blob dependencies → commit records and pointers at the original revision through one CAS boundary → reconcile ambiguous acknowledgement by exact readback. | **Partially encoded 2026-11-23.** Pins the destination revision before planning and uses it for atomic publication (#51), captures source records, verified zone heads, and checked blobs under the source revision before staging (#55), copies missing blobs/records, refuses conflicting non-singleton rewrites, requires a newer source zone head for citem/kitem rewrites, and rejects terminal Keep destinations. Response-loss reconciliation and full per-type continuity proof remain open. |
+| SM-49 | Durable P1–P8 publication outbox (`keytog-core::publication`, `keytog-atproto::publication_outbox`, `castle_repo.rs`) | `(PreparedPublication, PublicationState, published_evidence, ExposureStatus, submission_attempts, forward_attempts, ever_acknowledged, stop_reason, facts)` | P1 `prepare` saves immutable payload/evidence/authorization snapshot (`Prepared`); P2 `upload_evidence` stages exact evidence bytes idempotently without mutation; P3 `begin_submit` / P5 `begin_retry` require `all_evidence_published` and fresh `Ready` authorization, then durably persist `OutcomeUnknown` (`ExposureStatus::Uncertain`) **before** `create_record`; P4 `reconcile` moves `OutcomeUnknown` to `Acknowledged` only on matching CID/DRISL ack or readback, or `Stopped(IntegrityMismatch)` on mismatch; P6 `begin_forward` requires `Acknowledged` + `Ready`; P7 `stop` enters terminal `Stopped` while preserving `ExposureStatus`, `ever_acknowledged`, and prior `facts`; P8 `record_late_result` appends late acks/uncertainties in `Stopped` without resuming. `FilePublicationOutbox` uses `FileLock` + `append_log` torn-tail repair and enforces `check_monotonic_successor` on every save and replay. | **Encoded 2026-12-02.** `keytog-core/tests/publication.rs` (transition matrix, bypass probes, tampered-JSON/non-monotonic rejection, `proptest` stateful sequences) and `keytog-atproto/tests/publication_outbox.rs` (drop-ack/fail-before-write crash recovery, integrity mismatch, partial P2 resume, P6/P8 rules, `FileLock`/symlink/torn-tail/read-only, and Castle grant + revocation P7 end-to-end). |
 
 ## Encoded reference machines
 

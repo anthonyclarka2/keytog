@@ -375,7 +375,8 @@ pub(crate) fn select_storage(
             storage: StoragePlacement::Public,
             fallback_reason: Some(format!(
                 "unsupported Spaces host ({}); fell back to public storage",
-                space_unsupported_reason(pds_url).unwrap_or("host is not in the documented set")
+                space_unsupported_reason(pds_url)
+                    .unwrap_or("host does not satisfy Spaces origin policy")
             )),
             confidentiality_caveat: false,
         }),
@@ -413,7 +414,7 @@ fn stale_matrix_error(compat: SpaceCompat, context: &str) -> CliError {
 fn unsupported_host_error(pds_url: &str, context: &str) -> CliError {
     CliError::config(format!(
         "Spaces are not supported for this PDS ({}); refusing {context}. Pass --storage public to initialize public storage",
-        space_unsupported_reason(pds_url).unwrap_or("host is not in the documented set")
+        space_unsupported_reason(pds_url).unwrap_or("host does not satisfy Spaces origin policy")
     ))
 }
 
@@ -641,8 +642,8 @@ mod tests {
     #[test]
     fn stale_error_names_the_verification_date() {
         let error = select_storage(None, Some(DID), SUPPORTED, stale()).expect_err("stale");
-        assert!(error.message().contains("9ded2074"));
-        assert!(error.message().contains("2026-11-26"));
+        assert!(error.message().contains("fe4a2fe4"));
+        assert!(error.message().contains("2026-12-02"));
         assert!(error.message().contains("30 days"));
     }
 }

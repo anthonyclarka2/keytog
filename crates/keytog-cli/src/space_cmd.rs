@@ -280,15 +280,12 @@ struct ParsedSpaceRef<'a> {
 
 fn parse_space_ref(value: &str) -> Result<ParsedSpaceRef<'_>, CliError> {
     let path = value
-        .strip_prefix("at://")
+        .strip_prefix("at:space/")
         .ok_or_else(|| CliError::config("invalid space reference"))?;
     let mut parts = path.split('/');
     let did = parts
         .next()
         .filter(|part| !part.is_empty())
-        .ok_or_else(|| CliError::config("invalid space reference"))?;
-    let kind = parts
-        .next()
         .ok_or_else(|| CliError::config("invalid space reference"))?;
     let space_type = parts
         .next()
@@ -296,7 +293,7 @@ fn parse_space_ref(value: &str) -> Result<ParsedSpaceRef<'_>, CliError> {
     let skey = parts
         .next()
         .ok_or_else(|| CliError::config("invalid space reference"))?;
-    if kind != "space" || parts.next().is_some() {
+    if parts.next().is_some() {
         return Err(CliError::config("invalid space reference"));
     }
     validate_repository_did(did).map_err(|_| CliError::config("invalid space DID"))?;
@@ -341,7 +338,7 @@ fn expected_space_authority(session: &VaultSession) -> &str {
 }
 
 fn canonical_space_ref(did: &str, space_type: &str, skey: &str) -> String {
-    format!("at://{did}/space/{space_type}/{skey}")
+    format!("at:space/{did}/{space_type}/{skey}")
 }
 
 fn partial_create_error(
@@ -515,7 +512,7 @@ mod tests {
 
     #[test]
     fn space_ref_requires_the_exact_space_shape() {
-        let valid = format!("at://{REPOSITORY}/space/dev.keytog.keepSpace/self");
+        let valid = format!("at:space/{REPOSITORY}/dev.keytog.keepSpace/self");
         let parsed = parse_space_ref(&valid).expect("valid ref");
         assert_eq!(parsed.did, REPOSITORY);
         assert_eq!(parsed.space_type, KEEP_SPACE_TYPE);
@@ -524,9 +521,10 @@ mod tests {
         for invalid in [
             format!("{REPOSITORY}/space/dev.keytog.keepSpace/self"),
             format!("at://{REPOSITORY}/repo/dev.keytog.keepSpace/self"),
-            format!("at://{REPOSITORY}/space/dev.keytog.keepSpace"),
-            format!("at://{REPOSITORY}/space/dev.keytog.keepSpace/self/extra"),
-            "at://not-a-did/space/dev.keytog.keepSpace/self".to_string(),
+            format!("at:space/{REPOSITORY}/dev.keytog.keepSpace"),
+            format!("at:space/{REPOSITORY}/dev.keytog.keepSpace/self/extra"),
+            "at:space/not-a-did/dev.keytog.keepSpace/self".to_string(),
+            format!("at://{REPOSITORY}/space/dev.keytog.keepSpace/self"),
         ] {
             assert!(
                 parse_space_ref(&invalid).is_err(),
@@ -551,7 +549,7 @@ mod tests {
 
     #[test]
     fn partial_create_error_preserves_code_and_names_the_space() {
-        let reference = format!("at://{REPOSITORY}/space/dev.keytog.castleSpace/self");
+        let reference = format!("at:space/{REPOSITORY}/dev.keytog.castleSpace/self");
         let error = partial_create_error(
             &reference,
             ZoneArg::Castle,

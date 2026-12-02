@@ -28,7 +28,7 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs
 use zeroize::Zeroizing;
 
 const DID: &str = "did:plc:abcdefghijklmnopqrstuvwx";
-const SPACE_REF: &str = "at://did:plc:abcdefghijklmnopqrstuvwx/space/dev.keytog.castleSpace/self";
+const SPACE_REF: &str = "at:space/did:plc:abcdefghijklmnopqrstuvwx/dev.keytog.castleSpace/self";
 const SPACE_DID: &str = "did:plc:abcdefghijklmnopqrstuvwx";
 const COLLECTION: &str = "dev.keytog.citem";
 const RKEY: &str = "000000000001";
@@ -285,7 +285,7 @@ fn route(path: &str, body: &[u8], port: u16) -> (&'static str, String) {
                 .expect("record cid")
                 .to_string();
             let uri = format!(
-                "at://{SPACE_DID}/space/dev.keytog.castleSpace/self/{DID}/{COLLECTION}/{RKEY}"
+                "at:space/{SPACE_DID}/dev.keytog.castleSpace/self/{DID}/{COLLECTION}/{RKEY}"
             );
             (
                 "200 OK",
@@ -392,7 +392,7 @@ async fn private_ca_is_shared_by_oauth_and_space_clients() {
         "https://client.example/client.json",
         "https://client.example/callback",
         DID,
-        "space:at://did:plc:abcdefghijklmnopqrstuvwx/space/dev.keytog.castleSpace/self",
+        "space:at:space/did:plc:abcdefghijklmnopqrstuvwx/dev.keytog.castleSpace/self",
     )
     .expect("login config")
     .with_ca_trust(ca.clone());
@@ -432,7 +432,7 @@ async fn private_ca_is_shared_by_oauth_and_space_clients() {
         .expect("record");
     assert_eq!(
         record.uri,
-        format!("at://{SPACE_DID}/space/dev.keytog.castleSpace/self/{DID}/{COLLECTION}/{RKEY}")
+        format!("at:space/{SPACE_DID}/dev.keytog.castleSpace/self/{DID}/{COLLECTION}/{RKEY}")
     );
     handle.abort();
 }

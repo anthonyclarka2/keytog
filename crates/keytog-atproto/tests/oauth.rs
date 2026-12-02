@@ -27,7 +27,7 @@ const REDIRECT: &str = "http://127.0.0.1:9999/callback";
 const CODE: &str = "authorization-code";
 const GET_SPACE: &str = "com.atproto.space.getSpace";
 const CREATE_RECORD: &str = "com.atproto.space.createRecord";
-const SPACE: &str = "at://did:plc:abcdefghijklmnopqrstuvwx/space/dev.keytog.castleSpace/self";
+const SPACE: &str = "at:space/did:plc:abcdefghijklmnopqrstuvwx/dev.keytog.castleSpace/self";
 
 fn limits() -> ResponseLimits {
     ResponseLimits::new(64 * 1024, 64 * 1024, 64 * 1024).expect("limits")
@@ -351,7 +351,7 @@ async fn par_and_callback_use_pkce_state_and_space_scopes() {
             .get(GET_SPACE, &[], limits().max_json_bytes)
             .await
             .expect("authorized read"),
-        br#"{"space":"at://did:plc:abcdefghijklmnopqrstuvwx/space/dev.keytog.castleSpace/self"}"#
+        br#"{"space":"at:space/did:plc:abcdefghijklmnopqrstuvwx/dev.keytog.castleSpace/self"}"#
     );
 }
 
@@ -381,7 +381,7 @@ async fn dpop_proof_is_a_verifiable_es256_jws_bound_to_the_request() {
         .expect("get");
     assert_eq!(
         body,
-        br#"{"space":"at://did:plc:abcdefghijklmnopqrstuvwx/space/dev.keytog.castleSpace/self"}"#
+        br#"{"space":"at:space/did:plc:abcdefghijklmnopqrstuvwx/dev.keytog.castleSpace/self"}"#
     );
 
     let requests = server.received_requests().await.expect("requests");
