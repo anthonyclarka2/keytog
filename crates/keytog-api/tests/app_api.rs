@@ -1,0 +1,371 @@
+//! Integration tests for `keytog-api` loopback TCP security, anti-oracle parity,
+//! and metadata-only SSE revocation events.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+use keytog_api::{ApiError, AppApiConfig, AppApiServer};
+use keytog_app::{AccountMatrixView, AppSession, DenialReason, StorageLocationView, ZoneView};
+use keytog_atproto::MemoryAdapter;
+use keytog_atproto::beta_access_store::content::ProtectedContent;
+use keytog_atproto::beta_access_store::{AccessStore, PolicyChange};
+use keytog_atproto::beta_enrollment_sessions::EnrollmentSessions;
+use keytog_atproto::beta_identity::{EnrollmentOAuthRoute, EnrollmentResolver};
+use keytog_atproto::oauth::VerifiedDeviceEnrollment;
+use keytog_core::beta_access::{Admission, Revocation};
+use keytog_core::beta_enrollment::BetaDeviceEnrollment;
+use keytog_core::beta_item::{ItemAudience, ItemContext, ProtectedItem};
+use keytog_core::castle::{DeviceSigningKey, DeviceWrapKey};
+use keytog_core::container::ObjectId;
+use keytog_core::town::vault_id_from_string;
+use serde_json::json;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const OWNER_DID: &str = "did:plc:owneraaaaaaaaaaaaaaaaaaa";
+const MEMBER_DID: &str = "did:plc:memberaaaaaaaaaaaaaaaaaa";
+const VAULT_ID: &str = "11111111-1111-1111-1111-111111111111";
+
+async fn verify_enrollment(request: BetaDeviceEnrollment) -> VerifiedDeviceEnrollment {
+    let did = request.account().to_owned();
+    let plc = MockServer::start().await;
+    let pds = MockServer::start().await;
+    let issuer = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/{did}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": did,
+            "service": [{"id": "#atproto_pds", "type": "AtprotoPersonalDataServer", "serviceEndpoint": pds.uri()}]
+        })))
+        .mount(&plc)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-protected-resource"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "resource": pds.uri(), "authorization_servers": [issuer.uri()]
+        })))
+        .mount(&pds)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-authorization-server"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "issuer": issuer.uri(),
+            "token_endpoint": format!("{}/token", issuer.uri()),
+            "authorization_endpoint": format!("{}/authorize", issuer.uri()),
+            "pushed_authorization_request_endpoint": format!("{}/oauth/par", issuer.uri())
+        })))
+        .mount(&issuer)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/par"))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .insert_header("DPoP-Nonce", "par-nonce")
+                .set_body_json(json!({"request_uri": "urn:ietf:params:oauth:request_uri:f"})),
+        )
+        .mount(&issuer)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("DPoP-Nonce", "tok-nonce")
+                .set_body_json(json!({"access_token": "tok", "token_type": "DPoP", "sub": did, "scope": "atproto"})),
+        )
+        .mount(&issuer)
+        .await;
+    let resolver = EnrollmentResolver::new(&plc.uri(), &[]).expect("resolver");
+    let route = EnrollmentOAuthRoute {
+        pds: &pds.uri(),
+        issuer: &issuer.uri(),
+        client_id: "https://client.example/client.json",
+        redirect_uri: "https://authority.example/enrollment/callback",
+    };
+    let sessions = EnrollmentSessions::new();
+    let login = sessions
+        .begin(&resolver, &route, request)
+        .await
+        .expect("begin");
+    let requests = issuer.received_requests().await.expect("requests");
+    let par = requests
+        .iter()
+        .find(|r| r.url.path() == "/oauth/par")
+        .expect("par");
+    let mut url = reqwest::Url::parse("https://fixture.example").expect("url");
+    url.set_query(Some(std::str::from_utf8(&par.body).expect("utf8")));
+    let state = url
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .expect("state")
+        .1
+        .into_owned();
+    let mut form = reqwest::Url::parse("https://fixture.example").expect("url");
+    form.query_pairs_mut().append_pair("v", &issuer.uri());
+    let iss_enc = form.query().expect("q").strip_prefix("v=").expect("v");
+    let callback =
+        format!("https://authority.example/enrollment/callback?code=c&state={state}&iss={iss_enc}");
+    sessions
+        .complete(login.handle(), &callback)
+        .await
+        .expect("complete")
+}
+
+#[tokio::test]
+async fn api_refuses_non_loopback_enforces_token_origin_and_streams_sse() {
+    let temp = TempDir::new().expect("temp");
+    let auth_dir = temp.path().join("authority");
+    let owner_signer = DeviceSigningKey::from_seed(&[0x11; 32]).expect("owner");
+    let owner_wrap = DeviceWrapKey::from_seed(&[0x12; 32]);
+    let owner_req = BetaDeviceEnrollment::sign(
+        VAULT_ID,
+        OWNER_DID,
+        1,
+        &owner_signer,
+        &owner_wrap.public_key(),
+    )
+    .expect("owner req");
+    let authority = Arc::new(
+        AccessStore::initialize_with_owner_keys(&auth_dir, &owner_req)
+            .await
+            .expect("init"),
+    );
+    let member_signer = DeviceSigningKey::from_seed(&[0x21; 32]).expect("member");
+    let member_wrap = DeviceWrapKey::from_seed(&[0x22; 32]);
+    let member_req = BetaDeviceEnrollment::sign(
+        VAULT_ID,
+        MEMBER_DID,
+        1,
+        &member_signer,
+        &member_wrap.public_key(),
+    )
+    .expect("member req");
+    let snap = authority
+        .edit(
+            1,
+            OWNER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::ApproveVerifiedDevice(&verify_enrollment(member_req).await),
+        )
+        .await
+        .expect("approve member");
+    let snap = authority
+        .edit(
+            snap.revision(),
+            OWNER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::IssueAdmission {
+                account: MEMBER_DID,
+                admission: Admission::Castle,
+            },
+        )
+        .await
+        .expect("admit member");
+    let replica = Arc::new(
+        MemoryAdapter::new(OWNER_DID)
+            .expect("mem")
+            .with_vault_id(VAULT_ID)
+            .expect("vault"),
+    );
+    let content = ProtectedContent::new(&authority, replica.as_ref()).expect("content");
+    let owner_local = keytog_atproto::beta_access_store::content::LocalDevice {
+        account: OWNER_DID,
+        signer: &owner_signer,
+        wrapping: &owner_wrap,
+    };
+    let obj_id = ObjectId::new([0x77; 16]);
+    let ctx = ItemContext::new(
+        vault_id_from_string(VAULT_ID).expect("vid"),
+        obj_id,
+        1,
+        ItemAudience::Castle,
+    )
+    .expect("ctx");
+    let recipients = authority
+        .current()
+        .await
+        .expect("cur")
+        .protected_device_recipients(ctx.audience())
+        .expect("recips");
+    let (manifest, sealed) = ProtectedItem::seal(
+        &ctx,
+        b"super secret plaintext never in sse",
+        &owner_signer,
+        &recipients,
+    )
+    .expect("seal");
+    let rev = content
+        .publish(snap.revision(), &owner_local, &manifest, sealed.chunks())
+        .await
+        .expect("publish");
+
+    let mut session = AppSession::new(
+        VAULT_ID,
+        OWNER_DID,
+        Some(Arc::clone(&authority)),
+        replica,
+        None,
+        StorageLocationView::LocalReplica {
+            path: "/tmp/replica".to_owned(),
+        },
+    );
+    session
+        .select_account(MEMBER_DID, member_signer, member_wrap)
+        .await
+        .expect("select member");
+    let session = Arc::new(Mutex::new(session));
+
+    // Non-loopback bind must be refused.
+    let non_loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 0);
+    let err = AppApiServer::new(
+        AppApiConfig {
+            bind_addr: non_loopback,
+            allowed_origins: vec![],
+        },
+        0,
+        Arc::clone(&session),
+    )
+    .err()
+    .expect("non-loopback refused");
+    assert!(matches!(err, ApiError::NonLoopbackBindRefused(_)));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let api = Arc::new(
+        AppApiServer::new(
+            AppApiConfig {
+                bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                allowed_origins: vec!["http://localhost:5173".to_owned()],
+            },
+            port,
+            Arc::clone(&session),
+        )
+        .expect("api"),
+    );
+    let token = api.bearer_token().to_owned();
+    let base = format!("http://127.0.0.1:{port}");
+    let task = tokio::spawn(Arc::clone(&api).serve(listener));
+
+    let http = reqwest::Client::new();
+
+    // Missing/wrong bearer token -> 401.
+    assert_eq!(
+        http.get(format!("{base}/v1/matrix"))
+            .send()
+            .await
+            .expect("no auth")
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        http.get(format!("{base}/v1/matrix"))
+            .bearer_auth("wrong")
+            .send()
+            .await
+            .expect("wrong auth")
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+
+    // Disallowed Origin -> 403.
+    assert_eq!(
+        http.get(format!("{base}/v1/matrix"))
+            .bearer_auth(&token)
+            .header("Origin", "https://evil.example")
+            .send()
+            .await
+            .expect("bad origin")
+            .status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+
+    // Allowed Origin + valid token -> 200 AccountMatrixView + ZoneView + Item.
+    let matrix_resp = http
+        .get(format!("{base}/v1/matrix"))
+        .bearer_auth(&token)
+        .header("Origin", "http://localhost:5173")
+        .send()
+        .await
+        .expect("matrix");
+    assert_eq!(matrix_resp.status(), reqwest::StatusCode::OK);
+    let matrix: AccountMatrixView = matrix_resp.json().await.expect("matrix json");
+    assert_eq!(matrix.selected_account.as_deref(), Some(MEMBER_DID));
+
+    let zone_resp = http
+        .get(format!("{base}/v1/zones/castle"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("zone");
+    assert_eq!(zone_resp.status(), reqwest::StatusCode::OK);
+    let zone: ZoneView = zone_resp.json().await.expect("zone json");
+    assert_eq!(zone.items.len(), 1);
+
+    // Missing item returns uniform itemUnavailableOrDenied.
+    let missing_resp = http
+        .get(format!("{base}/v1/items/99999999999999999999999999999999"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("missing item");
+    assert_eq!(missing_resp.status(), reqwest::StatusCode::FORBIDDEN);
+    let body: serde_json::Value = missing_resp.json().await.expect("json");
+    assert_eq!(body["denial"], "itemUnavailableOrDenied");
+
+    // Open item, subscribe to SSE, then trigger revocation fence -> SSE emits metadata-only sessionRevoked.
+    let open_resp = http
+        .get(format!("{base}/v1/items/{}", hex_id(obj_id)))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("open");
+    assert_eq!(open_resp.status(), reqwest::StatusCode::OK);
+
+    let mut sse_resp = http
+        .get(format!("{base}/v1/events"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("sse");
+    assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+    let _greeting = sse_resp.chunk().await.expect("chunk").expect("greeting");
+
+    authority
+        .edit(
+            rev,
+            OWNER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::BeginRevocation {
+                account: MEMBER_DID,
+                kind: Revocation::Account,
+            },
+        )
+        .await
+        .expect("begin revocation");
+    let check_resp = http
+        .post(format!("{base}/v1/session/check"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("check");
+    assert_eq!(check_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let event_chunk = sse_resp.chunk().await.expect("ev chunk").expect("ev bytes");
+    let event_text = std::str::from_utf8(&event_chunk).expect("utf8");
+    assert!(event_text.contains("sessionRevoked"));
+    assert!(!event_text.contains("super secret plaintext"));
+
+    let _ = DenialReason::RevocationFenceActive;
+    task.abort();
+}
+
+fn hex_id(id: ObjectId) -> String {
+    let mut out = String::with_capacity(32);
+    for b in id.as_bytes() {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}

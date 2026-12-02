@@ -533,6 +533,22 @@ impl<'a> ProtectedContent<'a> {
         Ok(items)
     }
 
+    /// Loads the signed item context for `object` without returning ciphertext.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContentError::Storage`] or [`ContentError::Binding`] if
+    /// reading or decoding fails.
+    pub async fn item_context(
+        &self,
+        object: ObjectId,
+    ) -> Result<Option<ItemContext>, ContentError> {
+        Ok(self
+            .load(object)
+            .await?
+            .map(|record| record.manifest.context().clone()))
+    }
+
     pub(crate) async fn load(&self, object: ObjectId) -> Result<Option<StoredItem>, ContentError> {
         let key = object_key(object);
         self.authority

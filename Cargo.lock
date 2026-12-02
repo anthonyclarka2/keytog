@@ -1441,6 +1441,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "keytog-api"
+version = "0.1.0"
+dependencies = [
+ "data-encoding",
+ "getrandom 0.4.3",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "keytog-app",
+ "keytog-atproto",
+ "keytog-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "wiremock",
+ "zeroize",
+]
+
+[[package]]
+name = "keytog-app"
+version = "0.1.0"
+dependencies = [
+ "data-encoding",
+ "keytog-atproto",
+ "keytog-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "wiremock",
+ "zeroize",
+]
+
+[[package]]
 name = "keytog-atproto"
 version = "0.1.0"
 dependencies = [

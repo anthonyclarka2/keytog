@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/keytog-core", "crates/keytog-atproto", "crates/keytog-cli"]
+members = ["crates/keytog-core", "crates/keytog-atproto", "crates/keytog-app", "crates/keytog-api", "crates/keytog-cli"]
 # `fuzz/` is a standalone cargo-fuzz crate. Keeping it out of the workspace
 # stops libfuzzer-sys from entering Cargo.lock, `cargo deny`, and MSRV gates.
 exclude = ["fuzz"]
@@ -33,6 +33,7 @@ hpke = { version = "0.15.1", features = ["nistp"] }
 http-auth = { version = "0.1.10", default-features = false }
 keytog-core = { path = "crates/keytog-core" }
 keytog-atproto = { path = "crates/keytog-atproto" }
+keytog-app = { path = "crates/keytog-app" }
 libc = "0.2.191"
 multibase = "0.9.3"
 # >= 0.14.0 for RUSTSEC-2026-0387: p256 0.13 pulled crypto-bigint 0.5.
