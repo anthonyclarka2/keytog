@@ -311,7 +311,7 @@ and the 10-case `plans/ACCESS-RED-TEAM.md` acceptance suite. Live PDS qualificat
   or delete a newer owner's journal. Legacy replica and journal JSON without
   lease fields remains readable. Residual risk: S3 has no cross-object
   transaction, so a non-cooperating process can still race a check-then-write
-  window; live-provider behavior remains gated by #103.
+  window; live-provider behavior remains gated by #103 (`crates/keytog-atproto/tests/live_s3.rs` + `scripts/lab/test-s3` passed live against RustFS on `sulaco` 2026-12-02; see `plans/S3-LIVE-COMPATIBILITY.md`).
 - Phase 5 sync replacement continuity (#54): `sync_replica` loads and verifies
   both Castle and Keep heads and binds each `ReplacePolicy` zone to the source
   and destination head CIDs. Zone-head advancement requires the source head to
@@ -420,7 +420,7 @@ and the 10-case `plans/ACCESS-RED-TEAM.md` acceptance suite. Live PDS qualificat
   `at:space/{spaceDid}/{spaceType}/{skey}[/{repoDid}/{collection}/{rkey}]`
   syntax across `keytog-core::star`, `SpacePdsAdapter`, `RecordRoute`,
   `keytog-cli`, the `fe4a2fe4` STAR vector, and the `valid_mac_with_record.star`
-  fuzz seed (#110). The compatibility matrix is re-pinned to `@atproto/pds@0.6.1`
+  fuzz seed (#110; live `KEYTOG_LAB_STAR_TEST` replay on `sulaco` passed 2026-12-02). The compatibility matrix is re-pinned to `@atproto/pds@0.6.1`
   (`fe4a2fe4`, checked `2026-12-02`, `SPACE_TOKEN_LIFETIME_SECONDS = 600`, plus
   the 4 `com.atproto.space.*` notification methods), and the static
   `SPACE_PUBLIC_BETA_HOSTS` list is replaced by origin validation

@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+lab_scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+rustfs_image='ghcr.io/rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c'
+
+die() { printf 'S3 lab: %s\n' "$*" >&2; exit 1; }
+action=${1:-}
+[[ $# == 1 && ( $action == prepare || $action == test ) ]] ||
+    die "Usage: $0 {prepare|test}"
+unset COMPOSE_FILE COMPOSE_PROFILES COMPOSE_PROJECT_NAME COMPOSE_ENV_FILES
+export COMPOSE_DISABLE_ENV_FILE=1
+export KEYTOG_S3_FIXTURE
+KEYTOG_S3_FIXTURE=$(mktemp -d)
+project=keytog-s3-$(basename -- "$KEYTOG_S3_FIXTURE" | git hash-object --stdin | cut -c1-12)
+
+compose() {
+    docker compose -p "$project" -f "$lab_scripts/s3/compose.yaml" "$@"
+}
+
+if [[ $action == prepare ]]; then
+    trap 'rm -rf -- "$KEYTOG_S3_FIXTURE"' EXIT
+    docker pull "$rustfs_image"
+    compose --profile probe pull gateway probe
+    exit 0
+fi
+
+s3_bin=${KEYTOG_LAB_S3_TEST:-}
+[[ -n $s3_bin && -f $s3_bin && -x $s3_bin ]] ||
+    die 'KEYTOG_LAB_S3_TEST must be an executable Linux live_s3 test binary.'
+export KEYTOG_LAB_S3_TEST
+KEYTOG_LAB_S3_TEST=$(realpath -- "$s3_bin")
+
+cleanup() {
+    local status=$?
+    if ! compose down --volumes --remove-orphans >/dev/null; then
+        printf 'S3 lab: cleanup failed for %s\n' "$project" >&2
+        status=1
+    fi
+    rm -rf -- "$KEYTOG_S3_FIXTURE"
+    exit "$status"
+}
+trap cleanup EXIT
+
+access_key="keytog$(openssl rand -hex 8)"
+secret_key="$(openssl rand -hex 24)"
+export KEYTOG_S3_ACCESS_KEY="$access_key"
+export KEYTOG_S3_SECRET_KEY="$secret_key"
+export KEYTOG_S3_UID_GID="$(id -u):$(id -g)"
+printf '%s' "$access_key" >"$KEYTOG_S3_FIXTURE/access_key"
+printf '%s' "$secret_key" >"$KEYTOG_S3_FIXTURE/secret_key"
+chmod 600 "$KEYTOG_S3_FIXTURE/access_key" "$KEYTOG_S3_FIXTURE/secret_key"
+
+cat >"$KEYTOG_S3_FIXTURE/creds.ini" <<CREDS
+[default]
+aws_access_key_id = $access_key
+aws_secret_access_key = $secret_key
+CREDS
+chmod 600 "$KEYTOG_S3_FIXTURE/creds.ini"
+
+jq -n '{
+    endpoint: "https://s3.keytog.test",
+    bucket: "keytog-live",
+    prefix: "vaults/live-probe",
+    region: "us-east-1",
+    credentialsFile: "/fixture/creds.ini",
+    caFile: "/fixture/ca.crt"
+}' >"$KEYTOG_S3_FIXTURE/profile.json"
+chmod 600 "$KEYTOG_S3_FIXTURE/profile.json"
+touch "$KEYTOG_S3_FIXTURE/ca.crt"
+chmod 600 "$KEYTOG_S3_FIXTURE/ca.crt"
+
+compose --profile probe config --format json | jq -e '
+    .networks.lab.internal == true
+    and all(.services[]; ((.ports // []) | length == 0)
+        and (.networks | keys == ["lab"]) and (.network_mode == null))
+' >/dev/null || die 'Compose services must use only the internal bridge.'
+compose up --detach --wait --wait-timeout 120 --pull never --no-build
+docker network inspect "${project}_lab" |
+    jq -e 'length == 1 and .[0].Internal == true' >/dev/null ||
+    die 'S3 lab bridge is not internal.'
+compose exec -T gateway cat /data/caddy/pki/authorities/local/root.crt >"$KEYTOG_S3_FIXTURE/ca.crt"
+
+printf 'S3 lab image %s\n' "$(docker image inspect --format '{{.Id}}' "$rustfs_image")"
+compose run --rm --no-deps -T --pull never probe

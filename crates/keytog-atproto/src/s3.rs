@@ -414,6 +414,7 @@ pub struct S3ReplicaConfig {
     limits: S3Limits,
     timeouts: S3Timeouts,
     lease: S3LeasePolicy,
+    ca_trust: Option<crate::tls::CaTrust>,
 }
 
 impl S3ReplicaConfig {
@@ -454,6 +455,7 @@ impl S3ReplicaConfig {
             limits: S3Limits::default(),
             timeouts: S3Timeouts::default(),
             lease: S3LeasePolicy::default(),
+            ca_trust: None,
         })
     }
 
@@ -475,6 +477,13 @@ impl S3ReplicaConfig {
     #[must_use]
     pub fn with_lease_policy(mut self, lease: S3LeasePolicy) -> Self {
         self.lease = lease;
+        self
+    }
+
+    /// Configures an additional PEM trust anchor bundle for private or lab endpoints.
+    #[must_use]
+    pub fn with_ca_trust(mut self, trust: crate::tls::CaTrust) -> Self {
+        self.ca_trust = Some(trust);
         self
     }
 
@@ -952,12 +961,14 @@ impl S3ReplicaAdapter {
     pub async fn open(config: S3ReplicaConfig) -> Result<Self, StorageError> {
         config.limits.validate()?;
         let credentials = read_credentials(&config.credentials_file).await?;
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(config.timeouts.connect())
-            .timeout(config.timeouts.request())
-            .build()
-            .map_err(|_| StorageError::Http)?;
+            .timeout(config.timeouts.request());
+        if let Some(trust) = &config.ca_trust {
+            builder = trust.apply(builder);
+        }
+        let client = builder.build().map_err(|_| StorageError::Http)?;
         let signer = SigV4Signer::new(credentials, config.region.clone(), "s3");
         let adapter = Self {
             config,
@@ -3256,5 +3267,24 @@ mod tests {
     fn ipv6_hosts_are_bracketed_once() {
         let url = Url::parse("http://[::1]:9000/bucket/key").expect("url");
         assert_eq!(host_header(&url).expect("host"), "[::1]:9000");
+    }
+
+    #[test]
+    fn config_accepts_custom_ca_trust() {
+        let cert =
+            rcgen::generate_simple_self_signed(["s3.keytog.test".to_string()]).expect("cert");
+        let trust = crate::tls::CaTrust::from_pem(cert.cert.pem().as_bytes()).expect("ca");
+        let config = S3ReplicaConfig::new(
+            "https://s3.keytog.test",
+            "keytog-live",
+            "vaults/test",
+            "/tmp/creds.ini",
+            "us-east-1",
+            "did:plc:abcdefghijklmnopqrstuvwx",
+            "11111111-1111-1111-1111-111111111111",
+        )
+        .expect("config")
+        .with_ca_trust(trust);
+        assert!(config.ca_trust.is_some());
     }
 }

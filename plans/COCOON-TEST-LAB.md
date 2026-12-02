@@ -25,4 +25,12 @@ On 2026-11-29, the x86-64 Linux test passed with Cocoon source revision [`ec9eb1
 | Space OAuth | The owner, member and outsider completed PAR, consent, PKCE S256 and DPoP with a read scope restricted to the tested authority. The owner and member obtained Space credentials. The outsider was denied. |
 | STAR | Anonymous export was denied. Owner STAR export over OAuth matched the password-session export byte for byte. The probe checked the media type and STAR header. |
 
-Full Keytog compatibility remains open. This run used the authority-restricted wildcard Space scope because it did not provision private DNS lexicon delegation for Cocoon. A live Keytog adapter run with its concrete Space scopes and cryptographic STAR verification still needs that setup. Treat uploaded bytes as public on this build until the PDS associates them with a private record.
+On 2026-12-02, a follow-up run on `sulaco` (`ec9eb1809820faeb8a991eb2221112a0df8cc289`, image `sha256:000fd63d31ebd2c9d96764be31ad8197c0540e29ea2032d3b7011c25e7687e68`) added CoreDNS private lexicon delegation (`_lexicon.keytog.dev` TXT -> 8 seeded `dev.keytog.*` schemas) and tested concrete Space scopes and Keytog `SpacePdsAdapter` compatibility (`#182`):
+
+| Scenario | Observed |
+| --- | --- |
+| Private DNS lexicon delegation | Pass. CoreDNS served `_lexicon.keytog.dev` TXT `did=<authority>` on the internal bridge (`172.30.247.0/24`) and Cocoon rejected unregistered Space scopes (`invalid_scope`) while resolving seeded `dev.keytog.castleSpace` and `dev.keytog.keepSpace` schemas. |
+| Concrete Keytog Space OAuth scopes | Pass. PAR, consent, PKCE S256, and DPoP succeeded for concrete `dev.keytog.castleSpace` and `dev.keytog.keepSpace` scopes. |
+| Health & Spaces Public Beta format | Blocked (upstream Cocoon gap). `/xrpc/_health` returned `{"version":"cocoon ec9eb18"}` (no `spacesMigration`), and Cocoon emitted the Nov 12 `at://{did}/space/{type}/{skey}` reference rather than `at:space/{did}/{type}/{skey}`, so `live_space_star` via `SpacePdsAdapter` failed closed with `Config("invalid space reference")`. |
+
+Treat uploaded bytes as public on Cocoon `ec9eb180` until the PDS associates them with a private record, and keep `SpacePdsAdapter` blocked on Cocoon until Cocoon updates to the Spaces Public Beta `at:space/` format and `/xrpc/_health` capability flag.

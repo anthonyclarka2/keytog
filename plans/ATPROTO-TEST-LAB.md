@@ -172,6 +172,13 @@ Purge the lab or use a fresh owner account for a clean retry.
   `BlobNotFound` at staging, after private association and after deletion.
   Authenticated STAR media type and framing passed. Cryptographic validation
   through Keytog remains blocked by the Space reference compatibility issue.
+- On 2026-12-02 (after `#110` / PR #186 and `#176` / PR #177 merged to `dev` at
+  `2a84422`), the offline Reference Spaces replay on `sulaco`
+  (`ghcr.io/bluesky-social/atproto@sha256:7edcfdfe1c6e2638de00b1d718d8702bce321389595711aab9f8008b3e269350`,
+  `172.30.248.0/24`) passed with `KEYTOG_LAB_STAR_TEST` enabled:
+  `live_space_star` verified the STAR commit MAC, LtHash, and `dev.keytog.citem`
+  record and rejected a corrupted archive (`1 passed; 0 failed`), followed by
+  clean `down --purge`.
 
 ## Next steps
 

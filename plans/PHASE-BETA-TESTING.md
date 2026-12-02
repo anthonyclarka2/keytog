@@ -12,8 +12,8 @@ Track this stream in [issue #183](https://github.com/anthonyclarka2/keytog/issue
 
 ### Milestone 1 — Spaces Public Beta unblockers (parallel with #176)
 
-1. **[Issue #110](https://github.com/anthonyclarka2/keytog/issues/110) (`at:space/` URI migration):** Update `SpaceRef`, `RecordRoute::Space`, `keytog-core::star`, `space_cmd`, vectors, and tests to `at:space/{did}/{type}/{skey}`, and pass the `sulaco` `KEYTOG_LAB_STAR_TEST` live STAR verification gate against the pinned reference Spaces fixture (`1f510f8e`).
-2. **[Issue #101](https://github.com/anthonyclarka2/keytog/issues/101) (Capability host check & `@atproto/pds@0.6.1` matrix):** Re-pin `SPACE_MATRIX_BRANCH_COMMIT` to `@atproto/pds@0.6.1` (`fe4a2fe44c68`), update `SPACE_TOKEN_LIFETIME_SECONDS` (`600` for Space credentials), wire runtime capability verification (`#atproto_kem` + `/xrpc/_health` `spacesMigration`), and test lookalike/userinfo/loopback/retired-alpha rejections.
+1. **[Issue #110](https://github.com/anthonyclarka2/keytog/issues/110) (`at:space/` URI migration):** Updated `SpaceRef`, `RecordRoute::Space`, `keytog-core::star`, `space_cmd`, vectors, and tests to `at:space/{did}/{type}/{skey}` (PR #186), and passed the `sulaco` `KEYTOG_LAB_STAR_TEST` live STAR verification gate on 2026-12-02 against the pinned reference Spaces fixture (`1f510f8e`).
+2. **[Issue #101](https://github.com/anthonyclarka2/keytog/issues/101) (Capability host check & `@atproto/pds@0.6.1` matrix):** Done and closed in PR #186 (`fe4a2fe44c68` matrix, runtime `#atproto_kem` + `/xrpc/_health` `spacesMigration` capability checks).
 
 ### Milestone 2 — Unified beta live matrix on `sulaco` (branches from `#176` merge commit)
 
@@ -27,8 +27,8 @@ Track this stream in [issue #183](https://github.com/anthonyclarka2/keytog/issue
 
 ### Milestone 3 — Independent storage providers
 
-1. **[Issue #182](https://github.com/anthonyclarka2/keytog/issues/182) (Cocoon full Keytog compatibility):** Provision private DNS lexicon delegation for Cocoon (`ec9eb180`) on `sulaco`, pass concrete Keytog Space scopes (`dev.keytog.castleSpace`, `dev.keytog.keepSpace`), and pass `live_space_star`.
-2. **[Issue #103](https://github.com/anthonyclarka2/keytog/issues/103) (S3 live-profile probe):** Add an `#[ignore]` live probe reading a protected config file (`KEYTOG_TEST_S3_CONFIG_FILE`) to verify B2/R2/MinIO `If-Match`/`If-None-Match`, ETag quoting, listing pagination, and SigV4 canonicalization, and record the provider matrix.
+1. **[Issue #182](https://github.com/anthonyclarka2/keytog/issues/182) (Cocoon full Keytog compatibility):** On 2026-12-02, CoreDNS private DNS lexicon delegation (`_lexicon.keytog.dev` TXT -> 8 `dev.keytog.*` schemas) and concrete Keytog Space OAuth scopes (`dev.keytog.castleSpace`, `dev.keytog.keepSpace`) passed on `sulaco` against Cocoon `ec9eb180`. `live_space_star` via `SpacePdsAdapter` remains blocked by Cocoon `ec9eb180` emitting `at://{did}/space/{type}/{skey}` and omitting `spacesMigration` in `/xrpc/_health` (see [COCOON-TEST-LAB.md](COCOON-TEST-LAB.md)).
+2. **[Issue #103](https://github.com/anthonyclarka2/keytog/issues/103) (S3 live-profile probe):** Added `crates/keytog-atproto/tests/live_s3.rs` (`KEYTOG_TEST_S3_CONFIG_FILE`), `S3ReplicaConfig::with_ca_trust`, `scripts/lab/test-s3`, and [S3-LIVE-COMPATIBILITY.md](S3-LIVE-COMPATIBILITY.md). Passed live on `sulaco` (2026-12-02) against RustFS (`ghcr.io/rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`); B2 and R2 await provider credentials.
 
 ## Acceptance criteria
 

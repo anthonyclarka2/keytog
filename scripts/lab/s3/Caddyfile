@@ -1,0 +1,9 @@
+{
+  skip_install_trust
+  auto_https disable_redirects
+}
+
+s3.keytog.test {
+  tls internal
+  reverse_proxy rustfs:9000
+}
