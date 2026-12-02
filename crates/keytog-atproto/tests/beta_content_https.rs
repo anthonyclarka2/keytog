@@ -348,6 +348,7 @@ async fn remote_https_content_enforces_signing_replay_revocation_and_anti_oracle
         .await
         .expect("first");
     assert_eq!(first.status(), reqwest::StatusCode::OK);
+    assert_beta_security_headers(first.headers());
     let replay = raw_http
         .get(format!("{origin}/v1/state"))
         .header("x-keytog-auth", &auth_header)
@@ -355,6 +356,7 @@ async fn remote_https_content_enforces_signing_replay_revocation_and_anti_oracle
         .await
         .expect("replay");
     assert_eq!(replay.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert_beta_security_headers(replay.headers());
 
     authority
         .edit(
@@ -372,4 +374,21 @@ async fn remote_https_content_enforces_signing_replay_revocation_and_anti_oracle
     assert!(matches!(fenced, ContentError::Conflict));
 
     server_task.abort();
+}
+
+fn assert_beta_security_headers(headers: &reqwest::header::HeaderMap) {
+    assert_eq!(
+        headers
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        headers.get("x-frame-options").and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert_eq!(
+        headers.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
 }

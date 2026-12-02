@@ -400,11 +400,10 @@ fn list_page(state: &MockState, request: &Request, key: &str) -> ResponseTemplat
         xml.push_str(&xml_escape(key));
         xml.push_str("</Key><Size>1</Size></Contents>");
     }
-    xml.push_str(&format!("<IsTruncated>{truncated}</IsTruncated>"));
+    use std::fmt::Write;
+    let _ = write!(xml, "<IsTruncated>{truncated}</IsTruncated>");
     if truncated {
-        xml.push_str(&format!(
-            "<NextContinuationToken>{end}</NextContinuationToken>"
-        ));
+        let _ = write!(xml, "<NextContinuationToken>{end}</NextContinuationToken>");
     }
     xml.push_str("</ListBucketResult>");
     ResponseTemplate::new(200)

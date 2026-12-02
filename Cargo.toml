@@ -62,9 +62,18 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 all = "warn"
+cast_lossless = "warn"
+cloned_instead_of_copied = "warn"
+format_collect = "warn"
+format_push_string = "warn"
+inefficient_to_string = "warn"
+missing_errors_doc = "warn"
 missing_fields_in_debug = "warn"
+missing_panics_doc = "warn"
 needless_pass_by_value = "warn"
 redundant_clone = "warn"
+return_self_not_must_use = "warn"
+unnecessary_wraps = "warn"
 
 [profile.release]
 opt-level = 3
@@ -73,5 +82,9 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = 3
+debug = false

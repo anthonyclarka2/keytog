@@ -7,8 +7,10 @@
 //! - Metadata-only SSE stream (`GET /v1/events`) for immediate open-view wipe.
 
 use std::convert::Infallible;
+use std::fmt;
 use std::io;
 use std::net::SocketAddr;
+use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -42,6 +44,7 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_secs(300);
 pub type ApiBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
 
 /// Configuration error for [`AppApiServer`].
+#[must_use = "an ApiError does nothing unless returned or handled"]
 #[derive(Debug, Error)]
 pub enum ApiError {
     /// Non-loopback bind address refused.
@@ -61,6 +64,45 @@ pub struct AppApiConfig {
     pub allowed_origins: Vec<String>,
 }
 
+/// Zeroizing, redacted-`Debug` wrapper for base64-encoded decrypted item payloads.
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct RedactedPlaintextBase64(Zeroizing<String>);
+
+impl RedactedPlaintextBase64 {
+    /// Wraps a base64-encoded plaintext string in a zeroizing, redacted wrapper.
+    #[must_use]
+    pub fn new(encoded: String) -> Self {
+        Self(Zeroizing::new(encoded))
+    }
+
+    /// Returns the base64-encoded payload as a string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for RedactedPlaintextBase64 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RedactedPlaintextBase64([redacted])")
+    }
+}
+
+impl Deref for RedactedPlaintextBase64 {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<String> for RedactedPlaintextBase64 {
+    fn from(encoded: String) -> Self {
+        Self::new(encoded)
+    }
+}
+
 /// Response payload for `GET /v1/items/{id}`.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,7 +110,7 @@ pub struct ApiItemResponse {
     /// Item metadata view.
     pub detail: ItemDetailView,
     /// Standard base64-encoded decrypted item bytes.
-    pub content_base64: String,
+    pub content_base64: RedactedPlaintextBase64,
 }
 
 /// Localhost `hyper` HTTP/JSON + SSE server wrapping [`AppSession`].
@@ -77,6 +119,16 @@ pub struct AppApiServer {
     allowed_origins: Vec<String>,
     bearer_token: Zeroizing<String>,
     session: Arc<Mutex<AppSession>>,
+}
+
+impl fmt::Debug for AppApiServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppApiServer")
+            .field("port", &self.port)
+            .field("allowed_origins", &self.allowed_origins)
+            .field("bearer_token", &"[redacted]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl AppApiServer {
@@ -138,16 +190,19 @@ impl AppApiServer {
     /// Handles one HTTP request.
     pub async fn handle(&self, request: Request<Incoming>) -> Response<ApiBody> {
         let Some(host) = single_header(request.headers(), header::HOST) else {
-            return json_error(StatusCode::FORBIDDEN, "invalid_host", None);
+            return finalize_response(json_error(StatusCode::FORBIDDEN, "invalid_host"), None);
         };
         if !self.is_valid_host(host) {
-            return json_error(StatusCode::FORBIDDEN, "invalid_host", None);
+            return finalize_response(json_error(StatusCode::FORBIDDEN, "invalid_host"), None);
         }
 
         let cors_origin = match single_header(request.headers(), header::ORIGIN) {
             Some(origin) => {
                 if !self.allowed_origins.iter().any(|allowed| allowed == origin) {
-                    return json_error(StatusCode::FORBIDDEN, "disallowed_origin", None);
+                    return finalize_response(
+                        json_error(StatusCode::FORBIDDEN, "disallowed_origin"),
+                        None,
+                    );
                 }
                 Some(origin.to_owned())
             }
@@ -155,42 +210,45 @@ impl AppApiServer {
         };
         let cors = cors_origin.as_deref();
 
-        if !self.is_authorized(request.headers()) {
-            return json_error(StatusCode::UNAUTHORIZED, "unauthorized", cors);
-        }
+        let response = if !self.is_authorized(request.headers()) {
+            json_error(StatusCode::UNAUTHORIZED, "unauthorized")
+        } else if request.uri().query().is_some() {
+            json_error(StatusCode::BAD_REQUEST, "unexpected_query")
+        } else {
+            self.route(request.method().clone(), request.uri().path())
+                .await
+        };
 
-        let method = request.method().clone();
-        let path = request.uri().path().to_owned();
-        if request.uri().query().is_some() {
-            return json_error(StatusCode::BAD_REQUEST, "unexpected_query", cors);
-        }
+        finalize_response(response, cors)
+    }
 
-        match (method, path.as_str()) {
+    async fn route(&self, method: Method, path: &str) -> Response<ApiBody> {
+        match (method, path) {
             (Method::GET, "/v1/matrix") => {
                 let session = self.session.lock().await;
                 match session.account_matrix().await {
-                    Ok(matrix) => json_ok(StatusCode::OK, &matrix, cors),
-                    Err(err) => app_error_response(&err, cors),
+                    Ok(matrix) => json_ok(StatusCode::OK, &matrix),
+                    Err(err) => app_error_response(&err),
                 }
             }
             (Method::GET, p) if p.starts_with("/v1/zones/") => {
                 let zone_str = &p["/v1/zones/".len()..];
                 let Some(zone) = parse_zone(zone_str) else {
-                    return json_error(StatusCode::NOT_FOUND, "unknown_zone", cors);
+                    return json_error(StatusCode::NOT_FOUND, "unknown_zone");
                 };
                 let session = self.session.lock().await;
                 match session.inspect_zone(zone).await {
-                    Ok(view) => json_ok(StatusCode::OK, &view, cors),
-                    Err(err) => app_error_response(&err, cors),
+                    Ok(view) => json_ok(StatusCode::OK, &view),
+                    Err(err) => app_error_response(&err),
                 }
             }
             (Method::GET, p) if p.starts_with("/v1/items/") => {
                 let hex_id = &p["/v1/items/".len()..];
                 let Ok(raw) = HEXLOWER.decode(hex_id.as_bytes()) else {
-                    return denial_response(DenialReason::ItemUnavailableOrDenied, cors);
+                    return denial_response(DenialReason::ItemUnavailableOrDenied);
                 };
                 let Ok(bytes): Result<[u8; 16], _> = raw.try_into() else {
-                    return denial_response(DenialReason::ItemUnavailableOrDenied, cors);
+                    return denial_response(DenialReason::ItemUnavailableOrDenied);
                 };
                 let mut session = self.session.lock().await;
                 match session.open_item(ObjectId::new(bytes)).await {
@@ -198,11 +256,10 @@ impl AppApiServer {
                         StatusCode::OK,
                         &ApiItemResponse {
                             detail,
-                            content_base64: BASE64.encode(&plaintext),
+                            content_base64: RedactedPlaintextBase64::new(BASE64.encode(&plaintext)),
                         },
-                        cors,
                     ),
-                    Err(err) => app_error_response(&err, cors),
+                    Err(err) => app_error_response(&err),
                 }
             }
             (Method::POST, "/v1/session/clear") => {
@@ -210,19 +267,17 @@ impl AppApiServer {
                 session.clear_session();
                 let mut resp = Response::new(Full::new(Bytes::new()).boxed());
                 *resp.status_mut() = StatusCode::NO_CONTENT;
-                apply_cors(&mut resp, cors);
                 resp
             }
             (Method::POST, "/v1/session/check") => {
                 let mut session = self.session.lock().await;
                 match session.check_open_item_freshness().await {
-                    Ok(()) => json_ok(StatusCode::OK, &json!({ "valid": true }), cors),
+                    Ok(()) => json_ok(StatusCode::OK, &json!({ "valid": true })),
                     Err(AppError::Denied(reason)) => json_ok(
                         StatusCode::FORBIDDEN,
                         &json!({ "valid": false, "denial": reason }),
-                        cors,
                     ),
-                    Err(err) => app_error_response(&err, cors),
+                    Err(err) => app_error_response(&err),
                 }
             }
             (Method::GET, "/v1/events") => {
@@ -230,9 +285,9 @@ impl AppApiServer {
                     let session = self.session.lock().await;
                     session.subscribe_events()
                 };
-                sse_response(rx, cors)
+                sse_response(rx)
             }
-            _ => json_error(StatusCode::NOT_FOUND, "not_found", cors),
+            _ => json_error(StatusCode::NOT_FOUND, "not_found"),
         }
     }
 
@@ -291,10 +346,7 @@ impl Body for SseBody {
     }
 }
 
-fn sse_response(
-    mut events: broadcast::Receiver<AppEvent>,
-    cors: Option<&str>,
-) -> Response<ApiBody> {
+fn sse_response(mut events: broadcast::Receiver<AppEvent>) -> Response<ApiBody> {
     let (tx, rx) = mpsc::channel::<Bytes>(32);
     tokio::spawn(async move {
         let _ = tx.send(Bytes::from_static(b": connected\n\n")).await;
@@ -323,7 +375,6 @@ fn sse_response(
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-cache, no-store"),
     );
-    apply_cors(&mut resp, cors);
     resp
 }
 
@@ -346,23 +397,23 @@ fn single_header(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> 
     first.to_str().ok()
 }
 
-fn app_error_response(error: &AppError, cors: Option<&str>) -> Response<ApiBody> {
+fn app_error_response(error: &AppError) -> Response<ApiBody> {
     match error {
-        AppError::Denied(reason) => denial_response(*reason, cors),
-        _ => json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", cors),
+        AppError::Denied(reason) => denial_response(*reason),
+        _ => json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     }
 }
 
-fn denial_response(reason: DenialReason, cors: Option<&str>) -> Response<ApiBody> {
+fn denial_response(reason: DenialReason) -> Response<ApiBody> {
     let status = match reason {
         DenialReason::RevocationFenceActive => StatusCode::CONFLICT,
         DenialReason::AuthorityUnreachable => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::FORBIDDEN,
     };
-    json_ok(status, &json!({ "denial": reason }), cors)
+    json_ok(status, &json!({ "denial": reason }))
 }
 
-fn json_ok<T: Serialize>(status: StatusCode, payload: &T, cors: Option<&str>) -> Response<ApiBody> {
+fn json_ok<T: Serialize>(status: StatusCode, payload: &T) -> Response<ApiBody> {
     let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
     let mut resp = Response::new(Full::new(Bytes::from(body)).boxed());
     *resp.status_mut() = status;
@@ -370,14 +421,25 @@ fn json_ok<T: Serialize>(status: StatusCode, payload: &T, cors: Option<&str>) ->
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    apply_cors(&mut resp, cors);
     resp
 }
 
-fn json_error(status: StatusCode, code: &'static str, cors: Option<&str>) -> Response<ApiBody> {
-    json_ok(status, &json!({ "error": code }), cors)
+fn json_error(status: StatusCode, code: &'static str) -> Response<ApiBody> {
+    json_ok(status, &json!({ "error": code }))
+}
+
+fn finalize_response(mut resp: Response<ApiBody>, cors: Option<&str>) -> Response<ApiBody> {
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert_with(|| HeaderValue::from_static("no-store"));
+    apply_cors(&mut resp, cors);
+    resp
 }
 
 fn apply_cors(resp: &mut Response<ApiBody>, cors: Option<&str>) {
