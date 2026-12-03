@@ -18,9 +18,9 @@ test:
 doc:
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
-# MSRV check. Requires the 1.90.0 toolchain.
+# MSRV check. Requires the 1.90.0 toolchain; isolated from target/debug.
 msrv:
-    cargo +1.90.0 check --workspace --all-targets --locked
+    cargo +1.90.0 check --workspace --all-targets --locked --target-dir target/msrv
 
 # Dependency policy: advisories, licenses, bans, and sources.
 deny:
@@ -52,3 +52,11 @@ coverage:
 # Mutation testing. Slow; run on a schedule or before a release.
 mutants:
     cargo mutants -p keytog-core
+
+# Remove workspace crate artifacts and incremental caches while keeping compiled deps.
+clean-workspace:
+    cargo clean --workspace
+
+# Remove isolated MSRV target artifacts.
+clean-msrv:
+    cargo clean --target-dir target/msrv

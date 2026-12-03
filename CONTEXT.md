@@ -122,7 +122,10 @@ and zero-plaintext canary scan on 2026-12-02). Live PDS qualification
   `format_collect`, `format_push_string`, `inefficient_to_string`,
   `missing_errors_doc`, `missing_panics_doc`, `return_self_not_must_use`, and
   `unnecessary_wraps`; `[profile.dev]` uses `debug = "line-tables-only"` with
-  `debug = false` on dependencies. `AppError` and `ApiError` are `#[must_use]`;
+  `debug = false` on `[profile.dev.build-override]` and dependencies
+  (mirrored in `apps/keytog-gui/Cargo.toml`), `just msrv` writes to isolated
+  `target/msrv`, `just clean-workspace` / `just clean-msrv` prune local
+  artifacts, and CI sets `CARGO_INCREMENTAL: 0`. `AppError` and `ApiError` are `#[must_use]`;
   `AppSession`, `AppApiServer`, and `RedactedPlaintextBase64`
   (`#[serde(transparent)]`) redact secrets/plaintext in `Debug`; `keytog-api`
   and `beta_content_https` centralize `X-Content-Type-Options: nosniff`,
