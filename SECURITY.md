@@ -10,22 +10,24 @@ Phases 0 through 4 are complete. The Phase 5 implementation has landed with
 live-profile drills still open. Phase 6 is implemented as of 2026-11-26: the
 adversarial harness, fuzz-corpus replay, S3 replica, `pk_recovery` re-split,
 Space compatibility default, task-based usability suite, and release gate have
-landed. The workspace suite is 927 passed plus 3 ignored live-profile tests. The
+landed. The workspace suite is 1274 passed plus 6 ignored live-profile tests. The
 CLI reads and writes a local replica for Town, Castle, and Keep; PDS and Space
 publication paths exist in `keytog-atproto` but are not wired through those zone
 commands. Known-answer tests (KATs) show format compatibility with the named
 references; they do not prove the absence of implementation flaws. Live-profile
-and follow-up gaps are tracked in issues #101–#105; #106 and #107 are addressed.
+and follow-up gaps are tracked in issues #103–#105; #101, #102, #106, and #107
+are addressed.
 
 ## Production readiness
 
-No version is production-ready. The release workflow
-(`.github/workflows/release.yml`) blocks `v*` tags while the CLI compiles the
-`dev.keytog` placeholder namespace and runs the full gates, `cargo deny`, MSRV
-1.90, and a release build. The current CLI refuses `--production` while the
-placeholder is compiled in. Writes are blocked by default unless the vault was
+No version is production-ready. `.github/workflows/*.yml.disabled` remain
+disabled; verification, advisories, release-audit, and nightly fuzzing run on
+`sulaco`/local via `scripts/lab/verify-all`, `scripts/lab/fuzz-nightly`, and
+`just` (`just check`, `just deny`, `just msrv`, `just release-audit`). The CLI
+blocks `dev.keytog` placeholder writes by default unless the vault was
 initialized with `--allow-placeholder-namespace`; every such write warns, and
-read-only commands still work on a blocked-write vault.
+read-only commands still work on a blocked-write vault. The current CLI refuses
+`--production` while the placeholder is compiled in.
 
 Read the detail pages before deploying anything:
 
@@ -254,8 +256,8 @@ bounty.
 - `dev.keytog.*` NSIDs are placeholders. The CLI refuses `--production` and
   refuses any namespace other than the compiled placeholder. Writes are blocked
   by default with exit code `2` unless the vault is initialized with
-  `--allow-placeholder-namespace`, and `.github/workflows/release.yml` blocks
-  `v*` tags while the constant is `"dev.keytog"`. Do not publish placeholder
+  `--allow-placeholder-namespace`, and the local release gate blocks
+  release while the constant is `"dev.keytog"`. Do not publish placeholder
   records as production data.
 - `hpke 0.15.1` X-Wing is used in Base mode. HPKE alone does not authenticate the
   sender; Castle/Keep must add a signature over the envelope before accepting a
@@ -265,16 +267,8 @@ bounty.
 ## Tracked Phase 6 limitations
 
 These are open engineering gaps with tracking issues, not accepted design
-choices.
+choices. (`#101`, `#102`, `#106`, and `#107` are addressed.)
 
-- **Space host matrix.** The allowlist is `bsky.social` on the default HTTPS
-  port, and the matrix still needs the published Public Beta fleet and release
-  tag. Other hosts fail closed as `UnsupportedHost`; the default falls back to
-  public with a doctor-visible reason. See #101.
-- **OAuth issuer binding.** Login validates `sub`, the configured token
-  endpoint, and DPoP key possession, but does not fetch and pin the
-  authorization-server `issuer` metadata or prove the token/PAR origins belong
-  to it. See #102.
 - **S3 live probe.** `S3ReplicaAdapter` is validated against a stateful mock S3.
   Provider differences in `If-Match`/`If-None-Match`, ETag quoting, ListObjectsV2
   pagination, and SigV4 path-style/session-token canonicalization are not yet
@@ -287,12 +281,11 @@ choices.
   come from a simulated firehose transcript. Exact-size and MIME metrics are
   analyzer-sensitivity axes, not claims that the deployment exposes them. See
   #105.
-- **OAuth fuzz seam.** Only Space policy/member JSON is fuzzed; the private
-  token-response parser has no public seam for the fuzz target. See #106.
 
 ## Dependency policy
 
-Dependencies are vetted, locked, and checked with `cargo deny check` in CI; a
-daily job rechecks advisories. Report a dependency issue through the same private
-channel. The workspace keeps `publish = false` until the command surface and wire
-formats are stable.
+Dependencies are vetted, locked, and checked with `cargo deny check` and
+`just release-audit` on `sulaco`/local (`.github/workflows/*.yml.disabled` remain
+disabled); `just advisories` rechecks advisories. Report a dependency issue
+through the same private channel. The workspace keeps `publish = false` until
+the command surface and wire formats are stable.

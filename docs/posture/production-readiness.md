@@ -10,7 +10,7 @@ before any production claim.
   live-profile drills still open. Phase 6 is implemented as of 2026-11-26: the
   adversarial harness, fuzz-corpus replay, S3 replica, `pk_recovery` re-split,
   Space compatibility default, task-based usability suite, and release gate
-  have landed. The workspace suite is 927 passed plus 3 ignored live-profile
+  have landed. The workspace suite is 1274 passed plus 6 ignored live-profile
   tests.
 - The container, Town, Castle, Keep, backup and restore, local and hostile
   adapters, OAuth/DPoP, Space adapter, S3 adapter, and CLI exist.
@@ -25,21 +25,23 @@ before any production claim.
 ### Remaining Phase 6 tracked limitations
 
 These are real gaps, not planned features. Each links to its tracking issue.
+(`#101`, `#102`, `#106`, and `#107` are addressed: runtime Space capability
+verification and `fe4a2fe4` matrix, OAuth issuer metadata binding, the
+production `parse_token_response` fuzz seam in `space_oauth_json`, and
+`S3ReplicaAdapter` lease/fencing.)
 
 | Limitation | Issue |
 | --- | --- |
-| Public Beta Space host allowlist is only `bsky.social`, and the matrix still targets the 2026-12-01 release rather than an authoritative published tag. | [#101](https://github.com/anthonyclarka2/keytog/issues/101) |
-| OAuth login pins `sub` and the token endpoint but does not bind the authorization-server `issuer` metadata to the token/PAR origins. | [#102](https://github.com/anthonyclarka2/keytog/issues/102) |
 | The S3 adapter is validated against a mock, not a live B2/R2/MinIO provider; ETag quoting and conditional writes differ between providers. | [#103](https://github.com/anthonyclarka2/keytog/issues/103) |
 | A full-vault S3 sync can exceed the adapter's per-batch write cap and fail after blobs are staged; there is no chunked or resumable path. | [#104](https://github.com/anthonyclarka2/keytog/issues/104) |
 | The adversarial harness uses a local record CAR, not a full PDS MST/commit CAR, and its firehose transcript is simulated. | [#105](https://github.com/anthonyclarka2/keytog/issues/105) |
-| OAuth token-response JSON has no public parser seam for the fuzz target; only Space policy/member JSON is fuzzed. | [#106](https://github.com/anthonyclarka2/keytog/issues/106) |
-| S3 has no lease or fencing token, so `open()` can mistake a live journal for a crashed one and roll back an in-flight batch. The contract is single-writer per prefix. | [#107](https://github.com/anthonyclarka2/keytog/issues/107) |
 
 ## The release gate
 
-`.github/workflows/release.yml` runs on `v*` tags and on manual dispatch. It
-does not publish artifacts. It must pass these gates:
+`.github/workflows/*.yml.disabled` remain disabled; verification, advisories,
+release-audit, and nightly fuzzing run on `sulaco`/local via
+`scripts/lab/verify-all`, `scripts/lab/fuzz-nightly`, and `just`. The local
+release gate must pass:
 
 1. **Namespace gate.** The workflow greps the CLI source for a
    `DEFAULT_NAMESPACE` or `PLACEHOLDER_NAMESPACE` constant assigned
@@ -54,11 +56,11 @@ does not publish artifacts. It must pass these gates:
    sources.
 8. **MSRV.** `cargo +1.90.0 check --workspace --all-targets --locked`.
 9. **Release build.** `cargo build --release --locked -p keytog-cli`, followed
-   by a recorded toolchain version and binary digest.
+   by a recorded toolchain version and binary digest, plus `just release-audit`
+   to confirm no `test-support` feature or dev/policy-banned crates enter the
+   normal `keytog-cli` dependency tree.
 
-The workflow pins every third-party action to the same commit SHA used in
-`.github/workflows/ci.yml`. It uses no secrets and requests only
-`contents: read`.
+All gates run locally or on `sulaco` via `scripts/lab/verify-all` and `just`.
 
 ### Namespace state in this worktree
 
@@ -114,12 +116,13 @@ independent rebuild comparison; neither is implemented here.
 - Independent security audit of the container, HPKE composition, Shamir
   handling, Castle/Keep authority rules, and CLI secret handling.
 - A sustained fuzzing campaign for every untrusted parser, with regression
-  corpus replay in CI. The Phase 6 corpus replay is in place, but the OAuth
-  token-response harness seam is still missing (#106).
+  corpus replay in `cargo test` (`scripts/lab/fuzz-nightly` / `just fuzz-smoke`
+  on `sulaco`). The Phase 6 corpus replay and production `parse_token_response`
+  fuzz seam (`#106`) are active.
 - Live validation of OAuth 2.1/DPoP, the Space Public Beta profile, STAR
   export, and the S3 replica against the supported service versions. The Space
-  host matrix (#101), issuer binding (#102), and S3 provider probe (#103) remain
-  open.
+  capability matrix (`#101`) and OAuth issuer binding (`#102`) are addressed;
+  live S3 provider probing (`#103`) remains open.
 - A recovery ceremony tested from shares, including the clean-device path. The
   current CLI has a recovery gap: shares prove the quorum can recover epoch
   keys, but a fresh device with a new signer cannot open the vault session and
@@ -135,9 +138,9 @@ independent rebuild comparison; neither is implemented here.
 - Define backup generation rotation and off-site retention. The current backup
   writes one generation to an empty destination and does not rotate an older
   generation.
-- Resolve the S3 per-batch cap for full-vault sync (#104) and the
-  open-versus-writer lease gap (#107). The current S3 contract is single-writer
-  per prefix, enforced by conditional writes, not by a distributed lock.
+- Resolve the S3 per-batch cap for full-vault sync (#104). S3 lease/fencing
+  (#107) is implemented in `S3ReplicaAdapter`; a non-cooperating process that
+  ignores the lease remains out of contract.
 - Document the operator's PDS, Space, and S3 provider trust assumptions,
   including provider snapshots, logs, and retention.
 
