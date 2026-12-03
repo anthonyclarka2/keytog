@@ -1,0 +1,21 @@
+[package]
+name = "keytog-gui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "Apache-2.0 OR MIT"
+description = "Thin Tauri v2 desktop wrapper for keytog-api and apps/web"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+zeroize = { version = "1", features = ["derive"] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"

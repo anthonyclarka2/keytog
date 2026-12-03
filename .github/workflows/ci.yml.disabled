@@ -52,3 +52,65 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
           command: check
+
+  web-parity:
+    name: Web UI & Parity (apps/web)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af4b7290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+      - name: Install web dependencies
+        working-directory: apps/web
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck
+        working-directory: apps/web
+        run: pnpm run typecheck
+      - name: Lint (zero warnings)
+        working-directory: apps/web
+        run: pnpm run lint
+      - name: Build
+        working-directory: apps/web
+        run: pnpm run build
+      - name: Install Playwright Chromium
+        working-directory: apps/web
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Run Playwright Slice 1 parity suite
+        working-directory: apps/web
+        run: pnpm run test:e2e
+
+  tauri-gui:
+    name: Tauri GUI (apps/keytog-gui)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
+        with:
+          components: clippy, rustfmt
+      - name: Install Tauri Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af4b7290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/keytog-gui
+      - name: Build minimal web dist for Tauri asset check
+        run: mkdir -p apps/web/dist && printf '<!doctype html><html><body></body></html>' > apps/web/dist/index.html
+      - name: Format
+        run: cargo fmt --manifest-path apps/keytog-gui/Cargo.toml -- --check
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --manifest-path apps/keytog-gui/Cargo.toml --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --manifest-path apps/keytog-gui/Cargo.toml
+      - name: Check
+        run: cargo check --manifest-path apps/keytog-gui/Cargo.toml --all-targets

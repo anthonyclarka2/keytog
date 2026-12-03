@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>keytog — Vault Access &amp; Containment</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <header class="app-header">
+      <div class="header-main">
+        <h1>keytog</h1>
+        <p class="subtitle">Town · Castle · Keep containment boundary</p>
+      </div>
+      <div class="session-bar">
+        <div id="session-summary" class="session-summary" aria-live="polite">Not connected</div>
+        <button id="refresh-btn" type="button" class="btn-secondary" hidden>Refresh</button>
+        <button id="clear-session-btn" type="button" class="btn-secondary" hidden>
+          Clear Session
+        </button>
+      </div>
+    </header>
+
+    <div id="offline-banner" class="offline-banner" role="status" hidden></div>
+    <div id="wipe-notice" class="wipe-notice" role="alert" aria-live="assertive" hidden></div>
+
+    <main id="app-main" class="app-main">
+      <section id="connect-section" class="card connect-card" aria-labelledby="connect-heading">
+        <h2 id="connect-heading">Connect to local keytog-api</h2>
+        <p class="muted">
+          Credentials stay in memory only and are never persisted to browser storage or URLs.
+        </p>
+        <form id="connect-form" class="connect-form">
+          <div class="field">
+            <label for="api-base-url">Loopback API URL</label>
+            <input
+              id="api-base-url"
+              name="apiBaseUrl"
+              type="url"
+              placeholder="http://127.0.0.1:43123"
+              required
+            />
+          </div>
+          <div class="field">
+            <label for="bearer-token">Bearer Token</label>
+            <input
+              id="bearer-token"
+              name="bearerToken"
+              type="password"
+              autocomplete="off"
+              required
+            />
+          </div>
+          <div class="form-actions">
+            <button id="connect-submit" type="submit" class="btn-primary">Connect</button>
+          </div>
+        </form>
+        <div id="connect-error" class="denial-alert" role="alert" hidden></div>
+      </section>
+
+      <div id="workspace-grid" class="workspace-grid" hidden>
+        <section id="matrix-section" class="card matrix-section" aria-labelledby="matrix-heading">
+          <div class="section-header">
+            <h2 id="matrix-heading">Account Access Matrix</h2>
+            <div id="vault-meta" class="vault-meta"></div>
+          </div>
+          <div class="zone-toolbar" role="group" aria-label="Inspect zone">
+            <button type="button" class="btn-zone zone-town" data-zone-btn="public-town">
+              Inspect Public Town
+            </button>
+            <button type="button" class="btn-zone zone-town" data-zone-btn="restricted-town">
+              Inspect Restricted Town
+            </button>
+            <button type="button" class="btn-zone zone-castle" data-zone-btn="castle">
+              Inspect Castle
+            </button>
+            <button type="button" class="btn-zone zone-keep" data-zone-btn="keep">
+              Inspect Keep
+            </button>
+          </div>
+          <div class="table-wrap">
+            <table id="matrix-table" class="matrix-table">
+              <thead>
+                <tr>
+                  <th scope="col">Account</th>
+                  <th scope="col" class="col-town">Public Town</th>
+                  <th scope="col" class="col-town">Restricted Town</th>
+                  <th scope="col" class="col-castle">Castle</th>
+                  <th scope="col" class="col-keep">Keep</th>
+                  <th scope="col">Roles</th>
+                </tr>
+              </thead>
+              <tbody id="matrix-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="zone-section" class="card zone-section" aria-labelledby="zone-heading">
+          <h2 id="zone-heading">Zone Inspector</h2>
+          <div id="zone-meta" class="zone-meta">Select a zone column to inspect storage and items.</div>
+          <div id="zone-denial" class="denial-alert" role="alert" hidden></div>
+          <form id="lookup-form" class="lookup-form">
+            <label for="lookup-item-id">Direct Item ID (hex)</label>
+            <div class="lookup-row">
+              <input
+                id="lookup-item-id"
+                name="itemId"
+                type="text"
+                placeholder="32-char lowercase hex object ID"
+              />
+              <button id="lookup-submit" type="submit" class="btn-secondary">Open Item</button>
+            </div>
+          </form>
+          <ul id="zone-items" class="item-list"></ul>
+        </section>
+
+        <aside id="viewer-section" class="card viewer-section" aria-labelledby="viewer-heading">
+          <div class="section-header">
+            <h2 id="viewer-heading">Item Viewer</h2>
+            <button id="close-item-btn" type="button" class="btn-secondary" hidden>
+              Close (Esc)
+            </button>
+          </div>
+          <div id="item-denial" class="denial-alert" role="alert" hidden></div>
+          <div id="item-empty" class="muted">No item open.</div>
+          <div id="item-detail" class="item-detail" hidden>
+            <dl class="detail-grid">
+              <dt>Item ID</dt>
+              <dd id="item-id"></dd>
+              <dt>Zone</dt>
+              <dd id="item-zone"></dd>
+              <dt>Revision</dt>
+              <dd id="item-revision"></dd>
+              <dt>Audience</dt>
+              <dd id="item-audience"></dd>
+              <dt id="item-readers-label" hidden>Authorized Readers</dt>
+              <dd id="item-readers" hidden></dd>
+            </dl>
+            <div class="plaintext-box">
+              <div class="plaintext-label">Decrypted UTF-8 Payload</div>
+              <pre id="item-plaintext" class="item-plaintext"></pre>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </main>
+
+    <script type="module" src="/src/app.ts"></script>
+  </body>
+</html>

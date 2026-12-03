@@ -38,13 +38,15 @@ Track this stream in [issue #184](https://github.com/anthonyclarka2/keytog/issue
 
 ## Milestones
 
-### Slice 1 — MVP parity
+### Slice 1 — MVP parity (completed 2026-12-03)
 
 1. Account-level matrix view (rows = accounts, columns = Town / Castle / Keep; reading across shows where an account can go, reading down shows who can enter).
 2. Shared-device account switching with zeroization and immediate state refresh.
 3. Zone inspection showing actual storage location (local replica, Public PDS, Space PDS, S3, or authority-proxied) and offline/authority status.
 4. Item view with Town audience label (public vs. restricted) and authorized reader/principal list.
 5. Consistent structured denial explanations across CLI, TUI, API, and Web/GUI.
+
+Equivalent Slice 1 workflows across CLI, TUI, API, Web, and Tauri GUI are documented in [BETA-UI-WORKFLOWS.md](../docs/BETA-UI-WORKFLOWS.md).
 
 ### Slice 2 — Mutations and ceremonies
 

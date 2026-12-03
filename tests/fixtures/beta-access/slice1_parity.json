@@ -1,14 +1,14 @@
 {
   "version": 1,
   "vaultId": "11111111-1111-1111-1111-111111111111",
-  "owner": "did:plc:riverowneraaaaaaaaaaaaa",
+  "owner": "did:plc:riverowneraaaaaaaaaaaaaa",
   "offlineBanner": "Authority unreachable — public Town only",
   "storageLocationKind": "localReplica",
   "accounts": {
-    "river": "did:plc:riverowneraaaaaaaaaaaaa",
-    "ash": "did:plc:ashmemberaaaaaaaaaaaaaa",
-    "town": "did:plc:townreaderaaaaaaaaaaaaa",
-    "outsider": "did:plc:outsideraaaaaaaaaaaaaaa"
+    "river": "did:plc:riverowneraaaaaaaaaaaaaa",
+    "ash": "did:plc:ashmemberaaaaaaaaaaaaaaa",
+    "town": "did:plc:townreaderaaaaaaaaaaaaaa",
+    "outsider": "did:plc:outsideraaaaaaaaaaaaaaaa"
   },
   "items": {
     "restrictedTownId": "22222222222222222222222222222222",
@@ -18,7 +18,7 @@
   },
   "matrix": [
     {
-      "account": "did:plc:riverowneraaaaaaaaaaaaa",
+      "account": "did:plc:riverowneraaaaaaaaaaaaaa",
       "townPublic": { "level": "public" },
       "townRestricted": { "level": "admitted" },
       "castle": { "level": "member" },
@@ -28,7 +28,7 @@
       "isPublisher": true
     },
     {
-      "account": "did:plc:ashmemberaaaaaaaaaaaaaa",
+      "account": "did:plc:ashmemberaaaaaaaaaaaaaaa",
       "townPublic": { "level": "public" },
       "townRestricted": { "level": "admitted" },
       "castle": { "level": "member" },
@@ -38,7 +38,7 @@
       "isPublisher": false
     },
     {
-      "account": "did:plc:townreaderaaaaaaaaaaaaa",
+      "account": "did:plc:townreaderaaaaaaaaaaaaaa",
       "townPublic": { "level": "public" },
       "townRestricted": { "level": "admitted" },
       "castle": { "level": "denied", "reason": "missingCastleKey" },
@@ -52,8 +52,8 @@
     "ashCastleAllowedActions": ["read"],
     "ashCastleAudienceLabel": "Castle (narrow grant: 2 accounts)",
     "ashCastleReaders": [
-      "did:plc:ashmemberaaaaaaaaaaaaaa",
-      "did:plc:riverowneraaaaaaaaaaaaa"
+      "did:plc:ashmemberaaaaaaaaaaaaaaa",
+      "did:plc:riverowneraaaaaaaaaaaaaa"
     ],
     "ashCastlePlaintext": "castle-secret-for-river-and-ash",
     "publicTownAudienceLabel": "Public (anyone)",
