@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use clap::{Args, Subcommand};
 use keytog_api::{AppApiConfig, AppApiServer};
-use keytog_app::{AppSession, StorageLocationView};
+use keytog_app::{AppError, AppSession, DenialReason, DeviceKeyProvider, StorageLocationView};
 use keytog_atproto::CaTrust;
 use keytog_atproto::beta_access_store::{AccessStore, AccessStoreError, PolicyChange};
 use keytog_atproto::beta_enrollment_https::EnrollmentHttps;
@@ -59,6 +59,8 @@ pub enum BetaCommand {
     Matrix(MatrixArgs),
     /// Inspect one zone's access, storage location, and denial reason via `keytog-app`.
     Zone(ZoneInspectArgs),
+    /// Inspect one item's audience, authorized readers, and denial reason via `keytog-app`.
+    Item(ItemInspectArgs),
     /// Serve the loopback `keytog-api` HTTP/JSON and SSE TCP boundary.
     AppServe(AppServeArgs),
 }
@@ -111,13 +113,44 @@ pub struct ZoneInspectArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct AppServeArgs {
-    /// Existing authority directory.
+pub struct ItemInspectArgs {
+    /// Existing authority directory (omit to model unreachable authority).
     #[arg(long)]
-    state_dir: PathBuf,
+    state_dir: Option<PathBuf>,
     /// Protected ciphertext replica directory.
     #[arg(long)]
     replica_dir: PathBuf,
+    /// Optional public Town replica directory.
+    #[arg(long)]
+    public_town_dir: Option<PathBuf>,
+    /// Owner/repository DID.
+    #[arg(long)]
+    owner: String,
+    /// Vault identifier.
+    #[arg(long)]
+    vault_id: String,
+    /// Target zone (`public-town` or protected zone).
+    #[arg(long)]
+    zone: String,
+    /// Item object ID (32-char hex) or Public Town CID.
+    #[arg(long)]
+    item: String,
+    /// Selected account DID on this shared device.
+    #[arg(long)]
+    account: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct AppServeArgs {
+    /// Existing authority directory (omit to model unreachable authority).
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+    /// Protected ciphertext replica directory.
+    #[arg(long)]
+    replica_dir: PathBuf,
+    /// Optional public Town replica directory.
+    #[arg(long)]
+    public_town_dir: Option<PathBuf>,
     /// Owner/repository DID.
     #[arg(long)]
     owner: String,
@@ -133,6 +166,9 @@ pub struct AppServeArgs {
     /// Protected file path to write the per-launch 256-bit bearer token.
     #[arg(long)]
     token_out: PathBuf,
+    /// Repeatable `<account>=<keyfile>` mapping for on-demand account switching.
+    #[arg(long = "device")]
+    devices: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -251,6 +287,7 @@ pub async fn run(
         }
         BetaCommand::Matrix(args) => matrix(args, signer).await,
         BetaCommand::Zone(args) => zone_inspect(args, signer).await,
+        BetaCommand::Item(args) => item_inspect(args, signer).await,
         BetaCommand::AppServe(args) => app_serve(args, signer).await,
     }
 }
@@ -344,17 +381,89 @@ async fn zone_inspect(args: &ZoneInspectArgs, signer: Option<&Path>) -> Result<(
     print_json(&view)
 }
 
-async fn app_serve(args: &AppServeArgs, signer: Option<&Path>) -> Result<(), CliError> {
-    let session = build_app_session(
-        Some(&args.state_dir),
+async fn item_inspect(args: &ItemInspectArgs, signer: Option<&Path>) -> Result<(), CliError> {
+    let mut session = build_app_session(
+        args.state_dir.as_deref(),
         &args.replica_dir,
-        None,
+        args.public_town_dir.as_deref(),
+        &args.owner,
+        &args.vault_id,
+        args.account.as_deref(),
+        signer,
+    )
+    .await?;
+    let detail = if args.zone == "public-town" {
+        session
+            .open_public_town_item(&args.item)
+            .await
+            .map_err(app_error)?
+            .0
+    } else {
+        let raw = data_encoding::HEXLOWER
+            .decode(args.item.as_bytes())
+            .map_err(|_| CliError::usage("invalid item ID"))?;
+        let bytes: [u8; 16] = raw
+            .try_into()
+            .map_err(|_| CliError::usage("invalid item ID"))?;
+        session
+            .open_item(keytog_core::container::ObjectId::new(bytes))
+            .await
+            .map_err(app_error)?
+            .0
+    };
+    print_json(&detail)
+}
+
+struct FileDeviceProvider {
+    entries: std::collections::BTreeMap<String, PathBuf>,
+}
+
+impl FileDeviceProvider {
+    fn parse(specs: &[String]) -> Result<Self, CliError> {
+        let mut entries = std::collections::BTreeMap::new();
+        for spec in specs {
+            let Some((acct, path)) = spec.split_once('=') else {
+                return Err(CliError::usage("--device must be <account>=<keyfile>"));
+            };
+            entries.insert(acct.to_owned(), PathBuf::from(path));
+        }
+        Ok(Self { entries })
+    }
+}
+
+impl DeviceKeyProvider for FileDeviceProvider {
+    fn load_device_keys(
+        &self,
+        account: &str,
+    ) -> Result<Option<(DeviceSigningKey, DeviceWrapKey)>, AppError> {
+        let Some(path) = self.entries.get(account) else {
+            return Ok(None);
+        };
+        let key_file =
+            KeyFile::read(path).map_err(|_| AppError::Denied(DenialReason::UnverifiedAccount))?;
+        let signing = key_file
+            .signing()
+            .map_err(|_| AppError::Denied(DenialReason::UnverifiedAccount))?;
+        let wrapping = key_file
+            .wrapping()
+            .map_err(|_| AppError::Denied(DenialReason::UnverifiedAccount))?;
+        Ok(Some((signing, wrapping)))
+    }
+}
+
+async fn app_serve(args: &AppServeArgs, signer: Option<&Path>) -> Result<(), CliError> {
+    let provider = std::sync::Arc::new(FileDeviceProvider::parse(&args.devices)?);
+    let session = build_app_session(
+        args.state_dir.as_deref(),
+        &args.replica_dir,
+        args.public_town_dir.as_deref(),
         &args.owner,
         &args.vault_id,
         None,
         signer,
     )
-    .await?;
+    .await?
+    .with_device_provider(provider);
     let listener = TcpListener::bind(args.listen)
         .await
         .map_err(|error| CliError::config(error.to_string()))?;

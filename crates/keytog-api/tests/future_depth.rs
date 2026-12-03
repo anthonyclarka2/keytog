@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use keytog_api::{AppApiConfig, AppApiServer};
-use keytog_app::{AppSession, StorageLocationView};
+use keytog_app::{AppError, AppSession, DeviceKeyProvider, StorageLocationView};
 use keytog_atproto::MemoryAdapter;
 use keytog_atproto::beta_access_store::AccessStore;
 use keytog_atproto::beta_access_store::content::ProtectedContent;
@@ -26,6 +26,22 @@ use tokio::sync::Mutex;
 
 const OWNER_DID: &str = "did:plc:depthowneraaaaaaaaaaaaa";
 const VAULT_ID: &str = "33333333-3333-3333-3333-333333333333";
+
+struct DepthDeviceProvider;
+
+impl DeviceKeyProvider for DepthDeviceProvider {
+    fn load_device_keys(
+        &self,
+        account: &str,
+    ) -> Result<Option<(DeviceSigningKey, DeviceWrapKey)>, AppError> {
+        if account == OWNER_DID {
+            let signer = DeviceSigningKey::from_seed(&[0x51; 32]).expect("owner");
+            let wrap = DeviceWrapKey::from_seed(&[0x52; 32]);
+            return Ok(Some((signer, wrap)));
+        }
+        Ok(None)
+    }
+}
 
 #[tokio::test]
 async fn app_session_and_api_futures_compile_within_halved_recursion_limit() {
@@ -88,9 +104,10 @@ async fn app_session_and_api_futures_compile_within_halved_recursion_limit() {
         StorageLocationView::LocalReplica {
             path: "/tmp/depth-replica".to_owned(),
         },
-    );
+    )
+    .with_device_provider(Arc::new(DepthDeviceProvider));
     session
-        .select_account(OWNER_DID, owner_signer, owner_wrap)
+        .select_registered_account(OWNER_DID)
         .await
         .expect("select");
     let _ = session.account_matrix().await.expect("matrix");

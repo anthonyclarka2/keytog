@@ -5,13 +5,16 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use keytog_api::{ApiError, ApiItemResponse, AppApiConfig, AppApiServer};
-use keytog_app::{AccountMatrixView, AppSession, DenialReason, StorageLocationView, ZoneView};
-use keytog_atproto::MemoryAdapter;
+use keytog_app::{
+    AccountMatrixView, AppError, AppSession, DenialReason, DeviceKeyProvider, StorageLocationView,
+    ZoneView,
+};
 use keytog_atproto::beta_access_store::content::ProtectedContent;
 use keytog_atproto::beta_access_store::{AccessStore, PolicyChange};
 use keytog_atproto::beta_enrollment_sessions::EnrollmentSessions;
 use keytog_atproto::beta_identity::{EnrollmentOAuthRoute, EnrollmentResolver};
 use keytog_atproto::oauth::VerifiedDeviceEnrollment;
+use keytog_atproto::{MemoryAdapter, StorageAdapter};
 use keytog_core::beta_access::{Admission, Revocation};
 use keytog_core::beta_enrollment::BetaDeviceEnrollment;
 use keytog_core::beta_item::{ItemAudience, ItemContext, ProtectedItem};
@@ -388,6 +391,210 @@ async fn api_refuses_non_loopback_enforces_token_origin_and_streams_sse() {
     assert!(!event_text.contains("super secret plaintext"));
 
     let _ = DenialReason::RevocationFenceActive;
+    task.abort();
+}
+
+struct MapDeviceProvider {
+    entries: Vec<(String, [u8; 32], [u8; 32])>,
+}
+
+impl DeviceKeyProvider for MapDeviceProvider {
+    fn load_device_keys(
+        &self,
+        account: &str,
+    ) -> Result<Option<(DeviceSigningKey, DeviceWrapKey)>, AppError> {
+        for (acct, s_seed, w_seed) in &self.entries {
+            if acct == account {
+                let signer = DeviceSigningKey::from_seed(s_seed)
+                    .map_err(|_| AppError::Denied(DenialReason::UnverifiedAccount))?;
+                return Ok(Some((signer, DeviceWrapKey::from_seed(w_seed))));
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn api_supports_cors_preflight_account_switch_and_public_town_items() {
+    let temp = TempDir::new().expect("temp");
+    let auth_dir = temp.path().join("authority");
+    let owner_signer = DeviceSigningKey::from_seed(&[0x11; 32]).expect("owner");
+    let owner_wrap = DeviceWrapKey::from_seed(&[0x12; 32]);
+    let owner_req = BetaDeviceEnrollment::sign(
+        VAULT_ID,
+        OWNER_DID,
+        1,
+        &owner_signer,
+        &owner_wrap.public_key(),
+    )
+    .expect("owner req");
+    let authority = Arc::new(
+        AccessStore::initialize_with_owner_keys(&auth_dir, &owner_req)
+            .await
+            .expect("init"),
+    );
+
+    let public_town = Arc::new(
+        MemoryAdapter::new(OWNER_DID)
+            .expect("mem")
+            .with_vault_id(VAULT_ID)
+            .expect("vault"),
+    );
+    let created = public_town
+        .create_record(
+            "dev.keytog.townEntry",
+            "000000000001",
+            &json!({"$type": "dev.keytog.townEntry", "seq": 1, "title": "hello"}),
+        )
+        .await
+        .expect("create town entry");
+
+    let replica = Arc::new(
+        MemoryAdapter::new(OWNER_DID)
+            .expect("mem")
+            .with_vault_id(VAULT_ID)
+            .expect("vault"),
+    );
+
+    let provider = Arc::new(MapDeviceProvider {
+        entries: vec![(OWNER_DID.to_owned(), [0x11; 32], [0x12; 32])],
+    });
+    let session = AppSession::new(
+        VAULT_ID,
+        OWNER_DID,
+        Some(authority),
+        replica,
+        Some(public_town),
+        StorageLocationView::LocalReplica {
+            path: "/tmp/replica".to_owned(),
+        },
+    )
+    .with_device_provider(provider);
+    let session = Arc::new(Mutex::new(session));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let api = Arc::new(
+        AppApiServer::new(
+            AppApiConfig {
+                bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                allowed_origins: vec!["http://127.0.0.1:5173".to_owned()],
+            },
+            port,
+            session,
+        )
+        .expect("api"),
+    );
+    let token = api.bearer_token().to_owned();
+    let base = format!("http://127.0.0.1:{port}");
+    let task = tokio::spawn(Arc::clone(&api).serve(listener));
+    let http = reqwest::Client::new();
+
+    // OPTIONS preflight with allowed Origin (no Authorization header) -> 204.
+    let preflight_ok = http
+        .request(reqwest::Method::OPTIONS, format!("{base}/v1/matrix"))
+        .header("Origin", "http://127.0.0.1:5173")
+        .send()
+        .await
+        .expect("options ok");
+    assert_eq!(preflight_ok.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_security_headers(preflight_ok.headers(), "no-store");
+    assert_eq!(
+        preflight_ok
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("http://127.0.0.1:5173")
+    );
+    assert_eq!(
+        preflight_ok
+            .headers()
+            .get("vary")
+            .and_then(|v| v.to_str().ok()),
+        Some("Origin")
+    );
+
+    // OPTIONS with disallowed or missing Origin -> 403.
+    let preflight_bad = http
+        .request(reqwest::Method::OPTIONS, format!("{base}/v1/matrix"))
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .expect("options bad");
+    assert_eq!(preflight_bad.status(), reqwest::StatusCode::FORBIDDEN);
+    let preflight_missing = http
+        .request(reqwest::Method::OPTIONS, format!("{base}/v1/matrix"))
+        .send()
+        .await
+        .expect("options missing");
+    assert_eq!(preflight_missing.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // POST /v1/session/select switches active account.
+    let select_ok = http
+        .post(format!("{base}/v1/session/select"))
+        .bearer_auth(&token)
+        .json(&json!({ "account": OWNER_DID }))
+        .send()
+        .await
+        .expect("select ok");
+    assert_eq!(select_ok.status(), reqwest::StatusCode::OK);
+    let select_body: serde_json::Value = select_ok.json().await.expect("select json");
+    assert_eq!(select_body["selectedAccount"], OWNER_DID);
+
+    // Unknown account returns 403 unverifiedAccount.
+    let select_unknown = http
+        .post(format!("{base}/v1/session/select"))
+        .bearer_auth(&token)
+        .json(&json!({ "account": "did:plc:unknownaaaaaaaaaaaaaaaaa" }))
+        .send()
+        .await
+        .expect("select unknown");
+    assert_eq!(select_unknown.status(), reqwest::StatusCode::FORBIDDEN);
+    let unknown_body: serde_json::Value = select_unknown.json().await.expect("unknown json");
+    assert_eq!(unknown_body["denial"], "unverifiedAccount");
+
+    // Unknown field or oversized body returns 400.
+    let select_bad_field = http
+        .post(format!("{base}/v1/session/select"))
+        .bearer_auth(&token)
+        .json(&json!({ "account": OWNER_DID, "extra": true }))
+        .send()
+        .await
+        .expect("bad field");
+    assert_eq!(select_bad_field.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let big_body = format!("{{\"account\":\"{}\"}}", "a".repeat(5000));
+    let select_big = http
+        .post(format!("{base}/v1/session/select"))
+        .bearer_auth(&token)
+        .body(big_body)
+        .send()
+        .await
+        .expect("big body");
+    assert_eq!(select_big.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // GET /v1/zones/public-town/items/{cid} returns 200 ApiItemResponse.
+    let town_item = http
+        .get(format!("{base}/v1/zones/public-town/items/{}", created.cid))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("town item");
+    assert_eq!(town_item.status(), reqwest::StatusCode::OK);
+    let payload: ApiItemResponse = town_item.json().await.expect("town item json");
+    assert_eq!(payload.detail.object_id, created.cid);
+    assert_eq!(payload.detail.zone, "publicTown");
+
+    let town_missing = http
+        .get(format!("{base}/v1/zones/public-town/items/bafyreimissing"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("town missing");
+    assert_eq!(town_missing.status(), reqwest::StatusCode::FORBIDDEN);
+    let missing_body: serde_json::Value = town_missing.json().await.expect("missing json");
+    assert_eq!(missing_body["denial"], "itemUnavailableOrDenied");
+
     task.abort();
 }
 

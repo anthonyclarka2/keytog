@@ -39,6 +39,13 @@ use zeroize::Zeroizing;
 
 const CONNECTION_LIMIT: usize = 64;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_REQUEST_BODY_BYTES: usize = 4096;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SelectAccountRequest {
+    account: String,
+}
 
 /// Boxed HTTP body supporting both JSON responses and SSE streams.
 pub type ApiBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
@@ -210,24 +217,48 @@ impl AppApiServer {
         };
         let cors = cors_origin.as_deref();
 
-        let response = if !self.is_authorized(request.headers()) {
+        let response = if request.method() == Method::OPTIONS {
+            if cors.is_none() {
+                json_error(StatusCode::FORBIDDEN, "disallowed_origin")
+            } else {
+                preflight_response()
+            }
+        } else if !self.is_authorized(request.headers()) {
             json_error(StatusCode::UNAUTHORIZED, "unauthorized")
         } else if request.uri().query().is_some() {
             json_error(StatusCode::BAD_REQUEST, "unexpected_query")
         } else {
-            self.route(request.method().clone(), request.uri().path())
-                .await
+            let method = request.method().clone();
+            let path = request.uri().path().to_owned();
+            self.route(method, &path, request.into_body()).await
         };
 
         finalize_response(response, cors)
     }
 
-    async fn route(&self, method: Method, path: &str) -> Response<ApiBody> {
+    async fn route(&self, method: Method, path: &str, body: Incoming) -> Response<ApiBody> {
         match (method, path) {
             (Method::GET, "/v1/matrix") => {
                 let session = self.session.lock().await;
                 match session.account_matrix().await {
                     Ok(matrix) => json_ok(StatusCode::OK, &matrix),
+                    Err(err) => app_error_response(&err),
+                }
+            }
+            (Method::GET, p) if p.starts_with("/v1/zones/public-town/items/") => {
+                let cid = &p["/v1/zones/public-town/items/".len()..];
+                if cid.is_empty() || cid.contains('/') {
+                    return denial_response(DenialReason::ItemUnavailableOrDenied);
+                }
+                let mut session = self.session.lock().await;
+                match session.open_public_town_item(cid).await {
+                    Ok((detail, plaintext)) => json_ok(
+                        StatusCode::OK,
+                        &ApiItemResponse {
+                            detail,
+                            content_base64: RedactedPlaintextBase64::new(BASE64.encode(&plaintext)),
+                        },
+                    ),
                     Err(err) => app_error_response(&err),
                 }
             }
@@ -259,6 +290,19 @@ impl AppApiServer {
                             content_base64: RedactedPlaintextBase64::new(BASE64.encode(&plaintext)),
                         },
                     ),
+                    Err(err) => app_error_response(&err),
+                }
+            }
+            (Method::POST, "/v1/session/select") => {
+                let Ok(bytes) = read_bounded_body(body).await else {
+                    return json_error(StatusCode::BAD_REQUEST, "invalid_body");
+                };
+                let Ok(req) = serde_json::from_slice::<SelectAccountRequest>(&bytes) else {
+                    return json_error(StatusCode::BAD_REQUEST, "invalid_body");
+                };
+                let mut session = self.session.lock().await;
+                match session.select_registered_account(&req.account).await {
+                    Ok(()) => json_ok(StatusCode::OK, &json!({ "selectedAccount": req.account })),
                     Err(err) => app_error_response(&err),
                 }
             }
@@ -440,6 +484,34 @@ fn finalize_response(mut resp: Response<ApiBody>, cors: Option<&str>) -> Respons
         .or_insert_with(|| HeaderValue::from_static("no-store"));
     apply_cors(&mut resp, cors);
     resp
+}
+
+fn preflight_response() -> Response<ApiBody> {
+    let mut resp = Response::new(Full::new(Bytes::new()).boxed());
+    *resp.status_mut() = StatusCode::NO_CONTENT;
+    resp.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    resp.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Authorization, Content-Type"),
+    );
+    resp
+}
+
+async fn read_bounded_body(mut body: Incoming) -> Result<Vec<u8>, ()> {
+    let mut out = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| ())?;
+        if let Ok(chunk) = frame.into_data() {
+            if out.len().saturating_add(chunk.len()) > MAX_REQUEST_BODY_BYTES {
+                return Err(());
+            }
+            out.extend_from_slice(&chunk);
+        }
+    }
+    Ok(out)
 }
 
 fn apply_cors(resp: &mut Response<ApiBody>, cors: Option<&str>) {
