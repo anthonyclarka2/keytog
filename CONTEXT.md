@@ -14,10 +14,26 @@ The [alpha roadmap](plans/archive/ROADMAP.md) is archived with the
 three beta phase plans define the active roadmap:
 
 - [Beta encryption and permissions](plans/PHASE-BETA-ENCRYPTION.md) (`#176`,
-  PR #177 — ready for review/merge to `dev`)
+  landed in PR #177)
 - [Beta live testing on sulaco](plans/PHASE-BETA-TESTING.md) (`#183`,
-  including `#110`, `#101`, `#182`, and `#103`)
-- [Beta user interfaces](plans/PHASE-BETA-UI.md) (`#184`)
+  Milestones 1–2 landed; `#182` Cocoon `at:space/` tracked upstream; `#103` S3)
+- [Beta user interfaces](plans/PHASE-BETA-UI.md) (`#184`, Slices 1–2 landed)
+- [Beta hardening and verification gate](plans/PHASE-BETA-HARDENING.md) (`#210`,
+  parallel split [PHASE-BETA-HARDENING-SPLIT.md](plans/PHASE-BETA-HARDENING-SPLIT.md),
+  Tracks `#203`–`#205`)
+- [Beta feature expansion and paired-user validation](plans/PHASE-BETA-FEATURES.md)
+  (`#211` / `#212`, parallel split
+  [PHASE-BETA-FEATURES-SPLIT.md](plans/PHASE-BETA-FEATURES-SPLIT.md), Tracks
+  `#206`–`#209`)
+
+Settled Phase B1–B3 planning decisions (2026-12-03): Phase B1 hardening runs to
+green on `dev` before Phase B2 parallel tracks cut; verification, advisories,
+release feature-graph audits, and nightly fuzzing run on `sulaco`/local while
+keeping `.github/workflows/*.yml.disabled` disabled; `beta_content_https` and
+`keytog-api` switch to per-chunk binary transfer matching local `tck-frame/v1`
+64-chunk (~64 MiB) capacity; and `ExportItemCommand` adds a native Tauri
+save-file dialog in `apps/keytog-gui` with explicit destination naming and
+atomic `0o600` writes.
 
 The [beta encryption phase](plans/PHASE-BETA-ENCRYPTION.md) tracks implementation.
 The core policy models approval, admission, role changes and fencing. The
@@ -117,6 +133,10 @@ and zero-plaintext canary scan on 2026-12-02). Live PDS qualification
   `plans/RESEARCH-pfrazee-nbd.md` for the comparison against `pfrazee/nbd`
   (pinned at `1427b4b`), what was adapted (`SM-49`), and the evolution tracking
   checklist.
+- **Cryptography project survey & X-Wing interop review (2026-12-03):** read
+  `plans/RESEARCH-crypto-projects.md` and `plans/RESEARCH-xwing-encryption.md`
+  for the 24-project benchmark, hardening gates, non-expert UI patterns,
+  draft `-05` Appendix A.5 pinning, and Phase B1–B3 plan inputs.
 - **Workspace guardrails & agent skills (`laravel/rust-framework`, `#190`):**
   `[workspace.lints.clippy]` enables `cast_lossless`, `cloned_instead_of_copied`,
   `format_collect`, `format_push_string`, `inefficient_to_string`,
