@@ -27,9 +27,9 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const VAULT_ID: &str = "11111111-1111-1111-1111-111111111111";
-const RIVER_DID: &str = "did:plc:riverowneraaaaaaaaaaaaa";
-const ASH_DID: &str = "did:plc:ashmemberaaaaaaaaaaaaaa";
-const TOWN_DID: &str = "did:plc:townreaderaaaaaaaaaaaaa";
+const RIVER_DID: &str = "did:plc:riverowneraaaaaaaaaaaaaa";
+const ASH_DID: &str = "did:plc:ashmemberaaaaaaaaaaaaaaa";
+const TOWN_DID: &str = "did:plc:townreaderaaaaaaaaaaaaaa";
 
 const RESTRICTED_TOWN_ID: [u8; 16] = [0x22; 16];
 const CASTLE_ID: [u8; 16] = [0x33; 16];
@@ -227,6 +227,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 account: TOWN_DID,
                 admission: Admission::Town,
             },
+        )
+        .await?;
+    let snap = authority
+        .edit(
+            snap.revision(),
+            RIVER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::AppointPublisher(RIVER_DID),
         )
         .await?;
 

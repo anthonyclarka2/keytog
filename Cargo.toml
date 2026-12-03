@@ -1,8 +1,10 @@
 [workspace]
 members = ["crates/keytog-core", "crates/keytog-atproto", "crates/keytog-app", "crates/keytog-api", "crates/keytog-cli", "crates/keytog-tui"]
-# `fuzz/` is a standalone cargo-fuzz crate. Keeping it out of the workspace
-# stops libfuzzer-sys from entering Cargo.lock, `cargo deny`, and MSRV gates.
-exclude = ["fuzz"]
+# `fuzz/` is a standalone cargo-fuzz crate and `apps/keytog-gui` is a standalone
+# Tauri v2 desktop wrapper. Keeping both out of the root workspace stops
+# libfuzzer-sys and GUI-only crates from entering root Cargo.lock, `cargo deny`,
+# and MSRV gates.
+exclude = ["fuzz", "apps/keytog-gui"]
 resolver = "3"
 
 [workspace.package]
