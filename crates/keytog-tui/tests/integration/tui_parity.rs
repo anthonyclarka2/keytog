@@ -269,7 +269,7 @@ async fn build_parity_session(fixture: &Slice1Fixture, offline: bool) -> (TempDi
             1,
             &fixture.owner,
             &owner_signer.did_key(),
-            PolicyChange::ApproveVerifiedDevice(&verify_enrollment(ash_req).await),
+            PolicyChange::ApproveVerifiedDevice(verify_enrollment(ash_req).await),
         )
         .await
         .expect("approve ash");
@@ -301,7 +301,7 @@ async fn build_parity_session(fixture: &Slice1Fixture, offline: bool) -> (TempDi
             snap.revision(),
             &fixture.owner,
             &owner_signer.did_key(),
-            PolicyChange::ApproveVerifiedDevice(&verify_enrollment(town_req).await),
+            PolicyChange::ApproveVerifiedDevice(verify_enrollment(town_req).await),
         )
         .await
         .expect("approve town");

@@ -12,10 +12,10 @@ use std::fmt;
 use async_trait::async_trait;
 use keytog_core::castle::{
     CASTLE_BLOB_LEN, CASTLE_EPOCH_LINK_TYPE, CASTLE_HEAD_TYPE, CENVELOPE_TYPE, CITEM_TYPE,
-    CastleAuditReport, CastleAuditor, CastleCheckpointStatus, CastleEpochLink, CastleHead,
-    CastleHistoryLimits, CastleId, CastlePayloadHeader, Cenvelope, Citem, DEVICE_ENVELOPE_TYPE,
-    DeviceEnvelope, GRANT_TYPE, Grant, PUK_ROTATION_TYPE, Puk, PukRotation, SINGLETON_RKEY,
-    resolve_epoch,
+    CastleAuditReport, CastleAuditor, CastleCheckpointStatus, CastleEpochLink, CastleError,
+    CastleHead, CastleHistoryLimits, CastleId, CastlePayloadHeader, Cenvelope, Citem,
+    DEVICE_ENVELOPE_TYPE, DeviceEnvelope, GRANT_TYPE, Grant, PUK_ROTATION_TYPE, Puk, PukRotation,
+    SINGLETON_RKEY, resolve_epoch,
 };
 use keytog_core::container::{ContainerError, ObjectContext, ObjectId, ZoneId, open_object};
 use keytog_core::datamodel;
@@ -699,7 +699,11 @@ impl CastleRepository {
         state: &CheckedCastleState<'_>,
         item: &Citem,
     ) -> Result<RecordRef, StorageError> {
-        item.verify(trust_pin, &state.head().verified(trust_pin)?)?;
+        let head = state.head().verified(trust_pin)?;
+        if item.epoch() != head.epoch() {
+            return Err(StorageError::Castle(CastleError::EpochMismatch));
+        }
+        item.verify(trust_pin, &head)?;
         verify_item_blobs(adapter, item).await?;
         create_castle_record_at(
             adapter,
@@ -758,6 +762,9 @@ impl CastleRepository {
         grant: &Grant,
     ) -> Result<(RecordRef, RecordRef), StorageError> {
         let head = state.head().verified(trust_pin)?;
+        if item.epoch() != head.epoch() {
+            return Err(StorageError::Castle(CastleError::EpochMismatch));
+        }
         item.verify(trust_pin, &head)?;
         verify_item_blobs(adapter, item).await?;
         grant.verify(trust_pin, &head, item)?;

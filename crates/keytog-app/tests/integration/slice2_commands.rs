@@ -6,8 +6,8 @@ use std::sync::Arc;
 use keytog_app::commands::{
     ActivateRecoveryCommand, AuthorizedCommand, CancelRecoveryCommand, CommandAuth,
     ConfirmRecoveryShareCommand, DrillRecoveryCommand, FreshnessPolicy, IssueRecoveryCommand,
-    PublishAudience, PublishItemCommand, RecoverQuorumCommand, RedactedBytes, RevocationScope,
-    RevokeAccessCommand,
+    PreviewBinding, PublishAudience, PublishItemCommand, RecoverQuorumCommand, RedactedBytes,
+    RevocationScope, RevokeAccessCommand,
 };
 use keytog_app::{AppError, AppEvent, AppSession, DenialReason, StorageLocationView};
 use keytog_atproto::beta_access_store::{AccessStore, PolicyChange};
@@ -114,10 +114,17 @@ async fn verify_enrollment(request: BetaDeviceEnrollment) -> VerifiedDeviceEnrol
 
 #[test]
 fn mutating_commands_declare_compile_time_authorization_contracts() {
+    let dummy_binding = PreviewBinding {
+        vault_id: VAULT_ID.to_owned(),
+        acting_account: ASH_DID.to_owned(),
+        acting_device: "did:key:zdummy".to_owned(),
+        authority_revision: 1,
+    };
     let pub_cmd = PublishItemCommand {
         audience: PublishAudience::Castle,
         plaintext: RedactedBytes::from(b"hi".to_vec()),
         acknowledged_preview: true,
+        expected_binding: dummy_binding.clone(),
     };
     assert_eq!(
         pub_cmd.required_auth(),
@@ -132,6 +139,7 @@ fn mutating_commands_declare_compile_time_authorization_contracts() {
         target_account: ASH_DID.to_owned(),
         scope: RevocationScope::Account,
         acknowledged_consequences: true,
+        expected_binding: dummy_binding,
     };
     assert_eq!(
         rev_cmd.required_auth(),
@@ -194,7 +202,7 @@ async fn slice2_publish_revoke_and_recovery_ceremonies_enforce_previews_and_auth
             1,
             RIVER_DID,
             &owner_signer.did_key(),
-            PolicyChange::ApproveVerifiedDevice(&verify_enrollment(ash_req).await),
+            PolicyChange::ApproveVerifiedDevice(verify_enrollment(ash_req).await),
         )
         .await
         .expect("approve ash");
@@ -243,11 +251,16 @@ async fn slice2_publish_revoke_and_recovery_ceremonies_enforce_previews_and_auth
     let _ = rx.recv().await.expect("ev");
 
     // @ash cannot publish to Keep or revoke @river.
+    let ash_castle_preview = session
+        .preview_publish(&PublishAudience::Castle)
+        .await
+        .expect("ash castle preview");
     let keep_denied = session
         .execute(PublishItemCommand {
             audience: PublishAudience::Keep,
             plaintext: RedactedBytes::from(b"nope".to_vec()),
             acknowledged_preview: true,
+            expected_binding: ash_castle_preview.binding.clone(),
         })
         .await
         .expect_err("keep denied");
@@ -258,6 +271,7 @@ async fn slice2_publish_revoke_and_recovery_ceremonies_enforce_previews_and_auth
             target_account: RIVER_DID.to_owned(),
             scope: RevocationScope::Account,
             acknowledged_consequences: true,
+            expected_binding: ash_castle_preview.binding,
         })
         .await
         .expect_err("revoke denied");
@@ -284,6 +298,7 @@ async fn slice2_publish_revoke_and_recovery_ceremonies_enforce_previews_and_auth
             audience: narrow.clone(),
             plaintext: RedactedBytes::from(b"slice2-castle-narrow-note".to_vec()),
             acknowledged_preview: false,
+            expected_binding: preview.binding.clone(),
         })
         .await
         .expect_err("requires preview ack");
@@ -294,6 +309,7 @@ async fn slice2_publish_revoke_and_recovery_ceremonies_enforce_previews_and_auth
             audience: narrow,
             plaintext: RedactedBytes::from(b"slice2-castle-narrow-note".to_vec()),
             acknowledged_preview: true,
+            expected_binding: preview.binding,
         })
         .await
         .expect("publish castle narrow");
@@ -331,6 +347,7 @@ async fn slice2_publish_revoke_and_recovery_ceremonies_enforce_previews_and_auth
             target_account: ASH_DID.to_owned(),
             scope: RevocationScope::Account,
             acknowledged_consequences: false,
+            expected_binding: rev_preview.binding.clone(),
         })
         .await
         .expect_err("requires consequence ack");
@@ -341,6 +358,7 @@ async fn slice2_publish_revoke_and_recovery_ceremonies_enforce_previews_and_auth
             target_account: ASH_DID.to_owned(),
             scope: RevocationScope::Account,
             acknowledged_consequences: true,
+            expected_binding: rev_preview.binding,
         })
         .await
         .expect("revoke ash");
@@ -436,4 +454,184 @@ async fn slice2_publish_revoke_and_recovery_ceremonies_enforce_previews_and_auth
         .expect("cancel gen 2");
     assert_eq!(canceled.active_generation, Some(1));
     assert_eq!(canceled.pending_generation, None);
+}
+
+#[tokio::test]
+async fn preview_binding_rejects_account_switch_revision_advance_and_mismatched_fence() {
+    let dir = TempDir::new().expect("dir");
+    let auth_dir = dir.path().join("authority");
+    let owner_signer = DeviceSigningKey::from_seed(&[0x11; 32]).expect("owner");
+    let owner_wrap = DeviceWrapKey::from_seed(&[0x12; 32]);
+    let owner_req = BetaDeviceEnrollment::sign(
+        VAULT_ID,
+        RIVER_DID,
+        1,
+        &owner_signer,
+        &owner_wrap.public_key(),
+    )
+    .expect("owner req");
+    let authority = Arc::new(
+        AccessStore::initialize_with_owner_keys(&auth_dir, &owner_req)
+            .await
+            .expect("init"),
+    );
+
+    let ash_signer = DeviceSigningKey::from_seed(&[0x21; 32]).expect("ash");
+    let ash_wrap = DeviceWrapKey::from_seed(&[0x22; 32]);
+    let ash_req =
+        BetaDeviceEnrollment::sign(VAULT_ID, ASH_DID, 1, &ash_signer, &ash_wrap.public_key())
+            .expect("ash req");
+    let snap = authority
+        .edit(
+            1,
+            RIVER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::ApproveVerifiedDevice(verify_enrollment(ash_req).await),
+        )
+        .await
+        .expect("approve ash");
+    let snap = authority
+        .edit(
+            snap.revision(),
+            RIVER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::IssueAdmission {
+                account: ASH_DID,
+                admission: Admission::Castle,
+            },
+        )
+        .await
+        .expect("admit ash");
+    let rev = authority
+        .edit(
+            snap.revision(),
+            RIVER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::AppointPublisher(RIVER_DID),
+        )
+        .await
+        .expect("appoint publisher")
+        .revision();
+
+    let protected = Arc::new(
+        MemoryAdapter::new(RIVER_DID)
+            .expect("mem")
+            .with_vault_id(VAULT_ID)
+            .expect("vault"),
+    );
+    let public_town = Arc::new(
+        MemoryAdapter::new(RIVER_DID)
+            .expect("mem")
+            .with_vault_id(VAULT_ID)
+            .expect("vault"),
+    );
+
+    let mut session = AppSession::new(
+        VAULT_ID,
+        RIVER_DID,
+        Some(Arc::clone(&authority)),
+        Arc::clone(&protected) as Arc<dyn StorageAdapter + Send + Sync>,
+        Some(Arc::clone(&public_town) as Arc<dyn StorageAdapter + Send + Sync>),
+        StorageLocationView::LocalReplica {
+            path: "/tmp/replica".to_owned(),
+        },
+    );
+    session
+        .select_account(
+            RIVER_DID,
+            DeviceSigningKey::from_seed(&[0x11; 32]).expect("owner"),
+            owner_wrap,
+        )
+        .await
+        .expect("select river");
+
+    // 1. Account switch invalidates preview binding.
+    let river_preview = session
+        .preview_publish(&PublishAudience::Castle)
+        .await
+        .expect("river preview");
+    session
+        .select_account(ASH_DID, ash_signer, ash_wrap)
+        .await
+        .expect("switch to ash");
+    let switched_err = session
+        .execute(PublishItemCommand {
+            audience: PublishAudience::Castle,
+            plaintext: RedactedBytes::from(b"stale-account".to_vec()),
+            acknowledged_preview: true,
+            expected_binding: river_preview.binding.clone(),
+        })
+        .await
+        .expect_err("account switch must fail with StalePreview");
+    assert!(matches!(switched_err, AppError::StalePreview(_)));
+
+    // Switch back to RIVER_DID and preview PublicTown.
+    session
+        .select_account(
+            RIVER_DID,
+            DeviceSigningKey::from_seed(&[0x11; 32]).expect("owner"),
+            DeviceWrapKey::from_seed(&[0x12; 32]),
+        )
+        .await
+        .expect("select river again");
+    let town_preview = session
+        .preview_publish(&PublishAudience::PublicTown)
+        .await
+        .expect("town preview");
+
+    // 2. Authority revision advance (e.g. BeginRevocation) invalidates both protected and PublicTown previews.
+    let fenced_rev = authority
+        .edit(
+            rev,
+            RIVER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::BeginRevocation {
+                account: ASH_DID,
+                kind: keytog_core::beta_access::Revocation::Account,
+            },
+        )
+        .await
+        .expect("begin revocation")
+        .revision();
+    let town_stale = session
+        .execute(PublishItemCommand {
+            audience: PublishAudience::PublicTown,
+            plaintext: RedactedBytes::from(b"stale-town".to_vec()),
+            acknowledged_preview: true,
+            expected_binding: town_preview.binding,
+        })
+        .await
+        .expect_err("PublicTown must enforce authority revision binding");
+    assert!(matches!(town_stale, AppError::StalePreview(_)));
+
+    let castle_stale = session
+        .execute(PublishItemCommand {
+            audience: PublishAudience::Castle,
+            plaintext: RedactedBytes::from(b"stale-rev".to_vec()),
+            acknowledged_preview: true,
+            expected_binding: river_preview.binding,
+        })
+        .await
+        .expect_err("revision advance must fail with StalePreview");
+    assert!(matches!(castle_stale, AppError::StalePreview(_)));
+
+    // 3. Pre-existing pending revocation fence for (ASH_DID, Account) rejects mismatched scope/target.
+    let mismatch_preview = session
+        .preview_revocation(ASH_DID, RevocationScope::CastleOnly)
+        .await
+        .expect("mismatch preview");
+    assert_eq!(mismatch_preview.binding.authority_revision, fenced_rev);
+    let mismatch_err = session
+        .execute(RevokeAccessCommand {
+            target_account: ASH_DID.to_owned(),
+            scope: RevocationScope::CastleOnly,
+            acknowledged_consequences: true,
+            expected_binding: mismatch_preview.binding,
+        })
+        .await
+        .expect_err("mismatched pending revocation must fail with RevocationFenceActive");
+    assert!(matches!(
+        mismatch_err,
+        AppError::Denied(DenialReason::RevocationFenceActive)
+    ));
 }

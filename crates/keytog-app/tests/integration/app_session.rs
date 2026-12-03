@@ -161,7 +161,7 @@ async fn app_session_enforces_matrix_switching_anti_oracle_and_mid_session_revoc
             1,
             OWNER_DID,
             &owner_signer.did_key(),
-            PolicyChange::ApproveVerifiedDevice(&verify_enrollment(member_req).await),
+            PolicyChange::ApproveVerifiedDevice(verify_enrollment(member_req).await),
         )
         .await
         .expect("approve member");
@@ -193,7 +193,7 @@ async fn app_session_enforces_matrix_switching_anti_oracle_and_mid_session_revoc
             snap.revision(),
             OWNER_DID,
             &owner_signer.did_key(),
-            PolicyChange::ApproveVerifiedDevice(&verify_enrollment(town_req).await),
+            PolicyChange::ApproveVerifiedDevice(verify_enrollment(town_req).await),
         )
         .await
         .expect("approve town");
@@ -348,12 +348,12 @@ async fn app_session_enforces_matrix_switching_anti_oracle_and_mid_session_revoc
         .expect_err("revoked");
     assert!(matches!(
         revoked_err,
-        AppError::Denied(DenialReason::RevocationFenceActive)
+        AppError::Denied(DenialReason::ItemUnavailableOrDenied)
     ));
     assert!(matches!(
         rx.recv().await.expect("ev"),
         AppEvent::SessionRevoked {
-            reason: DenialReason::RevocationFenceActive
+            reason: DenialReason::ItemUnavailableOrDenied
         }
     ));
 }
@@ -497,7 +497,7 @@ async fn select_registered_account_and_open_public_town_item() {
             1,
             OWNER_DID,
             &owner_signer.did_key(),
-            PolicyChange::ApproveVerifiedDevice(&verify_enrollment(member_req).await),
+            PolicyChange::ApproveVerifiedDevice(verify_enrollment(member_req).await),
         )
         .await
         .expect("approve member");
@@ -642,4 +642,346 @@ async fn select_registered_account_and_open_public_town_item() {
         .await
         .expect("open public town offline");
     assert_eq!(offline_detail.object_id, created.cid);
+}
+
+#[tokio::test]
+async fn unauthorized_caller_in_fenced_zone_gets_item_unavailable_not_fence_oracle() {
+    let dir = TempDir::new().expect("dir");
+    let auth_dir = dir.path().join("authority");
+    let owner_signer = DeviceSigningKey::from_seed(&[0x11; 32]).expect("owner");
+    let owner_wrap = DeviceWrapKey::from_seed(&[0x12; 32]);
+    let owner_req = BetaDeviceEnrollment::sign(
+        VAULT_ID,
+        OWNER_DID,
+        1,
+        &owner_signer,
+        &owner_wrap.public_key(),
+    )
+    .expect("owner req");
+    let authority = Arc::new(
+        AccessStore::initialize_with_owner_keys(&auth_dir, &owner_req)
+            .await
+            .expect("init"),
+    );
+
+    let member_signer = DeviceSigningKey::from_seed(&[0x21; 32]).expect("member");
+    let member_wrap = DeviceWrapKey::from_seed(&[0x22; 32]);
+    let member_req = BetaDeviceEnrollment::sign(
+        VAULT_ID,
+        MEMBER_DID,
+        1,
+        &member_signer,
+        &member_wrap.public_key(),
+    )
+    .expect("member req");
+    let snap = authority
+        .edit(
+            1,
+            OWNER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::ApproveVerifiedDevice(verify_enrollment(member_req).await),
+        )
+        .await
+        .expect("approve member");
+    let snap = authority
+        .edit(
+            snap.revision(),
+            OWNER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::IssueAdmission {
+                account: MEMBER_DID,
+                admission: Admission::Castle,
+            },
+        )
+        .await
+        .expect("admit member");
+
+    let town_signer = DeviceSigningKey::from_seed(&[0x31; 32]).expect("town");
+    let town_wrap = DeviceWrapKey::from_seed(&[0x32; 32]);
+    let town_req = BetaDeviceEnrollment::sign(
+        VAULT_ID,
+        TOWN_DID,
+        snap.revision(),
+        &town_signer,
+        &town_wrap.public_key(),
+    )
+    .expect("town req");
+    let snap = authority
+        .edit(
+            snap.revision(),
+            OWNER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::ApproveVerifiedDevice(verify_enrollment(town_req).await),
+        )
+        .await
+        .expect("approve town");
+    let snap = authority
+        .edit(
+            snap.revision(),
+            OWNER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::IssueAdmission {
+                account: TOWN_DID,
+                admission: Admission::Town,
+            },
+        )
+        .await
+        .expect("admit town");
+
+    let replica = Arc::new(
+        MemoryAdapter::new(OWNER_DID)
+            .expect("mem")
+            .with_vault_id(VAULT_ID)
+            .expect("vault"),
+    );
+    let content = ProtectedContent::new(&authority, replica.as_ref()).expect("content");
+    let owner_local = keytog_atproto::beta_access_store::content::LocalDevice {
+        account: OWNER_DID,
+        signer: &owner_signer,
+        wrapping: &owner_wrap,
+    };
+    let obj_id = ObjectId::new([0x71; 16]);
+    let ctx = ItemContext::new(
+        vault_id_from_string(VAULT_ID).expect("vid"),
+        obj_id,
+        1,
+        ItemAudience::Castle,
+    )
+    .expect("ctx");
+    let recipients = authority
+        .current()
+        .await
+        .expect("cur")
+        .protected_device_recipients(ctx.audience())
+        .expect("recips");
+    let (manifest, sealed) =
+        ProtectedItem::seal(&ctx, b"castle secret", &owner_signer, &recipients).expect("seal");
+    let rev = content
+        .publish(snap.revision(), &owner_local, &manifest, sealed.chunks())
+        .await
+        .expect("publish");
+
+    // Fence Castle by starting a revocation for MEMBER_DID.
+    authority
+        .edit(
+            rev,
+            OWNER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::BeginRevocation {
+                account: MEMBER_DID,
+                kind: Revocation::Account,
+            },
+        )
+        .await
+        .expect("begin revocation");
+
+    // Unauthorized Town member must receive uniform ItemUnavailableOrDenied, not RevocationFenceActive.
+    let mut town_session = AppSession::new(
+        VAULT_ID,
+        OWNER_DID,
+        Some(Arc::clone(&authority)),
+        Arc::clone(&replica) as Arc<dyn StorageAdapter + Send + Sync>,
+        None,
+        StorageLocationView::LocalReplica {
+            path: "/tmp/replica".to_owned(),
+        },
+    );
+    town_session
+        .select_account(TOWN_DID, town_signer, town_wrap)
+        .await
+        .expect("select town");
+    let town_err = town_session
+        .open_item(obj_id)
+        .await
+        .expect_err("town denied");
+    assert!(
+        matches!(
+            town_err,
+            AppError::Denied(DenialReason::ItemUnavailableOrDenied)
+        ),
+        "expected ItemUnavailableOrDenied for unauthorized caller, got {town_err:?}"
+    );
+
+    // Authorized owner in the fenced zone still receives RevocationFenceActive.
+    let mut owner_session = AppSession::new(
+        VAULT_ID,
+        OWNER_DID,
+        Some(Arc::clone(&authority)),
+        Arc::clone(&replica) as Arc<dyn StorageAdapter + Send + Sync>,
+        None,
+        StorageLocationView::LocalReplica {
+            path: "/tmp/replica".to_owned(),
+        },
+    );
+    owner_session
+        .select_account(OWNER_DID, owner_signer, owner_wrap)
+        .await
+        .expect("select owner");
+    let owner_err = owner_session
+        .open_item(obj_id)
+        .await
+        .expect_err("owner fenced");
+    assert!(
+        matches!(
+            owner_err,
+            AppError::Denied(DenialReason::RevocationFenceActive)
+        ),
+        "expected RevocationFenceActive for authorized caller, got {owner_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn narrow_grant_denial_wipes_open_item_even_when_caller_remains_castle_member() {
+    let dir = TempDir::new().expect("dir");
+    let auth_dir = dir.path().join("authority");
+    let owner_signer = DeviceSigningKey::from_seed(&[0x11; 32]).expect("owner");
+    let owner_wrap = DeviceWrapKey::from_seed(&[0x12; 32]);
+    let owner_req = BetaDeviceEnrollment::sign(
+        VAULT_ID,
+        OWNER_DID,
+        1,
+        &owner_signer,
+        &owner_wrap.public_key(),
+    )
+    .expect("owner req");
+    let authority = Arc::new(
+        AccessStore::initialize_with_owner_keys(&auth_dir, &owner_req)
+            .await
+            .expect("init"),
+    );
+
+    let member_signer = DeviceSigningKey::from_seed(&[0x21; 32]).expect("member");
+    let member_wrap = DeviceWrapKey::from_seed(&[0x22; 32]);
+    let member_req = BetaDeviceEnrollment::sign(
+        VAULT_ID,
+        MEMBER_DID,
+        1,
+        &member_signer,
+        &member_wrap.public_key(),
+    )
+    .expect("member req");
+    let snap = authority
+        .edit(
+            1,
+            OWNER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::ApproveVerifiedDevice(verify_enrollment(member_req).await),
+        )
+        .await
+        .expect("approve member");
+    let snap = authority
+        .edit(
+            snap.revision(),
+            OWNER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::IssueAdmission {
+                account: MEMBER_DID,
+                admission: Admission::Castle,
+            },
+        )
+        .await
+        .expect("admit member");
+
+    let replica = Arc::new(
+        MemoryAdapter::new(OWNER_DID)
+            .expect("mem")
+            .with_vault_id(VAULT_ID)
+            .expect("vault"),
+    );
+    let content = ProtectedContent::new(&authority, replica.as_ref()).expect("content");
+    let owner_local = keytog_atproto::beta_access_store::content::LocalDevice {
+        account: OWNER_DID,
+        signer: &owner_signer,
+        wrapping: &owner_wrap,
+    };
+    let obj_id = ObjectId::new([0x72; 16]);
+    let ctx_v1 = ItemContext::new(
+        vault_id_from_string(VAULT_ID).expect("vid"),
+        obj_id,
+        1,
+        ItemAudience::CastleAccounts(vec![MEMBER_DID.to_owned(), OWNER_DID.to_owned()]),
+    )
+    .expect("ctx v1");
+    let recips_v1 = authority
+        .current()
+        .await
+        .expect("cur")
+        .protected_device_recipients(ctx_v1.audience())
+        .expect("recips v1");
+    let (manifest_v1, sealed_v1) =
+        ProtectedItem::seal(&ctx_v1, b"narrow v1", &owner_signer, &recips_v1).expect("seal v1");
+    let rev = content
+        .publish(
+            snap.revision(),
+            &owner_local,
+            &manifest_v1,
+            sealed_v1.chunks(),
+        )
+        .await
+        .expect("publish v1");
+
+    let mut member_session = AppSession::new(
+        VAULT_ID,
+        OWNER_DID,
+        Some(Arc::clone(&authority)),
+        Arc::clone(&replica) as Arc<dyn StorageAdapter + Send + Sync>,
+        None,
+        StorageLocationView::LocalReplica {
+            path: "/tmp/replica".to_owned(),
+        },
+    );
+    let mut rx = member_session.subscribe_events();
+    member_session
+        .select_account(MEMBER_DID, member_signer, member_wrap)
+        .await
+        .expect("select member");
+    let _ = rx.recv().await.expect("switched event");
+
+    let (_, pt) = member_session.open_item(obj_id).await.expect("open v1");
+    assert_eq!(&*pt, b"narrow v1");
+
+    // Narrow the item grant to OWNER_DID only, while MEMBER_DID remains a Castle member.
+    let ctx_v2 = ItemContext::new(
+        vault_id_from_string(VAULT_ID).expect("vid"),
+        obj_id,
+        2,
+        ItemAudience::CastleAccounts(vec![OWNER_DID.to_owned()]),
+    )
+    .expect("ctx v2");
+    let recips_v2 = authority
+        .current()
+        .await
+        .expect("cur")
+        .protected_device_recipients(ctx_v2.audience())
+        .expect("recips v2");
+    let (manifest_v2, sealed_v2) =
+        ProtectedItem::seal(&ctx_v2, b"narrow v2", &owner_signer, &recips_v2).expect("seal v2");
+    content
+        .publish(rev, &owner_local, &manifest_v2, sealed_v2.chunks())
+        .await
+        .expect("publish v2");
+
+    let err = member_session
+        .check_open_item_freshness()
+        .await
+        .expect_err("narrowed item must deny");
+    assert!(matches!(
+        err,
+        AppError::Denied(DenialReason::ItemUnavailableOrDenied)
+    ));
+    let ev = rx.recv().await.expect("session revoked event");
+    assert!(
+        matches!(
+            ev,
+            AppEvent::SessionRevoked {
+                reason: DenialReason::ItemUnavailableOrDenied
+            }
+        ),
+        "expected SessionRevoked event, got {ev:?}"
+    );
+    // Open buffer was wiped, so a subsequent freshness check is a no-op Ok(()).
+    member_session
+        .check_open_item_freshness()
+        .await
+        .expect("open buffer wiped");
 }

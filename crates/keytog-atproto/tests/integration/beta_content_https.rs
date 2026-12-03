@@ -208,7 +208,7 @@ async fn remote_https_content_enforces_signing_replay_revocation_and_anti_oracle
             1,
             OWNER_DID,
             &owner_signer.did_key(),
-            PolicyChange::ApproveVerifiedDevice(&member_verified),
+            PolicyChange::ApproveVerifiedDevice(member_verified),
         )
         .await
         .expect("approve member");
@@ -239,7 +239,7 @@ async fn remote_https_content_enforces_signing_replay_revocation_and_anti_oracle
             snap.revision(),
             OWNER_DID,
             &owner_signer.did_key(),
-            PolicyChange::ApproveVerifiedDevice(&outsider_verified),
+            PolicyChange::ApproveVerifiedDevice(outsider_verified),
         )
         .await
         .expect("approve outsider");
@@ -372,6 +372,193 @@ async fn remote_https_content_enforces_signing_replay_revocation_and_anti_oracle
         .expect("begin revocation");
     let fenced = client.read_item(&owner, obj_id).await.expect_err("fenced");
     assert!(matches!(fenced, ContentError::Conflict));
+
+    // Unauthorized caller in a fenced zone must receive uniform Denied (403), not Conflict (409).
+    let outsider_fenced = client
+        .read_item(&outsider, obj_id)
+        .await
+        .expect_err("outsider fenced");
+    assert!(
+        matches!(outsider_fenced, ContentError::Denied),
+        "expected ContentError::Denied for unauthorized caller in fenced zone, got {outsider_fenced:?}"
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn remote_https_per_chunk_binary_eight_chunk_roundtrip_and_chunk_n_corruption() {
+    use async_trait::async_trait;
+    use keytog_atproto::{
+        RecordPage, RecordRef, RecordWrite, StorageAdapter, StorageError, StoreRevision,
+        StoredRecord,
+    };
+    use keytog_core::container::{CHUNK_PLAINTEXT_LEN, FIRST_CHUNK_PAYLOAD_LEN};
+    use keytog_core::wire::BlobRef;
+    use serde_json::Value;
+    use tokio::sync::Mutex;
+
+    struct CorruptingBlobReplica {
+        inner: MemoryAdapter,
+        uploaded_cids: Mutex<Vec<String>>,
+        corrupt_cid: Mutex<Option<String>>,
+    }
+
+    #[async_trait]
+    impl StorageAdapter for CorruptingBlobReplica {
+        fn repository_did(&self) -> Option<&str> {
+            Some(self.inner.repository_did())
+        }
+        fn vault_id(&self) -> Option<&str> {
+            self.inner.vault_id()
+        }
+        async fn get_record(
+            &self,
+            collection: &str,
+            rkey: &str,
+        ) -> Result<Option<StoredRecord>, StorageError> {
+            self.inner.get_record(collection, rkey).await
+        }
+        async fn list_records(
+            &self,
+            collection: &str,
+            cursor: Option<&str>,
+            limit: u8,
+        ) -> Result<RecordPage, StorageError> {
+            self.inner.list_records(collection, cursor, limit).await
+        }
+        async fn create_record(
+            &self,
+            collection: &str,
+            rkey: &str,
+            value: &Value,
+        ) -> Result<RecordRef, StorageError> {
+            self.inner.create_record(collection, rkey, value).await
+        }
+        async fn put_record(
+            &self,
+            collection: &str,
+            rkey: &str,
+            value: &Value,
+            swap_cid: Option<&str>,
+        ) -> Result<RecordRef, StorageError> {
+            self.inner
+                .put_record(collection, rkey, value, swap_cid)
+                .await
+        }
+        async fn delete_record(&self, collection: &str, rkey: &str) -> Result<(), StorageError> {
+            self.inner.delete_record(collection, rkey).await
+        }
+        async fn upload_blob(
+            &self,
+            bytes: &[u8],
+            content_type: &str,
+        ) -> Result<BlobRef, StorageError> {
+            let blob = self.inner.upload_blob(bytes, content_type).await?;
+            self.uploaded_cids.lock().await.push(blob.cid.clone());
+            Ok(blob)
+        }
+        async fn get_blob(&self, cid: &str) -> Result<Vec<u8>, StorageError> {
+            let mut bytes = self.inner.get_blob(cid).await?;
+            if self.corrupt_cid.lock().await.as_deref() == Some(cid) && !bytes.is_empty() {
+                let mid = bytes.len() / 2;
+                bytes[mid] ^= 0xff;
+            }
+            Ok(bytes)
+        }
+        async fn apply_writes(&self, writes: &[RecordWrite]) -> Result<(), StorageError> {
+            self.inner.apply_writes(writes).await
+        }
+        async fn repo_revision(&self) -> Result<Option<StoreRevision>, StorageError> {
+            self.inner.repo_revision().await
+        }
+        async fn apply_writes_at(
+            &self,
+            expected: Option<&StoreRevision>,
+            writes: &[RecordWrite],
+        ) -> Result<(), StorageError> {
+            self.inner.apply_writes_at(expected, writes).await
+        }
+    }
+
+    let temp = TempDir::new().expect("temp");
+    let auth_dir = temp.path().join("authority");
+    let owner_signer = DeviceSigningKey::from_seed(&[0x11; 32]).expect("owner");
+    let owner_wrap = DeviceWrapKey::from_seed(&[0x12; 32]);
+    let owner_req = BetaDeviceEnrollment::sign(
+        VAULT_ID,
+        OWNER_DID,
+        1,
+        &owner_signer,
+        &owner_wrap.public_key(),
+    )
+    .expect("owner req");
+    let authority = Arc::new(
+        AccessStore::initialize_with_owner_keys(&auth_dir, &owner_req)
+            .await
+            .expect("init"),
+    );
+
+    let replica = Arc::new(CorruptingBlobReplica {
+        inner: MemoryAdapter::new(OWNER_DID)
+            .expect("mem")
+            .with_vault_id(VAULT_ID)
+            .expect("vault"),
+        uploaded_cids: Mutex::new(Vec::new()),
+        corrupt_cid: Mutex::new(None),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let origin = format!("https://127.0.0.1:{}", addr.port());
+    let (ca_trust, acceptor) = tls_setup();
+    let server = Arc::new(
+        BetaContentHttps::new(
+            &origin,
+            Arc::clone(&authority),
+            Arc::clone(&replica) as Arc<dyn StorageAdapter + Send + Sync>,
+        )
+        .expect("server"),
+    );
+    let server_task = tokio::spawn(server.serve(listener, acceptor));
+
+    let timeouts = PdsTimeouts::new(Duration::from_secs(2), Duration::from_secs(5)).expect("to");
+    let client =
+        RemoteBetaClient::new(&origin, VAULT_ID, timeouts, Some(&ca_trust)).expect("client");
+    let owner = LocalDevice {
+        account: OWNER_DID,
+        signer: &owner_signer,
+        wrapping: &owner_wrap,
+    };
+
+    // 5 chunks of plaintext -> padded to 8 chunks (> 5 MiB plaintext).
+    let payload_len = FIRST_CHUNK_PAYLOAD_LEN + 4 * CHUNK_PLAINTEXT_LEN + 128;
+    let payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
+    let obj_id = ObjectId::new([0x88; 16]);
+    let receipt = client
+        .publish_item(&owner, obj_id, 1, ItemAudience::Castle, &payload)
+        .await
+        .expect("publish 8-chunk item");
+    assert_eq!(receipt.object_id, hex::encode(obj_id.as_bytes()));
+
+    let opened = client
+        .read_item(&owner, obj_id)
+        .await
+        .expect("read 8-chunk item");
+    assert_eq!(&*opened, &payload);
+
+    // Corrupt chunk N (the 8th chunk) in the replica and verify zero plaintext delivery.
+    let cids = replica.uploaded_cids.lock().await.clone();
+    assert_eq!(cids.len(), 8);
+    *replica.corrupt_cid.lock().await = Some(cids[7].clone());
+
+    let err = client
+        .read_item(&owner, obj_id)
+        .await
+        .expect_err("corrupted chunk 7 must fail");
+    assert!(
+        !matches!(err, ContentError::Conflict),
+        "expected auth/storage failure on corrupted chunk, got {err:?}"
+    );
 
     server_task.abort();
 }

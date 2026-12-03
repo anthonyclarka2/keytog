@@ -325,7 +325,7 @@ async fn live_beta_red_team_matrix() -> Result<(), Box<dyn Error>> {
             owner_did,
             &owner_s.did_key(),
             PolicyChange::ApproveVerifiedDevice(
-                &verify_oauth(BetaDeviceEnrollment::sign(
+                verify_oauth(BetaDeviceEnrollment::sign(
                     &vault_id,
                     ash_did,
                     1,
@@ -353,7 +353,7 @@ async fn live_beta_red_team_matrix() -> Result<(), Box<dyn Error>> {
             owner_did,
             &owner_s.did_key(),
             PolicyChange::ApproveVerifiedDevice(
-                &verify_oauth(BetaDeviceEnrollment::sign(
+                verify_oauth(BetaDeviceEnrollment::sign(
                     &vault_id,
                     TOWN_READER,
                     snap.revision(),
@@ -381,7 +381,7 @@ async fn live_beta_red_team_matrix() -> Result<(), Box<dyn Error>> {
             owner_did,
             &owner_s.did_key(),
             PolicyChange::ApproveVerifiedDevice(
-                &verify_oauth(BetaDeviceEnrollment::sign(
+                verify_oauth(BetaDeviceEnrollment::sign(
                     &vault_id,
                     DELEGATE,
                     snap.revision(),
@@ -533,7 +533,7 @@ async fn live_beta_red_team_matrix() -> Result<(), Box<dyn Error>> {
             DELEGATE,
             &del_s.did_key(),
             PolicyChange::ApproveVerifiedDevice(
-                &verify_oauth(BetaDeviceEnrollment::sign(
+                verify_oauth(BetaDeviceEnrollment::sign(
                     &vault_id,
                     SUCCESSOR,
                     rev,

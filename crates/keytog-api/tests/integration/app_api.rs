@@ -155,7 +155,7 @@ async fn api_refuses_non_loopback_enforces_token_origin_and_streams_sse() {
             1,
             OWNER_DID,
             &owner_signer.did_key(),
-            PolicyChange::ApproveVerifiedDevice(&verify_enrollment(member_req).await),
+            PolicyChange::ApproveVerifiedDevice(verify_enrollment(member_req).await),
         )
         .await
         .expect("approve member");
@@ -638,7 +638,7 @@ async fn api_executes_slice2_publish_revoke_and_recovery_ceremonies() {
             1,
             OWNER_DID,
             &owner_signer.did_key(),
-            PolicyChange::ApproveVerifiedDevice(&verify_enrollment(member_req).await),
+            PolicyChange::ApproveVerifiedDevice(verify_enrollment(member_req).await),
         )
         .await
         .expect("approve member");
