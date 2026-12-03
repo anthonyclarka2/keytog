@@ -356,46 +356,62 @@ fn read_signer(path: Option<&Path>) -> Result<KeyFile, CliError> {
     KeyFile::read(path.ok_or_else(|| CliError::usage("--signer-file is required"))?)
 }
 
-async fn build_app_session(
-    state_dir: Option<&Path>,
-    replica_dir: &Path,
-    public_town_dir: Option<&Path>,
-    owner: &str,
-    vault_id: &str,
-    account: Option<&str>,
-    signer: Option<&Path>,
-) -> Result<AppSession, CliError> {
-    let authority = match state_dir {
+struct AppSessionSpec<'a> {
+    state_dir: Option<&'a Path>,
+    replica_dir: &'a Path,
+    public_town_dir: Option<&'a Path>,
+    owner: &'a str,
+    vault_id: &'a str,
+    account: Option<&'a str>,
+    signer: Option<&'a Path>,
+    writable: bool,
+}
+
+async fn build_app_session(spec: AppSessionSpec<'_>) -> Result<AppSession, CliError> {
+    let authority = match spec.state_dir {
         Some(dir) => Some(std::sync::Arc::new(
-            AccessStore::open(dir, owner, vault_id)
+            AccessStore::open(dir, spec.owner, spec.vault_id)
                 .await
                 .map_err(authority_error)?,
         )),
         None => None,
     };
-    let protected = std::sync::Arc::new(
-        keytog_atproto::LocalReplicaAdapter::open_read_only(replica_dir, owner, vault_id).await?,
-    );
-    let public_town = match public_town_dir {
+    let protected = if spec.writable {
+        std::sync::Arc::new(
+            keytog_atproto::LocalReplicaAdapter::open(spec.replica_dir, spec.owner, spec.vault_id)
+                .await?,
+        )
+    } else {
+        std::sync::Arc::new(
+            keytog_atproto::LocalReplicaAdapter::open_read_only(
+                spec.replica_dir,
+                spec.owner,
+                spec.vault_id,
+            )
+            .await?,
+        )
+    };
+    let public_town = match spec.public_town_dir {
         Some(dir) => Some(std::sync::Arc::new(
-            keytog_atproto::LocalReplicaAdapter::open_read_only(dir, owner, vault_id).await?,
+            keytog_atproto::LocalReplicaAdapter::open_read_only(dir, spec.owner, spec.vault_id)
+                .await?,
         )
             as std::sync::Arc<dyn keytog_atproto::StorageAdapter + Send + Sync>),
         None => None,
     };
     let mut session = AppSession::new(
-        vault_id,
-        owner,
+        spec.vault_id,
+        spec.owner,
         authority,
         protected,
         public_town,
         StorageLocationView::LocalReplica {
-            path: replica_dir.display().to_string(),
+            path: spec.replica_dir.display().to_string(),
         },
     );
-    if let Some(signer_path) = signer {
+    if let Some(signer_path) = spec.signer {
         let key_file = KeyFile::read(signer_path)?;
-        let acct = account.unwrap_or(owner);
+        let acct = spec.account.unwrap_or(spec.owner);
         session
             .select_account(acct, key_file.signing()?, key_file.wrapping()?)
             .await
@@ -405,15 +421,16 @@ async fn build_app_session(
 }
 
 async fn matrix(args: &MatrixArgs, signer: Option<&Path>) -> Result<(), CliError> {
-    let session = build_app_session(
-        args.state_dir.as_deref(),
-        &args.replica_dir,
-        args.public_town_dir.as_deref(),
-        &args.owner,
-        &args.vault_id,
-        args.account.as_deref(),
+    let session = build_app_session(AppSessionSpec {
+        state_dir: args.state_dir.as_deref(),
+        replica_dir: &args.replica_dir,
+        public_town_dir: args.public_town_dir.as_deref(),
+        owner: &args.owner,
+        vault_id: &args.vault_id,
+        account: args.account.as_deref(),
         signer,
-    )
+        writable: false,
+    })
     .await?;
     let view = session.account_matrix().await.map_err(app_error)?;
     print_json(&view)
@@ -427,30 +444,32 @@ async fn zone_inspect(args: &ZoneInspectArgs, signer: Option<&Path>) -> Result<(
         "keep" => keytog_core::beta_access::Zone::Keep,
         _ => return Err(CliError::usage("unknown zone")),
     };
-    let session = build_app_session(
-        args.state_dir.as_deref(),
-        &args.replica_dir,
-        args.public_town_dir.as_deref(),
-        &args.owner,
-        &args.vault_id,
-        args.account.as_deref(),
+    let session = build_app_session(AppSessionSpec {
+        state_dir: args.state_dir.as_deref(),
+        replica_dir: &args.replica_dir,
+        public_town_dir: args.public_town_dir.as_deref(),
+        owner: &args.owner,
+        vault_id: &args.vault_id,
+        account: args.account.as_deref(),
         signer,
-    )
+        writable: false,
+    })
     .await?;
     let view = session.inspect_zone(target).await.map_err(app_error)?;
     print_json(&view)
 }
 
 async fn item_inspect(args: &ItemInspectArgs, signer: Option<&Path>) -> Result<(), CliError> {
-    let mut session = build_app_session(
-        args.state_dir.as_deref(),
-        &args.replica_dir,
-        args.public_town_dir.as_deref(),
-        &args.owner,
-        &args.vault_id,
-        args.account.as_deref(),
+    let mut session = build_app_session(AppSessionSpec {
+        state_dir: args.state_dir.as_deref(),
+        replica_dir: &args.replica_dir,
+        public_town_dir: args.public_town_dir.as_deref(),
+        owner: &args.owner,
+        vault_id: &args.vault_id,
+        account: args.account.as_deref(),
         signer,
-    )
+        writable: false,
+    })
     .await?;
     let detail = if args.zone == "public-town" {
         session
@@ -490,15 +509,16 @@ async fn preview_publish(args: &PreviewPublishArgs, signer: Option<&Path>) -> Re
         }
         _ => return Err(CliError::usage("unknown zone")),
     };
-    let session = build_app_session(
-        args.state_dir.as_deref(),
-        &args.replica_dir,
-        args.public_town_dir.as_deref(),
-        &args.owner,
-        &args.vault_id,
-        args.account.as_deref(),
+    let session = build_app_session(AppSessionSpec {
+        state_dir: args.state_dir.as_deref(),
+        replica_dir: &args.replica_dir,
+        public_town_dir: args.public_town_dir.as_deref(),
+        owner: &args.owner,
+        vault_id: &args.vault_id,
+        account: args.account.as_deref(),
         signer,
-    )
+        writable: false,
+    })
     .await?;
     let view = session
         .preview_publish(&audience)
@@ -513,15 +533,16 @@ async fn preview_revoke(args: &PreviewRevokeArgs, signer: Option<&Path>) -> Resu
     } else {
         RevocationScope::Account
     };
-    let session = build_app_session(
-        args.state_dir.as_deref(),
-        &args.replica_dir,
-        None,
-        &args.owner,
-        &args.vault_id,
-        args.account.as_deref(),
+    let session = build_app_session(AppSessionSpec {
+        state_dir: args.state_dir.as_deref(),
+        replica_dir: &args.replica_dir,
+        public_town_dir: None,
+        owner: &args.owner,
+        vault_id: &args.vault_id,
+        account: args.account.as_deref(),
         signer,
-    )
+        writable: false,
+    })
     .await?;
     let view = session
         .preview_revocation(&args.to, scope)
@@ -568,16 +589,23 @@ impl DeviceKeyProvider for FileDeviceProvider {
 }
 
 async fn app_serve(args: &AppServeArgs, signer: Option<&Path>) -> Result<(), CliError> {
+    if !args.listen.ip().is_loopback() {
+        return Err(CliError::config(format!(
+            "non-loopback bind address refused: {}",
+            args.listen
+        )));
+    }
     let provider = std::sync::Arc::new(FileDeviceProvider::parse(&args.devices)?);
-    let session = build_app_session(
-        args.state_dir.as_deref(),
-        &args.replica_dir,
-        args.public_town_dir.as_deref(),
-        &args.owner,
-        &args.vault_id,
-        None,
+    let session = build_app_session(AppSessionSpec {
+        state_dir: args.state_dir.as_deref(),
+        replica_dir: &args.replica_dir,
+        public_town_dir: args.public_town_dir.as_deref(),
+        owner: &args.owner,
+        vault_id: &args.vault_id,
+        account: None,
         signer,
-    )
+        writable: true,
+    })
     .await?
     .with_device_provider(provider);
     let listener = TcpListener::bind(args.listen)
@@ -619,6 +647,7 @@ fn app_error(error: keytog_app::AppError) -> CliError {
             serde_json::to_string(&reason).unwrap_or_else(|_| "denied".to_owned()),
         ),
         keytog_app::AppError::Precondition(msg) => CliError::usage(msg),
+        keytog_app::AppError::StalePreview(msg) => CliError::new(ExitCode::Conflict, msg),
         keytog_app::AppError::Authority(err) => authority_error(err),
         keytog_app::AppError::Storage(err) => err.into(),
         keytog_app::AppError::Content(err) => CliError::verification(err.to_string()),
@@ -751,13 +780,15 @@ async fn serve(
                 }
                 let revision = candidate.request().revision()
                     .map_err(|_| CliError::verification("invalid enrollment revision"))?;
-                match store.edit(revision, &args.owner, &device, PolicyChange::ApproveVerifiedDevice(&candidate)).await {
+                let approved_account = candidate.account().to_owned();
+                let approved_device = candidate.request().signing_key().to_owned();
+                match store.edit(revision, &args.owner, &device, PolicyChange::ApproveVerifiedDevice(candidate)).await {
                     Ok(current) => {
                         approved = true;
                         write_event(&json!({
                             "status": "approved",
-                            "account": candidate.account(),
-                            "device": candidate.request().signing_key(),
+                            "account": approved_account,
+                            "device": approved_device,
                             "revision": current.revision()
                         }))?;
                     }

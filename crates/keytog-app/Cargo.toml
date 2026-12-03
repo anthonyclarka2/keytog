@@ -20,10 +20,11 @@ tokio.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+keytog-atproto = { workspace = true, features = ["test-support"] }
 rcgen = "0.13.2"
 reqwest.workspace = true
 tempfile = "3.27.0"
-tokio-rustls = "0.26.6"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 wiremock.workspace = true
 
 [lints]

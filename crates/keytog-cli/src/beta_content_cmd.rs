@@ -1,14 +1,22 @@
 //! Local authority commands for protected items and share ceremonies.
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use clap::{Args, Subcommand, ValueEnum};
-use data_encoding::HEXLOWER;
+use data_encoding::{BASE64, HEXLOWER};
+use keytog_app::commands::{
+    ActivateRecoveryCommand, CancelRecoveryCommand, ConfirmRecoveryShareCommand,
+    DrillRecoveryCommand, IssueRecoveryCommand, PublishAudience, PublishItemCommand, RedactedBytes,
+    RedactedShare, RevocationScope, RevokeAccessCommand,
+};
+use keytog_app::{AppSession, StorageLocationView};
 use keytog_atproto::beta_access_store::{AccessStore, PolicyChange};
 use keytog_atproto::beta_content::{ContentError, LocalDevice, ProtectedContent};
 use keytog_atproto::local::LocalReplicaAdapter;
-use keytog_core::beta_access::{Admission, Revocation};
-use keytog_core::beta_item::{ItemAudience, ItemContext, ProtectedItem};
+use keytog_core::beta_access::Admission;
+use keytog_core::beta_item::{ItemAudience, ItemContext};
 use keytog_core::container::{MAX_PLAINTEXT_LEN, ObjectId};
 use keytog_core::shamir::{SHARE_ENCODED_LEN, Share};
 use keytog_core::town::vault_id_from_string;
@@ -19,7 +27,7 @@ use crate::error::{CliError, ExitCode};
 use crate::generation::{GenerationLock, StagedGeneration};
 use crate::vault::{preflight_new_owner_only, read_owner_only_bounded, write_new_owner_only};
 
-use super::{authority_error, read_signer};
+use super::{app_error, authority_error, read_signer};
 
 /// Configuration common to local protected operations.
 #[derive(Debug, Args)]
@@ -111,6 +119,12 @@ enum ContentCommand {
         /// Keep Town access and revoke only Castle.
         #[arg(long)]
         castle_only: bool,
+        /// Confirm the D3 consequence summary non-interactively.
+        #[arg(long)]
+        confirm: bool,
+        /// Alias for `--confirm` in non-interactive scripts.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Stage five new shares and write them to a fresh protected directory.
     RecoveryIssue {
@@ -140,27 +154,175 @@ pub(super) async fn run(args: &ContentArgs, signer_file: Option<&Path>) -> Resul
     if signer_file.is_some() && !args.recovery_shares.is_empty() {
         return Err(CliError::usage("use a device signer or recovery shares"));
     }
-    let vault = vault_id_from_string(&args.vault_id)
+    let _vault = vault_id_from_string(&args.vault_id)
         .map_err(|_| CliError::config("invalid beta vault ID"))?;
-    let authority = AccessStore::open(&args.state_dir, &args.owner, &args.vault_id)
-        .await
-        .map_err(authority_error)?;
-    let replica = if matches!(args.action, ContentCommand::Read { .. }) {
+    let authority = Arc::new(
+        AccessStore::open(&args.state_dir, &args.owner, &args.vault_id)
+            .await
+            .map_err(authority_error)?,
+    );
+    let replica = Arc::new(if matches!(args.action, ContentCommand::Read { .. }) {
         LocalReplicaAdapter::open_read_only(&args.replica_dir, &args.owner, &args.vault_id).await?
     } else {
         LocalReplicaAdapter::open(&args.replica_dir, &args.owner, &args.vault_id).await?
-    };
-    let content = ProtectedContent::new(&authority, &replica).map_err(content_error)?;
-    let snapshot = authority.current().await.map_err(authority_error)?;
-    let revision = snapshot.revision();
+    });
+    let mut session = AppSession::new(
+        &args.vault_id,
+        &args.owner,
+        Some(Arc::clone(&authority)),
+        Arc::clone(&replica) as Arc<dyn keytog_atproto::StorageAdapter + Send + Sync>,
+        None,
+        StorageLocationView::LocalReplica {
+            path: args.replica_dir.display().to_string(),
+        },
+    );
     if let ContentCommand::RecoveryDrill { share } = &args.action {
-        let next = content
-            .drill_recovery(revision, &read_shares(share)?)
+        let shares = read_shares(share)?
+            .into_iter()
+            .map(|s| RedactedShare::new(BASE64.encode(s.encode().as_slice())))
+            .collect();
+        session
+            .execute(DrillRecoveryCommand { shares })
             .await
-            .map_err(content_error)?;
+            .map_err(app_error)?;
+        let next = authority
+            .current()
+            .await
+            .map_err(authority_error)?
+            .revision();
         return print_json(&json!({"revision": next}));
     }
 
+    if args.recovery_shares.is_empty() {
+        let signer = read_signer(signer_file)?;
+        let acct = args.account.as_deref().unwrap_or(&args.owner);
+        match &args.action {
+            ContentCommand::Publish {
+                input,
+                zone,
+                recipient,
+            } => {
+                session
+                    .select_account(acct, signer.signing()?, signer.wrapping()?)
+                    .await
+                    .map_err(app_error)?;
+                let audience = select_publish_audience(*zone, recipient)?;
+                let preview = session
+                    .preview_publish(&audience)
+                    .await
+                    .map_err(app_error)?;
+                let mut plaintext = read_owner_only_bounded(
+                    input,
+                    "protected plaintext",
+                    MAX_PLAINTEXT_LEN as usize,
+                )?;
+                let result = session
+                    .execute(PublishItemCommand {
+                        audience,
+                        plaintext: RedactedBytes::new(std::mem::take(&mut *plaintext)),
+                        acknowledged_preview: true,
+                        expected_binding: preview.binding,
+                    })
+                    .await
+                    .map_err(app_error)?;
+                return print_json(&json!({"item": result.object_id, "revision": result.revision}));
+            }
+            ContentCommand::Revoke {
+                to,
+                castle_only,
+                confirm,
+                yes,
+            } => {
+                session
+                    .select_account(acct, signer.signing()?, signer.wrapping()?)
+                    .await
+                    .map_err(app_error)?;
+                let scope = if *castle_only {
+                    RevocationScope::CastleOnly
+                } else {
+                    RevocationScope::Account
+                };
+                let preview = session
+                    .preview_revocation(to, scope)
+                    .await
+                    .map_err(app_error)?;
+                confirm_revocation_d3(&preview.headline, &preview.consequences, *confirm, *yes)?;
+                let result = session
+                    .execute(RevokeAccessCommand {
+                        target_account: to.clone(),
+                        scope,
+                        acknowledged_consequences: true,
+                        expected_binding: preview.binding,
+                    })
+                    .await
+                    .map_err(app_error)?;
+                return print_json(&json!({"revision": result.revision}));
+            }
+            ContentCommand::RecoveryIssue { out_dir } => {
+                session
+                    .select_account(acct, signer.signing()?, signer.wrapping()?)
+                    .await
+                    .map_err(app_error)?;
+                return issue_recovery_via_session(&mut session, &args.vault_id, out_dir).await;
+            }
+            ContentCommand::RecoveryConfirm { share } => {
+                session
+                    .select_account(acct, signer.signing()?, signer.wrapping()?)
+                    .await
+                    .map_err(app_error)?;
+                let decoded = read_share(share)?;
+                let redacted = RedactedShare::new(BASE64.encode(decoded.encode().as_slice()));
+                session
+                    .execute(ConfirmRecoveryShareCommand { share: redacted })
+                    .await
+                    .map_err(app_error)?;
+                let next = authority
+                    .current()
+                    .await
+                    .map_err(authority_error)?
+                    .revision();
+                return print_json(&json!({"revision": next}));
+            }
+            ContentCommand::RecoveryActivate => {
+                session
+                    .select_account(acct, signer.signing()?, signer.wrapping()?)
+                    .await
+                    .map_err(app_error)?;
+                session
+                    .execute(ActivateRecoveryCommand)
+                    .await
+                    .map_err(app_error)?;
+                let next = authority
+                    .current()
+                    .await
+                    .map_err(authority_error)?
+                    .revision();
+                return print_json(&json!({"revision": next}));
+            }
+            ContentCommand::RecoveryCancel => {
+                session
+                    .select_account(acct, signer.signing()?, signer.wrapping()?)
+                    .await
+                    .map_err(app_error)?;
+                session
+                    .execute(CancelRecoveryCommand)
+                    .await
+                    .map_err(app_error)?;
+                let next = authority
+                    .current()
+                    .await
+                    .map_err(authority_error)?
+                    .revision();
+                return print_json(&json!({"revision": next}));
+            }
+            _ => {}
+        }
+    }
+
+    let content =
+        ProtectedContent::new(authority.as_ref(), replica.as_ref()).map_err(content_error)?;
+    let snapshot = authority.current().await.map_err(authority_error)?;
+    let revision = snapshot.revision();
     let (device_keys, recovered);
     let device = if args.recovery_shares.is_empty() {
         let signer = read_signer(signer_file)?;
@@ -187,16 +349,20 @@ pub(super) async fn run(args: &ContentArgs, signer_file: Option<&Path>) -> Resul
             let audience = select_audience(*zone, recipient)?;
             let mut id = [0u8; 16];
             getrandom::fill(&mut id).map_err(|_| CliError::internal("entropy unavailable"))?;
-            let context = ItemContext::new(vault, ObjectId::new(id), 1, audience.clone())
+            let context = ItemContext::new(_vault, ObjectId::new(id), 1, audience.clone())
                 .map_err(|_| CliError::verification("invalid protected item audience"))?;
             let plaintext =
                 read_owner_only_bounded(input, "protected plaintext", MAX_PLAINTEXT_LEN as usize)?;
             let recipients = snapshot
                 .protected_device_recipients(&audience)
                 .map_err(authority_error)?;
-            let (manifest, sealed) =
-                ProtectedItem::seal(&context, &plaintext, device.signer, &recipients)
-                    .map_err(|_| CliError::verification("cannot seal protected item"))?;
+            let (manifest, sealed) = keytog_core::beta_item::ProtectedItem::seal(
+                &context,
+                &plaintext,
+                device.signer,
+                &recipients,
+            )
+            .map_err(|_| CliError::verification("cannot seal protected item"))?;
             let revision = content
                 .publish(revision, &device, &manifest, sealed.chunks())
                 .await
@@ -243,11 +409,26 @@ pub(super) async fn run(args: &ContentArgs, signer_file: Option<&Path>) -> Resul
                 .edit_policy(revision, &device, PolicyChange::AppointSuccessor(to))
                 .await
         }
-        ContentCommand::Revoke { to, castle_only } => {
-            let kind = if *castle_only {
-                Revocation::Castle
+        ContentCommand::Revoke {
+            to,
+            castle_only,
+            confirm,
+            yes,
+        } => {
+            let scope = if *castle_only {
+                RevocationScope::CastleOnly
             } else {
-                Revocation::Account
+                RevocationScope::Account
+            };
+            let preview = session
+                .preview_revocation(to, scope)
+                .await
+                .map_err(app_error)?;
+            confirm_revocation_d3(&preview.headline, &preview.consequences, *confirm, *yes)?;
+            let kind = if *castle_only {
+                keytog_core::beta_access::Revocation::Castle
+            } else {
+                keytog_core::beta_access::Revocation::Account
             };
             let fenced = if snapshot.policy().pending_revocation().is_some() {
                 revision
@@ -278,6 +459,88 @@ pub(super) async fn run(args: &ContentArgs, signer_file: Option<&Path>) -> Resul
     }
     .map_err(content_error)?;
     print_json(&json!({"revision": next}))
+}
+
+fn confirm_revocation_d3(
+    headline: &str,
+    consequences: &[String],
+    confirm: bool,
+    yes: bool,
+) -> Result<(), CliError> {
+    eprintln!("{headline}");
+    for consequence in consequences {
+        eprintln!("- {consequence}");
+    }
+    if confirm || yes {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(CliError::usage(
+            "revocation requires --confirm (or --yes) when stdin is not a TTY",
+        ));
+    }
+    eprint!("Type 'revoke' to confirm: ");
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| CliError::internal(e.to_string()))?;
+    if line.trim() != "revoke" {
+        return Err(CliError::usage("revocation cancelled"));
+    }
+    Ok(())
+}
+
+async fn issue_recovery_via_session(
+    session: &mut AppSession,
+    vault_id: &str,
+    out_dir: &Path,
+) -> Result<(), CliError> {
+    let _lock = GenerationLock::acquire(out_dir)?;
+    let staged = StagedGeneration::prepare(out_dir, "beta-recovery-issue", vault_id)?;
+    let issued = session
+        .execute(IssueRecoveryCommand)
+        .await
+        .map_err(app_error)?;
+    let mut files = Vec::with_capacity(issued.shares.len());
+    for encoded in &issued.shares {
+        let raw = zeroize::Zeroizing::new(
+            BASE64
+                .decode(encoded.as_str().as_bytes())
+                .map_err(|_| CliError::internal("invalid issued share encoding"))?,
+        );
+        let share = Share::decode(&raw)?;
+        let name = format!("share-{}.keytog", share.id());
+        write_new_owner_only(
+            &staged.path().join(&name),
+            share.encode().as_slice(),
+            "recovery share",
+        )?;
+        files.push(out_dir.join(name));
+    }
+    staged.activate()?;
+    print_json(&json!({"revision": issued.revision, "files": files}))
+}
+
+fn select_publish_audience(
+    zone: ProtectedZone,
+    recipients: &[String],
+) -> Result<PublishAudience, CliError> {
+    if !recipients.is_empty() {
+        if !matches!(zone, ProtectedZone::Castle) {
+            return Err(CliError::usage("narrow grants apply only to Castle items"));
+        }
+        let mut recipients = recipients.to_vec();
+        recipients.sort_unstable();
+        recipients.dedup();
+        return Ok(PublishAudience::CastleAccounts {
+            accounts: recipients,
+        });
+    }
+    Ok(match zone {
+        ProtectedZone::Town => PublishAudience::RestrictedTown,
+        ProtectedZone::Castle => PublishAudience::Castle,
+        ProtectedZone::Keep => PublishAudience::Keep,
+    })
 }
 
 async fn issue_recovery(

@@ -162,7 +162,7 @@ impl SignedContentRequest {
     fn check_fields(&self) -> Result<(), TransportAuthError> {
         if self.version != VERSION
             || self.vault_id.is_empty()
-            || !matches!(self.method.as_str(), "GET" | "POST")
+            || !matches!(self.method.as_str(), "GET" | "POST" | "PUT")
             || !self.path.starts_with('/')
             || self.body_sha256.len() != 64
             || !self

@@ -148,7 +148,7 @@ async fn red_team_scenarios_1_through_10_hold() {
             OWNER,
             &owner_s.did_key(),
             PolicyChange::ApproveVerifiedDevice(
-                &verify_oauth(
+                verify_oauth(
                     BetaDeviceEnrollment::sign(VAULT_ID, ASH, 1, &ash_s, &ash_w.public_key())
                         .expect("req"),
                 )
@@ -176,7 +176,7 @@ async fn red_team_scenarios_1_through_10_hold() {
             OWNER,
             &owner_s.did_key(),
             PolicyChange::ApproveVerifiedDevice(
-                &verify_oauth(
+                verify_oauth(
                     BetaDeviceEnrollment::sign(
                         VAULT_ID,
                         TOWN_READER,
@@ -210,7 +210,7 @@ async fn red_team_scenarios_1_through_10_hold() {
             OWNER,
             &owner_s.did_key(),
             PolicyChange::ApproveVerifiedDevice(
-                &verify_oauth(
+                verify_oauth(
                     BetaDeviceEnrollment::sign(
                         VAULT_ID,
                         DELEGATE,
@@ -384,7 +384,7 @@ async fn red_team_scenarios_1_through_10_hold() {
             DELEGATE,
             &del_s.did_key(),
             PolicyChange::ApproveVerifiedDevice(
-                &verify_oauth(
+                verify_oauth(
                     BetaDeviceEnrollment::sign(
                         VAULT_ID,
                         SUCCESSOR,

@@ -43,6 +43,7 @@ pub struct PublishModalState {
     preview: PublishPreviewView,
     draft: Zeroizing<String>,
     editing: bool,
+    acknowledged_preview: bool,
 }
 
 impl PublishModalState {
@@ -78,6 +79,7 @@ impl fmt::Debug for PublishModalState {
             .field("preview", &self.preview)
             .field("draft", &"[redacted]")
             .field("editing", &self.editing)
+            .field("acknowledged_preview", &self.acknowledged_preview)
             .finish()
     }
 }
@@ -163,6 +165,7 @@ pub struct TuiApp {
     zone_view: Option<ZoneView>,
     selected_item_idx: usize,
     open_item: Option<OpenItemState>,
+    item_scroll: u16,
     publish_modal: Option<PublishModalState>,
     revoke_modal: Option<RevokeModalState>,
     recovery_status: Option<RecoveryCeremonyView>,
@@ -206,6 +209,7 @@ impl TuiApp {
             zone_view: None,
             selected_item_idx: 0,
             open_item: None,
+            item_scroll: 0,
             publish_modal: None,
             revoke_modal: None,
             recovery_status: None,
@@ -259,6 +263,12 @@ impl TuiApp {
     #[must_use]
     pub const fn open_item(&self) -> Option<&OpenItemState> {
         self.open_item.as_ref()
+    }
+
+    /// Returns the vertical scroll offset for the open item viewer.
+    #[must_use]
+    pub const fn item_scroll(&self) -> u16 {
+        self.item_scroll
     }
 
     /// Returns the active structured [`DenialReason`], if any.
@@ -333,6 +343,7 @@ impl TuiApp {
                     preview,
                     draft: Zeroizing::new(String::new()),
                     editing: false,
+                    acknowledged_preview: false,
                 });
             }
             Err(TuiClientError::Denied(reason)) => {
@@ -358,6 +369,18 @@ impl TuiApp {
     /// Immediately drops and zeroizes any open decrypted item buffer.
     pub fn wipe_open_item(&mut self) {
         self.open_item = None;
+        self.item_scroll = 0;
+    }
+
+    /// Immediately drops and zeroizes all sensitive UI state (open item, modals,
+    /// issued/input recovery shares, and recovery unlock state).
+    pub fn wipe_sensitive_state(&mut self) {
+        self.wipe_open_item();
+        self.publish_modal = None;
+        self.revoke_modal = None;
+        self.issued_shares = None;
+        self.recovery_input_shares = None;
+        self.recovery_unlock = None;
     }
 
     /// Refreshes both the account matrix and the currently selected zone.
@@ -456,12 +479,7 @@ impl TuiApp {
 
         match key.code {
             KeyCode::Char('q') => {
-                self.wipe_open_item();
-                self.publish_modal = None;
-                self.revoke_modal = None;
-                self.issued_shares = None;
-                self.recovery_input_shares = None;
-                self.recovery_unlock = None;
+                self.wipe_sensitive_state();
                 self.should_quit = true;
             }
             KeyCode::Tab => {
@@ -508,10 +526,7 @@ impl TuiApp {
                 }
             }
             KeyCode::Char('c') => {
-                self.wipe_open_item();
-                self.publish_modal = None;
-                self.revoke_modal = None;
-                self.recovery_unlock = None;
+                self.wipe_sensitive_state();
                 self.denial_banner = None;
                 self.status_message = None;
                 if let Err(err) = self.backend.clear_session().await {
@@ -554,7 +569,10 @@ impl TuiApp {
                 Pane::Zone => {
                     self.selected_item_idx = self.selected_item_idx.saturating_sub(1);
                 }
-                Pane::Item | Pane::Recovery => {}
+                Pane::Item => {
+                    self.item_scroll = self.item_scroll.saturating_sub(1);
+                }
+                Pane::Recovery => {}
             },
             KeyCode::Down | KeyCode::Char('j') => match self.active_pane {
                 Pane::Matrix => {
@@ -571,7 +589,10 @@ impl TuiApp {
                         self.selected_item_idx += 1;
                     }
                 }
-                Pane::Item | Pane::Recovery => {}
+                Pane::Item => {
+                    self.item_scroll = self.item_scroll.saturating_add(1);
+                }
+                Pane::Recovery => {}
             },
             KeyCode::Enter => match self.active_pane {
                 Pane::Matrix => self.activate_selected_account().await,
@@ -592,14 +613,12 @@ impl TuiApp {
                     self.publish_modal = None;
                     self.status_message = Some("Publish cancelled".to_owned());
                 }
-                KeyCode::Tab => {
+                KeyCode::Tab | KeyCode::Enter => {
                     modal.editing = false;
+                    modal.acknowledged_preview = false;
                 }
                 KeyCode::Backspace => {
                     modal.draft.pop();
-                }
-                KeyCode::Enter => {
-                    self.confirm_publish_modal().await;
                 }
                 KeyCode::Char(ch) => {
                     modal.draft.push(ch);
@@ -616,8 +635,10 @@ impl TuiApp {
             }
             KeyCode::Char('e') => {
                 modal.editing = true;
+                modal.acknowledged_preview = false;
             }
             KeyCode::Char('y') | KeyCode::Enter => {
+                modal.acknowledged_preview = true;
                 self.confirm_publish_modal().await;
             }
             _ => {}
@@ -630,7 +651,12 @@ impl TuiApp {
         };
         match self
             .backend
-            .publish_item(&modal.audience, modal.draft.as_bytes(), true)
+            .publish_item(
+                &modal.audience,
+                modal.draft.as_bytes(),
+                modal.acknowledged_preview,
+                &modal.preview.binding,
+            )
             .await
         {
             Ok(res) => {
@@ -721,7 +747,12 @@ impl TuiApp {
                 };
                 match self
                     .backend
-                    .revoke_access(&modal.target_account, modal.scope, true)
+                    .revoke_access(
+                        &modal.target_account,
+                        modal.scope,
+                        true,
+                        &modal.preview.binding,
+                    )
                     .await
                 {
                     Ok(res) => {
@@ -903,7 +934,7 @@ impl TuiApp {
     }
 
     async fn activate_selected_account(&mut self) {
-        self.wipe_open_item();
+        self.wipe_sensitive_state();
         self.denial_banner = None;
         self.status_message = None;
         let account = self
@@ -972,10 +1003,7 @@ impl TuiApp {
     pub async fn handle_event(&mut self, event: AppEvent) {
         match event {
             AppEvent::SessionRevoked { reason } => {
-                self.wipe_open_item();
-                self.publish_modal = None;
-                self.revoke_modal = None;
-                self.recovery_unlock = None;
+                self.wipe_sensitive_state();
                 if self.active_pane == Pane::Item {
                     self.active_pane = Pane::Zone;
                 }
@@ -983,13 +1011,17 @@ impl TuiApp {
                 self.denial_banner = Some(reason);
             }
             AppEvent::SessionSwitched { .. } => {
-                self.wipe_open_item();
-                self.publish_modal = None;
-                self.revoke_modal = None;
-                self.recovery_unlock = None;
+                self.wipe_sensitive_state();
                 let _ = self.refresh().await;
             }
             AppEvent::RevisionChanged { .. } => {
+                let had_modal = self.publish_modal.is_some() || self.revoke_modal.is_some();
+                self.publish_modal = None;
+                self.revoke_modal = None;
+                if had_modal {
+                    self.status_message =
+                        Some("Authority revision changed — preview invalidated".to_owned());
+                }
                 if self.open_item.is_some()
                     && let Err(err) = self.backend.check_freshness().await
                 {
@@ -1003,6 +1035,22 @@ impl TuiApp {
                 }
                 let _ = self.refresh().await;
             }
+        }
+    }
+
+    /// Wipes all sensitive UI state when the backend event stream lags or closes.
+    pub async fn handle_event_stream_lagged_or_closed(&mut self, closed: bool) {
+        self.wipe_sensitive_state();
+        if self.active_pane == Pane::Item {
+            self.active_pane = Pane::Zone;
+        }
+        if closed {
+            self.status_message =
+                Some("Event stream closed — open views wiped until reconnected".to_owned());
+        } else {
+            self.status_message =
+                Some("Event stream lagged — open views wiped; resyncing".to_owned());
+            let _ = self.refresh().await;
         }
     }
 }

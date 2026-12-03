@@ -24,7 +24,7 @@ tokio = { workspace = true, features = ["io-util", "net", "sync"] }
 zeroize.workspace = true
 
 [dev-dependencies]
-keytog-atproto.workspace = true
+keytog-atproto = { workspace = true, features = ["test-support"] }
 reqwest.workspace = true
 tempfile = "3.27.0"
 wiremock.workspace = true

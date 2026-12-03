@@ -20,15 +20,16 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use keytog_core::beta_access::{Permission, Zone};
-use keytog_core::beta_item::{ItemAudience, ItemContext, ProtectedItem};
+use keytog_core::beta_item::{ItemAudience, ItemContext, ProtectedItem, ProtectedItemError};
 use keytog_core::beta_transport::{CONTENT_REQUEST_MAX_SKEW_SECONDS, SignedContentRequest};
 use keytog_core::castle::DevicePublicKey;
-use keytog_core::container::ObjectId;
+use keytog_core::container::{CHUNK_TOTAL_LEN, MAX_CHUNKS, ObjectId};
 use keytog_core::keys::XWingPublicKey;
 use keytog_core::town::vault_id_from_string;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
@@ -37,7 +38,7 @@ use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
 
 use crate::beta_access_store::content::{
-    ContentError, LocalDevice, ProtectedContent, can_read, zone,
+    ContentError, LocalDevice, ProtectedContent, can_read, can_read_ignoring_fence, zone,
 };
 use crate::beta_access_store::{AccessSnapshot, AccessStore};
 use crate::pds::{PdsTimeouts, read_bounded, validate_base_url};
@@ -46,13 +47,16 @@ use crate::tls::CaTrust;
 
 const AUTH_HEADER: &str = "x-keytog-auth";
 const AUTH_HEADER_LIMIT: usize = 8 * 1024;
-const BODY_LIMIT: usize = 8 * 1024 * 1024;
+const BODY_LIMIT: usize = 2 * 1024 * 1024;
 const CONNECTION_LIMIT: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(75);
 const NONCE_CACHE_LIMIT: usize = 4_096;
 const NONCE_TTL_SECONDS: u64 = CONTENT_REQUEST_MAX_SKEW_SECONDS * 2;
-const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const UPLOAD_TTL_SECONDS: u64 = 300;
+const MAX_STAGED_UPLOADS: usize = 16;
+const MAX_STAGED_CHUNKS: usize = 256;
 
 type HttpResponse = Response<Full<Bytes>>;
 
@@ -140,14 +144,32 @@ struct RecipientsResponse {
 struct PublishRequest {
     expected_revision: u64,
     manifest: ProtectedItem,
-    chunks: Vec<String>,
+    upload_id: String,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DeliverResponse {
+struct DeliverManifestResponse {
     manifest: ProtectedItem,
-    chunks: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChunkUploadResponse {
+    index: u32,
+    sha256: String,
+}
+
+struct StagedChunk {
+    sha256: [u8; 32],
+    bytes: Vec<u8>,
+}
+
+struct StagedUpload {
+    actor: String,
+    device: String,
+    expires_at: u64,
+    chunks: BTreeMap<u32, StagedChunk>,
 }
 
 /// Owner-operated HTTPS content server authenticating remote devices with
@@ -157,6 +179,7 @@ pub struct BetaContentHttps {
     authority: Arc<AccessStore>,
     replica: Arc<dyn StorageAdapter + Send + Sync>,
     seen_nonces: Mutex<BTreeMap<String, u64>>,
+    staged_uploads: Mutex<BTreeMap<String, StagedUpload>>,
 }
 
 impl BetaContentHttps {
@@ -189,6 +212,7 @@ impl BetaContentHttps {
             authority,
             replica,
             seen_nonces: Mutex::new(BTreeMap::new()),
+            staged_uploads: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -229,19 +253,38 @@ impl BetaContentHttps {
             return json_error(StatusCode::BAD_REQUEST, "invalid_host");
         }
         let method = request.method().clone();
-        if !matches!(method, Method::GET | Method::POST) {
-            return json_error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
-        }
+        let path = request.uri().path().to_owned();
         if request.uri().query().is_some() {
             return json_error(StatusCode::BAD_REQUEST, "unexpected_query");
         }
-        let path = request.uri().path().to_owned();
-        let Some(auth_header) = request.headers().get(AUTH_HEADER) else {
+        let Some(auth_text) = request
+            .headers()
+            .get(AUTH_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+        else {
+            if request.headers().get(AUTH_HEADER).is_some() {
+                return json_error(StatusCode::UNAUTHORIZED, "invalid_auth");
+            }
             return json_error(StatusCode::UNAUTHORIZED, "missing_auth");
         };
-        let Ok(auth_text) = auth_header.to_str() else {
-            return json_error(StatusCode::UNAUTHORIZED, "invalid_auth");
+        let body = match read_body(request.into_body()).await {
+            Ok(body) => body,
+            Err(status) => return json_error(status, "invalid_body"),
         };
+        self.handle_parts(method, &path, &auth_text, &body).await
+    }
+
+    async fn handle_parts(
+        &self,
+        method: Method,
+        path: &str,
+        auth_text: &str,
+        body: &[u8],
+    ) -> HttpResponse {
+        if !matches!(method, Method::GET | Method::POST | Method::PUT) {
+            return json_error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+        }
         if auth_text.len() > AUTH_HEADER_LIMIT {
             return json_error(StatusCode::UNAUTHORIZED, "invalid_auth");
         }
@@ -252,25 +295,18 @@ impl BetaContentHttps {
             return json_error(StatusCode::UNAUTHORIZED, "invalid_auth");
         };
 
-        let body = match read_body(request.into_body()).await {
-            Ok(body) => body,
-            Err(status) => return json_error(status, "invalid_body"),
-        };
-
         let now = unix_now();
-        let method_str = if method == Method::GET { "GET" } else { "POST" };
+        let method_str = match method {
+            Method::GET => "GET",
+            Method::POST => "POST",
+            Method::PUT => "PUT",
+            _ => return json_error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
+        };
         if signed_req
-            .verify(self.authority.vault_id(), method_str, &path, &body, now)
+            .verify(self.authority.vault_id(), method_str, path, body, now)
             .is_err()
         {
             return json_error(StatusCode::UNAUTHORIZED, "invalid_signature");
-        }
-
-        if !self
-            .record_nonce(signed_req.signing_key(), signed_req.nonce(), now)
-            .await
-        {
-            return json_error(StatusCode::UNAUTHORIZED, "replay_detected");
         }
 
         let Ok(snapshot) = self.authority.current().await else {
@@ -282,17 +318,34 @@ impl BetaContentHttps {
             return json_error(StatusCode::FORBIDDEN, "device_not_authorized");
         }
 
-        match (method, path.as_str()) {
+        if !self.record_nonce(device, signed_req.nonce(), now).await {
+            return json_error(StatusCode::UNAUTHORIZED, "replay_detected");
+        }
+
+        match (method, path) {
             (Method::GET, "/v1/state") => self.handle_state(&snapshot, account, device),
             (Method::GET, "/v1/items") => self.handle_list(&snapshot, account, device).await,
             (Method::POST, "/v1/recipients") => {
-                self.handle_recipients(&snapshot, account, device, &body)
+                self.handle_recipients(&snapshot, account, device, body)
             }
-            (Method::POST, "/v1/items") => self.handle_publish(account, device, &body).await,
-            (Method::GET, p) if p.starts_with("/v1/items/") => {
-                let hex_id = &p["/v1/items/".len()..];
-                self.handle_deliver(&snapshot, account, device, hex_id)
+            (Method::PUT, p) if p.starts_with("/v1/uploads/") => {
+                let rest = &p["/v1/uploads/".len()..];
+                let Some((upload_id, index_str)) = rest.split_once("/chunks/") else {
+                    return json_error(StatusCode::NOT_FOUND, "not_found");
+                };
+                self.handle_upload_chunk(account, device, upload_id, index_str, body, now)
                     .await
+            }
+            (Method::POST, "/v1/items") => self.handle_publish(account, device, body, now).await,
+            (Method::GET, p) if p.starts_with("/v1/items/") => {
+                let rest = &p["/v1/items/".len()..];
+                if let Some((hex_id, index_str)) = rest.split_once("/chunks/") {
+                    self.handle_deliver_chunk(&snapshot, account, device, hex_id, index_str)
+                        .await
+                } else {
+                    self.handle_deliver_manifest(&snapshot, account, device, rest)
+                        .await
+                }
             }
             _ => json_error(StatusCode::NOT_FOUND, "not_found"),
         }
@@ -307,7 +360,10 @@ impl BetaContentHttps {
             return false;
         }
         if cache.len() >= NONCE_CACHE_LIMIT
-            && let Some(oldest) = cache.keys().next().cloned()
+            && let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(k, ts)| (**ts, k.as_str()))
+                .map(|(k, _)| k.clone())
         {
             cache.remove(&oldest);
         }
@@ -431,62 +487,224 @@ impl BetaContentHttps {
         )
     }
 
-    async fn handle_deliver(
+    async fn authorize_delivery(
+        &self,
+        snapshot: &AccessSnapshot,
+        account: &str,
+        device: &str,
+        hex_id: &str,
+    ) -> Result<
+        (
+            ProtectedContent<'_>,
+            crate::beta_access_store::content::StoredItem,
+        ),
+        (StatusCode, &'static str),
+    > {
+        let Ok(raw_id) = HEXLOWER.decode(hex_id.as_bytes()) else {
+            return Err((StatusCode::FORBIDDEN, "item_unavailable_or_denied"));
+        };
+        let Ok(id_bytes): Result<[u8; 16], _> = raw_id.try_into() else {
+            return Err((StatusCode::FORBIDDEN, "item_unavailable_or_denied"));
+        };
+        let object = ObjectId::new(id_bytes);
+        let Ok(content) = ProtectedContent::new(&self.authority, self.replica.as_ref()) else {
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, "binding_error"));
+        };
+        let Ok(Some(record)) = content.load(object).await else {
+            return Err((StatusCode::FORBIDDEN, "item_unavailable_or_denied"));
+        };
+        let audience = record.manifest.context().audience();
+        if !can_read_ignoring_fence(snapshot.policy(), account, device, audience)
+            || !record.manifest.recipient_ids().any(|id| id == device)
+        {
+            return Err((StatusCode::FORBIDDEN, "item_unavailable_or_denied"));
+        }
+        if snapshot
+            .policy()
+            .pending_revocation()
+            .is_some_and(|pending| pending.fences(zone(audience)))
+        {
+            return Err((StatusCode::CONFLICT, "revocation_fence_active"));
+        }
+        Ok((content, record))
+    }
+
+    async fn handle_deliver_manifest(
         &self,
         snapshot: &AccessSnapshot,
         account: &str,
         device: &str,
         hex_id: &str,
     ) -> HttpResponse {
-        let Ok(raw_id) = HEXLOWER.decode(hex_id.as_bytes()) else {
-            return json_error(StatusCode::FORBIDDEN, "item_unavailable_or_denied");
-        };
-        let Ok(id_bytes): Result<[u8; 16], _> = raw_id.try_into() else {
-            return json_error(StatusCode::FORBIDDEN, "item_unavailable_or_denied");
-        };
-        let object = ObjectId::new(id_bytes);
-        let Ok(content) = ProtectedContent::new(&self.authority, self.replica.as_ref()) else {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "binding_error");
-        };
-        let Ok(Some(record)) = content.load(object).await else {
-            return json_error(StatusCode::FORBIDDEN, "item_unavailable_or_denied");
-        };
-        let audience = record.manifest.context().audience();
-        if snapshot
-            .policy()
-            .pending_revocation()
-            .is_some_and(|pending| pending.fences(zone(audience)))
+        let (_, record) = match self
+            .authorize_delivery(snapshot, account, device, hex_id)
+            .await
         {
-            return json_error(StatusCode::CONFLICT, "revocation_fence_active");
-        }
-        if !can_read(snapshot.policy(), account, device, audience)
-            || !record.manifest.recipient_ids().any(|id| id == device)
-        {
-            return json_error(StatusCode::FORBIDDEN, "item_unavailable_or_denied");
-        }
-        let Ok(chunks) = content.read_chunks(&record).await else {
-            return json_error(StatusCode::BAD_GATEWAY, "replica_read_failed");
+            Ok(ok) => ok,
+            Err((status, code)) => return json_error(status, code),
         };
-        let encoded_chunks = chunks.into_iter().map(|c| BASE64.encode(&c)).collect();
         json_ok(
             StatusCode::OK,
-            &DeliverResponse {
+            &DeliverManifestResponse {
                 manifest: record.manifest,
-                chunks: encoded_chunks,
             },
         )
     }
 
-    async fn handle_publish(&self, account: &str, device: &str, body: &[u8]) -> HttpResponse {
+    async fn handle_deliver_chunk(
+        &self,
+        snapshot: &AccessSnapshot,
+        account: &str,
+        device: &str,
+        hex_id: &str,
+        index_str: &str,
+    ) -> HttpResponse {
+        let (content, record) = match self
+            .authorize_delivery(snapshot, account, device, hex_id)
+            .await
+        {
+            Ok(ok) => ok,
+            Err((status, code)) => return json_error(status, code),
+        };
+        let Ok(index) = index_str.parse::<usize>() else {
+            return json_error(StatusCode::BAD_REQUEST, "invalid_chunk_index");
+        };
+        if index >= MAX_CHUNKS as usize || index >= record.manifest.chunk_count() {
+            return json_error(StatusCode::NOT_FOUND, "chunk_not_found");
+        }
+        let Ok(chunk) = content.read_chunk(&record, index).await else {
+            return json_error(StatusCode::BAD_GATEWAY, "replica_read_failed");
+        };
+        let mut response = Response::new(Full::new(Bytes::from(chunk)));
+        *response.status_mut() = StatusCode::OK;
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        apply_security_headers(&mut response);
+        response
+    }
+
+    async fn handle_upload_chunk(
+        &self,
+        account: &str,
+        device: &str,
+        upload_id: &str,
+        index_str: &str,
+        body: &[u8],
+        now: u64,
+    ) -> HttpResponse {
+        if !valid_upload_id(upload_id) {
+            return json_error(StatusCode::BAD_REQUEST, "invalid_upload_id");
+        }
+        let Ok(index) = index_str.parse::<u32>() else {
+            return json_error(StatusCode::BAD_REQUEST, "invalid_chunk_index");
+        };
+        if index >= MAX_CHUNKS {
+            return json_error(StatusCode::BAD_REQUEST, "chunk_index_out_of_range");
+        }
+        if body.len() != CHUNK_TOTAL_LEN {
+            return json_error(StatusCode::BAD_REQUEST, "invalid_chunk_length");
+        }
+        let digest: [u8; 32] = Sha256::digest(body).into();
+        let digest_hex = HEXLOWER.encode(&digest);
+
+        let mut uploads = self.staged_uploads.lock().await;
+        uploads.retain(|_, upload| upload.expires_at >= now);
+
+        let total_chunks: usize = uploads.values().map(|u| u.chunks.len()).sum();
+        if let Some(existing) = uploads.get_mut(upload_id) {
+            if existing.actor != account || existing.device != device {
+                return json_error(StatusCode::FORBIDDEN, "upload_owner_mismatch");
+            }
+            if !existing.chunks.contains_key(&index) && total_chunks >= MAX_STAGED_CHUNKS {
+                return json_error(StatusCode::SERVICE_UNAVAILABLE, "upload_capacity_exceeded");
+            }
+            existing.expires_at = now.saturating_add(UPLOAD_TTL_SECONDS);
+            existing.chunks.insert(
+                index,
+                StagedChunk {
+                    sha256: digest,
+                    bytes: body.to_vec(),
+                },
+            );
+        } else {
+            if uploads.len() >= MAX_STAGED_UPLOADS || total_chunks >= MAX_STAGED_CHUNKS {
+                return json_error(StatusCode::SERVICE_UNAVAILABLE, "upload_capacity_exceeded");
+            }
+            let mut chunks = BTreeMap::new();
+            chunks.insert(
+                index,
+                StagedChunk {
+                    sha256: digest,
+                    bytes: body.to_vec(),
+                },
+            );
+            uploads.insert(
+                upload_id.to_owned(),
+                StagedUpload {
+                    actor: account.to_owned(),
+                    device: device.to_owned(),
+                    expires_at: now.saturating_add(UPLOAD_TTL_SECONDS),
+                    chunks,
+                },
+            );
+        }
+        json_ok(
+            StatusCode::OK,
+            &ChunkUploadResponse {
+                index,
+                sha256: digest_hex,
+            },
+        )
+    }
+
+    async fn handle_publish(
+        &self,
+        account: &str,
+        device: &str,
+        body: &[u8],
+        now: u64,
+    ) -> HttpResponse {
         let Ok(req) = serde_json::from_slice::<PublishRequest>(body) else {
             return json_error(StatusCode::BAD_REQUEST, "invalid_request");
         };
-        let mut chunks = Vec::with_capacity(req.chunks.len());
-        for encoded in &req.chunks {
-            let Ok(bytes) = BASE64.decode(encoded.as_bytes()) else {
-                return json_error(StatusCode::BAD_REQUEST, "invalid_chunk_encoding");
+        if !valid_upload_id(&req.upload_id) {
+            return json_error(StatusCode::BAD_REQUEST, "invalid_upload_id");
+        }
+        let staged = {
+            let mut uploads = self.staged_uploads.lock().await;
+            uploads.retain(|_, upload| upload.expires_at >= now);
+            uploads.remove(&req.upload_id)
+        };
+        let Some(mut upload) = staged else {
+            return json_error(StatusCode::BAD_REQUEST, "missing_staged_upload");
+        };
+        if upload.actor != account || upload.device != device {
+            return json_error(StatusCode::FORBIDDEN, "upload_owner_mismatch");
+        }
+        let expected_count = req.manifest.chunk_count();
+        if expected_count == 0
+            || expected_count > MAX_CHUNKS as usize
+            || upload.chunks.len() != expected_count
+        {
+            return json_error(StatusCode::BAD_REQUEST, "incomplete_staged_upload");
+        }
+        let mut chunks = Vec::with_capacity(expected_count);
+        for idx in 0..expected_count {
+            let Ok(idx_u32) = u32::try_from(idx) else {
+                return json_error(StatusCode::BAD_REQUEST, "invalid_chunk_index");
             };
-            chunks.push(bytes);
+            let Some(chunk) = upload.chunks.remove(&idx_u32) else {
+                return json_error(StatusCode::BAD_REQUEST, "incomplete_staged_upload");
+            };
+            let Some(expected_hash) = req.manifest.chunk_hash(idx) else {
+                return json_error(StatusCode::BAD_REQUEST, "invalid_manifest_or_binding");
+            };
+            if chunk.bytes.len() != CHUNK_TOTAL_LEN || chunk.sha256.as_slice() != expected_hash {
+                return json_error(StatusCode::BAD_REQUEST, "chunk_digest_mismatch");
+            }
+            chunks.push(chunk.bytes);
         }
         let Ok(content) = ProtectedContent::new(&self.authority, self.replica.as_ref()) else {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, "binding_error");
@@ -603,17 +821,11 @@ impl RemoteBetaClient {
         device: &LocalDevice<'_>,
         object: ObjectId,
     ) -> Result<Zeroizing<Vec<u8>>, ContentError> {
-        let path = format!("/v1/items/{}", HEXLOWER.encode(object.as_bytes()));
+        let hex_id = HEXLOWER.encode(object.as_bytes());
+        let path = format!("/v1/items/{hex_id}");
         let bytes = self.send_signed("GET", &path, &[], device).await?;
-        let delivered: DeliverResponse = serde_json::from_slice(&bytes)
+        let delivered: DeliverManifestResponse = serde_json::from_slice(&bytes)
             .map_err(|_| ContentError::Storage(StorageError::InvalidRecord))?;
-        let mut chunks = Vec::with_capacity(delivered.chunks.len());
-        for encoded in &delivered.chunks {
-            let chunk = BASE64
-                .decode(encoded.as_bytes())
-                .map_err(|_| ContentError::Binding)?;
-            chunks.push(chunk);
-        }
         let signer = DevicePublicKey::from_did_key(delivered.manifest.signer())
             .map_err(|_| ContentError::Binding)?;
         let ctx = delivered.manifest.context();
@@ -623,6 +835,24 @@ impl RemoteBetaClient {
         let (_, delivered_obj, _) = ctx.identity()?;
         if delivered_obj != object {
             return Err(ContentError::Binding);
+        }
+        let chunk_count = delivered.manifest.chunk_count();
+        if chunk_count == 0 || chunk_count > MAX_CHUNKS as usize {
+            return Err(ContentError::Crypto(ProtectedItemError::Ciphertext));
+        }
+        let mut chunks = Vec::with_capacity(chunk_count);
+        for idx in 0..chunk_count {
+            let chunk_path = format!("/v1/items/{hex_id}/chunks/{idx}");
+            let chunk = self.send_signed("GET", &chunk_path, &[], device).await?;
+            let expected_hash = delivered
+                .manifest
+                .chunk_hash(idx)
+                .ok_or(ContentError::Crypto(ProtectedItemError::Ciphertext))?;
+            if chunk.len() != CHUNK_TOTAL_LEN || Sha256::digest(&chunk).as_slice() != expected_hash
+            {
+                return Err(ContentError::Crypto(ProtectedItemError::Ciphertext));
+            }
+            chunks.push(chunk);
         }
         Ok(delivered.manifest.open(
             ctx,
@@ -670,11 +900,26 @@ impl RemoteBetaClient {
         let vault_id = vault_id_from_string(&self.vault_id).map_err(|_| ContentError::Binding)?;
         let ctx = ItemContext::new(vault_id, object, revision, audience)?;
         let (manifest, sealed) = ProtectedItem::seal(&ctx, plaintext, device.signer, &recipients)?;
-        let chunks = sealed.chunks().iter().map(|c| BASE64.encode(c)).collect();
+        let mut upload_bytes = [0u8; 16];
+        getrandom::fill(&mut upload_bytes).map_err(|_| ContentError::Binding)?;
+        let upload_id = HEXLOWER.encode(&upload_bytes);
+
+        for (idx, chunk) in sealed.chunks().iter().enumerate() {
+            let chunk_path = format!("/v1/uploads/{upload_id}/chunks/{idx}");
+            let _ = self
+                .send_signed_with_content_type(
+                    "PUT",
+                    &chunk_path,
+                    chunk,
+                    "application/octet-stream",
+                    device,
+                )
+                .await?;
+        }
         let pub_body = serde_json::to_vec(&PublishRequest {
             expected_revision: rec_resp.revision,
             manifest,
-            chunks,
+            upload_id,
         })
         .map_err(StorageError::from)?;
         let resp_bytes = self
@@ -689,6 +934,18 @@ impl RemoteBetaClient {
         method: &str,
         path: &str,
         body: &[u8],
+        device: &LocalDevice<'_>,
+    ) -> Result<Vec<u8>, ContentError> {
+        self.send_signed_with_content_type(method, path, body, "application/json", device)
+            .await
+    }
+
+    async fn send_signed_with_content_type(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        content_type: &str,
         device: &LocalDevice<'_>,
     ) -> Result<Vec<u8>, ContentError> {
         let signed = SignedContentRequest::sign(
@@ -709,7 +966,12 @@ impl RemoteBetaClient {
             "POST" => self
                 .http
                 .post(url)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(reqwest::header::CONTENT_TYPE, content_type)
+                .body(body.to_vec()),
+            "PUT" => self
+                .http
+                .put(url)
+                .header(reqwest::header::CONTENT_TYPE, content_type)
                 .body(body.to_vec()),
             _ => return Err(ContentError::Binding),
         };
@@ -808,4 +1070,127 @@ fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(1, |duration| duration.as_secs().max(1))
+}
+
+fn valid_upload_id(upload_id: &str) -> bool {
+    !upload_id.is_empty()
+        && upload_id.len() <= 64
+        && upload_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemoryAdapter;
+    use keytog_core::castle::DeviceSigningKey;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const OWNER_DID: &str = "did:plc:owneraaaaaaaaaaaaaaaaaaa";
+    const OUTSIDER_DID: &str = "did:plc:outsideraaaaaaaaaaaaaaaa";
+    const VAULT_ID: &str = "11111111111111111111111111111111";
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            Self(std::env::temp_dir().join(format!(
+                "keytog-bch-unit-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            )))
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_requests_do_not_insert_into_nonce_cache() {
+        let dir = TestDir::new();
+        let owner_signer = DeviceSigningKey::from_seed(&[0x11; 32]).expect("owner");
+        let authority = Arc::new(
+            AccessStore::initialize(&dir.0, OWNER_DID, VAULT_ID, &owner_signer.did_key())
+                .await
+                .expect("init"),
+        );
+        let replica = Arc::new(
+            MemoryAdapter::new(OWNER_DID)
+                .expect("mem")
+                .with_vault_id(VAULT_ID)
+                .expect("vault"),
+        );
+        let server =
+            BetaContentHttps::new("https://127.0.0.1:8443", authority, replica).expect("server");
+
+        // Unapproved device with valid signature must NOT insert into seen_nonces.
+        let outsider_signer = DeviceSigningKey::from_seed(&[0x31; 32]).expect("outsider");
+        let now = unix_now();
+        let signed = SignedContentRequest::sign(
+            VAULT_ID,
+            OUTSIDER_DID,
+            "GET",
+            "/v1/state",
+            b"",
+            now,
+            &outsider_signer,
+        )
+        .expect("sign");
+        let auth_header = BASE64URL_NOPAD.encode(&serde_json::to_vec(&signed).expect("json"));
+
+        let resp = server
+            .handle_parts(Method::GET, "/v1/state", &auth_header, b"")
+            .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(
+            server.seen_nonces.lock().await.is_empty(),
+            "unapproved device must not pollute seen_nonces"
+        );
+    }
+
+    #[tokio::test]
+    async fn nonce_cache_evicts_oldest_timestamp_not_lexicographic_key() {
+        let dir = TestDir::new();
+        let owner_signer = DeviceSigningKey::from_seed(&[0x11; 32]).expect("owner");
+        let authority = Arc::new(
+            AccessStore::initialize(&dir.0, OWNER_DID, VAULT_ID, &owner_signer.did_key())
+                .await
+                .expect("init"),
+        );
+        let replica = Arc::new(
+            MemoryAdapter::new(OWNER_DID)
+                .expect("mem")
+                .with_vault_id(VAULT_ID)
+                .expect("vault"),
+        );
+        let server =
+            BetaContentHttps::new("https://127.0.0.1:8443", authority, replica).expect("server");
+
+        let base_ts = 1_000_000u64;
+        // Fill cache to NONCE_CACHE_LIMIT:
+        // "aaa:newest" has a NEWER timestamp than "zzz:oldest".
+        assert!(server.record_nonce("aaa", "newest", base_ts + 50).await);
+        assert!(server.record_nonce("zzz", "oldest", base_ts + 10).await);
+        for i in 2..NONCE_CACHE_LIMIT {
+            assert!(
+                server
+                    .record_nonce("mmm", &format!("n{i:04}"), base_ts + 30)
+                    .await
+            );
+        }
+        assert_eq!(server.seen_nonces.lock().await.len(), NONCE_CACHE_LIMIT);
+
+        // Inserting one more within TTL must evict "zzz:oldest" (ts = base_ts + 10),
+        // NOT "aaa:newest" (ts = base_ts + 50).
+        assert!(server.record_nonce("mmm", "overflow", base_ts + 51).await);
+        let cache = server.seen_nonces.lock().await;
+        assert!(cache.contains_key("aaa:newest"));
+        assert!(!cache.contains_key("zzz:oldest"));
+    }
 }

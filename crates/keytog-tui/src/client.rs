@@ -134,6 +134,7 @@ pub trait TuiBackend: Send + Sync {
         audience: &PublishAudience,
         plaintext: &[u8],
         acknowledged_preview: bool,
+        expected_binding: &keytog_app::commands::PreviewBinding,
     ) -> Result<PublishResultView, TuiClientError>;
 
     /// Previews D3 consequences for revoking an account's access.
@@ -157,6 +158,7 @@ pub trait TuiBackend: Send + Sync {
         target_account: &str,
         scope: RevocationScope,
         acknowledged_consequences: bool,
+        expected_binding: &keytog_app::commands::PreviewBinding,
     ) -> Result<RevokeResultView, TuiClientError>;
 
     /// Fetches metadata-only status of the 3-of-5 recovery ceremony.
@@ -306,6 +308,7 @@ impl TuiBackend for InProcessBackend {
         audience: &PublishAudience,
         plaintext: &[u8],
         acknowledged_preview: bool,
+        expected_binding: &keytog_app::commands::PreviewBinding,
     ) -> Result<PublishResultView, TuiClientError> {
         let mut session = self.session.lock().await;
         session
@@ -313,6 +316,7 @@ impl TuiBackend for InProcessBackend {
                 audience: audience.clone(),
                 plaintext: RedactedBytes::new(plaintext.to_vec()),
                 acknowledged_preview,
+                expected_binding: expected_binding.clone(),
             })
             .await
             .map_err(map_app_error)
@@ -335,6 +339,7 @@ impl TuiBackend for InProcessBackend {
         target_account: &str,
         scope: RevocationScope,
         acknowledged_consequences: bool,
+        expected_binding: &keytog_app::commands::PreviewBinding,
     ) -> Result<RevokeResultView, TuiClientError> {
         let mut session = self.session.lock().await;
         session
@@ -342,6 +347,7 @@ impl TuiBackend for InProcessBackend {
                 target_account: target_account.to_owned(),
                 scope,
                 acknowledged_consequences,
+                expected_binding: expected_binding.clone(),
             })
             .await
             .map_err(map_app_error)
@@ -484,6 +490,7 @@ struct PublishBody<'a> {
     audience: &'a PublishAudience,
     plaintext_base64: Zeroizing<String>,
     acknowledged_preview: bool,
+    expected_binding: &'a keytog_app::commands::PreviewBinding,
 }
 
 #[derive(Serialize)]
@@ -499,6 +506,7 @@ struct RevokeBody<'a> {
     target_account: &'a str,
     scope: RevocationScope,
     acknowledged_consequences: bool,
+    expected_binding: &'a keytog_app::commands::PreviewBinding,
 }
 
 #[derive(Serialize)]
@@ -810,11 +818,18 @@ impl TuiBackend for ApiBackend {
                 while let Some(pos) = buffer.find('\n') {
                     let line = buffer[..pos].trim_end_matches('\r').to_owned();
                     buffer.drain(..=pos);
-                    if let Some(data) = line.strip_prefix("data: ")
-                        && let Ok(event) = serde_json::from_str::<AppEvent>(data)
-                        && tx.send(event).is_err()
-                    {
-                        return;
+                    if let Some(raw_data) = line.strip_prefix("data:") {
+                        let data = raw_data.strip_prefix(' ').unwrap_or(raw_data);
+                        if let Ok(event) = serde_json::from_str::<AppEvent>(data) {
+                            if tx.send(event).is_err() {
+                                return;
+                            }
+                        } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(data)
+                            && val.get("type").and_then(serde_json::Value::as_str)
+                                == Some("resyncRequired")
+                        {
+                            return;
+                        }
                     }
                 }
             }
@@ -835,11 +850,13 @@ impl TuiBackend for ApiBackend {
         audience: &PublishAudience,
         plaintext: &[u8],
         acknowledged_preview: bool,
+        expected_binding: &keytog_app::commands::PreviewBinding,
     ) -> Result<PublishResultView, TuiClientError> {
         let body = PublishBody {
             audience,
             plaintext_base64: Zeroizing::new(BASE64.encode(plaintext)),
             acknowledged_preview,
+            expected_binding,
         };
         self.post_json("/v1/publish", &body).await
     }
@@ -864,6 +881,7 @@ impl TuiBackend for ApiBackend {
         target_account: &str,
         scope: RevocationScope,
         acknowledged_consequences: bool,
+        expected_binding: &keytog_app::commands::PreviewBinding,
     ) -> Result<RevokeResultView, TuiClientError> {
         self.post_json(
             "/v1/revoke",
@@ -871,6 +889,7 @@ impl TuiBackend for ApiBackend {
                 target_account,
                 scope,
                 acknowledged_consequences,
+                expected_binding,
             },
         )
         .await

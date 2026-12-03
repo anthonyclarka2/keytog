@@ -1042,3 +1042,150 @@ async fn a_missing_grant_is_not_reported_as_a_resource_limit() {
         Err(StorageError::Castle(CastleError::NotGranted))
     ));
 }
+
+#[tokio::test]
+async fn post_rotation_rejects_old_epoch_append_while_allowing_epoch1_read_and_epoch2_write() {
+    let fixture = fixture();
+    let open = initialized(&fixture).await;
+    let state_v1 = CastleRepository::load_state(
+        &open.adapter,
+        &fixture.pin,
+        &open.store,
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("state v1");
+    let checked_v1 = state_v1.require_checked().expect("checked v1");
+
+    // Append an epoch-1 item before rotation.
+    let epoch1_id = CastleId::from_bytes([0x81; 16]);
+    let epoch1_dek = ObjectDek::from_bytes([0x1a; 32]);
+    let epoch1_header = CastlePayloadHeader::from_unix(1_700_000_100, "file").expect("header");
+    let epoch1_sealed = seal_payload(
+        &epoch1_header,
+        b"epoch-1 item",
+        &epoch1_dek,
+        &context(&fixture, epoch1_id, 1),
+    );
+    let epoch1_blobs = upload_chunks(&open.adapter, &epoch1_sealed).await;
+    let verified_v1 = fixture.head.verified(&fixture.pin).expect("verified v1");
+    let epoch1_item = Citem::seal(
+        &fixture.pin,
+        &verified_v1,
+        &fixture.signing,
+        epoch1_id,
+        &fixture.epoch_key,
+        &epoch1_dek,
+        epoch1_blobs,
+    )
+    .expect("epoch1 item");
+    CastleRepository::append_item(&open.adapter, &fixture.pin, &checked_v1, &epoch1_item)
+        .await
+        .expect("append epoch1 before rotation");
+
+    // Rotate to epoch 2.
+    let next_key = EpochKey::from_bytes(2, [0x42; 32]);
+    let plan = verified_v1
+        .rotate_epoch(CastleRotationParams {
+            trust_pin: &fixture.pin,
+            tak: &fixture.tak,
+            principal_signer: &fixture.signing,
+            current_epoch_key: &fixture.epoch_key,
+            next_epoch_key: &next_key,
+        })
+        .expect("rotation");
+    CastleRepository::update_head(
+        &open.adapter,
+        &fixture.pin,
+        &open.store,
+        &checked_v1,
+        CastleUpdate {
+            head: plan.head(),
+            cenvelopes: plan.cenvelopes(),
+            device_envelopes: &[],
+            rotations: &[],
+            epoch_links: std::slice::from_ref(plan.epoch_link()),
+        },
+    )
+    .await
+    .expect("update head to epoch 2");
+
+    let state_v2 = CastleRepository::load_state(
+        &open.adapter,
+        &fixture.pin,
+        &open.store,
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("state v2");
+    assert_eq!(state_v2.head().epoch(), 2);
+    let checked_v2 = state_v2.require_checked().expect("checked v2");
+
+    // Old-epoch write against the rotated head must fail at append_item.
+    let stale_id = CastleId::from_bytes([0x82; 16]);
+    let stale_dek = ObjectDek::from_bytes([0x1b; 32]);
+    let stale_sealed = seal_payload(
+        &CastlePayloadHeader::from_unix(1_700_000_101, "file").expect("header"),
+        b"stale epoch-1 write",
+        &stale_dek,
+        &context(&fixture, stale_id, 1),
+    );
+    let stale_blobs = upload_chunks(&open.adapter, &stale_sealed).await;
+    let stale_item = Citem::seal(
+        &fixture.pin,
+        &verified_v1,
+        &fixture.signing,
+        stale_id,
+        &fixture.epoch_key,
+        &stale_dek,
+        stale_blobs,
+    )
+    .expect("stale item");
+    assert!(
+        CastleRepository::append_item(&open.adapter, &fixture.pin, &checked_v2, &stale_item)
+            .await
+            .is_err()
+    );
+
+    // Historical epoch-1 read succeeds against the same epoch-2 head.
+    let loaded_v1 = CastleRepository::load_object(
+        &open.adapter,
+        &fixture.pin,
+        &state_v2,
+        &epoch1_item.rkey().to_text(),
+        &CastleKeySource {
+            epoch_key: &next_key,
+            member_id: fixture.principal.member_id(),
+            puk: &fixture.puk,
+        },
+        &CastleLoadLimits::default(),
+    )
+    .await
+    .expect("read epoch1 item against epoch2 head");
+    assert_eq!(loaded_v1.content(), b"epoch-1 item");
+
+    // Current epoch-2 write succeeds against the same epoch-2 head.
+    let verified_v2 = plan.head().verified(&fixture.pin).expect("verified v2");
+    let epoch2_id = CastleId::from_bytes([0x83; 16]);
+    let epoch2_dek = ObjectDek::from_bytes([0x1c; 32]);
+    let epoch2_sealed = seal_payload(
+        &CastlePayloadHeader::from_unix(1_700_000_102, "file").expect("header"),
+        b"epoch-2 item",
+        &epoch2_dek,
+        &context(&fixture, epoch2_id, 2),
+    );
+    let epoch2_blobs = upload_chunks(&open.adapter, &epoch2_sealed).await;
+    let epoch2_item = Citem::seal(
+        &fixture.pin,
+        &verified_v2,
+        &fixture.signing,
+        epoch2_id,
+        &next_key,
+        &epoch2_dek,
+        epoch2_blobs,
+    )
+    .expect("epoch2 item");
+    CastleRepository::append_item(&open.adapter, &fixture.pin, &checked_v2, &epoch2_item)
+        .await
+        .expect("append epoch2 item");
+}

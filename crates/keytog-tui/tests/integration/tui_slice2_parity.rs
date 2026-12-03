@@ -237,7 +237,7 @@ async fn build_slice2_session(fixture: &Slice1Fixture) -> (TempDir, AppSession) 
             1,
             &fixture.owner,
             &owner_signer.did_key(),
-            PolicyChange::ApproveVerifiedDevice(&verify_enrollment(ash_req).await),
+            PolicyChange::ApproveVerifiedDevice(verify_enrollment(ash_req).await),
         )
         .await
         .expect("approve ash");
@@ -269,7 +269,7 @@ async fn build_slice2_session(fixture: &Slice1Fixture) -> (TempDir, AppSession) 
             snap.revision(),
             &fixture.owner,
             &owner_signer.did_key(),
-            PolicyChange::ApproveVerifiedDevice(&verify_enrollment(town_req).await),
+            PolicyChange::ApproveVerifiedDevice(verify_enrollment(town_req).await),
         )
         .await
         .expect("approve town");
@@ -397,8 +397,17 @@ async fn run_slice2_suite(
     app.handle_key(key(KeyCode::Enter)).await;
 
     // Precondition error (400 precondition_required in ApiBackend) maps to TuiClientError::App.
+    let pub_preview = backend
+        .preview_publish(&PublishAudience::PublicTown)
+        .await
+        .expect("public town preview");
     let precond = backend
-        .publish_item(&PublishAudience::PublicTown, b"unacked", false)
+        .publish_item(
+            &PublishAudience::PublicTown,
+            b"unacked",
+            false,
+            &pub_preview.binding,
+        )
         .await
         .expect_err("unacknowledged publish must fail");
     assert!(matches!(precond, TuiClientError::App(_)));

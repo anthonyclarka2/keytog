@@ -145,7 +145,7 @@ test("Slice 2 mutations, D3 revocation consequences, 5-confirmation + 3-of-5 rec
   try {
     await connectViaUi(page, server.ready);
 
-    // 1. Switch to principal @river, preview & publish a Castle narrow-grant item ([river, ash]).
+    // 1. Switch to principal @river, check Public Town warning, then preview & publish a Castle narrow-grant item ([river, ash]) via keyboard.
     await page.getByRole("button", { name: parity.accounts.river }).click();
     await expect(page.getByRole("button", { name: parity.accounts.river })).toHaveAttribute(
       "aria-pressed",
@@ -153,13 +153,21 @@ test("Slice 2 mutations, D3 revocation consequences, 5-confirmation + 3-of-5 rec
     );
 
     const publishSection = page.getByRole("region", { name: "Publish & Share" });
+    await publishSection.getByLabel("Publish Zone").selectOption("public-town");
+    await publishSection.getByRole("button", { name: "Preview Audience" }).focus();
+    await page.keyboard.press("Enter");
+    await expect(publishSection.locator("#publish-preview-warnings")).toContainText(
+      slice2.publicTownWarning,
+    );
+
     await publishSection.getByLabel("Publish Zone").selectOption("castle");
     await publishSection
       .getByLabel("Castle Narrow Recipients (optional comma-separated DIDs)")
       .fill(`${parity.accounts.river}, ${parity.accounts.ash}`);
     await publishSection.getByLabel("Plaintext Payload").fill(slice2.castleNarrowPlaintext);
 
-    await publishSection.getByRole("button", { name: "Preview Audience" }).click();
+    await publishSection.getByRole("button", { name: "Preview Audience" }).focus();
+    await page.keyboard.press("Enter");
     await expect(publishSection.locator("#publish-preview-audience")).toHaveText(
       slice2.castleNarrowAudienceLabel,
     );
@@ -173,15 +181,27 @@ test("Slice 2 mutations, D3 revocation consequences, 5-confirmation + 3-of-5 rec
       "verify context before writing.",
     );
 
+    // Backend 400 precondition check alongside disabled UI confirm button.
     const publishConfirmBtn = publishSection.getByRole("button", {
       name: "Confirm & Publish",
     });
     await expect(publishConfirmBtn).toBeDisabled();
-    await publishSection
-      .getByLabel("I reviewed the audience and storage location")
-      .check();
+    const unackedPubResp = await page.request.post(`${server.ready.apiBaseUrl}/v1/publish`, {
+      headers: { Authorization: `Bearer ${server.ready.bearerToken}` },
+      data: {
+        audience: { kind: "castle" },
+        plaintextBase64: Buffer.from("unacked").toString("base64"),
+        acknowledgedPreview: false,
+      },
+    });
+    expect(unackedPubResp.status()).toBe(400);
+
+    const publishAck = publishSection.getByLabel("I reviewed the audience and storage location");
+    await publishAck.focus();
+    await page.keyboard.press("Space");
     await expect(publishConfirmBtn).toBeEnabled();
-    await publishConfirmBtn.click();
+    await publishConfirmBtn.focus();
+    await page.keyboard.press("Enter");
 
     await expect(publishSection.getByLabel("Plaintext Payload")).toHaveValue("");
     await expect(publishSection.locator("#publish-preview-panel")).toBeHidden();
@@ -199,18 +219,38 @@ test("Slice 2 mutations, D3 revocation consequences, 5-confirmation + 3-of-5 rec
     await expect(viewer).toContainText(slice2.castleNarrowAudienceLabel);
     await expect(viewer.locator("#item-plaintext")).toHaveText(slice2.castleNarrowPlaintext);
 
-    // 2. Non-principal @ash is denied revocation with structured denial alert.
+    // 2. Non-principal @ash is denied revocation & recovery issuance (both backend HTTP 403 and UI alerts).
     await page.getByRole("button", { name: parity.accounts.ash }).click();
     const revokeSection = page.getByRole("region", { name: "Revocation" });
     await revokeSection.getByLabel("Target Account").selectOption(parity.accounts.town);
+    const revokePreviewDeniedResp = page.waitForResponse(
+      (r) => r.url().endsWith("/v1/revoke/preview") && r.request().method() === "POST",
+    );
     await revokeSection.getByRole("button", { name: "Preview Consequences" }).click();
+    expect((await revokePreviewDeniedResp).status()).toBe(403);
     await expect(revokeSection.getByRole("alert")).toContainText(slice2.nonPrincipalDenial);
 
-    // 3. @river previews revocation of @ash, checks D3 headline & ack, confirms, and verifies matrix updates.
+    const recoverySection = page.getByRole("region", {
+      name: "Recovery & Replacement Ceremony",
+    });
+    const issueDeniedResp = page.waitForResponse(
+      (r) => r.url().endsWith("/v1/recovery/issue") && r.request().method() === "POST",
+    );
+    await recoverySection.getByRole("button", { name: "Issue 5 Shares" }).click();
+    expect((await issueDeniedResp).status()).toBe(403);
+    await expect(recoverySection.getByRole("alert")).toContainText(slice2.nonPrincipalDenial);
+
+    // 3. @river previews castleOnly revocation of @ash, verifies Town remains while Castle is denied,
+    // then performs full account revocation via keyboard.
     await page.getByRole("button", { name: parity.accounts.river }).click();
+    await expect(page.getByRole("button", { name: parity.accounts.river })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
     await revokeSection.getByLabel("Target Account").selectOption(parity.accounts.ash);
-    await revokeSection.getByLabel("Revocation Scope").selectOption("account");
-    await revokeSection.getByRole("button", { name: "Preview Consequences" }).click();
+    await revokeSection.getByLabel("Revocation Scope").selectOption("castleOnly");
+    await revokeSection.getByRole("button", { name: "Preview Consequences" }).focus();
+    await page.keyboard.press("Enter");
 
     const revokeAlert = revokeSection.getByRole("alert");
     await expect(revokeAlert).toContainText(slice2.revocationHeadline);
@@ -220,22 +260,51 @@ test("Slice 2 mutations, D3 revocation consequences, 5-confirmation + 3-of-5 rec
       name: "Confirm Revocation",
     });
     await expect(revokeConfirmBtn).toBeDisabled();
-    await revokeSection
-      .getByLabel(
-        "I understand revocation stops future access and does not erase historical copies",
-      )
-      .check();
+    const unackedRevokeResp = await page.request.post(`${server.ready.apiBaseUrl}/v1/revoke`, {
+      headers: { Authorization: `Bearer ${server.ready.bearerToken}` },
+      data: {
+        targetAccount: parity.accounts.ash,
+        scope: "castleOnly",
+        acknowledgedConsequences: false,
+      },
+    });
+    expect(unackedRevokeResp.status()).toBe(400);
+
+    const revokeAck = revokeSection.getByLabel(
+      "I understand revocation stops future access and does not erase historical copies",
+    );
+    await revokeAck.focus();
+    await page.keyboard.press("Space");
     await expect(revokeConfirmBtn).toBeEnabled();
-    await revokeConfirmBtn.click();
+    await revokeConfirmBtn.focus();
+    await page.keyboard.press("Enter");
+
+    await expect(revokeSection.locator("#revoke-success")).toContainText("castleOnly");
+    const ashRow = page.locator("tr", {
+      has: page.getByRole("button", { name: parity.accounts.ash }),
+    });
+    await expect(ashRow).toBeVisible();
+    await expect(ashRow.locator("td").nth(1)).toHaveText("admitted");
+    await expect(ashRow.locator("td").nth(2)).toContainText("denied (missingCastleKey)");
+
+    // Full account revocation of @ash.
+    await revokeSection.getByLabel("Target Account").selectOption(parity.accounts.ash);
+    await revokeSection.getByLabel("Revocation Scope").selectOption("account");
+    await revokeSection.getByRole("button", { name: "Preview Consequences" }).focus();
+    await page.keyboard.press("Enter");
+    await expect(revokeSection.locator("#revoke-preview-panel")).toBeVisible();
+    await revokeAck.focus();
+    await page.keyboard.press("Space");
+    await expect(revokeConfirmBtn).toBeEnabled();
+    await revokeConfirmBtn.focus();
+    await page.keyboard.press("Enter");
 
     await expect(revokeSection.locator("#revoke-success")).toBeVisible();
     await expect(page.getByRole("button", { name: parity.accounts.ash })).toHaveCount(0);
 
-    // 4. @river completes the 5-confirmation + 3-of-5 drill replacement ceremony, then 3-of-5 recovery.
-    const recoverySection = page.getByRole("region", {
-      name: "Recovery & Replacement Ceremony",
-    });
-    await recoverySection.getByRole("button", { name: "Issue 5 Shares" }).click();
+    // 4. @river completes the 5-confirmation + 3-of-5 drill replacement ceremony via keyboard, then 3-of-5 recovery.
+    await recoverySection.getByRole("button", { name: "Issue 5 Shares" }).focus();
+    await page.keyboard.press("Enter");
     const shareItems = recoverySection.locator("#recovery-issued-list li");
     await expect(shareItems).toHaveCount(slice2.requiredConfirmations);
 
@@ -301,6 +370,50 @@ test("Slice 2 mutations, D3 revocation consequences, 5-confirmation + 3-of-5 rec
       expect(storageDump.local).not.toContain(share);
       expect(storageDump.session).not.toContain(share);
     }
+
+    // Stale-preview 409 check: preview a publish, advance revision via API, then confirm stale binding fails 409.
+    await page.getByLabel("Publish Zone").selectOption("castle");
+    await page.getByLabel("Plaintext Payload").fill("stale preview check");
+    await page.getByRole("button", { name: "Preview Audience" }).click();
+    await expect(page.locator("#publish-preview-panel")).toBeVisible();
+    await page.getByLabel("I reviewed the audience and storage location").check();
+
+    const previewResp = await page.evaluate(
+      async ({ baseUrl, token }: { baseUrl: string; token: string }) => {
+        const p = await fetch(`${baseUrl}/v1/publish/preview`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ audience: { kind: "castle" } }),
+        });
+        const preview = (await p.json()) as { binding: unknown };
+        // Advance authority revision via an independent publish before the stale commit.
+        await fetch(`${baseUrl}/v1/publish`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            audience: { kind: "castle" },
+            plaintextBase64: btoa("advancing revision"),
+            acknowledgedPreview: true,
+            expectedBinding: preview.binding,
+          }),
+        });
+        // Now replay the stale preview binding -> must fail closed with 409.
+        const stale = await fetch(`${baseUrl}/v1/publish`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            audience: { kind: "castle" },
+            plaintextBase64: btoa("stale commit"),
+            acknowledgedPreview: true,
+            expectedBinding: preview.binding,
+          }),
+        });
+        return { status: stale.status, body: await stale.text() };
+      },
+      { baseUrl: server.ready.apiBaseUrl, token: server.ready.bearerToken },
+    );
+    expect(previewResp.status).toBe(409);
+    expect(previewResp.body).toContain("stale_preview");
   } finally {
     await server.close();
   }

@@ -186,7 +186,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             1,
             RIVER_DID,
             &owner_signer.did_key(),
-            PolicyChange::ApproveVerifiedDevice(&verify_enrollment(ash_req).await?),
+            PolicyChange::ApproveVerifiedDevice(verify_enrollment(ash_req).await?),
         )
         .await?;
     let snap = authority
@@ -215,7 +215,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             snap.revision(),
             RIVER_DID,
             &owner_signer.did_key(),
-            PolicyChange::ApproveVerifiedDevice(&verify_enrollment(town_req).await?),
+            PolicyChange::ApproveVerifiedDevice(verify_enrollment(town_req).await?),
         )
         .await?;
     let snap = authority

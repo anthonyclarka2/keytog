@@ -1,6 +1,6 @@
 # Beta hardening and verification gate (Phase B1)
 
-Track this stream in [issue #210](https://github.com/anthonyclarka2/keytog/issues/210) and [the Phase B1 parallel split](PHASE-BETA-HARDENING-SPLIT.md).
+**Status:** Implemented on `antigravity-beta-b1-integration` (`#203` @ `896154a`, `#204` @ `e36b457`, `#205` @ `96d40bd`, modularized and integrated 2026-12-03). Track this stream in [issue #210](https://github.com/anthonyclarka2/keytog/issues/210) and [the Phase B1 parallel split](PHASE-BETA-HARDENING-SPLIT.md).
 
 ## Why Phase B1 runs before Phase B2
 

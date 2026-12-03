@@ -254,6 +254,18 @@ impl ProtectedItem {
         self.recipients.keys().map(String::as_str)
     }
 
+    /// Returns the number of encrypted chunks referenced by this manifest.
+    #[must_use]
+    pub fn chunk_count(&self) -> usize {
+        self.chunk_hashes.len()
+    }
+
+    /// Returns the expected SHA-256 digest of chunk `index`, if in bounds.
+    #[must_use]
+    pub fn chunk_hash(&self, index: usize) -> Option<&[u8]> {
+        self.chunk_hashes.get(index).map(Bytes::as_slice)
+    }
+
     /// Checks encrypted chunks against the manifest's ordered hashes.
     ///
     /// # Errors

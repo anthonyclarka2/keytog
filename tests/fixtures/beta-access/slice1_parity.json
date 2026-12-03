@@ -59,7 +59,7 @@
     "publicTownAudienceLabel": "Public (anyone)",
     "townCastleDenial": "missingCastleKey",
     "unauthorizedItemDenial": "itemUnavailableOrDenied",
-    "revokedDenial": "revocationFenceActive",
+    "revokedDenial": "itemUnavailableOrDenied",
     "offlineProtectedDenial": "authorityUnreachable"
   }
 }
