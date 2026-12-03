@@ -48,12 +48,14 @@ Track this stream in [issue #184](https://github.com/anthonyclarka2/keytog/issue
 
 Equivalent Slice 1 workflows across CLI, TUI, API, Web, and Tauri GUI are documented in [BETA-UI-WORKFLOWS.md](../docs/BETA-UI-WORKFLOWS.md).
 
-### Slice 2 — Mutations and ceremonies
+### Slice 2 — Mutations and ceremonies (completed 2026-12-03)
 
-1. Sharing and publishing with pre-commit audience preview.
-2. Revocation flow with explicit consequence prompts reusing [user-mistake scenarios](USER-MISTAKES.md) (fenced rekeying vs. retained historical copies).
-3. Distinct 3-of-5 recovery and 5-confirmation replacement ceremony flow.
-4. Compile-time authorization policy binding: every mutating `keytog-app` command type must declare its required `Permission` / freshness policy at the type level (so no CLI, TUI, API, or Web endpoint can dispatch a mutation without an explicit authorization contract).
+1. Sharing and publishing with pre-commit audience preview (`PublishAudience`, `PublishPreviewView`, `PublishItemCommand`).
+2. Revocation flow with explicit D3 consequence prompts reusing [user-mistake scenarios](USER-MISTAKES.md) (`"Stops future access — does not erase historical copies"`, fenced rekeying vs. retained historical copies).
+3. Distinct 3-of-5 recovery (`RecoverQuorumCommand`) and 5-confirmation + 3-of-5 drill replacement ceremony flow (`IssueRecoveryCommand`, `ConfirmRecoveryShareCommand`, `DrillRecoveryCommand`, `ActivateRecoveryCommand`, `CancelRecoveryCommand`).
+4. Compile-time authorization policy binding: every mutating `keytog-app` command type implements the sealed `AuthorizedCommand` trait (`crates/keytog-app/src/commands.rs`), declaring its required `CommandAuth` (`Permission` or `RecoveryQuorum`) and `FreshnessPolicy` at the type level so no CLI, TUI, API, or Web endpoint can dispatch a mutation without an explicit authorization contract.
+
+Equivalent Slice 1 & Slice 2 workflows across CLI, TUI, API, Web, and Tauri GUI are documented in [BETA-UI-WORKFLOWS.md](../docs/BETA-UI-WORKFLOWS.md).
 
 ## Automated parity and accessibility gate
 

@@ -142,6 +142,215 @@
             </div>
           </div>
         </aside>
+
+        <section id="publish-section" class="card publish-section" aria-labelledby="publish-heading">
+          <h2 id="publish-heading">Publish &amp; Share</h2>
+          <div id="publish-error" class="denial-alert" role="alert" hidden></div>
+          <div id="publish-success" class="success-banner" hidden></div>
+          <div class="stack-form">
+            <div class="field">
+              <label for="publish-zone">Publish Zone</label>
+              <select id="publish-zone">
+                <option value="public-town">Public Town (anonymous plaintext)</option>
+                <option value="restricted-town">Restricted Town</option>
+                <option value="castle">Castle</option>
+                <option value="keep">Keep (principals only)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="publish-recipients">
+                Castle Narrow Recipients (optional comma-separated DIDs)
+              </label>
+              <input
+                id="publish-recipients"
+                type="text"
+                placeholder="did:plc:..., did:plc:..."
+              />
+            </div>
+            <div class="field">
+              <label for="publish-plaintext">Plaintext Payload</label>
+              <textarea
+                id="publish-plaintext"
+                rows="3"
+                placeholder="Enter UTF-8 content to seal or publish"
+              ></textarea>
+            </div>
+            <div class="button-row">
+              <button id="publish-preview-btn" type="button" class="btn-secondary">
+                Preview Audience
+              </button>
+            </div>
+          </div>
+          <div id="publish-preview-panel" class="preview-panel" hidden>
+            <dl class="detail-grid">
+              <dt>Audience</dt>
+              <dd id="publish-preview-audience"></dd>
+              <dt>Storage</dt>
+              <dd id="publish-preview-storage"></dd>
+              <dt>Recipients</dt>
+              <dd id="publish-preview-recipients"></dd>
+            </dl>
+            <ul id="publish-preview-warnings" class="warning-list"></ul>
+            <label class="checkbox-label" for="publish-ack">
+              <input id="publish-ack" type="checkbox" />
+              I reviewed the audience and storage location
+            </label>
+            <div class="button-row">
+              <button id="publish-confirm-btn" type="button" class="btn-primary" disabled>
+                Confirm &amp; Publish
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section id="revoke-section" class="card revoke-section" aria-labelledby="revoke-heading">
+          <h2 id="revoke-heading">Revocation</h2>
+          <div id="revoke-error" class="denial-alert" role="alert" hidden></div>
+          <div id="revoke-success" class="success-banner" hidden></div>
+          <div class="stack-form">
+            <div class="field">
+              <label for="revoke-target">Target Account</label>
+              <select id="revoke-target"></select>
+            </div>
+            <div class="field">
+              <label for="revoke-scope">Revocation Scope</label>
+              <select id="revoke-scope">
+                <option value="account">Account (all authority &amp; protected zones)</option>
+                <option value="castleOnly">Castle Only (retain Restricted Town)</option>
+              </select>
+            </div>
+            <div class="button-row">
+              <button id="revoke-preview-btn" type="button" class="btn-secondary">
+                Preview Consequences
+              </button>
+            </div>
+          </div>
+          <div id="revoke-preview-panel" class="danger-panel" role="alert" hidden>
+            <h3 id="revoke-preview-headline" class="danger-headline"></h3>
+            <div id="revoke-preview-zones" class="muted"></div>
+            <ul id="revoke-preview-consequences" class="warning-list"></ul>
+            <label class="checkbox-label" for="revoke-ack">
+              <input id="revoke-ack" type="checkbox" />
+              I understand revocation stops future access and does not erase historical copies
+            </label>
+            <div class="button-row">
+              <button id="revoke-confirm-btn" type="button" class="btn-danger" disabled>
+                Confirm Revocation
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section
+          id="recovery-section"
+          class="card recovery-section"
+          aria-labelledby="recovery-heading"
+        >
+          <h2 id="recovery-heading">Recovery &amp; Replacement Ceremony</h2>
+          <div id="recovery-error" class="denial-alert" role="alert" hidden></div>
+          <div id="recovery-success" class="success-banner" hidden></div>
+          <div class="ceremony-grid">
+            <div id="recovery-ceremony-panel" class="ceremony-subsection">
+              <h3>5-Confirmation Replacement Set</h3>
+              <div id="recovery-status-summary" class="zone-meta"></div>
+              <ul id="recovery-warnings" class="warning-list"></ul>
+              <div class="button-row">
+                <button id="recovery-issue-btn" type="button" class="btn-primary">
+                  Issue 5 Shares
+                </button>
+                <button id="recovery-activate-btn" type="button" class="btn-primary">
+                  Activate Replacement Set
+                </button>
+                <button id="recovery-cancel-btn" type="button" class="btn-secondary">
+                  Cancel Pending
+                </button>
+              </div>
+              <div id="recovery-issued-box" class="preview-panel" hidden>
+                <div class="section-header">
+                  <strong>Issued Shares (Memory Only)</strong>
+                  <button id="recovery-clear-shares-btn" type="button" class="btn-secondary">
+                    Hide &amp; Clear Shares
+                  </button>
+                </div>
+                <ol id="recovery-issued-list" class="share-list"></ol>
+              </div>
+              <div class="stack-form">
+                <div class="field">
+                  <label for="recovery-confirm-input">Share to Confirm</label>
+                  <div class="lookup-row">
+                    <input id="recovery-confirm-input" type="text" autocomplete="off" />
+                    <button id="recovery-confirm-btn" type="button" class="btn-secondary">
+                      Confirm Share
+                    </button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="drill-share-1">Drill Share 1</label>
+                  <input id="drill-share-1" type="text" autocomplete="off" />
+                </div>
+                <div class="field">
+                  <label for="drill-share-2">Drill Share 2</label>
+                  <input id="drill-share-2" type="text" autocomplete="off" />
+                </div>
+                <div class="field">
+                  <label for="drill-share-3">Drill Share 3</label>
+                  <input id="drill-share-3" type="text" autocomplete="off" />
+                </div>
+                <div class="button-row">
+                  <button
+                    id="recovery-fill-drill-btn"
+                    type="button"
+                    class="btn-secondary"
+                    disabled
+                  >
+                    Fill 3 from Memory
+                  </button>
+                  <button id="recovery-drill-btn" type="button" class="btn-secondary">
+                    Run 3-of-5 Drill
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div id="recovery-unlock-panel" class="ceremony-subsection">
+              <h3>3-of-5 Account-Free Recovery</h3>
+              <p class="muted">
+                Unlock principal authority without an active account by supplying any 3 valid
+                shares from the active generation.
+              </p>
+              <div class="stack-form">
+                <div class="field">
+                  <label for="unlock-share-1">Recovery Share 1</label>
+                  <input id="unlock-share-1" type="text" autocomplete="off" />
+                </div>
+                <div class="field">
+                  <label for="unlock-share-2">Recovery Share 2</label>
+                  <input id="unlock-share-2" type="text" autocomplete="off" />
+                </div>
+                <div class="field">
+                  <label for="unlock-share-3">Recovery Share 3</label>
+                  <input id="unlock-share-3" type="text" autocomplete="off" />
+                </div>
+                <div class="button-row">
+                  <button id="recovery-unlock-btn" type="button" class="btn-primary">
+                    Verify &amp; Unlock Recovery Quorum
+                  </button>
+                </div>
+              </div>
+              <div id="recovery-unlock-result" class="preview-panel" hidden>
+                <dl class="detail-grid">
+                  <dt>Recovered Identity</dt>
+                  <dd id="recovery-unlocked-identity"></dd>
+                  <dt>Vault</dt>
+                  <dd id="recovery-unlocked-vault"></dd>
+                  <dt>Revision</dt>
+                  <dd id="recovery-unlocked-revision"></dd>
+                </dl>
+                <div id="recovery-unlocked-warning" class="warning-banner"></div>
+              </div>
+            </div>
+          </div>
+        </section>
       </div>
     </main>
 

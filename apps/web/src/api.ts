@@ -5,6 +5,15 @@ import {
   type ApiItemResponse,
   type AppEvent,
   type DenialReason,
+  type IssuedRecoveryView,
+  type PublishAudience,
+  type PublishPreviewView,
+  type PublishResultView,
+  type RecoveryCeremonyView,
+  type RecoveryUnlockView,
+  type RevocationPreviewView,
+  type RevocationScope,
+  type RevokeResultView,
   type ZoneSlug,
   type ZoneView,
 } from "./types";
@@ -60,9 +69,19 @@ export function decodeBase64Utf8(encoded: string): string {
   return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
 }
 
+export function encodeUtf8Base64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
+  return btoa(binary);
+}
+
 interface DenialPayload {
   denial?: unknown;
   error?: unknown;
+  message?: unknown;
 }
 
 export class ApiClient {
@@ -108,6 +127,72 @@ export class ApiClient {
     await this.#requestJson<{ selectedAccount: string }>("POST", "/v1/session/select", {
       account,
     });
+  }
+
+  async previewPublish(audience: PublishAudience): Promise<PublishPreviewView> {
+    return this.#requestJson<PublishPreviewView>("POST", "/v1/publish/preview", { audience });
+  }
+
+  async publishItem(
+    audience: PublishAudience,
+    plaintext: string,
+    acknowledgedPreview: boolean,
+  ): Promise<PublishResultView> {
+    return this.#requestJson<PublishResultView>("POST", "/v1/publish", {
+      audience,
+      plaintextBase64: encodeUtf8Base64(plaintext),
+      acknowledgedPreview,
+    });
+  }
+
+  async previewRevocation(
+    targetAccount: string,
+    scope: RevocationScope,
+  ): Promise<RevocationPreviewView> {
+    return this.#requestJson<RevocationPreviewView>("POST", "/v1/revoke/preview", {
+      targetAccount,
+      scope,
+    });
+  }
+
+  async revokeAccess(
+    targetAccount: string,
+    scope: RevocationScope,
+    acknowledgedConsequences: boolean,
+  ): Promise<RevokeResultView> {
+    return this.#requestJson<RevokeResultView>("POST", "/v1/revoke", {
+      targetAccount,
+      scope,
+      acknowledgedConsequences,
+    });
+  }
+
+  async getRecoveryStatus(): Promise<RecoveryCeremonyView> {
+    return this.#requestJson<RecoveryCeremonyView>("GET", "/v1/recovery/status");
+  }
+
+  async issueRecovery(): Promise<IssuedRecoveryView> {
+    return this.#requestJson<IssuedRecoveryView>("POST", "/v1/recovery/issue");
+  }
+
+  async confirmRecoveryShare(share: string): Promise<RecoveryCeremonyView> {
+    return this.#requestJson<RecoveryCeremonyView>("POST", "/v1/recovery/confirm", { share });
+  }
+
+  async drillRecovery(shares: string[]): Promise<RecoveryCeremonyView> {
+    return this.#requestJson<RecoveryCeremonyView>("POST", "/v1/recovery/drill", { shares });
+  }
+
+  async activateRecovery(): Promise<RecoveryCeremonyView> {
+    return this.#requestJson<RecoveryCeremonyView>("POST", "/v1/recovery/activate");
+  }
+
+  async cancelRecovery(): Promise<RecoveryCeremonyView> {
+    return this.#requestJson<RecoveryCeremonyView>("POST", "/v1/recovery/cancel");
+  }
+
+  async recoverQuorum(shares: string[]): Promise<RecoveryUnlockView> {
+    return this.#requestJson<RecoveryUnlockView>("POST", "/v1/recovery/recover", { shares });
   }
 
   async clearSession(): Promise<void> {
@@ -218,10 +303,15 @@ export class ApiClient {
       if (isDenialReason(errBody.denial)) {
         throw new ApiDenialError(errBody.denial, resp.status);
       }
+      if (errBody.error === "precondition_required" && typeof errBody.message === "string") {
+        throw new ApiHttpError(errBody.message, resp.status);
+      }
       const message =
-        typeof errBody.error === "string"
-          ? errBody.error
-          : `Request failed (${String(resp.status)})`;
+        typeof errBody.message === "string"
+          ? errBody.message
+          : typeof errBody.error === "string"
+            ? errBody.error
+            : `Request failed (${String(resp.status)})`;
       throw new ApiHttpError(message, resp.status);
     }
 
