@@ -51,6 +51,7 @@ Track this stream in [issue #184](https://github.com/anthonyclarka2/keytog/issue
 1. Sharing and publishing with pre-commit audience preview.
 2. Revocation flow with explicit consequence prompts reusing [user-mistake scenarios](USER-MISTAKES.md) (fenced rekeying vs. retained historical copies).
 3. Distinct 3-of-5 recovery and 5-confirmation replacement ceremony flow.
+4. Compile-time authorization policy binding: every mutating `keytog-app` command type must declare its required `Permission` / freshness policy at the type level (so no CLI, TUI, API, or Web endpoint can dispatch a mutation without an explicit authorization contract).
 
 ## Automated parity and accessibility gate
 
@@ -59,6 +60,7 @@ Track this stream in [issue #184](https://github.com/anthonyclarka2/keytog/issue
   - CLI, TUI, API, and Web/GUI agree on selected account, storage location, allowed actions, item audience, and `DenialReason` for every fixture case.
   - Account switch and mid-session revocation while an item view is open wipe decrypted DOM/terminal content immediately via SSE + action re-check.
   - TUI passes keyboard-only navigation at `80x24`; Web/GUI passes Playwright keyboard-only (`Tab`/`Enter`/`Escape`) navigation and accessible ARIA role/name assertions.
+  - `apps/web` CI enforces zero-warning, type-aware linting (`denyWarnings: true`) and `tsc --noEmit` alongside Playwright parity and accessibility checks.
 - Document equivalent workflows across all clients before closing `#184`.
 
 ## Parallelization

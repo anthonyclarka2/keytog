@@ -770,6 +770,16 @@ fn header_host(headers: &HeaderMap) -> Option<&str> {
     first.to_str().ok()
 }
 
+fn apply_security_headers(response: &mut HttpResponse) {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+}
+
 fn json_ok<T: Serialize>(status: StatusCode, payload: &T) -> HttpResponse {
     let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
     let mut response = Response::new(Full::new(Bytes::from(body)));
@@ -778,9 +788,7 @@ fn json_ok<T: Serialize>(status: StatusCode, payload: &T) -> HttpResponse {
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    apply_security_headers(&mut response);
     response
 }
 
@@ -792,9 +800,7 @@ fn json_error(status: StatusCode, code: &'static str) -> HttpResponse {
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    apply_security_headers(&mut response);
     response
 }
 

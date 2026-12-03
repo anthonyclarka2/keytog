@@ -226,6 +226,7 @@ pub enum AppEvent {
 }
 
 /// Errors returned by [`AppSession`].
+#[must_use = "an AppError does nothing unless returned or handled"]
 #[derive(Debug, Error)]
 pub enum AppError {
     /// Access was denied with a structured [`DenialReason`].
@@ -273,6 +274,17 @@ pub struct AppSession {
     storage_location: StorageLocationView,
     active: Option<ActiveSession>,
     events: broadcast::Sender<AppEvent>,
+}
+
+impl fmt::Debug for AppSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppSession")
+            .field("vault_id", &self.vault_id)
+            .field("repository_did", &self.repository_did)
+            .field("authority_reachable", &self.authority.is_some())
+            .field("selected_account", &self.selected_account())
+            .finish_non_exhaustive()
+    }
 }
 
 impl AppSession {

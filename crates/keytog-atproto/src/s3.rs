@@ -644,7 +644,7 @@ impl SigV4Signer {
             &canonical_query(query),
             &headers,
             &payload_hash,
-        )?;
+        );
         let string_to_sign = self.string_to_sign(&canonical, timestamp)?;
         let signature = self.signature(&string_to_sign, timestamp)?;
         let scope = self.scope(timestamp)?;
@@ -675,7 +675,7 @@ impl SigV4Signer {
         canonical_query: &str,
         headers: &[(String, String)],
         payload_hash: &str,
-    ) -> Result<(String, String), StorageError> {
+    ) -> (String, String) {
         let mut sorted: Vec<(String, String)> = headers
             .iter()
             .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_string()))
@@ -696,7 +696,7 @@ impl SigV4Signer {
         let canonical = format!(
             "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
         );
-        Ok((canonical, signed_headers))
+        (canonical, signed_headers)
     }
 
     /// Builds the SigV4 string-to-sign for a canonical request.
@@ -2684,26 +2684,32 @@ fn canonical_query(pairs: &[(&str, &str)]) -> String {
 }
 
 fn encode_path(value: &str) -> String {
+    use std::fmt::Write;
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
                 encoded.push(char::from(byte));
             }
-            _ => encoded.push_str(&format!("%{byte:02X}")),
+            _ => {
+                let _ = write!(encoded, "%{byte:02X}");
+            }
         }
     }
     encoded
 }
 
 fn encode_component(value: &str) -> String {
+    use std::fmt::Write;
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 encoded.push(char::from(byte));
             }
-            _ => encoded.push_str(&format!("%{byte:02X}")),
+            _ => {
+                let _ = write!(encoded, "%{byte:02X}");
+            }
         }
     }
     encoded
@@ -2931,18 +2937,16 @@ mod tests {
             "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
             "service",
         );
-        let (canonical, signed) = signer
-            .canonical_request(
-                "GET",
-                "/",
-                "",
-                &headers(&[
-                    ("host", "example.amazonaws.com"),
-                    ("x-amz-date", "20150830T123600Z"),
-                ]),
-                EMPTY_SHA256,
-            )
-            .expect("canonical");
+        let (canonical, signed) = signer.canonical_request(
+            "GET",
+            "/",
+            "",
+            &headers(&[
+                ("host", "example.amazonaws.com"),
+                ("x-amz-date", "20150830T123600Z"),
+            ]),
+            EMPTY_SHA256,
+        );
         assert_eq!(canonical, GET_VANILLA_CANONICAL);
         assert_eq!(signed, "host;x-amz-date");
         let string_to_sign = signer
@@ -2987,20 +2991,18 @@ mod tests {
                 "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
             )
         );
-        let (canonical, signed) = signer
-            .canonical_request(
-                "GET",
-                "/test.txt",
-                "",
-                &headers(&[
-                    ("host", "examplebucket.s3.amazonaws.com"),
-                    ("range", "bytes=0-9"),
-                    ("x-amz-content-sha256", EMPTY_SHA256),
-                    ("x-amz-date", "20130524T000000Z"),
-                ]),
-                EMPTY_SHA256,
-            )
-            .expect("canonical");
+        let (canonical, signed) = signer.canonical_request(
+            "GET",
+            "/test.txt",
+            "",
+            &headers(&[
+                ("host", "examplebucket.s3.amazonaws.com"),
+                ("range", "bytes=0-9"),
+                ("x-amz-content-sha256", EMPTY_SHA256),
+                ("x-amz-date", "20130524T000000Z"),
+            ]),
+            EMPTY_SHA256,
+        );
         assert_eq!(canonical, S3_GET_CANONICAL);
         assert_eq!(signed, "host;range;x-amz-content-sha256;x-amz-date");
     }
@@ -3042,21 +3044,19 @@ mod tests {
                 "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=date;host;x-amz-content-sha256;x-amz-date;x-amz-storage-class,Signature=98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
             )
         );
-        let (canonical, signed) = signer
-            .canonical_request(
-                "PUT",
-                "/test%24file.text",
-                "",
-                &headers(&[
-                    ("date", "Fri, 24 May 2013 00:00:00 GMT"),
-                    ("host", "examplebucket.s3.amazonaws.com"),
-                    ("x-amz-content-sha256", &payload_hash),
-                    ("x-amz-date", "20130524T000000Z"),
-                    ("x-amz-storage-class", "REDUCED_REDUNDANCY"),
-                ]),
-                &payload_hash,
-            )
-            .expect("canonical");
+        let (canonical, signed) = signer.canonical_request(
+            "PUT",
+            "/test%24file.text",
+            "",
+            &headers(&[
+                ("date", "Fri, 24 May 2013 00:00:00 GMT"),
+                ("host", "examplebucket.s3.amazonaws.com"),
+                ("x-amz-content-sha256", &payload_hash),
+                ("x-amz-date", "20130524T000000Z"),
+                ("x-amz-storage-class", "REDUCED_REDUNDANCY"),
+            ]),
+            &payload_hash,
+        );
         assert_eq!(canonical, S3_PUT_CANONICAL);
         assert_eq!(
             signed,

@@ -117,6 +117,22 @@ and zero-plaintext canary scan on 2026-12-02). Live PDS qualification
   `plans/RESEARCH-pfrazee-nbd.md` for the comparison against `pfrazee/nbd`
   (pinned at `1427b4b`), what was adapted (`SM-49`), and the evolution tracking
   checklist.
+- **Workspace guardrails & agent skills (`laravel/rust-framework`, `#190`):**
+  `[workspace.lints.clippy]` enables `cast_lossless`, `cloned_instead_of_copied`,
+  `format_collect`, `format_push_string`, `inefficient_to_string`,
+  `missing_errors_doc`, `missing_panics_doc`, `return_self_not_must_use`, and
+  `unnecessary_wraps`; `[profile.dev]` uses `debug = "line-tables-only"` with
+  `debug = false` on dependencies. `AppError` and `ApiError` are `#[must_use]`;
+  `AppSession`, `AppApiServer`, and `RedactedPlaintextBase64`
+  (`#[serde(transparent)]`) redact secrets/plaintext in `Debug`; `keytog-api`
+  and `beta_content_https` centralize `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: DENY`, and `Cache-Control: no-store` headers;
+  `crates/keytog-api/tests/secrecy_and_policy.rs` and
+  `crates/keytog-api/tests/future_depth.rs` (`#![recursion_limit = "64"]`)
+  enforce canary secrecy, non-test `.unwrap()`/`.expect("/unsafe` bans, and
+  async future depth in CI. Focused skills live in
+  `.agents/skills/keytog-crypto-wire/`, `.agents/skills/keytog-beta-api/`, and
+  `.agents/skills/keytog-live-lab/`.
 
 ## Status
 

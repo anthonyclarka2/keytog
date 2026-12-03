@@ -4,7 +4,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use keytog_api::{ApiError, AppApiConfig, AppApiServer};
+use keytog_api::{ApiError, ApiItemResponse, AppApiConfig, AppApiServer};
 use keytog_app::{AccountMatrixView, AppSession, DenialReason, StorageLocationView, ZoneView};
 use keytog_atproto::MemoryAdapter;
 use keytog_atproto::beta_access_store::content::ProtectedContent;
@@ -227,8 +227,7 @@ async fn api_refuses_non_loopback_enforces_token_origin_and_streams_sse() {
         0,
         Arc::clone(&session),
     )
-    .err()
-    .expect("non-loopback refused");
+    .expect_err("non-loopback refused");
     assert!(matches!(err, ApiError::NonLoopbackBindRefused(_)));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -245,20 +244,23 @@ async fn api_refuses_non_loopback_enforces_token_origin_and_streams_sse() {
         .expect("api"),
     );
     let token = api.bearer_token().to_owned();
+    let api_debug = format!("{api:?}");
+    assert!(!api_debug.contains(&token));
+    assert!(api_debug.contains("[redacted]"));
     let base = format!("http://127.0.0.1:{port}");
     let task = tokio::spawn(Arc::clone(&api).serve(listener));
 
     let http = reqwest::Client::new();
 
     // Missing/wrong bearer token -> 401.
-    assert_eq!(
-        http.get(format!("{base}/v1/matrix"))
-            .send()
-            .await
-            .expect("no auth")
-            .status(),
-        reqwest::StatusCode::UNAUTHORIZED
-    );
+    let no_auth = http
+        .get(format!("{base}/v1/matrix"))
+        .send()
+        .await
+        .expect("no auth");
+    assert_eq!(no_auth.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert_security_headers(no_auth.headers(), "no-store");
+
     assert_eq!(
         http.get(format!("{base}/v1/matrix"))
             .bearer_auth("wrong")
@@ -270,16 +272,15 @@ async fn api_refuses_non_loopback_enforces_token_origin_and_streams_sse() {
     );
 
     // Disallowed Origin -> 403.
-    assert_eq!(
-        http.get(format!("{base}/v1/matrix"))
-            .bearer_auth(&token)
-            .header("Origin", "https://evil.example")
-            .send()
-            .await
-            .expect("bad origin")
-            .status(),
-        reqwest::StatusCode::FORBIDDEN
-    );
+    let bad_origin = http
+        .get(format!("{base}/v1/matrix"))
+        .bearer_auth(&token)
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .expect("bad origin");
+    assert_eq!(bad_origin.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_security_headers(bad_origin.headers(), "no-store");
 
     // Allowed Origin + valid token -> 200 AccountMatrixView + ZoneView + Item.
     let matrix_resp = http
@@ -290,6 +291,7 @@ async fn api_refuses_non_loopback_enforces_token_origin_and_streams_sse() {
         .await
         .expect("matrix");
     assert_eq!(matrix_resp.status(), reqwest::StatusCode::OK);
+    assert_security_headers(matrix_resp.headers(), "no-store");
     let matrix: AccountMatrixView = matrix_resp.json().await.expect("matrix json");
     assert_eq!(matrix.selected_account.as_deref(), Some(MEMBER_DID));
 
@@ -300,6 +302,7 @@ async fn api_refuses_non_loopback_enforces_token_origin_and_streams_sse() {
         .await
         .expect("zone");
     assert_eq!(zone_resp.status(), reqwest::StatusCode::OK);
+    assert_security_headers(zone_resp.headers(), "no-store");
     let zone: ZoneView = zone_resp.json().await.expect("zone json");
     assert_eq!(zone.items.len(), 1);
 
@@ -311,8 +314,19 @@ async fn api_refuses_non_loopback_enforces_token_origin_and_streams_sse() {
         .await
         .expect("missing item");
     assert_eq!(missing_resp.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_security_headers(missing_resp.headers(), "no-store");
     let body: serde_json::Value = missing_resp.json().await.expect("json");
     assert_eq!(body["denial"], "itemUnavailableOrDenied");
+
+    // Unknown route -> 404 with security headers.
+    let not_found_resp = http
+        .get(format!("{base}/v1/does-not-exist"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("404");
+    assert_eq!(not_found_resp.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_security_headers(not_found_resp.headers(), "no-store");
 
     // Open item, subscribe to SSE, then trigger revocation fence -> SSE emits metadata-only sessionRevoked.
     let open_resp = http
@@ -322,6 +336,11 @@ async fn api_refuses_non_loopback_enforces_token_origin_and_streams_sse() {
         .await
         .expect("open");
     assert_eq!(open_resp.status(), reqwest::StatusCode::OK);
+    assert_security_headers(open_resp.headers(), "no-store");
+    let item_payload: ApiItemResponse = open_resp.json().await.expect("item json");
+    let item_debug = format!("{item_payload:?}");
+    assert!(!item_debug.contains(item_payload.content_base64.as_str()));
+    assert!(item_debug.contains("[redacted]"));
 
     let mut sse_resp = http
         .get(format!("{base}/v1/events"))
@@ -330,6 +349,7 @@ async fn api_refuses_non_loopback_enforces_token_origin_and_streams_sse() {
         .await
         .expect("sse");
     assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+    assert_security_headers(sse_resp.headers(), "no-cache, no-store");
     let _greeting = sse_resp.chunk().await.expect("chunk").expect("greeting");
 
     authority
@@ -351,6 +371,16 @@ async fn api_refuses_non_loopback_enforces_token_origin_and_streams_sse() {
         .await
         .expect("check");
     assert_eq!(check_resp.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_security_headers(check_resp.headers(), "no-store");
+
+    let clear_resp = http
+        .post(format!("{base}/v1/session/clear"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("clear");
+    assert_eq!(clear_resp.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_security_headers(clear_resp.headers(), "no-store");
 
     let event_chunk = sse_resp.chunk().await.expect("ev chunk").expect("ev bytes");
     let event_text = std::str::from_utf8(&event_chunk).expect("utf8");
@@ -359,6 +389,23 @@ async fn api_refuses_non_loopback_enforces_token_origin_and_streams_sse() {
 
     let _ = DenialReason::RevocationFenceActive;
     task.abort();
+}
+
+fn assert_security_headers(headers: &reqwest::header::HeaderMap, expected_cache_control: &str) {
+    assert_eq!(
+        headers
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        headers.get("x-frame-options").and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert_eq!(
+        headers.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some(expected_cache_control)
+    );
 }
 
 fn hex_id(id: ObjectId) -> String {
