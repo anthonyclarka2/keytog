@@ -370,6 +370,50 @@ test("Slice 2 mutations, D3 revocation consequences, 5-confirmation + 3-of-5 rec
       expect(storageDump.local).not.toContain(share);
       expect(storageDump.session).not.toContain(share);
     }
+
+    // Stale-preview 409 check: preview a publish, advance revision via API, then confirm stale binding fails 409.
+    await page.getByLabel("Publish Zone").selectOption("castle");
+    await page.getByLabel("Plaintext Payload").fill("stale preview check");
+    await page.getByRole("button", { name: "Preview Audience" }).click();
+    await expect(page.locator("#publish-preview-panel")).toBeVisible();
+    await page.getByLabel("I reviewed the audience and storage location").check();
+
+    const previewResp = await page.evaluate(
+      async ({ baseUrl, token }: { baseUrl: string; token: string }) => {
+        const p = await fetch(`${baseUrl}/v1/publish/preview`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ audience: { kind: "castle" } }),
+        });
+        const preview = (await p.json()) as { binding: unknown };
+        // Advance authority revision via an independent publish before the stale commit.
+        await fetch(`${baseUrl}/v1/publish`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            audience: { kind: "castle" },
+            plaintextBase64: btoa("advancing revision"),
+            acknowledgedPreview: true,
+            expectedBinding: preview.binding,
+          }),
+        });
+        // Now replay the stale preview binding -> must fail closed with 409.
+        const stale = await fetch(`${baseUrl}/v1/publish`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            audience: { kind: "castle" },
+            plaintextBase64: btoa("stale commit"),
+            acknowledgedPreview: true,
+            expectedBinding: preview.binding,
+          }),
+        });
+        return { status: stale.status, body: await stale.text() };
+      },
+      { baseUrl: server.ready.apiBaseUrl, token: server.ready.bearerToken },
+    );
+    expect(previewResp.status).toBe(409);
+    expect(previewResp.body).toContain("stale_preview");
   } finally {
     await server.close();
   }

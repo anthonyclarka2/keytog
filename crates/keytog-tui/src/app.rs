@@ -655,6 +655,7 @@ impl TuiApp {
                 &modal.audience,
                 modal.draft.as_bytes(),
                 modal.acknowledged_preview,
+                &modal.preview.binding,
             )
             .await
         {
@@ -746,7 +747,12 @@ impl TuiApp {
                 };
                 match self
                     .backend
-                    .revoke_access(&modal.target_account, modal.scope, true)
+                    .revoke_access(
+                        &modal.target_account,
+                        modal.scope,
+                        true,
+                        &modal.preview.binding,
+                    )
                     .await
                 {
                     Ok(res) => {

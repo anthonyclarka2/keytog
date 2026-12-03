@@ -716,7 +716,8 @@ async fn api_executes_slice2_publish_revoke_and_recovery_ceremonies() {
         .json(&json!({
             "audience": { "kind": "castleAccounts", "accounts": [MEMBER_DID, OWNER_DID] },
             "plaintextBase64": BASE64.encode(b"api-slice2-secret"),
-            "acknowledgedPreview": false
+            "acknowledgedPreview": false,
+            "expectedBinding": preview.binding
         }))
         .send()
         .await
@@ -729,7 +730,8 @@ async fn api_executes_slice2_publish_revoke_and_recovery_ceremonies() {
         .json(&json!({
             "audience": { "kind": "castleAccounts", "accounts": [MEMBER_DID, OWNER_DID] },
             "plaintextBase64": BASE64.encode(b"api-slice2-secret"),
-            "acknowledgedPreview": true
+            "acknowledgedPreview": true,
+            "expectedBinding": preview.binding
         }))
         .send()
         .await
@@ -737,6 +739,21 @@ async fn api_executes_slice2_publish_revoke_and_recovery_ceremonies() {
     assert_eq!(pub_resp.status(), reqwest::StatusCode::OK);
     let published: PublishResultView = pub_resp.json().await.expect("pub json");
     assert_eq!(published.zone, "castle");
+
+    // Replaying the same preview binding after revision advanced must fail 409 stale_preview.
+    let stale_pub = http
+        .post(format!("{base}/v1/publish"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "audience": { "kind": "castleAccounts", "accounts": [MEMBER_DID, OWNER_DID] },
+            "plaintextBase64": BASE64.encode(b"stale-replay"),
+            "acknowledgedPreview": true,
+            "expectedBinding": preview.binding
+        }))
+        .send()
+        .await
+        .expect("stale pub");
+    assert_eq!(stale_pub.status(), reqwest::StatusCode::CONFLICT);
 
     // Revoke preview + unacknowledged 400 + acknowledged 200.
     let rev_preview_resp = http
@@ -759,7 +776,8 @@ async fn api_executes_slice2_publish_revoke_and_recovery_ceremonies() {
         .json(&json!({
             "targetAccount": MEMBER_DID,
             "scope": "account",
-            "acknowledgedConsequences": true
+            "acknowledgedConsequences": true,
+            "expectedBinding": rev_preview.binding
         }))
         .send()
         .await
@@ -917,13 +935,24 @@ async fn large_binary_chunk_publish_and_stream_read_round_trips() {
     let total_len = 4 * 1024 * 1024 + 512 * 1024;
     let payload: Vec<u8> = (0..total_len).map(|i| (i % 251) as u8).collect();
 
+    let preview_resp = http
+        .post(format!("{base}/v1/publish/preview"))
+        .bearer_auth(&token)
+        .json(&json!({ "audience": { "kind": "castle" } }))
+        .send()
+        .await
+        .expect("preview");
+    assert_eq!(preview_resp.status(), reqwest::StatusCode::OK);
+    let preview: PublishPreviewView = preview_resp.json().await.expect("preview json");
+
     let create_resp = http
         .post(format!("{base}/v1/publish/sessions"))
         .bearer_auth(&token)
         .json(&json!({
             "audience": { "kind": "castle" },
             "totalBytes": total_len,
-            "acknowledgedPreview": true
+            "acknowledgedPreview": true,
+            "expectedBinding": preview.binding
         }))
         .send()
         .await

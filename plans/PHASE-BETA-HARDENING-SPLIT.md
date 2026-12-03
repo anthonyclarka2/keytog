@@ -1,6 +1,6 @@
 # Phase B1 Parallel Split
 
-**Status:** Planned. Execution starts after the planning PR merges to `dev`.
+**Status:** Executed 2026-12-03. All three tracks (`B1-A` @ `896154a`, `B1-B` @ `e36b457`, `B1-C` @ `96d40bd`) merged into `antigravity-beta-b1-integration` with mandatory end-to-end `PreviewBinding` wiring and `commands/` + `panels/` modularization.
 **Epic:** [issue #210](https://github.com/anthonyclarka2/keytog/issues/210).
 **Plan:** [PHASE-BETA-HARDENING.md](PHASE-BETA-HARDENING.md).
 

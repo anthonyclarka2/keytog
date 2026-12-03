@@ -651,6 +651,7 @@ async fn run_online_parity_suite(
     app.handle_event(evt).await;
 
     assert!(app.open_item().is_none());
+    // Revoked target receives uniform ItemUnavailableOrDenied (anti-oracle: no RevocationFenceActive leak).
     assert_eq!(
         app.denial_banner(),
         Some(fixture.expectations.revoked_denial)

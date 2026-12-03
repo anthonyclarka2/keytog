@@ -397,8 +397,17 @@ async fn run_slice2_suite(
     app.handle_key(key(KeyCode::Enter)).await;
 
     // Precondition error (400 precondition_required in ApiBackend) maps to TuiClientError::App.
+    let pub_preview = backend
+        .preview_publish(&PublishAudience::PublicTown)
+        .await
+        .expect("public town preview");
     let precond = backend
-        .publish_item(&PublishAudience::PublicTown, b"unacked", false)
+        .publish_item(
+            &PublishAudience::PublicTown,
+            b"unacked",
+            false,
+            &pub_preview.binding,
+        )
         .await
         .expect_err("unacknowledged publish must fail");
     assert!(matches!(precond, TuiClientError::App(_)));

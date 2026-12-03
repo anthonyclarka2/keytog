@@ -207,6 +207,10 @@ pub(super) async fn run(args: &ContentArgs, signer_file: Option<&Path>) -> Resul
                     .await
                     .map_err(app_error)?;
                 let audience = select_publish_audience(*zone, recipient)?;
+                let preview = session
+                    .preview_publish(&audience)
+                    .await
+                    .map_err(app_error)?;
                 let mut plaintext = read_owner_only_bounded(
                     input,
                     "protected plaintext",
@@ -217,6 +221,7 @@ pub(super) async fn run(args: &ContentArgs, signer_file: Option<&Path>) -> Resul
                         audience,
                         plaintext: RedactedBytes::new(std::mem::take(&mut *plaintext)),
                         acknowledged_preview: true,
+                        expected_binding: preview.binding,
                     })
                     .await
                     .map_err(app_error)?;
@@ -247,6 +252,7 @@ pub(super) async fn run(args: &ContentArgs, signer_file: Option<&Path>) -> Resul
                         target_account: to.clone(),
                         scope,
                         acknowledged_consequences: true,
+                        expected_binding: preview.binding,
                     })
                     .await
                     .map_err(app_error)?;

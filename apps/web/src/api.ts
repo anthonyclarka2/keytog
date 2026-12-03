@@ -6,6 +6,7 @@ import {
   type AppEvent,
   type DenialReason,
   type IssuedRecoveryView,
+  type PreviewBinding,
   type PublishAudience,
   type PublishPreviewView,
   type PublishResultView,
@@ -154,11 +155,13 @@ export class ApiClient {
     audience: PublishAudience,
     plaintext: string,
     acknowledgedPreview: boolean,
+    expectedBinding: PreviewBinding,
   ): Promise<PublishResultView> {
     return this.#requestJson<PublishResultView>("POST", "/v1/publish", {
       audience,
       plaintextBase64: encodeUtf8Base64(plaintext),
       acknowledgedPreview,
+      expectedBinding,
     });
   }
 
@@ -182,11 +185,13 @@ export class ApiClient {
     targetAccount: string,
     scope: RevocationScope,
     acknowledgedConsequences: boolean,
+    expectedBinding: PreviewBinding,
   ): Promise<RevokeResultView> {
     return this.#requestJson<RevokeResultView>("POST", "/v1/revoke", {
       targetAccount,
       scope,
       acknowledgedConsequences,
+      expectedBinding,
     });
   }
 

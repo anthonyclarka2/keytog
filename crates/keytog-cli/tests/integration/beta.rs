@@ -842,6 +842,15 @@ fn beta_app_serve_publishes_to_real_local_replica() {
     rt.block_on(async {
         let http = reqwest::Client::new();
         let base = format!("http://{listen}");
+        let preview_resp = http
+            .post(format!("{base}/v1/publish/preview"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "audience": { "kind": "castle" } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preview_resp.status(), 200);
+        let preview: Value = preview_resp.json().await.unwrap();
         let payload = data_encoding::BASE64.encode(b"published via app-serve");
         let resp = http
             .post(format!("{base}/v1/publish"))
@@ -849,7 +858,8 @@ fn beta_app_serve_publishes_to_real_local_replica() {
             .json(&serde_json::json!({
                 "audience": { "kind": "castle" },
                 "plaintextBase64": payload,
-                "acknowledgedPreview": true
+                "acknowledgedPreview": true,
+                "expectedBinding": preview["binding"]
             }))
             .send()
             .await

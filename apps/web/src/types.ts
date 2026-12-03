@@ -113,7 +113,15 @@ export type PublishAudience =
   | { kind: "castleAccounts"; accounts: string[] }
   | { kind: "keep" };
 
+export interface PreviewBinding {
+  vaultId: string;
+  actingAccount: string;
+  actingDevice: string;
+  authorityRevision: number;
+}
+
 export interface PublishPreviewView {
+  binding: PreviewBinding;
   vaultId: string;
   repositoryDid: string;
   zone: string;
@@ -134,6 +142,7 @@ export interface PublishResultView {
 export type RevocationScope = "account" | "castleOnly";
 
 export interface RevocationPreviewView {
+  binding: PreviewBinding;
   targetAccount: string;
   scope: RevocationScope;
   headline: string;

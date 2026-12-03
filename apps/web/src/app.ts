@@ -3,21 +3,27 @@ import {
   ApiDenialError,
   decodeBase64Utf8,
 } from "./api";
+import { renderMatrixPanel } from "./panels/matrix";
+import { buildPublishAudienceFromDom, renderPublishPreviewPanel } from "./panels/publish";
+import {
+  renderIssuedSharesPanel,
+  renderRecoveryStatusPanel,
+  renderRecoveryUnlockPanel,
+} from "./panels/recovery";
+import { renderRevokePreviewPanel, renderRevokeTargetsPanel } from "./panels/revoke";
+import { renderOpenItemPanel, renderZonePanel, type OpenItemState } from "./panels/zone";
 import {
   DENIAL_EXPLANATIONS,
-  formatStorageLocation,
   type AccountMatrixView,
   type ApiBootstrap,
   type AppEvent,
   type DenialReason,
-  type ItemDetailView,
   type PublishAudience,
   type PublishPreviewView,
   type RecoveryCeremonyView,
   type RecoveryUnlockView,
   type RevocationPreviewView,
   type RevocationScope,
-  type ZoneAccessLevel,
   type ZoneSlug,
   type ZoneView,
 } from "./types";
@@ -28,11 +34,6 @@ interface TauriInternals {
 
 interface WindowWithTauri extends Window {
   __TAURI_INTERNALS__?: TauriInternals;
-}
-
-interface OpenItemState {
-  detail: ItemDetailView;
-  plaintext: string;
 }
 
 interface AppState {
@@ -271,326 +272,60 @@ function isAbortError(err: unknown): boolean {
 }
 
 function renderOpenItem(): void {
-  if (state.openItem === null) {
-    dom.itemDetail.hidden = true;
-    dom.closeItemBtn.hidden = true;
-    dom.itemEmpty.hidden = false;
-    return;
-  }
-  const { detail, plaintext } = state.openItem;
-  dom.itemId.textContent = detail.objectId;
-  dom.itemZone.textContent = detail.zone;
-  dom.itemRevision.textContent = String(detail.revision);
-  dom.itemAudience.textContent = detail.audienceLabel;
-  dom.itemPlaintext.textContent = plaintext;
-
-  dom.itemReaders.innerHTML = "";
-  if (detail.readers !== null && detail.readers.length > 0) {
-    const ul = document.createElement("ul");
-    ul.className = "reader-list";
-    for (const reader of detail.readers) {
-      const li = document.createElement("li");
-      li.textContent = reader;
-      ul.appendChild(li);
-    }
-    dom.itemReaders.appendChild(ul);
-    dom.itemReadersLabel.hidden = false;
-    dom.itemReaders.hidden = false;
-  } else {
-    dom.itemReadersLabel.hidden = true;
-    dom.itemReaders.hidden = true;
-  }
-
-  dom.itemEmpty.hidden = true;
-  dom.itemDetail.hidden = false;
-  dom.closeItemBtn.hidden = false;
-}
-
-function renderLevelCell(level: ZoneAccessLevel): HTMLTableCellElement {
-  const td = document.createElement("td");
-  const badge = document.createElement("span");
-  if (level.level === "denied") {
-    badge.className = "level-badge level-denied";
-    badge.textContent = `denied (${level.reason})`;
-    badge.title = DENIAL_EXPLANATIONS[level.reason];
-  } else {
-    badge.className = "level-badge level-granted";
-    badge.textContent = level.level;
-  }
-  td.appendChild(badge);
-  return td;
+  renderOpenItemPanel(dom, state.openItem);
 }
 
 function renderMatrix(): void {
-  const matrix = state.matrix;
-  if (!matrix) {
-    return;
-  }
-
-  dom.sessionSummary.textContent = matrix.selectedAccount
-    ? `Active: ${matrix.selectedAccount}`
-    : "No active account";
-  dom.vaultMeta.textContent = `Vault ${matrix.vaultId} · rev ${String(matrix.revision)}`;
-  updateOfflineBanner(matrix.authorityReachable, matrix.offlineBanner);
-
-  dom.matrixTbody.innerHTML = "";
-  for (const row of matrix.rows) {
-    const tr = document.createElement("tr");
-
-    const th = document.createElement("th");
-    th.scope = "row";
-    const accountBtn = document.createElement("button");
-    accountBtn.type = "button";
-    accountBtn.className = "btn-account";
-    const isSelected = matrix.selectedAccount === row.account;
-    accountBtn.setAttribute("aria-pressed", isSelected ? "true" : "false");
-    accountBtn.dataset["account"] = row.account;
-    accountBtn.textContent = row.account;
-    accountBtn.addEventListener("click", () => {
-      void handleSelectAccount(row.account);
-    });
-    th.appendChild(accountBtn);
-    tr.appendChild(th);
-
-    tr.appendChild(renderLevelCell(row.townPublic));
-    tr.appendChild(renderLevelCell(row.townRestricted));
-    tr.appendChild(renderLevelCell(row.castle));
-    tr.appendChild(renderLevelCell(row.keep));
-
-    const rolesTd = document.createElement("td");
-    const roles: string[] = [];
-    if (row.isPrincipal) roles.push("principal");
-    if (row.isDelegate) roles.push("delegate");
-    if (row.isPublisher) roles.push("publisher");
-    rolesTd.textContent = roles.length > 0 ? roles.join(", ") : "member";
-    tr.appendChild(rolesTd);
-
-    dom.matrixTbody.appendChild(tr);
-  }
+  renderMatrixPanel(dom, state.matrix, updateOfflineBanner, (account) => {
+    void handleSelectAccount(account);
+  });
 }
 
 function renderZone(): void {
-  const zone = state.zoneView;
-  if (!zone) {
-    dom.zoneMeta.textContent = "Select a zone column to inspect storage and items.";
-    dom.zoneItems.innerHTML = "";
-    showAlert(dom.zoneDenial, null);
-    return;
-  }
-
-  updateOfflineBanner(zone.authorityReachable, zone.offlineBanner);
-
-  dom.zoneMeta.innerHTML = "";
-  const lines = [
-    `Zone: ${zone.zone}`,
-    `Storage: ${formatStorageLocation(zone.storageLocation)}`,
-    `Fenced: ${zone.fenced ? "yes" : "no"}`,
-    `Allowed actions: ${zone.allowedActions.length > 0 ? zone.allowedActions.join(", ") : "none"}`,
-  ];
-  for (const line of lines) {
-    const div = document.createElement("div");
-    div.textContent = line;
-    dom.zoneMeta.appendChild(div);
-  }
-
-  if (zone.denial !== null) {
-    showAlert(dom.zoneDenial, formatDenial(zone.denial));
-  } else {
-    showAlert(dom.zoneDenial, null);
-  }
-
-  dom.zoneItems.innerHTML = "";
-  if (zone.items.length === 0) {
-    const li = document.createElement("li");
-    li.className = "muted";
-    li.textContent = "No visible items in this zone.";
-    dom.zoneItems.appendChild(li);
-    return;
-  }
-
-  for (const item of zone.items) {
-    const li = document.createElement("li");
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "item-btn";
-    btn.dataset["itemId"] = item.objectId;
-
-    const idSpan = document.createElement("span");
-    idSpan.className = "item-btn-id";
-    idSpan.textContent = item.objectId;
-
-    const metaSpan = document.createElement("span");
-    metaSpan.className = "item-btn-meta";
-    metaSpan.textContent = `${item.audienceLabel} · rev ${String(item.revision)}`;
-
-    btn.appendChild(idSpan);
-    btn.appendChild(metaSpan);
-    btn.addEventListener("click", () => {
-      void handleOpenItem(item.objectId, state.selectedZone === "public-town");
-    });
-
-    li.appendChild(btn);
-    dom.zoneItems.appendChild(li);
-  }
+  renderZonePanel(
+    dom,
+    state.zoneView,
+    state.selectedZone,
+    updateOfflineBanner,
+    showAlert,
+    formatDenial,
+    (id, isPublicTown) => {
+      void handleOpenItem(id, isPublicTown);
+    },
+  );
 }
 
 function renderRevokeTargets(): void {
-  const matrix = state.matrix;
-  if (!matrix) {
-    return;
-  }
-  const previous = dom.revokeTarget.value;
-  dom.revokeTarget.innerHTML = "";
-  for (const row of matrix.rows) {
-    const opt = document.createElement("option");
-    opt.value = row.account;
-    opt.textContent = row.isPrincipal ? `${row.account} (principal)` : row.account;
-    dom.revokeTarget.appendChild(opt);
-  }
-  if (matrix.rows.some((row) => row.account === previous)) {
-    dom.revokeTarget.value = previous;
-  } else {
-    const nonPrincipal = matrix.rows.find((row) => !row.isPrincipal);
-    if (nonPrincipal) {
-      dom.revokeTarget.value = nonPrincipal.account;
-    }
-  }
+  renderRevokeTargetsPanel(dom, state.matrix);
 }
 
 function renderPublishPreview(): void {
-  const preview = state.publishPreview;
-  if (!preview) {
-    dom.publishPreviewPanel.hidden = true;
-    dom.publishAck.checked = false;
-    dom.publishConfirmBtn.disabled = true;
-    return;
-  }
-  dom.publishPreviewAudience.textContent = preview.audienceLabel;
-  dom.publishPreviewStorage.textContent = formatStorageLocation(preview.storageLocation);
-  dom.publishPreviewRecipients.textContent =
-    preview.recipients !== null ? preview.recipients.join(", ") : "Anonymous / public";
-  dom.publishPreviewWarnings.innerHTML = "";
-  for (const warning of preview.warnings) {
-    const li = document.createElement("li");
-    li.textContent = warning;
-    dom.publishPreviewWarnings.appendChild(li);
-  }
-  dom.publishAck.checked = false;
-  dom.publishConfirmBtn.disabled = true;
-  dom.publishPreviewPanel.hidden = false;
+  renderPublishPreviewPanel(dom, state.publishPreview);
 }
 
 function renderRevokePreview(): void {
-  const preview = state.revokePreview;
-  if (!preview) {
-    dom.revokePreviewPanel.hidden = true;
-    dom.revokeAck.checked = false;
-    dom.revokeConfirmBtn.disabled = true;
-    return;
-  }
-  dom.revokePreviewHeadline.textContent = preview.headline;
-  dom.revokePreviewZones.textContent = `Target: ${preview.targetAccount} · Affected zones: ${
-    preview.affectedZones.length > 0 ? preview.affectedZones.join(", ") : "none"
-  }`;
-  dom.revokePreviewConsequences.innerHTML = "";
-  for (const item of preview.consequences) {
-    const li = document.createElement("li");
-    li.textContent = item;
-    dom.revokePreviewConsequences.appendChild(li);
-  }
-  dom.revokeAck.checked = false;
-  dom.revokeConfirmBtn.disabled = true;
-  dom.revokePreviewPanel.hidden = false;
+  renderRevokePreviewPanel(dom, state.revokePreview);
 }
 
 function clearIssuedShares(): void {
   state.issuedShares = [];
-  dom.recoveryIssuedList.innerHTML = "";
-  dom.recoveryIssuedBox.hidden = true;
-  dom.recoveryFillDrillBtn.disabled = true;
+  renderIssuedSharesPanel(dom, state.issuedShares);
 }
 
 function renderIssuedShares(): void {
-  dom.recoveryIssuedList.innerHTML = "";
-  if (state.issuedShares.length === 0) {
-    dom.recoveryIssuedBox.hidden = true;
-    dom.recoveryFillDrillBtn.disabled = true;
-    return;
-  }
-  for (const share of state.issuedShares) {
-    const li = document.createElement("li");
-    li.textContent = share;
-    dom.recoveryIssuedList.appendChild(li);
-  }
-  dom.recoveryIssuedBox.hidden = false;
-  dom.recoveryFillDrillBtn.disabled = state.issuedShares.length < 3;
+  renderIssuedSharesPanel(dom, state.issuedShares);
 }
 
 function renderRecoveryStatus(): void {
-  const status = state.recoveryStatus;
-  dom.recoveryStatusSummary.innerHTML = "";
-  dom.recoveryWarnings.innerHTML = "";
-  if (!status) {
-    const div = document.createElement("div");
-    div.textContent = "Recovery ceremony status unavailable.";
-    dom.recoveryStatusSummary.appendChild(div);
-    return;
-  }
-  const lines = [
-    `Active generation: ${status.activeGeneration !== null ? String(status.activeGeneration) : "none"}`,
-    `Pending generation: ${status.pendingGeneration !== null ? String(status.pendingGeneration) : "none"}`,
-    `Confirmations: confirmed ${String(status.confirmedShareIds.length)} / ${String(status.requiredConfirmations)}`,
-    `3-of-5 drill passed: ${status.drilled ? "yes" : "no"}`,
-    `Can activate: ${status.canActivate ? "yes" : "no"}`,
-    `Principal ceremony authority: ${status.canAdminister ? "yes" : "no"}`,
-  ];
-  for (const line of lines) {
-    const div = document.createElement("div");
-    div.textContent = line;
-    dom.recoveryStatusSummary.appendChild(div);
-  }
-  for (const warning of status.distributionWarnings) {
-    const li = document.createElement("li");
-    li.textContent = warning;
-    dom.recoveryWarnings.appendChild(li);
-  }
+  renderRecoveryStatusPanel(dom, state.recoveryStatus);
 }
 
 function renderRecoveryUnlock(): void {
-  const unlock = state.recoveryUnlock;
-  if (!unlock) {
-    dom.recoveryUnlockResult.hidden = true;
-    return;
-  }
-  dom.recoveryUnlockedIdentity.textContent = unlock.recoveredIdentity;
-  dom.recoveryUnlockedVault.textContent = unlock.vaultId;
-  dom.recoveryUnlockedRevision.textContent = String(unlock.revision);
-  dom.recoveryUnlockedWarning.textContent = unlock.warning;
-  dom.recoveryUnlockResult.hidden = false;
+  renderRecoveryUnlockPanel(dom, state.recoveryUnlock);
 }
 
 function buildPublishAudience(): PublishAudience {
-  const zone = dom.publishZone.value;
-  switch (zone) {
-    case "public-town":
-      return { kind: "publicTown" };
-    case "restricted-town":
-      return { kind: "restrictedTown" };
-    case "keep":
-      return { kind: "keep" };
-    case "castle": {
-      const accounts = dom.publishRecipients.value
-        .split(",")
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0);
-      if (accounts.length > 0) {
-        return { kind: "castleAccounts", accounts };
-      }
-      return { kind: "castle" };
-    }
-    default:
-      return { kind: "publicTown" };
-  }
+  return buildPublishAudienceFromDom(dom);
 }
 
 async function refreshRecoveryStatus(epoch = state.sessionEpoch, signal?: AbortSignal): Promise<void> {
@@ -916,6 +651,10 @@ async function handlePublishConfirm(): Promise<void> {
   if (!client) {
     return;
   }
+  if (!state.publishPreview) {
+    showAlert(dom.publishError, "Preview the audience and storage location before publishing.");
+    return;
+  }
   showAlert(dom.publishError, null);
   showAlert(dom.publishSuccess, null);
   try {
@@ -923,6 +662,7 @@ async function handlePublishConfirm(): Promise<void> {
       buildPublishAudience(),
       dom.publishPlaintext.value,
       dom.publishAck.checked,
+      state.publishPreview.binding,
     );
     dom.publishPlaintext.value = "";
     dom.publishRecipients.value = "";
@@ -983,13 +723,22 @@ async function handleRevokeConfirm(): Promise<void> {
   if (!client) {
     return;
   }
+  if (!state.revokePreview) {
+    showAlert(dom.revokeError, "Preview revocation consequences before confirming.");
+    return;
+  }
   showAlert(dom.revokeError, null);
   showAlert(dom.revokeSuccess, null);
   const target = dom.revokeTarget.value.trim();
   const scope: RevocationScope =
     dom.revokeScope.value === "castleOnly" ? "castleOnly" : "account";
   try {
-    const result = await client.revokeAccess(target, scope, dom.revokeAck.checked);
+    const result = await client.revokeAccess(
+      target,
+      scope,
+      dom.revokeAck.checked,
+      state.revokePreview.binding,
+    );
     state.revokePreview = null;
     renderRevokePreview();
     showAlert(

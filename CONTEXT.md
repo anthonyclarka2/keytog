@@ -20,7 +20,8 @@ three beta phase plans define the active roadmap:
 - [Beta user interfaces](plans/PHASE-BETA-UI.md) (`#184`, Slices 1–2 landed)
 - [Beta hardening and verification gate](plans/PHASE-BETA-HARDENING.md) (`#210`,
   parallel split [PHASE-BETA-HARDENING-SPLIT.md](plans/PHASE-BETA-HARDENING-SPLIT.md),
-  Tracks `#203`–`#205`)
+  Tracks `#203`–`#205` — implemented and integrated 2026-12-03, `1291` workspace
+  tests + `2/2` Playwright + `6/6` Tauri passing)
 - [Beta feature expansion and paired-user validation](plans/PHASE-BETA-FEATURES.md)
   (`#211` / `#212`, parallel split
   [PHASE-BETA-FEATURES-SPLIT.md](plans/PHASE-BETA-FEATURES-SPLIT.md), Tracks

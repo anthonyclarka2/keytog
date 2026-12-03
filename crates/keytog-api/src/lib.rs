@@ -72,8 +72,7 @@ struct PublishRequest {
     audience: PublishAudience,
     plaintext_base64: RedactedPlaintextBase64,
     acknowledged_preview: bool,
-    #[serde(default)]
-    expected_binding: Option<PreviewBinding>,
+    expected_binding: PreviewBinding,
 }
 
 #[derive(Deserialize)]
@@ -82,12 +81,14 @@ struct CreatePublishSessionRequest {
     audience: PublishAudience,
     total_bytes: u64,
     acknowledged_preview: bool,
+    expected_binding: PreviewBinding,
 }
 
 struct PendingPublishSession {
     audience: PublishAudience,
     total_bytes: u64,
     chunks: BTreeMap<usize, Zeroizing<Vec<u8>>>,
+    expected_binding: PreviewBinding,
 }
 
 #[derive(Deserialize)]
@@ -103,8 +104,7 @@ struct RevokeRequest {
     target_account: String,
     scope: RevocationScope,
     acknowledged_consequences: bool,
-    #[serde(default)]
-    expected_binding: Option<PreviewBinding>,
+    expected_binding: PreviewBinding,
 }
 
 #[derive(Deserialize)]
@@ -453,6 +453,7 @@ impl AppApiServer {
                         audience: req.audience,
                         total_bytes: req.total_bytes,
                         chunks: BTreeMap::new(),
+                        expected_binding: req.expected_binding,
                     },
                 );
                 json_ok(
@@ -533,6 +534,7 @@ impl AppApiServer {
                         audience: pending.audience,
                         plaintext: RedactedBytes::new(std::mem::take(&mut *assembled)),
                         acknowledged_preview: true,
+                        expected_binding: pending.expected_binding,
                     })
                     .await
                 {
@@ -552,19 +554,12 @@ impl AppApiServer {
                     return json_error(StatusCode::BAD_REQUEST, "invalid_base64");
                 };
                 let mut session = self.session.lock().await;
-                let expected_binding = match req.expected_binding {
-                    Some(binding) => binding,
-                    None => match session.preview_publish(&req.audience).await {
-                        Ok(view) => view.binding,
-                        Err(err) => return app_error_response(&err),
-                    },
-                };
                 match session
                     .execute(PublishItemCommand {
                         audience: req.audience,
                         plaintext: RedactedBytes::new(std::mem::take(&mut *raw)),
                         acknowledged_preview: req.acknowledged_preview,
-                        expected_binding,
+                        expected_binding: req.expected_binding,
                     })
                     .await
                 {
@@ -593,22 +588,12 @@ impl AppApiServer {
                     return json_error(StatusCode::BAD_REQUEST, "invalid_body");
                 };
                 let mut session = self.session.lock().await;
-                let expected_binding = match req.expected_binding {
-                    Some(binding) => binding,
-                    None => match session
-                        .preview_revocation(&req.target_account, req.scope)
-                        .await
-                    {
-                        Ok(view) => view.binding,
-                        Err(err) => return app_error_response(&err),
-                    },
-                };
                 match session
                     .execute(RevokeAccessCommand {
                         target_account: req.target_account,
                         scope: req.scope,
                         acknowledged_consequences: req.acknowledged_consequences,
-                        expected_binding,
+                        expected_binding: req.expected_binding,
                     })
                     .await
                 {
