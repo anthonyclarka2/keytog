@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/keytog-core", "crates/keytog-atproto", "crates/keytog-app", "crates/keytog-api", "crates/keytog-cli"]
+members = ["crates/keytog-core", "crates/keytog-atproto", "crates/keytog-app", "crates/keytog-api", "crates/keytog-cli", "crates/keytog-tui"]
 # `fuzz/` is a standalone cargo-fuzz crate. Keeping it out of the workspace
 # stops libfuzzer-sys from entering Cargo.lock, `cargo deny`, and MSRV gates.
 exclude = ["fuzz"]
@@ -21,6 +21,7 @@ blake3 = "1.8.7"
 chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
 clap = { version = "4.6.7", features = ["derive"] }
 crc32fast = "1.4.2"
+crossterm = "0.29.0"
 data-encoding = "2.11.1"
 getrandom = { version = "0.4.3", features = ["sys_rng"] }
 hex = "0.4.3"
@@ -34,11 +35,13 @@ http-auth = { version = "0.1.10", default-features = false }
 keytog-core = { path = "crates/keytog-core" }
 keytog-atproto = { path = "crates/keytog-atproto" }
 keytog-app = { path = "crates/keytog-app" }
+keytog-api = { path = "crates/keytog-api" }
 libc = "0.2.191"
 multibase = "0.9.3"
 # >= 0.14.0 for RUSTSEC-2026-0387: p256 0.13 pulled crypto-bigint 0.5.
 p256 = { version = "0.14.0", features = ["ecdsa"] }
 rand_chacha = "0.10.0"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "json", "http2", "charset", "stream", "system-proxy"] }
 # Safe geteuid() for lock-file and protected-read ownership checks under
 # `unsafe_code = "forbid"`.
