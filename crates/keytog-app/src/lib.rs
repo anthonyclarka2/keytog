@@ -267,6 +267,9 @@ pub enum AppError {
     /// Caller failed a required command precondition (e.g. unacknowledged preview).
     #[error("precondition required: {0}")]
     Precondition(&'static str),
+    /// Authority or session state drifted since the command's preview was generated.
+    #[error("stale preview: {0}")]
+    StalePreview(String),
     /// Authority store failure.
     #[error(transparent)]
     Authority(#[from] AccessStoreError),
@@ -743,11 +746,35 @@ impl AppSession {
         let snapshot = authority.current().await?;
         let device_id = active.signer.did_key();
         let content = ProtectedContent::new(authority, self.protected_replica.as_ref())?;
-        let Some(ctx) = content.item_context(object_id).await? else {
+        let was_open = self
+            .active
+            .as_ref()
+            .and_then(|a| a.open_item.as_ref())
+            .is_some_and(|o| o.object_id == object_id);
+        let Some(target) = content
+            .check_item_access_ignoring_fence(&snapshot, &active.account, &device_id, object_id)
+            .await?
+        else {
+            let lost_admission = !snapshot
+                .policy()
+                .has_approved_device(&active.account, &device_id)
+                || content.item_context(object_id).await?.is_some_and(|ctx| {
+                    matches!(
+                        zone_level_for(
+                            snapshot.policy(),
+                            &active.account,
+                            &device_id,
+                            item_zone(ctx.audience()),
+                        ),
+                        ZoneAccessLevel::Denied { .. }
+                    )
+                });
+            if was_open || lost_admission {
+                self.wipe_open_item(DenialReason::ItemUnavailableOrDenied);
+            }
             return Err(AppError::Denied(DenialReason::ItemUnavailableOrDenied));
         };
-        let audience = ctx.audience().clone();
-        let target = item_zone(&audience);
+
         if snapshot
             .policy()
             .pending_revocation()
@@ -757,6 +784,14 @@ impl AppSession {
             return Err(AppError::Denied(DenialReason::RevocationFenceActive));
         }
 
+        let Some(ctx) = content.item_context(object_id).await? else {
+            if was_open {
+                self.wipe_open_item(DenialReason::ItemUnavailableOrDenied);
+            }
+            return Err(AppError::Denied(DenialReason::ItemUnavailableOrDenied));
+        };
+        let audience = ctx.audience().clone();
+
         let local = LocalDevice {
             account: &active.account,
             signer: &active.signer,
@@ -765,10 +800,12 @@ impl AppSession {
         let delivery = match content.deliver(&local, object_id).await {
             Ok(delivery) => delivery,
             Err(ContentError::Denied) => {
-                // If the user lost zone/account admission mid-session, emit SessionRevoked.
-                if !snapshot
-                    .policy()
-                    .has_approved_device(&active.account, &device_id)
+                // If the item was already open (including narrow-grant CastleAccounts)
+                // or the user lost zone/account admission mid-session, wipe and emit SessionRevoked.
+                if was_open
+                    || !snapshot
+                        .policy()
+                        .has_approved_device(&active.account, &device_id)
                     || matches!(
                         zone_level_for(snapshot.policy(), &active.account, &device_id, target),
                         ZoneAccessLevel::Denied { .. }

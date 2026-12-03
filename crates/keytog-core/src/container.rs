@@ -1220,4 +1220,61 @@ mod tests {
             "eb3b0074e54829da11d9041a03d6ce77ebb8ca71d04891147fcb95813cfb3b8e"
         );
     }
+
+    #[test]
+    fn trailing_chunks_forming_power_of_two_are_rejected() {
+        let one = seal(b"one-chunk");
+        assert_eq!(one.chunks().len(), 1);
+        let mut one_to_two = one.chunks().to_vec();
+        one_to_two.push(vec![0u8; CHUNK_TOTAL_LEN]);
+        assert!(matches!(
+            open_object(&one_to_two, &dek(), &context()),
+            Err(ContainerError::Authentication)
+        ));
+
+        let two = seal(&pattern(FIRST_CHUNK_PAYLOAD_LEN + 1));
+        assert_eq!(two.chunks().len(), 2);
+        let mut two_to_four = two.chunks().to_vec();
+        two_to_four.push(vec![0u8; CHUNK_TOTAL_LEN]);
+        two_to_four.push(vec![0u8; CHUNK_TOTAL_LEN]);
+        assert!(matches!(
+            open_object(&two_to_four, &dek(), &context()),
+            Err(ContainerError::Authentication)
+        ));
+    }
+
+    #[test]
+    fn tampering_dummy_padding_chunk_fails_authentication() {
+        let plaintext = pattern(FIRST_CHUNK_PAYLOAD_LEN + CHUNK_PLAINTEXT_LEN + 1);
+        let sealed = seal(&plaintext);
+        assert_eq!(sealed.header.true_chunk_count, 3);
+        assert_eq!(sealed.header.padded_chunk_count, 4);
+
+        let mut chunks = sealed.chunks().to_vec();
+        chunks[3][NONCE_LEN + 10] ^= 0x01;
+        assert!(matches!(
+            open_object(&chunks, &dek(), &context()),
+            Err(ContainerError::Authentication)
+        ));
+    }
+
+    #[test]
+    fn two_to_three_chunk_boundary_roundtrips() {
+        let exact_two = pattern(FIRST_CHUNK_PAYLOAD_LEN + CHUNK_PLAINTEXT_LEN);
+        let sealed_two = seal(&exact_two);
+        assert_eq!(sealed_two.header.true_chunk_count, 2);
+        assert_eq!(sealed_two.header.padded_chunk_count, 2);
+        assert_eq!(sealed_two.chunks().len(), 2);
+        let opened_two = open_object(sealed_two.chunks(), &dek(), &context()).expect("open 2");
+        assert_eq!(*opened_two, exact_two);
+
+        let plus_one = pattern(FIRST_CHUNK_PAYLOAD_LEN + CHUNK_PLAINTEXT_LEN + 1);
+        let sealed_three = seal(&plus_one);
+        assert_eq!(sealed_three.header.true_chunk_count, 3);
+        assert_eq!(sealed_three.header.padded_chunk_count, 4);
+        assert_eq!(sealed_three.chunks().len(), 4);
+        let opened_three =
+            open_object(sealed_three.chunks(), &dek(), &context()).expect("open 3->4");
+        assert_eq!(*opened_three, plus_one);
+    }
 }

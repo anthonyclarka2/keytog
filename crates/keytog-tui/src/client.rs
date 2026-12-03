@@ -308,11 +308,16 @@ impl TuiBackend for InProcessBackend {
         acknowledged_preview: bool,
     ) -> Result<PublishResultView, TuiClientError> {
         let mut session = self.session.lock().await;
+        let preview = session
+            .preview_publish(audience)
+            .await
+            .map_err(map_app_error)?;
         session
             .execute(PublishItemCommand {
                 audience: audience.clone(),
                 plaintext: RedactedBytes::new(plaintext.to_vec()),
                 acknowledged_preview,
+                expected_binding: preview.binding,
             })
             .await
             .map_err(map_app_error)
@@ -337,11 +342,16 @@ impl TuiBackend for InProcessBackend {
         acknowledged_consequences: bool,
     ) -> Result<RevokeResultView, TuiClientError> {
         let mut session = self.session.lock().await;
+        let preview = session
+            .preview_revocation(target_account, scope)
+            .await
+            .map_err(map_app_error)?;
         session
             .execute(RevokeAccessCommand {
                 target_account: target_account.to_owned(),
                 scope,
                 acknowledged_consequences,
+                expected_binding: preview.binding,
             })
             .await
             .map_err(map_app_error)

@@ -143,7 +143,7 @@ impl AccessSnapshot {
 /// of a separately verified inventory with the replacement policy.
 pub enum PolicyChange<'a> {
     /// Approve the exact device request authenticated through identity OAuth.
-    ApproveVerifiedDevice(&'a VerifiedDeviceEnrollment),
+    ApproveVerifiedDevice(VerifiedDeviceEnrollment),
     /// Issue access to an approved account.
     IssueAdmission {
         /// The recipient's DID.
@@ -445,4 +445,69 @@ async fn read_snapshot(replica: &LocalReplicaAdapter) -> Result<AccessSnapshot, 
         policy: record.policy,
         device_keys: record.device_keys,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::marker::PhantomData;
+
+    use crate::beta_enrollment_sessions::OpenEnrollment;
+    use crate::oauth::{OAuthEnrollmentPending, VerifiedDeviceEnrollment};
+
+    use super::*;
+
+    trait Fallback {
+        const IMPL: bool = false;
+    }
+    impl<T> Fallback for T {}
+
+    struct CheckClone<T>(PhantomData<T>);
+    impl<T: Clone> CheckClone<T> {
+        #[allow(dead_code)]
+        const IMPL: bool = true;
+    }
+
+    struct CheckSerialize<T>(PhantomData<T>);
+    impl<T: serde::Serialize> CheckSerialize<T> {
+        #[allow(dead_code)]
+        const IMPL: bool = true;
+    }
+
+    struct CheckDebug<T>(PhantomData<T>);
+    impl<T: std::fmt::Debug> CheckDebug<T> {
+        #[allow(dead_code)]
+        const IMPL: bool = true;
+    }
+
+    #[test]
+    fn enrollment_handles_are_non_clone_non_serializable_and_non_debug() {
+        const _: () = assert!(!CheckClone::<OpenEnrollment>::IMPL);
+        const _: () = assert!(!CheckSerialize::<OpenEnrollment>::IMPL);
+        const _: () = assert!(!CheckDebug::<OpenEnrollment>::IMPL);
+
+        const _: () = assert!(!CheckClone::<OAuthEnrollmentPending>::IMPL);
+        const _: () = assert!(!CheckSerialize::<OAuthEnrollmentPending>::IMPL);
+        const _: () = assert!(!CheckDebug::<OAuthEnrollmentPending>::IMPL);
+
+        const _: () = assert!(!CheckClone::<VerifiedDeviceEnrollment>::IMPL);
+        const _: () = assert!(!CheckSerialize::<VerifiedDeviceEnrollment>::IMPL);
+        const _: () = assert!(!CheckDebug::<VerifiedDeviceEnrollment>::IMPL);
+    }
+
+    #[test]
+    fn enrollment_errors_do_not_leak_handles_or_secrets() {
+        let secret_handle = "super-secret-enrollment-handle-token";
+        let auth_err = StorageError::Auth;
+        let auth_disp = format!("{auth_err}");
+        let auth_dbg = format!("{auth_err:?}");
+        assert!(!auth_disp.contains(secret_handle));
+        assert!(!auth_dbg.contains(secret_handle));
+
+        let bind_err = AccessStoreError::EnrollmentBinding;
+        let bind_disp = format!("{bind_err}");
+        let bind_dbg = format!("{bind_err:?}");
+        assert!(!bind_disp.contains(secret_handle));
+        assert!(!bind_dbg.contains(secret_handle));
+        assert!(!bind_disp.contains("did:"));
+    }
 }

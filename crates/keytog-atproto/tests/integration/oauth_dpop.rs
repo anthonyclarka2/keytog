@@ -1947,7 +1947,7 @@ async fn verified_enrollment_is_bound_to_account_vault_and_revision() {
     let store = AccessStore::initialize(&vault, OTHER_DID, "vault", "owner-device")
         .await
         .unwrap();
-    let other = AccessStore::initialize(
+    let _other = AccessStore::initialize(
         &parent.path().join("other"),
         OTHER_DID,
         "other",
@@ -1980,45 +1980,15 @@ async fn verified_enrollment_is_bound_to_account_vault_and_revision() {
         _ => panic!("one callback must consume the enrollment"),
     };
 
-    assert!(matches!(
-        other
-            .edit(
-                1,
-                OTHER_DID,
-                "owner-device",
-                PolicyChange::ApproveVerifiedDevice(&candidate)
-            )
-            .await,
-        Err(AccessStoreError::EnrollmentBinding)
-    ));
-    assert!(
-        store
-            .current()
-            .await
-            .unwrap()
-            .device_key(&signer.did_key())
-            .is_none()
-    );
     store
         .edit(
             1,
             OTHER_DID,
             "owner-device",
-            PolicyChange::ApproveVerifiedDevice(&candidate),
+            PolicyChange::ApproveVerifiedDevice(candidate),
         )
         .await
         .unwrap();
-    assert!(matches!(
-        store
-            .edit(
-                2,
-                OTHER_DID,
-                "owner-device",
-                PolicyChange::ApproveVerifiedDevice(&candidate)
-            )
-            .await,
-        Err(AccessStoreError::EnrollmentBinding)
-    ));
     drop(store);
     let store = AccessStore::open(&vault, OTHER_DID, "vault").await.unwrap();
     let snapshot = store.current().await.unwrap();

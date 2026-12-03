@@ -259,6 +259,32 @@ impl<'a> ProtectedContent<'a> {
             .collect())
     }
 
+    /// Checks whether `account`/`device` is authorized to read `object`
+    /// ignoring any active revocation fence, returning the item's zone if
+    /// authorized or `None` if missing or unauthorized.
+    ///
+    /// # Errors
+    ///
+    /// Propagates storage errors from loading the item.
+    pub async fn check_item_access_ignoring_fence(
+        &self,
+        snapshot: &AccessSnapshot,
+        account: &str,
+        device: &str,
+        object: ObjectId,
+    ) -> Result<Option<Zone>, ContentError> {
+        let Some(record) = self.load(object).await? else {
+            return Ok(None);
+        };
+        let audience = record.manifest.context().audience();
+        if !can_read_ignoring_fence(&snapshot.policy, account, device, audience)
+            || !record.manifest.recipient_ids().any(|id| id == device)
+        {
+            return Ok(None);
+        }
+        Ok(Some(zone(audience)))
+    }
+
     /// Checks current access and delivers the authenticated current ciphertext.
     ///
     /// # Errors
@@ -595,6 +621,30 @@ impl<'a> ProtectedContent<'a> {
         record.manifest.verify_chunks(&chunks)?;
         Ok(chunks)
     }
+
+    pub(crate) async fn read_chunk(
+        &self,
+        record: &StoredItem,
+        index: usize,
+    ) -> Result<Vec<u8>, ContentError> {
+        let signer = DevicePublicKey::from_did_key(record.manifest.signer())
+            .map_err(|_| ContentError::Binding)?;
+        record.manifest.verify(record.manifest.context(), &signer)?;
+        let cid = record.blobs.get(index).ok_or(ContentError::Denied)?;
+        let expected_hash = record
+            .manifest
+            .chunk_hash(index)
+            .ok_or(ContentError::Denied)?;
+        let chunk = self.replica.get_blob(cid).await?;
+        if chunk.len() != keytog_core::container::CHUNK_TOTAL_LEN
+            || <sha2::Sha256 as sha2::Digest>::digest(&chunk).as_slice() != expected_hash
+        {
+            return Err(ContentError::Crypto(
+                keytog_core::beta_item::ProtectedItemError::Ciphertext,
+            ));
+        }
+        Ok(chunk)
+    }
 }
 
 fn authenticate(
@@ -666,6 +716,20 @@ pub(crate) fn can_read(
         policy.allows_castle_item(account, device, &accounts)
     } else {
         policy.allows(account, device, Permission::Read(zone(audience)))
+    }
+}
+
+pub(crate) fn can_read_ignoring_fence(
+    policy: &keytog_core::beta_access::AccessState,
+    account: &str,
+    device: &str,
+    audience: &ItemAudience,
+) -> bool {
+    if let ItemAudience::CastleAccounts(accounts) = audience {
+        let accounts: BTreeSet<String> = accounts.iter().cloned().collect();
+        policy.allows_castle_item_ignoring_fence(account, device, &accounts)
+    } else {
+        policy.allows_ignoring_fence(account, device, Permission::Read(zone(audience)))
     }
 }
 

@@ -619,6 +619,7 @@ fn app_error(error: keytog_app::AppError) -> CliError {
             serde_json::to_string(&reason).unwrap_or_else(|_| "denied".to_owned()),
         ),
         keytog_app::AppError::Precondition(msg) => CliError::usage(msg),
+        keytog_app::AppError::StalePreview(msg) => CliError::new(ExitCode::Conflict, msg),
         keytog_app::AppError::Authority(err) => authority_error(err),
         keytog_app::AppError::Storage(err) => err.into(),
         keytog_app::AppError::Content(err) => CliError::verification(err.to_string()),
@@ -751,13 +752,15 @@ async fn serve(
                 }
                 let revision = candidate.request().revision()
                     .map_err(|_| CliError::verification("invalid enrollment revision"))?;
-                match store.edit(revision, &args.owner, &device, PolicyChange::ApproveVerifiedDevice(&candidate)).await {
+                let approved_account = candidate.account().to_owned();
+                let approved_device = candidate.request().signing_key().to_owned();
+                match store.edit(revision, &args.owner, &device, PolicyChange::ApproveVerifiedDevice(candidate)).await {
                     Ok(current) => {
                         approved = true;
                         write_event(&json!({
                             "status": "approved",
-                            "account": candidate.account(),
-                            "device": candidate.request().signing_key(),
+                            "account": approved_account,
+                            "device": approved_device,
                             "revision": current.revision()
                         }))?;
                     }

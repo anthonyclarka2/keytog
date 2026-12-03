@@ -115,11 +115,16 @@ async fn app_session_and_api_futures_compile_within_halved_recursion_limit() {
     let _ = session.inspect_zone(Zone::Castle).await.expect("zone");
     let _ = session.open_item(obj_id).await.expect("open");
     session.check_open_item_freshness().await.expect("fresh");
+    let preview = session
+        .preview_publish(&PublishAudience::Castle)
+        .await
+        .expect("preview");
     let _ = session
         .execute(PublishItemCommand {
             audience: PublishAudience::Castle,
             plaintext: RedactedBytes::new(b"depth-exec".to_vec()),
             acknowledged_preview: true,
+            expected_binding: preview.binding,
         })
         .await
         .expect("execute publish");

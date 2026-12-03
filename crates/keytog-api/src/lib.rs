@@ -26,8 +26,9 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use keytog_app::commands::{
     ActivateRecoveryCommand, CancelRecoveryCommand, ConfirmRecoveryShareCommand,
-    DrillRecoveryCommand, IssueRecoveryCommand, PublishAudience, PublishItemCommand,
-    RecoverQuorumCommand, RedactedBytes, RedactedShare, RevocationScope, RevokeAccessCommand,
+    DrillRecoveryCommand, IssueRecoveryCommand, PreviewBinding, PublishAudience,
+    PublishItemCommand, RecoverQuorumCommand, RedactedBytes, RedactedShare, RevocationScope,
+    RevokeAccessCommand,
 };
 use keytog_app::{AppError, AppEvent, AppSession, DenialReason, ItemDetailView};
 use keytog_core::beta_access::Zone;
@@ -66,6 +67,8 @@ struct PublishRequest {
     audience: PublishAudience,
     plaintext_base64: RedactedPlaintextBase64,
     acknowledged_preview: bool,
+    #[serde(default)]
+    expected_binding: Option<PreviewBinding>,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +84,8 @@ struct RevokeRequest {
     target_account: String,
     scope: RevocationScope,
     acknowledged_consequences: bool,
+    #[serde(default)]
+    expected_binding: Option<PreviewBinding>,
 }
 
 #[derive(Deserialize)]
@@ -375,11 +380,19 @@ impl AppApiServer {
                     return json_error(StatusCode::BAD_REQUEST, "invalid_base64");
                 };
                 let mut session = self.session.lock().await;
+                let expected_binding = match req.expected_binding {
+                    Some(binding) => binding,
+                    None => match session.preview_publish(&req.audience).await {
+                        Ok(view) => view.binding,
+                        Err(err) => return app_error_response(&err),
+                    },
+                };
                 match session
                     .execute(PublishItemCommand {
                         audience: req.audience,
                         plaintext: RedactedBytes::new(raw),
                         acknowledged_preview: req.acknowledged_preview,
+                        expected_binding,
                     })
                     .await
                 {
@@ -408,11 +421,22 @@ impl AppApiServer {
                     return json_error(StatusCode::BAD_REQUEST, "invalid_body");
                 };
                 let mut session = self.session.lock().await;
+                let expected_binding = match req.expected_binding {
+                    Some(binding) => binding,
+                    None => match session
+                        .preview_revocation(&req.target_account, req.scope)
+                        .await
+                    {
+                        Ok(view) => view.binding,
+                        Err(err) => return app_error_response(&err),
+                    },
+                };
                 match session
                     .execute(RevokeAccessCommand {
                         target_account: req.target_account,
                         scope: req.scope,
                         acknowledged_consequences: req.acknowledged_consequences,
+                        expected_binding,
                     })
                     .await
                 {
@@ -634,6 +658,10 @@ fn app_error_response(error: &AppError) -> Response<ApiBody> {
         AppError::Precondition(msg) => json_ok(
             StatusCode::BAD_REQUEST,
             &json!({ "error": "precondition_required", "message": msg }),
+        ),
+        AppError::StalePreview(msg) => json_ok(
+            StatusCode::CONFLICT,
+            &json!({ "error": "stale_preview", "message": msg }),
         ),
         _ => json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     }

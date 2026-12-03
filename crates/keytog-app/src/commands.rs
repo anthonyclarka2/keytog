@@ -216,6 +216,21 @@ impl PublishAudience {
 }
 
 /// Pre-commit audience and storage preview for publishing an item.
+/// Authority and session binding captured during a preview and verified at commit time.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewBinding {
+    /// Vault ID bound at preview time.
+    pub vault_id: String,
+    /// Acting account DID bound at preview time.
+    pub acting_account: String,
+    /// Acting device signing `did:key` bound at preview time.
+    pub acting_device: String,
+    /// Authority revision observed at preview time.
+    pub authority_revision: u64,
+}
+
+/// Preview of the exact audience and storage boundary before publishing (`USER-MISTAKES.md`).
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublishPreviewView {
@@ -235,6 +250,8 @@ pub struct PublishPreviewView {
     pub is_public_plaintext: bool,
     /// Context-specific warnings from `USER-MISTAKES.md`.
     pub warnings: Vec<String>,
+    /// Revision-bound session context to echo back in [`PublishItemCommand`].
+    pub binding: PreviewBinding,
 }
 
 /// Result of publishing an item.
@@ -288,6 +305,8 @@ pub struct RevocationPreviewView {
     pub fenced_during_cutover: bool,
     /// Always `false`: revocation never erases already-decrypted historical copies.
     pub revokes_historical_copies: bool,
+    /// Revision-bound session context to echo back in [`RevokeAccessCommand`].
+    pub binding: PreviewBinding,
 }
 
 /// Result of completing a fenced revocation and live inventory rekey.
@@ -365,6 +384,8 @@ pub struct PublishItemCommand {
     pub plaintext: RedactedBytes,
     /// Explicit acknowledgement that the user reviewed the audience preview.
     pub acknowledged_preview: bool,
+    /// Revision-bound session context captured from [`AppSession::preview_publish`].
+    pub expected_binding: PreviewBinding,
 }
 
 impl sealed::SealedCommand for PublishItemCommand {
@@ -401,6 +422,8 @@ pub struct RevokeAccessCommand {
     pub scope: RevocationScope,
     /// Explicit acknowledgement of D3 consequences.
     pub acknowledged_consequences: bool,
+    /// Revision-bound session context captured from [`AppSession::preview_revocation`].
+    pub expected_binding: PreviewBinding,
 }
 
 impl sealed::SealedCommand for RevokeAccessCommand {
@@ -648,6 +671,12 @@ impl AppSession {
             "Vault {} ({}) — verify context before writing.",
             self.vault_id, self.repository_did
         )];
+        let binding = PreviewBinding {
+            vault_id: self.vault_id.clone(),
+            acting_account: active.account.clone(),
+            acting_device: device_id,
+            authority_revision: snapshot.revision(),
+        };
         if let Some(item_audience) = audience.to_item_audience() {
             let recipients = compute_recipients(snapshot.policy(), &item_audience);
             if matches!(audience, PublishAudience::Castle) {
@@ -665,6 +694,7 @@ impl AppSession {
                 recipients: Some(recipients),
                 is_public_plaintext: false,
                 warnings,
+                binding,
             })
         } else {
             warnings.push(PUBLIC_TOWN_WARNING.to_owned());
@@ -677,6 +707,7 @@ impl AppSession {
                 recipients: None,
                 is_public_plaintext: true,
                 warnings,
+                binding,
             })
         }
     }
@@ -697,7 +728,17 @@ impl AppSession {
             return Err(AppError::Denied(DenialReason::AuthorityUnreachable));
         };
         let snapshot = authority.current().await?;
+        let active = self
+            .active
+            .as_ref()
+            .ok_or(AppError::Denied(DenialReason::UnverifiedAccount))?;
         self.require_principal(snapshot.policy())?;
+        let binding = PreviewBinding {
+            vault_id: self.vault_id.clone(),
+            acting_account: active.account.clone(),
+            acting_device: active.signer.did_key(),
+            authority_revision: snapshot.revision(),
+        };
         let (affected_zones, mut consequences) = match scope {
             RevocationScope::Account => (
                 vec![
@@ -730,6 +771,7 @@ impl AppSession {
             affected_zones,
             fenced_during_cutover: true,
             revokes_historical_copies: false,
+            binding,
         })
     }
 
@@ -782,6 +824,35 @@ impl AppSession {
                 return Err(AppError::Denied(DenialReason::AuthorityUnreachable));
             };
             let snapshot = authority.current().await?;
+            match &cmd {
+                sealed::DispatchCommand::Publish(c) => {
+                    let active = self
+                        .active
+                        .as_ref()
+                        .ok_or(AppError::Denied(DenialReason::UnverifiedAccount))?;
+                    validate_preview_binding(
+                        &self.vault_id,
+                        &active.account,
+                        &active.signer.did_key(),
+                        snapshot.revision(),
+                        &c.expected_binding,
+                    )?;
+                }
+                sealed::DispatchCommand::Revoke(c) => {
+                    let active = self
+                        .active
+                        .as_ref()
+                        .ok_or(AppError::Denied(DenialReason::UnverifiedAccount))?;
+                    validate_preview_binding(
+                        &self.vault_id,
+                        &active.account,
+                        &active.signer.did_key(),
+                        snapshot.revision(),
+                        &c.expected_binding,
+                    )?;
+                }
+                _ => {}
+            }
             match (auth, freshness) {
                 (CommandAuth::Permission(perm), FreshnessPolicy::RequireLiveAuthorityUnfenced) => {
                     let active = self
@@ -825,7 +896,9 @@ impl AppSession {
 
             let revision = snapshot.revision();
             match cmd {
-                sealed::DispatchCommand::Publish(cmd) => self.run_publish(revision, cmd).await,
+                sealed::DispatchCommand::Publish(cmd) => {
+                    self.run_publish(revision, &snapshot, cmd).await
+                }
                 sealed::DispatchCommand::Revoke(cmd) => {
                     self.run_revoke(revision, &snapshot, cmd).await
                 }
@@ -850,6 +923,7 @@ impl AppSession {
     async fn run_publish(
         &mut self,
         revision: u64,
+        snapshot: &keytog_atproto::beta_access_store::AccessSnapshot,
         cmd: PublishItemCommand,
     ) -> Result<sealed::DispatchOutput, AppError> {
         if !cmd.acknowledged_preview {
@@ -922,7 +996,6 @@ impl AppSession {
         let obj_id = ObjectId::new(id);
         let ctx = ItemContext::new(vault, obj_id, 1, item_audience.clone())
             .map_err(|err| AppError::Content(ContentError::Crypto(err)))?;
-        let snapshot = authority.current().await?;
         let recipients = snapshot.protected_device_recipients(&item_audience)?;
         let (manifest, sealed) =
             ProtectedItem::seal(&ctx, cmd.plaintext.as_slice(), local.signer, &recipients)
@@ -967,7 +1040,10 @@ impl AppSession {
         };
         let content = ProtectedContent::new(authority, self.protected_replica.as_ref())?;
         let kind = cmd.scope.to_core();
-        let fenced_rev = if snapshot.policy().pending_revocation().is_some() {
+        let fenced_rev = if let Some(pending) = snapshot.policy().pending_revocation() {
+            if pending.account() != cmd.target_account || pending.kind() != kind {
+                return Err(AppError::Denied(DenialReason::RevocationFenceActive));
+            }
             revision
         } else {
             content
@@ -1294,4 +1370,34 @@ fn build_ceremony_view(
         can_administer,
         distribution_warnings: recovery_distribution_warnings(vault_id),
     }
+}
+
+fn validate_preview_binding(
+    vault_id: &str,
+    acting_account: &str,
+    acting_device: &str,
+    authority_revision: u64,
+    expected: &PreviewBinding,
+) -> Result<(), AppError> {
+    if expected.vault_id != vault_id {
+        return Err(AppError::StalePreview(
+            "vault binding changed since preview".to_owned(),
+        ));
+    }
+    if expected.acting_account != acting_account {
+        return Err(AppError::StalePreview(
+            "acting account changed since preview".to_owned(),
+        ));
+    }
+    if expected.acting_device != acting_device {
+        return Err(AppError::StalePreview(
+            "acting device changed since preview".to_owned(),
+        ));
+    }
+    if expected.authority_revision != authority_revision {
+        return Err(AppError::StalePreview(
+            "authority revision advanced since preview".to_owned(),
+        ));
+    }
+    Ok(())
 }

@@ -97,6 +97,12 @@ impl PendingRevocation {
         &self.account
     }
 
+    /// Returns the scope of the pending revocation.
+    #[must_use]
+    pub const fn kind(&self) -> Revocation {
+        self.kind
+    }
+
     /// Tests whether an ordinary operation in a zone must wait.
     #[must_use]
     pub fn fences(&self, zone: Zone) -> bool {
@@ -189,15 +195,31 @@ impl AccessState {
         if permission == Permission::Read(Zone::PublicTown) {
             return true;
         }
-        let Some(entry) = self.account_for_device(account, device) else {
-            return false;
-        };
         if let Some(pending) = &self.pending
             && let Permission::Read(zone) | Permission::Write(zone) = permission
             && pending.fences(zone)
         {
             return false;
         }
+        self.allows_ignoring_fence(account, device, permission)
+    }
+
+    /// Returns whether `device` for `account` holds `permission`, ignoring any
+    /// active revocation fence. Callers must still enforce revocation fences
+    /// separately after authorization.
+    #[must_use]
+    pub fn allows_ignoring_fence(
+        &self,
+        account: &str,
+        device: &str,
+        permission: Permission,
+    ) -> bool {
+        if permission == Permission::Read(Zone::PublicTown) {
+            return true;
+        }
+        let Some(entry) = self.account_for_device(account, device) else {
+            return false;
+        };
         let town = entry.admission.is_some();
         let castle = entry.admission == Some(Admission::Castle);
         match permission {
@@ -227,6 +249,19 @@ impl AccessState {
         self.allows(account, device, Permission::Read(Zone::Castle))
             && (recipients.contains(account)
                 || self.allows(account, device, Permission::Administer))
+    }
+
+    /// Checks an item-specific audience ignoring any active revocation fence.
+    #[must_use]
+    pub fn allows_castle_item_ignoring_fence(
+        &self,
+        account: &str,
+        device: &str,
+        recipients: &BTreeSet<String>,
+    ) -> bool {
+        self.allows_ignoring_fence(account, device, Permission::Read(Zone::Castle))
+            && (recipients.contains(account)
+                || self.allows_ignoring_fence(account, device, Permission::Administer))
     }
 
     /// Records approval after the authority verifies the recipient and device.

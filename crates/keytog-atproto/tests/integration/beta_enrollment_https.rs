@@ -220,7 +220,7 @@ async fn https_enrollment_releases_a_candidate_only_after_the_browser_callback()
             1,
             OWNER,
             "owner-device",
-            PolicyChange::ApproveVerifiedDevice(&candidate),
+            PolicyChange::ApproveVerifiedDevice(candidate),
         )
         .await
         .unwrap();
