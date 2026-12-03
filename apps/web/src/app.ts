@@ -38,6 +38,14 @@ interface OpenItemState {
 interface AppState {
   client: ApiClient | null;
   unsubscribeEvents: (() => void) | null;
+  sessionEpoch: number;
+  openItemController: AbortController | null;
+  inspectZoneController: AbortController | null;
+  refreshAllController: AbortController | null;
+  publishPreviewController: AbortController | null;
+  revokePreviewController: AbortController | null;
+  sseReconnectTimer: number | null;
+  sseReconnectAttempts: number;
   matrix: AccountMatrixView | null;
   selectedZone: ZoneSlug;
   zoneView: ZoneView | null;
@@ -52,6 +60,14 @@ interface AppState {
 const state: AppState = {
   client: null,
   unsubscribeEvents: null,
+  sessionEpoch: 0,
+  openItemController: null,
+  inspectZoneController: null,
+  refreshAllController: null,
+  publishPreviewController: null,
+  revokePreviewController: null,
+  sseReconnectTimer: null,
+  sseReconnectAttempts: 0,
   matrix: null,
   selectedZone: "public-town",
   zoneView: null,
@@ -62,6 +78,9 @@ const state: AppState = {
   issuedShares: [],
   recoveryUnlock: null,
 };
+
+const MAX_SSE_RECONNECT_ATTEMPTS = 5;
+const SSE_RECONNECT_BASE_MS = 500;
 
 function requireElement<T extends HTMLElement>(
   id: string,
@@ -203,6 +222,52 @@ function wipeOpenItem(notice?: string): void {
   if (notice !== undefined) {
     showAlert(dom.wipeNotice, notice);
   }
+}
+
+function wipeSensitiveUiState(notice?: string): void {
+  wipeOpenItem(notice);
+  clearIssuedShares();
+  state.recoveryUnlock = null;
+  renderRecoveryUnlock();
+  state.publishPreview = null;
+  renderPublishPreview();
+  state.revokePreview = null;
+  renderRevokePreview();
+  dom.publishPlaintext.value = "";
+  dom.drillShare1.value = "";
+  dom.drillShare2.value = "";
+  dom.drillShare3.value = "";
+  dom.unlockShare1.value = "";
+  dom.unlockShare2.value = "";
+  dom.unlockShare3.value = "";
+  dom.recoveryConfirmInput.value = "";
+}
+
+function abortInFlightRequests(): void {
+  state.openItemController?.abort();
+  state.openItemController = null;
+  state.inspectZoneController?.abort();
+  state.inspectZoneController = null;
+  state.refreshAllController?.abort();
+  state.refreshAllController = null;
+  state.publishPreviewController?.abort();
+  state.publishPreviewController = null;
+  state.revokePreviewController?.abort();
+  state.revokePreviewController = null;
+}
+
+function bumpSessionEpoch(notice?: string): number {
+  state.sessionEpoch += 1;
+  abortInFlightRequests();
+  wipeSensitiveUiState(notice);
+  return state.sessionEpoch;
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === "AbortError") ||
+    (err instanceof Error && err.name === "AbortError")
+  );
 }
 
 function renderOpenItem(): void {
@@ -528,14 +593,21 @@ function buildPublishAudience(): PublishAudience {
   }
 }
 
-async function refreshRecoveryStatus(): Promise<void> {
+async function refreshRecoveryStatus(epoch = state.sessionEpoch, signal?: AbortSignal): Promise<void> {
   const client = state.client;
   if (!client) {
     return;
   }
   try {
-    state.recoveryStatus = await client.getRecoveryStatus();
-  } catch {
+    const status = await client.getRecoveryStatus(signal);
+    if (epoch !== state.sessionEpoch || signal?.aborted) {
+      return;
+    }
+    state.recoveryStatus = status;
+  } catch (err: unknown) {
+    if (isAbortError(err) || epoch !== state.sessionEpoch || signal?.aborted) {
+      return;
+    }
     state.recoveryStatus = null;
   }
   renderRecoveryStatus();
@@ -546,18 +618,28 @@ async function refreshAll(): Promise<void> {
   if (!client) {
     return;
   }
+  state.refreshAllController?.abort();
+  const controller = new AbortController();
+  state.refreshAllController = controller;
+  const epoch = state.sessionEpoch;
   try {
     const [matrix, zoneView] = await Promise.all([
-      client.getMatrix(),
-      client.inspectZone(state.selectedZone),
+      client.getMatrix(controller.signal),
+      client.inspectZone(state.selectedZone, controller.signal),
     ]);
+    if (epoch !== state.sessionEpoch || controller.signal.aborted) {
+      return;
+    }
     state.matrix = matrix;
     state.zoneView = zoneView;
     renderMatrix();
     renderRevokeTargets();
     renderZone();
-    await refreshRecoveryStatus();
+    await refreshRecoveryStatus(epoch, controller.signal);
   } catch (err: unknown) {
+    if (isAbortError(err) || epoch !== state.sessionEpoch || controller.signal.aborted) {
+      return;
+    }
     if (err instanceof ApiDenialError) {
       if (err.denial === "authorityUnreachable") {
         updateOfflineBanner(false, null);
@@ -575,17 +657,18 @@ async function handleSelectAccount(account: string): Promise<void> {
   if (!client) {
     return;
   }
-  wipeOpenItem("Account switched — open plaintext wiped.");
+  const epoch = bumpSessionEpoch("Account switched — open plaintext wiped.");
   showAlert(dom.itemDenial, null);
-  state.publishPreview = null;
-  state.revokePreview = null;
-  renderPublishPreview();
-  renderRevokePreview();
-  clearIssuedShares();
   try {
     await client.selectAccount(account);
+    if (epoch !== state.sessionEpoch) {
+      return;
+    }
     await refreshAll();
   } catch (err: unknown) {
+    if (epoch !== state.sessionEpoch) {
+      return;
+    }
     if (err instanceof ApiDenialError) {
       showAlert(dom.zoneDenial, formatDenial(err.denial));
     } else {
@@ -600,17 +683,18 @@ async function handleClearSession(): Promise<void> {
   if (!client) {
     return;
   }
-  wipeOpenItem("Session cleared — open plaintext wiped.");
+  const epoch = bumpSessionEpoch("Session cleared — open plaintext wiped.");
   showAlert(dom.itemDenial, null);
-  state.publishPreview = null;
-  state.revokePreview = null;
-  renderPublishPreview();
-  renderRevokePreview();
-  clearIssuedShares();
   try {
     await client.clearSession();
+    if (epoch !== state.sessionEpoch) {
+      return;
+    }
     await refreshAll();
   } catch (err: unknown) {
+    if (epoch !== state.sessionEpoch) {
+      return;
+    }
     const msg = err instanceof Error ? err.message : "Failed to clear session.";
     showAlert(dom.zoneDenial, msg);
   }
@@ -622,11 +706,22 @@ async function handleInspectZone(zone: ZoneSlug): Promise<void> {
   if (!client) {
     return;
   }
+  state.inspectZoneController?.abort();
+  const controller = new AbortController();
+  state.inspectZoneController = controller;
+  const epoch = state.sessionEpoch;
   showAlert(dom.zoneDenial, null);
   try {
-    state.zoneView = await client.inspectZone(zone);
+    const view = await client.inspectZone(zone, controller.signal);
+    if (epoch !== state.sessionEpoch || controller.signal.aborted) {
+      return;
+    }
+    state.zoneView = view;
     renderZone();
   } catch (err: unknown) {
+    if (isAbortError(err) || epoch !== state.sessionEpoch || controller.signal.aborted) {
+      return;
+    }
     if (err instanceof ApiDenialError) {
       if (err.denial === "authorityUnreachable") {
         updateOfflineBanner(false, null);
@@ -644,18 +739,28 @@ async function handleOpenItem(id: string, isPublicTown: boolean): Promise<void> 
   if (!client) {
     return;
   }
+  state.openItemController?.abort();
+  const controller = new AbortController();
+  state.openItemController = controller;
+  const epoch = state.sessionEpoch;
   showAlert(dom.wipeNotice, null);
   showAlert(dom.itemDenial, null);
   try {
     const resp = isPublicTown
-      ? await client.openPublicTownItem(id)
-      : await client.openItem(id);
+      ? await client.openPublicTownItem(id, controller.signal)
+      : await client.openItem(id, controller.signal);
+    if (epoch !== state.sessionEpoch || controller.signal.aborted) {
+      return;
+    }
     state.openItem = {
       detail: resp.detail,
       plaintext: decodeBase64Utf8(resp.contentBase64),
     };
     renderOpenItem();
   } catch (err: unknown) {
+    if (isAbortError(err) || epoch !== state.sessionEpoch || controller.signal.aborted) {
+      return;
+    }
     wipeOpenItem();
     if (err instanceof ApiDenialError) {
       showAlert(dom.itemDenial, formatDenial(err.denial));
@@ -669,23 +774,87 @@ async function handleOpenItem(id: string, isPublicTown: boolean): Promise<void> 
 function handleSseEvent(event: AppEvent): void {
   switch (event.type) {
     case "sessionRevoked":
-      wipeOpenItem(`Session revoked (${formatDenial(event.reason)}) — open plaintext wiped.`);
+      bumpSessionEpoch(`Session revoked (${formatDenial(event.reason)}) — open plaintext wiped.`);
+      showAlert(dom.itemDenial, formatDenial(event.reason));
       void refreshAll();
       break;
     case "sessionSwitched":
-      wipeOpenItem("Session switched — open plaintext wiped.");
+      bumpSessionEpoch("Session switched — open plaintext wiped.");
       void refreshAll();
       break;
-    case "revisionChanged":
+    case "resyncRequired":
+      bumpSessionEpoch("Event stream resync required — open views wiped.");
       void refreshAll();
       break;
+    case "revisionChanged": {
+      const hadPreview = state.publishPreview !== null || state.revokePreview !== null;
+      if (state.publishPreview !== null) {
+        state.publishPreview = null;
+        renderPublishPreview();
+        showAlert(
+          dom.publishError,
+          "Authority revision changed — publish preview invalidated. Re-preview before confirming.",
+        );
+      }
+      if (state.revokePreview !== null) {
+        state.revokePreview = null;
+        renderRevokePreview();
+        showAlert(
+          dom.revokeError,
+          "Authority revision changed — revocation preview invalidated. Re-preview before confirming.",
+        );
+      }
+      if (hadPreview) {
+        showAlert(dom.wipeNotice, "Authority revision changed — open previews invalidated.");
+      }
+      void refreshAll();
+      break;
+    }
   }
+}
+
+function startSseSubscription(client: ApiClient): void {
+  state.unsubscribeEvents?.();
+  if (state.sseReconnectTimer !== null) {
+    window.clearTimeout(state.sseReconnectTimer);
+    state.sseReconnectTimer = null;
+  }
+  state.unsubscribeEvents = client.subscribeEvents(
+    (event) => {
+      state.sseReconnectAttempts = 0;
+      handleSseEvent(event);
+    },
+    () => {
+      if (state.client !== client) {
+        return;
+      }
+      bumpSessionEpoch("Event stream disconnected — open views wiped until reconnected.");
+      if (state.sseReconnectAttempts >= MAX_SSE_RECONNECT_ATTEMPTS) {
+        return;
+      }
+      const delay = SSE_RECONNECT_BASE_MS * 2 ** state.sseReconnectAttempts;
+      state.sseReconnectAttempts += 1;
+      state.sseReconnectTimer = window.setTimeout(() => {
+        state.sseReconnectTimer = null;
+        if (state.client !== client) {
+          return;
+        }
+        startSseSubscription(client);
+        void refreshAll();
+      }, delay);
+    },
+  );
 }
 
 async function connectWithBootstrap(bootstrap: ApiBootstrap): Promise<void> {
   state.unsubscribeEvents?.();
+  if (state.sseReconnectTimer !== null) {
+    window.clearTimeout(state.sseReconnectTimer);
+    state.sseReconnectTimer = null;
+  }
+  state.sseReconnectAttempts = 0;
   state.client?.dispose();
-  wipeOpenItem();
+  bumpSessionEpoch();
   showAlert(dom.wipeNotice, null);
   showAlert(dom.connectError, null);
   showAlert(dom.itemDenial, null);
@@ -699,9 +868,7 @@ async function connectWithBootstrap(bootstrap: ApiBootstrap): Promise<void> {
   state.matrix = matrix;
   state.zoneView = zoneView;
 
-  state.unsubscribeEvents = client.subscribeEvents(handleSseEvent, () => {
-    // Stream closed or aborted; keep UI responsive on manual refresh.
-  });
+  startSseSubscription(client);
 
   dom.bearerTokenInput.value = "";
   dom.connectSection.hidden = true;
@@ -721,12 +888,23 @@ async function handlePublishPreview(): Promise<void> {
   if (!client) {
     return;
   }
+  state.publishPreviewController?.abort();
+  const controller = new AbortController();
+  state.publishPreviewController = controller;
+  const epoch = state.sessionEpoch;
   showAlert(dom.publishError, null);
   showAlert(dom.publishSuccess, null);
   try {
-    state.publishPreview = await client.previewPublish(buildPublishAudience());
+    const preview = await client.previewPublish(buildPublishAudience(), controller.signal);
+    if (epoch !== state.sessionEpoch || controller.signal.aborted) {
+      return;
+    }
+    state.publishPreview = preview;
     renderPublishPreview();
   } catch (err: unknown) {
+    if (isAbortError(err) || epoch !== state.sessionEpoch || controller.signal.aborted) {
+      return;
+    }
     state.publishPreview = null;
     renderPublishPreview();
     showAlert(dom.publishError, formatError(err, "Failed to preview publish audience."));
@@ -774,15 +952,26 @@ async function handleRevokePreview(): Promise<void> {
   if (!client) {
     return;
   }
+  state.revokePreviewController?.abort();
+  const controller = new AbortController();
+  state.revokePreviewController = controller;
+  const epoch = state.sessionEpoch;
   showAlert(dom.revokeError, null);
   showAlert(dom.revokeSuccess, null);
   const target = dom.revokeTarget.value.trim();
   const scope: RevocationScope =
     dom.revokeScope.value === "castleOnly" ? "castleOnly" : "account";
   try {
-    state.revokePreview = await client.previewRevocation(target, scope);
+    const preview = await client.previewRevocation(target, scope, controller.signal);
+    if (epoch !== state.sessionEpoch || controller.signal.aborted) {
+      return;
+    }
+    state.revokePreview = preview;
     renderRevokePreview();
   } catch (err: unknown) {
+    if (isAbortError(err) || epoch !== state.sessionEpoch || controller.signal.aborted) {
+      return;
+    }
     state.revokePreview = null;
     renderRevokePreview();
     showAlert(dom.revokeError, formatError(err, "Failed to preview revocation consequences."));
@@ -959,11 +1148,17 @@ function bindEvents(): void {
   });
 
   dom.closeItemBtn.addEventListener("click", () => {
+    state.sessionEpoch += 1;
+    state.openItemController?.abort();
+    state.openItemController = null;
     wipeOpenItem("Item view closed and plaintext wiped.");
   });
 
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && state.openItem !== null) {
+    if (event.key === "Escape" && (state.openItem !== null || state.openItemController !== null)) {
+      state.sessionEpoch += 1;
+      state.openItemController?.abort();
+      state.openItemController = null;
       wipeOpenItem("Item view closed and plaintext wiped.");
     }
   });

@@ -101,25 +101,34 @@ export class ApiClient {
     this.#bearerToken = "";
   }
 
-  async getMatrix(): Promise<AccountMatrixView> {
-    return this.#requestJson<AccountMatrixView>("GET", "/v1/matrix");
+  async getMatrix(signal?: AbortSignal): Promise<AccountMatrixView> {
+    return this.#requestJson<AccountMatrixView>("GET", "/v1/matrix", undefined, signal);
   }
 
-  async inspectZone(zone: ZoneSlug): Promise<ZoneView> {
-    return this.#requestJson<ZoneView>("GET", `/v1/zones/${encodeURIComponent(zone)}`);
-  }
-
-  async openPublicTownItem(cid: string): Promise<ApiItemResponse> {
-    return this.#requestJson<ApiItemResponse>(
+  async inspectZone(zone: ZoneSlug, signal?: AbortSignal): Promise<ZoneView> {
+    return this.#requestJson<ZoneView>(
       "GET",
-      `/v1/zones/public-town/items/${encodeURIComponent(cid)}`,
+      `/v1/zones/${encodeURIComponent(zone)}`,
+      undefined,
+      signal,
     );
   }
 
-  async openItem(hexId: string): Promise<ApiItemResponse> {
+  async openPublicTownItem(cid: string, signal?: AbortSignal): Promise<ApiItemResponse> {
+    return this.#requestJson<ApiItemResponse>(
+      "GET",
+      `/v1/zones/public-town/items/${encodeURIComponent(cid)}`,
+      undefined,
+      signal,
+    );
+  }
+
+  async openItem(hexId: string, signal?: AbortSignal): Promise<ApiItemResponse> {
     return this.#requestJson<ApiItemResponse>(
       "GET",
       `/v1/items/${encodeURIComponent(hexId)}`,
+      undefined,
+      signal,
     );
   }
 
@@ -129,8 +138,16 @@ export class ApiClient {
     });
   }
 
-  async previewPublish(audience: PublishAudience): Promise<PublishPreviewView> {
-    return this.#requestJson<PublishPreviewView>("POST", "/v1/publish/preview", { audience });
+  async previewPublish(
+    audience: PublishAudience,
+    signal?: AbortSignal,
+  ): Promise<PublishPreviewView> {
+    return this.#requestJson<PublishPreviewView>(
+      "POST",
+      "/v1/publish/preview",
+      { audience },
+      signal,
+    );
   }
 
   async publishItem(
@@ -148,11 +165,17 @@ export class ApiClient {
   async previewRevocation(
     targetAccount: string,
     scope: RevocationScope,
+    signal?: AbortSignal,
   ): Promise<RevocationPreviewView> {
-    return this.#requestJson<RevocationPreviewView>("POST", "/v1/revoke/preview", {
-      targetAccount,
-      scope,
-    });
+    return this.#requestJson<RevocationPreviewView>(
+      "POST",
+      "/v1/revoke/preview",
+      {
+        targetAccount,
+        scope,
+      },
+      signal,
+    );
   }
 
   async revokeAccess(
@@ -167,8 +190,8 @@ export class ApiClient {
     });
   }
 
-  async getRecoveryStatus(): Promise<RecoveryCeremonyView> {
-    return this.#requestJson<RecoveryCeremonyView>("GET", "/v1/recovery/status");
+  async getRecoveryStatus(signal?: AbortSignal): Promise<RecoveryCeremonyView> {
+    return this.#requestJson<RecoveryCeremonyView>("GET", "/v1/recovery/status", undefined, signal);
   }
 
   async issueRecovery(): Promise<IssuedRecoveryView> {
@@ -251,6 +274,9 @@ export class ApiClient {
         for (;;) {
           const chunk = await reader.read();
           if (chunk.done) {
+            if (!controller.signal.aborted) {
+              onError?.(new Error("Event stream closed"));
+            }
             break;
           }
           buffer += decoder.decode(chunk.value, { stream: true }).replaceAll("\r\n", "\n");
@@ -279,7 +305,12 @@ export class ApiClient {
     };
   }
 
-  async #requestJson<T>(method: "GET" | "POST", path: string, payload?: unknown): Promise<T> {
+  async #requestJson<T>(
+    method: "GET" | "POST",
+    path: string,
+    payload?: unknown,
+    signal?: AbortSignal,
+  ): Promise<T> {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${this.#bearerToken}`,
     };
@@ -295,6 +326,9 @@ export class ApiClient {
     };
     if (body !== undefined) {
       init.body = body;
+    }
+    if (signal !== undefined) {
+      init.signal = signal;
     }
     const resp = await fetch(`${this.baseUrl}${path}`, init);
 
@@ -348,7 +382,8 @@ function parseSseFrame(frame: string): AppEvent | null {
     if (
       parsed.type === "revisionChanged" ||
       parsed.type === "sessionSwitched" ||
-      parsed.type === "sessionRevoked"
+      parsed.type === "sessionRevoked" ||
+      parsed.type === "resyncRequired"
     ) {
       return parsed as AppEvent;
     }

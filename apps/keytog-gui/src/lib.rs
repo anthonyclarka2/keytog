@@ -1,21 +1,24 @@
 use std::fmt;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, RunEvent};
 use zeroize::Zeroizing;
 
+#[cfg(debug_assertions)]
 const ALLOWED_ORIGINS: [&str; 3] = [
     "tauri://localhost",
     "http://tauri.localhost",
     "http://127.0.0.1:5173",
 ];
+
+#[cfg(not(debug_assertions))]
+const ALLOWED_ORIGINS: [&str; 2] = ["tauri://localhost", "http://tauri.localhost"];
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -55,7 +58,7 @@ impl fmt::Debug for ApiBootstrap {
 }
 
 pub struct ManagedAppServe {
-    bootstrap: Option<ApiBootstrap>,
+    bootstrap: Mutex<Option<ApiBootstrap>>,
     child: Mutex<Option<Child>>,
 }
 
@@ -63,9 +66,28 @@ impl ManagedAppServe {
     #[must_use]
     pub fn with_bootstrap(bootstrap: ApiBootstrap, child: Option<Child>) -> Self {
         Self {
-            bootstrap: Some(bootstrap),
+            bootstrap: Mutex::new(Some(bootstrap)),
             child: Mutex::new(child),
         }
+    }
+
+    /// Consumes and returns the bootstrap credentials at most once.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if bootstrap credentials have already been taken or were unavailable.
+    pub fn take_bootstrap(&self) -> Result<ApiBootstrapDto, String> {
+        let mut guard = self
+            .bootstrap
+            .lock()
+            .map_err(|_| "API bootstrap state poisoned".to_owned())?;
+        let bootstrap = guard
+            .take()
+            .ok_or_else(|| "API bootstrap unavailable; connect manually.".to_owned())?;
+        Ok(ApiBootstrapDto {
+            api_base_url: bootstrap.api_base_url.clone(),
+            bearer_token: (*bootstrap.bearer_token).clone(),
+        })
     }
 
     pub fn kill_child(&self) {
@@ -135,40 +157,45 @@ pub fn build_app_serve_args(token_out: &Path, extra_args: &[String]) -> Vec<Stri
 ///
 /// Returns an error if reading or unlinking fails, or if the token file is empty.
 pub fn read_and_unlink_token(token_path: &Path) -> Result<Zeroizing<String>, String> {
-    let raw =
-        fs::read_to_string(token_path).map_err(|e| format!("failed to read token file: {e}"))?;
+    let mut file =
+        fs::File::open(token_path).map_err(|e| format!("failed to open token file: {e}"))?;
+    let mut raw_bytes = Zeroizing::new(Vec::new());
+    let read_res = file.read_to_end(raw_bytes.as_mut());
+    drop(file);
     let unlink_res = fs::remove_file(token_path);
-    let trimmed = Zeroizing::new(raw.trim().to_owned());
+    read_res.map_err(|e| format!("failed to read token file: {e}"))?;
     if let Err(err) = unlink_res {
         return Err(format!("failed to unlink token file: {err}"));
     }
+    let raw_str = Zeroizing::new(
+        String::from_utf8(std::mem::take(&mut *raw_bytes))
+            .map_err(|_| "bearer token file was not valid UTF-8".to_owned())?,
+    );
+    let trimmed = Zeroizing::new(raw_str.trim().to_owned());
     if trimmed.is_empty() {
         return Err("bearer token file was empty".to_owned());
     }
     Ok(trimmed)
 }
 
-fn create_owner_only_token_path() -> Result<PathBuf, String> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("keytog-gui-{pid}-{nanos}"));
-    fs::create_dir_all(&dir).map_err(|e| format!("failed to create token dir: {e}"))?;
+fn create_owner_only_token_dir() -> Result<tempfile::TempDir, String> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("keytog-gui-");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("failed to set token dir permissions: {e}"))?;
+        builder.permissions(fs::Permissions::from_mode(0o700));
     }
-    Ok(dir.join("api.token"))
+    builder
+        .tempdir()
+        .map_err(|e| format!("failed to create token dir: {e}"))
 }
 
 fn spawn_app_serve() -> Result<(ApiBootstrap, Child), String> {
     let keytog_bin = std::env::var("KEYTOG_BIN").unwrap_or_else(|_| "keytog".to_owned());
     let extra_args: Vec<String> = std::env::args().skip(1).collect();
-    let token_path = create_owner_only_token_path()?;
+    let token_dir = create_owner_only_token_dir()?;
+    let token_path = token_dir.path().join("api.token");
     let args = build_app_serve_args(&token_path, &extra_args);
 
     let mut child = Command::new(&keytog_bin)
@@ -219,9 +246,7 @@ fn spawn_app_serve() -> Result<(ApiBootstrap, Child), String> {
             return Err(err);
         }
     };
-    if let Some(parent) = token_path.parent() {
-        let _ = fs::remove_dir(parent);
-    }
+    drop(token_dir);
 
     Ok((
         ApiBootstrap {
@@ -234,14 +259,7 @@ fn spawn_app_serve() -> Result<(ApiBootstrap, Child), String> {
 
 #[tauri::command]
 fn get_api_bootstrap(state: tauri::State<'_, ManagedAppServe>) -> Result<ApiBootstrapDto, String> {
-    let bootstrap = state
-        .bootstrap
-        .as_ref()
-        .ok_or_else(|| "API bootstrap unavailable; connect manually.".to_owned())?;
-    Ok(ApiBootstrapDto {
-        api_base_url: bootstrap.api_base_url.clone(),
-        bearer_token: (*bootstrap.bearer_token).clone(),
-    })
+    state.take_bootstrap()
 }
 
 pub fn run() {
@@ -250,7 +268,7 @@ pub fn run() {
         Err(err) => {
             eprintln!("keytog-gui: starting without managed app-serve ({err})");
             ManagedAppServe {
-                bootstrap: None,
+                bootstrap: Mutex::new(None),
                 child: Mutex::new(None),
             }
         }
@@ -326,37 +344,57 @@ mod tests {
         let token_path = Path::new("/tmp/keytog-test/api.token");
         let extra = vec!["--owner".to_owned(), "did:plc:river".to_owned()];
         let args = build_app_serve_args(token_path, &extra);
-        assert_eq!(
-            args,
-            vec![
-                "beta",
-                "app-serve",
-                "--listen",
-                "127.0.0.1:0",
-                "--allow-origin",
-                "tauri://localhost",
-                "--allow-origin",
-                "http://tauri.localhost",
-                "--allow-origin",
-                "http://127.0.0.1:5173",
-                "--token-out",
-                "/tmp/keytog-test/api.token",
-                "--owner",
-                "did:plc:river",
-            ]
-        );
+        let mut expected = vec![
+            "beta",
+            "app-serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--allow-origin",
+            "tauri://localhost",
+            "--allow-origin",
+            "http://tauri.localhost",
+        ];
+        if cfg!(debug_assertions) {
+            expected.push("--allow-origin");
+            expected.push("http://127.0.0.1:5173");
+        }
+        expected.extend([
+            "--token-out",
+            "/tmp/keytog-test/api.token",
+            "--owner",
+            "did:plc:river",
+        ]);
+        assert_eq!(args, expected);
     }
 
     #[test]
     fn reads_and_unlinks_token_file() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let path = std::env::temp_dir().join(format!("keytog-gui-unit-{nanos}.token"));
+        let dir = create_owner_only_token_dir().expect("temp dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.path()).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        let path = dir.path().join("api.token");
         fs::write(&path, "deadbeefcafebabe\n").expect("write temp token");
         let tok = read_and_unlink_token(&path);
         assert_eq!(tok.as_deref().map(String::as_str), Ok("deadbeefcafebabe"));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn take_bootstrap_is_one_shot() {
+        let managed = ManagedAppServe::with_bootstrap(
+            ApiBootstrap {
+                api_base_url: "http://127.0.0.1:43123".to_owned(),
+                bearer_token: Zeroizing::new("secret-token".to_owned()),
+            },
+            None,
+        );
+        let first = managed.take_bootstrap().expect("first take");
+        assert_eq!(first.bearer_token, "secret-token");
+        let second = managed.take_bootstrap();
+        assert!(second.is_err());
     }
 }

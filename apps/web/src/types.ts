@@ -98,7 +98,8 @@ export interface ApiItemResponse {
 export type AppEvent =
   | { type: "revisionChanged"; revision: number }
   | { type: "sessionSwitched"; account: string | null }
-  | { type: "sessionRevoked"; reason: DenialReason };
+  | { type: "sessionRevoked"; reason: DenialReason }
+  | { type: "resyncRequired" };
 
 export interface ApiBootstrap {
   apiBaseUrl: string;

@@ -768,3 +768,239 @@ fn beta_matrix_zone_and_app_serve_enforce_offline_parity_and_loopback_guard() {
     ]);
     assert!(!non_loopback.status.success());
 }
+
+#[test]
+fn beta_app_serve_publishes_to_real_local_replica() {
+    use std::io::{BufRead, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("authority");
+    let replica = dir.path().join("replica");
+    let owner = dir.path().join("owner.json");
+    let token_out = dir.path().join("api.token");
+
+    json_output(&run(&["beta", "keygen", "--out", path(&owner)]));
+    let initialized = json_output(&run(&[
+        "beta",
+        "init",
+        "--state-dir",
+        path(&state),
+        "--owner",
+        DID,
+        "--signer-file",
+        path(&owner),
+    ]));
+    let vault = initialized["vaultId"].as_str().unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_keytog"))
+        .args([
+            "beta",
+            "app-serve",
+            "--state-dir",
+            path(&state),
+            "--replica-dir",
+            path(&replica),
+            "--owner",
+            DID,
+            "--vault-id",
+            vault,
+            "--signer-file",
+            path(&owner),
+            "--listen",
+            "127.0.0.1:0",
+            "--token-out",
+            path(&token_out),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut buf = String::new();
+    let startup: Value = loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        if n == 0 {
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "app-serve exited early (status={}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        buf.push_str(&line);
+        if let Ok(val) = serde_json::from_str::<Value>(&buf) {
+            break val;
+        }
+    };
+    let listen = startup["listen"].as_str().unwrap().to_owned();
+    let token = fs::read_to_string(&token_out).unwrap().trim().to_owned();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let http = reqwest::Client::new();
+        let base = format!("http://{listen}");
+        let payload = data_encoding::BASE64.encode(b"published via app-serve");
+        let resp = http
+            .post(format!("{base}/v1/publish"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "audience": { "kind": "castle" },
+                "plaintextBase64": payload,
+                "acknowledgedPreview": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let published: Value = resp.json().await.unwrap();
+        let object_id = published["objectId"].as_str().unwrap();
+
+        let opened = http
+            .get(format!("{base}/v1/items/{object_id}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(opened.status(), 200);
+        let item: Value = opened.json().await.unwrap();
+        assert_eq!(item["contentBase64"], payload);
+    });
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn beta_content_revoke_requires_confirm_non_tty_and_corrupted_chunk_leaves_no_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("authority");
+    let replica = dir.path().join("replica");
+    let owner = dir.path().join("owner.json");
+    let member_did = "did:plc:memberaaaaaaaaaaaaaaaaaa";
+
+    json_output(&run(&["beta", "keygen", "--out", path(&owner)]));
+
+    let initialized = json_output(&run(&[
+        "beta",
+        "init",
+        "--state-dir",
+        path(&state),
+        "--owner",
+        DID,
+        "--signer-file",
+        path(&owner),
+    ]));
+    let vault = initialized["vaultId"].as_str().unwrap().to_owned();
+
+    // Non-TTY revoke without --confirm or --yes must fail with usage error (exit code 1)
+    // after printing D3 consequences.
+    let unconfirmed = run(&[
+        "beta",
+        "content",
+        "--state-dir",
+        path(&state),
+        "--replica-dir",
+        path(&replica),
+        "--owner",
+        DID,
+        "--vault-id",
+        &vault,
+        "--signer-file",
+        path(&owner),
+        "revoke",
+        "--to",
+        member_did,
+    ]);
+    assert_eq!(unconfirmed.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&unconfirmed.stderr);
+    assert!(stderr.contains("Stops future access"));
+
+    // With --yes it passes the confirmation gate and reaches AppSession::execute.
+    let confirmed = run(&[
+        "beta",
+        "content",
+        "--state-dir",
+        path(&state),
+        "--replica-dir",
+        path(&replica),
+        "--owner",
+        DID,
+        "--vault-id",
+        &vault,
+        "--signer-file",
+        path(&owner),
+        "revoke",
+        "--to",
+        member_did,
+        "--yes",
+    ]);
+    assert_ne!(confirmed.status.code(), Some(1));
+
+    // Publish a multi-chunk (>1 MiB) item, corrupt a blob, and verify `read --out` leaves zero artifacts.
+    let big_input = dir.path().join("big.bin");
+    let payload = vec![0x42u8; 1024 * 1024 + 512];
+    fs::write(&big_input, &payload).unwrap();
+    fs::set_permissions(&big_input, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let published = json_output(&run(&[
+        "beta",
+        "content",
+        "--state-dir",
+        path(&state),
+        "--replica-dir",
+        path(&replica),
+        "--owner",
+        DID,
+        "--vault-id",
+        &vault,
+        "--signer-file",
+        path(&owner),
+        "publish",
+        "--zone",
+        "keep",
+        "--input",
+        path(&big_input),
+    ]));
+    let item_id = published["item"].as_str().unwrap();
+
+    let blobs_dir = replica.join("blobs");
+    let mut blobs: Vec<_> = fs::read_dir(&blobs_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    blobs.sort();
+    assert!(blobs.len() >= 2, "expected multi-chunk blobs");
+    let last_blob = blobs.last().unwrap();
+    let mut corrupted = fs::read(last_blob).unwrap();
+    corrupted[0] ^= 0xff;
+    fs::write(last_blob, corrupted).unwrap();
+
+    let out_dir = dir.path().join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let out_file = out_dir.join("recovered.bin");
+    let read_out = run(&[
+        "beta",
+        "content",
+        "--state-dir",
+        path(&state),
+        "--replica-dir",
+        path(&replica),
+        "--owner",
+        DID,
+        "--vault-id",
+        &vault,
+        "--signer-file",
+        path(&owner),
+        "read",
+        "--item",
+        item_id,
+        "--out",
+        path(&out_file),
+    ]);
+    assert!(!read_out.status.success());
+    assert!(!out_file.exists());
+    assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 0);
+}

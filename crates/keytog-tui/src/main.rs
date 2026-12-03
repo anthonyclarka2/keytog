@@ -334,9 +334,11 @@ async fn run_tui(backend: Arc<dyn TuiBackend>) -> Result<(), String> {
                 match evt {
                     Ok(app_event) => app.handle_event(app_event).await,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let _ = app.refresh().await;
+                        app.handle_event_stream_lagged_or_closed(false).await;
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        app.handle_event_stream_lagged_or_closed(true).await;
+                    }
                 }
             }
         }
