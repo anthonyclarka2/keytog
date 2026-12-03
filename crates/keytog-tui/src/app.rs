@@ -5,6 +5,10 @@ use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use data_encoding::HEXLOWER;
+use keytog_app::commands::{
+    PublishAudience, PublishPreviewView, RecoveryCeremonyView, RecoveryUnlockView, RedactedShare,
+    RevocationPreviewView, RevocationScope,
+};
 use keytog_app::{AccountMatrixView, AppEvent, DenialReason, ItemDetailView, ZoneView};
 use keytog_core::beta_access::Zone;
 use keytog_core::container::ObjectId;
@@ -29,6 +33,81 @@ pub enum Pane {
     Zone,
     /// Decrypted item viewer.
     Item,
+    /// Recovery & replacement ceremony pane.
+    Recovery,
+}
+
+/// Interactive publish preview and draft modal state (redacted `Debug`, zeroizing draft).
+pub struct PublishModalState {
+    audience: PublishAudience,
+    preview: PublishPreviewView,
+    draft: Zeroizing<String>,
+    editing: bool,
+}
+
+impl PublishModalState {
+    /// Returns the target [`PublishAudience`].
+    #[must_use]
+    pub const fn audience(&self) -> &PublishAudience {
+        &self.audience
+    }
+
+    /// Returns the pre-commit [`PublishPreviewView`].
+    #[must_use]
+    pub const fn preview(&self) -> &PublishPreviewView {
+        &self.preview
+    }
+
+    /// Returns the current draft note text.
+    #[must_use]
+    pub fn draft(&self) -> &str {
+        &self.draft
+    }
+
+    /// Returns `true` when the modal is in text-entry mode.
+    #[must_use]
+    pub const fn is_editing(&self) -> bool {
+        self.editing
+    }
+}
+
+impl fmt::Debug for PublishModalState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PublishModalState")
+            .field("audience", &self.audience)
+            .field("preview", &self.preview)
+            .field("draft", &"[redacted]")
+            .field("editing", &self.editing)
+            .finish()
+    }
+}
+
+/// Interactive revocation consequence preview modal state.
+#[derive(Clone, Debug)]
+pub struct RevokeModalState {
+    target_account: String,
+    scope: RevocationScope,
+    preview: RevocationPreviewView,
+}
+
+impl RevokeModalState {
+    /// Returns the target account DID.
+    #[must_use]
+    pub fn target_account(&self) -> &str {
+        &self.target_account
+    }
+
+    /// Returns the selected [`RevocationScope`].
+    #[must_use]
+    pub const fn scope(&self) -> RevocationScope {
+        self.scope
+    }
+
+    /// Returns the [`RevocationPreviewView`].
+    #[must_use]
+    pub const fn preview(&self) -> &RevocationPreviewView {
+        &self.preview
+    }
 }
 
 /// Decrypted item state held in zeroizing memory with redacted `Debug`.
@@ -84,6 +163,12 @@ pub struct TuiApp {
     zone_view: Option<ZoneView>,
     selected_item_idx: usize,
     open_item: Option<OpenItemState>,
+    publish_modal: Option<PublishModalState>,
+    revoke_modal: Option<RevokeModalState>,
+    recovery_status: Option<RecoveryCeremonyView>,
+    issued_shares: Option<Vec<RedactedShare>>,
+    recovery_input_shares: Option<Vec<RedactedShare>>,
+    recovery_unlock: Option<RecoveryUnlockView>,
     denial_banner: Option<DenialReason>,
     offline_banner: Option<String>,
     status_message: Option<String>,
@@ -98,6 +183,9 @@ impl fmt::Debug for TuiApp {
             .field("selected_zone", &self.selected_zone())
             .field("selected_item_idx", &self.selected_item_idx)
             .field("has_open_item", &self.open_item.is_some())
+            .field("has_publish_modal", &self.publish_modal.is_some())
+            .field("has_revoke_modal", &self.revoke_modal.is_some())
+            .field("has_issued_shares", &self.issued_shares.is_some())
             .field("denial_banner", &self.denial_banner)
             .field("offline_banner", &self.offline_banner)
             .field("should_quit", &self.should_quit)
@@ -118,6 +206,12 @@ impl TuiApp {
             zone_view: None,
             selected_item_idx: 0,
             open_item: None,
+            publish_modal: None,
+            revoke_modal: None,
+            recovery_status: None,
+            issued_shares: None,
+            recovery_input_shares: None,
+            recovery_unlock: None,
             denial_banner: None,
             offline_banner: None,
             status_message: None,
@@ -185,6 +279,76 @@ impl TuiApp {
         self.status_message.as_deref()
     }
 
+    /// Returns the active publish modal state, if open.
+    #[must_use]
+    pub const fn publish_modal(&self) -> Option<&PublishModalState> {
+        self.publish_modal.as_ref()
+    }
+
+    /// Returns the active revocation modal state, if open.
+    #[must_use]
+    pub const fn revoke_modal(&self) -> Option<&RevokeModalState> {
+        self.revoke_modal.as_ref()
+    }
+
+    /// Returns the cached [`RecoveryCeremonyView`], if loaded.
+    #[must_use]
+    pub const fn recovery_status_view(&self) -> Option<&RecoveryCeremonyView> {
+        self.recovery_status.as_ref()
+    }
+
+    /// Returns the number of issued recovery shares held in zeroizing memory.
+    #[must_use]
+    pub fn issued_share_count(&self) -> usize {
+        self.issued_shares.as_ref().map_or(0, Vec::len)
+    }
+
+    /// Clones the issued recovery shares (if any) for ceremony testing.
+    #[must_use]
+    pub fn issued_shares_cloned(&self) -> Option<Vec<RedactedShare>> {
+        self.issued_shares.clone()
+    }
+
+    /// Returns the latest [`RecoveryUnlockView`], if recovery quorum unlocked.
+    #[must_use]
+    pub const fn recovery_unlock(&self) -> Option<&RecoveryUnlockView> {
+        self.recovery_unlock.as_ref()
+    }
+
+    /// Sets the draft note text when the publish modal is open.
+    pub fn set_publish_draft(&mut self, text: &str) {
+        if let Some(modal) = &mut self.publish_modal {
+            modal.draft = Zeroizing::new(text.to_owned());
+        }
+    }
+
+    /// Opens the publish modal for an explicit [`PublishAudience`] (e.g. `CastleAccounts`).
+    pub async fn open_publish_for_audience(&mut self, audience: PublishAudience) {
+        self.denial_banner = None;
+        self.status_message = None;
+        match self.backend.preview_publish(&audience).await {
+            Ok(preview) => {
+                self.publish_modal = Some(PublishModalState {
+                    audience,
+                    preview,
+                    draft: Zeroizing::new(String::new()),
+                    editing: false,
+                });
+            }
+            Err(TuiClientError::Denied(reason)) => {
+                self.denial_banner = Some(reason);
+            }
+            Err(err) => {
+                self.status_message = Some(err.to_string());
+            }
+        }
+    }
+
+    /// Supplies explicit recovery shares for `v` (account-free recovery) or `d` (drill).
+    pub fn set_recovery_input_shares(&mut self, shares: Vec<RedactedShare>) {
+        self.recovery_input_shares = Some(shares);
+    }
+
     /// Returns `true` once the user has requested exit (`q`).
     #[must_use]
     pub const fn should_quit(&self) -> bool {
@@ -205,6 +369,9 @@ impl TuiApp {
     pub async fn refresh(&mut self) -> Result<(), TuiClientError> {
         self.refresh_matrix().await?;
         self.refresh_zone().await;
+        if self.active_pane == Pane::Recovery {
+            self.refresh_recovery().await;
+        }
         Ok(())
     }
 
@@ -259,30 +426,80 @@ impl TuiApp {
         }
     }
 
+    async fn refresh_recovery(&mut self) {
+        match self.backend.recovery_status().await {
+            Ok(status) => {
+                self.recovery_status = Some(status);
+            }
+            Err(TuiClientError::Denied(reason)) => {
+                self.denial_banner = Some(reason);
+            }
+            Err(err) => {
+                self.status_message = Some(err.to_string());
+            }
+        }
+    }
+
     /// Handles a single keyboard event.
     pub async fn handle_key(&mut self, key: KeyEvent) {
+        if self.publish_modal.is_some() {
+            self.handle_publish_modal_key(key).await;
+            return;
+        }
+        if self.revoke_modal.is_some() {
+            self.handle_revoke_modal_key(key).await;
+            return;
+        }
+        if self.active_pane == Pane::Recovery && self.handle_recovery_key(key).await {
+            return;
+        }
+
         match key.code {
             KeyCode::Char('q') => {
                 self.wipe_open_item();
+                self.publish_modal = None;
+                self.revoke_modal = None;
+                self.issued_shares = None;
+                self.recovery_input_shares = None;
+                self.recovery_unlock = None;
                 self.should_quit = true;
             }
             KeyCode::Tab => {
                 self.active_pane = match self.active_pane {
                     Pane::Matrix => Pane::Zone,
                     Pane::Zone => Pane::Item,
-                    Pane::Item => Pane::Matrix,
+                    Pane::Item => Pane::Recovery,
+                    Pane::Recovery => Pane::Matrix,
                 };
+                if self.active_pane == Pane::Recovery {
+                    self.refresh_recovery().await;
+                }
             }
             KeyCode::BackTab => {
                 self.active_pane = match self.active_pane {
-                    Pane::Matrix => Pane::Item,
+                    Pane::Matrix => Pane::Recovery,
                     Pane::Zone => Pane::Matrix,
                     Pane::Item => Pane::Zone,
+                    Pane::Recovery => Pane::Item,
                 };
+                if self.active_pane == Pane::Recovery {
+                    self.refresh_recovery().await;
+                }
             }
             KeyCode::Char('1') => self.active_pane = Pane::Matrix,
             KeyCode::Char('2') => self.active_pane = Pane::Zone,
             KeyCode::Char('3') => self.active_pane = Pane::Item,
+            KeyCode::Char('4' | 'g') => {
+                self.active_pane = Pane::Recovery;
+                self.refresh_recovery().await;
+            }
+            KeyCode::Char('p') => {
+                let audience = default_audience_for_zone(self.selected_zone());
+                self.open_publish_for_audience(audience).await;
+            }
+            KeyCode::Char('x') => {
+                self.open_revoke_modal().await;
+            }
             KeyCode::Esc => {
                 self.wipe_open_item();
                 self.status_message = None;
@@ -292,6 +509,9 @@ impl TuiApp {
             }
             KeyCode::Char('c') => {
                 self.wipe_open_item();
+                self.publish_modal = None;
+                self.revoke_modal = None;
+                self.recovery_unlock = None;
                 self.denial_banner = None;
                 self.status_message = None;
                 if let Err(err) = self.backend.clear_session().await {
@@ -334,7 +554,7 @@ impl TuiApp {
                 Pane::Zone => {
                     self.selected_item_idx = self.selected_item_idx.saturating_sub(1);
                 }
-                Pane::Item => {}
+                Pane::Item | Pane::Recovery => {}
             },
             KeyCode::Down | KeyCode::Char('j') => match self.active_pane {
                 Pane::Matrix => {
@@ -351,15 +571,335 @@ impl TuiApp {
                         self.selected_item_idx += 1;
                     }
                 }
-                Pane::Item => {}
+                Pane::Item | Pane::Recovery => {}
             },
             KeyCode::Enter => match self.active_pane {
                 Pane::Matrix => self.activate_selected_account().await,
                 Pane::Zone => self.open_selected_item().await,
-                Pane::Item => {}
+                Pane::Item | Pane::Recovery => {}
             },
             _ => {}
         }
+    }
+
+    async fn handle_publish_modal_key(&mut self, key: KeyEvent) {
+        let Some(modal) = self.publish_modal.as_mut() else {
+            return;
+        };
+        if modal.editing {
+            match key.code {
+                KeyCode::Esc => {
+                    self.publish_modal = None;
+                    self.status_message = Some("Publish cancelled".to_owned());
+                }
+                KeyCode::Tab => {
+                    modal.editing = false;
+                }
+                KeyCode::Backspace => {
+                    modal.draft.pop();
+                }
+                KeyCode::Enter => {
+                    self.confirm_publish_modal().await;
+                }
+                KeyCode::Char(ch) => {
+                    modal.draft.push(ch);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                self.publish_modal = None;
+                self.status_message = Some("Publish cancelled".to_owned());
+            }
+            KeyCode::Char('e') => {
+                modal.editing = true;
+            }
+            KeyCode::Char('y') | KeyCode::Enter => {
+                self.confirm_publish_modal().await;
+            }
+            _ => {}
+        }
+    }
+
+    async fn confirm_publish_modal(&mut self) {
+        let Some(modal) = self.publish_modal.take() else {
+            return;
+        };
+        match self
+            .backend
+            .publish_item(&modal.audience, modal.draft.as_bytes(), true)
+            .await
+        {
+            Ok(res) => {
+                self.denial_banner = None;
+                self.status_message = Some(format!(
+                    "Published {} to {} (r{})",
+                    res.object_id, res.zone, res.revision
+                ));
+                let _ = self.refresh().await;
+            }
+            Err(TuiClientError::Denied(reason)) => {
+                self.denial_banner = Some(reason);
+            }
+            Err(err) => {
+                self.status_message = Some(err.to_string());
+            }
+        }
+    }
+
+    async fn open_revoke_modal(&mut self) {
+        self.denial_banner = None;
+        self.status_message = None;
+        let target_account = self
+            .matrix
+            .as_ref()
+            .and_then(|m| m.rows.get(self.selected_account_idx))
+            .map(|r| r.account.clone());
+        let Some(target_account) = target_account else {
+            return;
+        };
+        let scope = RevocationScope::Account;
+        match self
+            .backend
+            .preview_revocation(&target_account, scope)
+            .await
+        {
+            Ok(preview) => {
+                self.revoke_modal = Some(RevokeModalState {
+                    target_account,
+                    scope,
+                    preview,
+                });
+            }
+            Err(TuiClientError::Denied(reason)) => {
+                self.denial_banner = Some(reason);
+            }
+            Err(err) => {
+                self.status_message = Some(err.to_string());
+            }
+        }
+    }
+
+    async fn handle_revoke_modal_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.revoke_modal = None;
+                self.status_message = Some("Revocation cancelled".to_owned());
+            }
+            KeyCode::Char('s') => {
+                let Some(modal) = self.revoke_modal.as_ref() else {
+                    return;
+                };
+                let target = modal.target_account.clone();
+                let next_scope = match modal.scope {
+                    RevocationScope::Account => RevocationScope::CastleOnly,
+                    RevocationScope::CastleOnly => RevocationScope::Account,
+                };
+                match self.backend.preview_revocation(&target, next_scope).await {
+                    Ok(preview) => {
+                        self.revoke_modal = Some(RevokeModalState {
+                            target_account: target,
+                            scope: next_scope,
+                            preview,
+                        });
+                    }
+                    Err(TuiClientError::Denied(reason)) => {
+                        self.revoke_modal = None;
+                        self.denial_banner = Some(reason);
+                    }
+                    Err(err) => {
+                        self.status_message = Some(err.to_string());
+                    }
+                }
+            }
+            KeyCode::Char('y') | KeyCode::Enter => {
+                let Some(modal) = self.revoke_modal.take() else {
+                    return;
+                };
+                match self
+                    .backend
+                    .revoke_access(&modal.target_account, modal.scope, true)
+                    .await
+                {
+                    Ok(res) => {
+                        self.wipe_open_item();
+                        self.denial_banner = None;
+                        self.status_message = Some(format!(
+                            "Revoked {} ({:?}) at r{}",
+                            res.target_account, res.scope, res.revision
+                        ));
+                        let _ = self.refresh().await;
+                    }
+                    Err(TuiClientError::Denied(reason)) => {
+                        self.denial_banner = Some(reason);
+                    }
+                    Err(err) => {
+                        self.status_message = Some(err.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn handle_recovery_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Char('i') => {
+                self.denial_banner = None;
+                self.status_message = None;
+                match self.backend.issue_recovery().await {
+                    Ok(issued) => {
+                        self.recovery_status = Some(issued.status);
+                        self.issued_shares = Some(issued.shares);
+                        self.recovery_unlock = None;
+                        self.status_message = Some(format!(
+                            "Issued generation {} (5 shares held in memory)",
+                            issued.generation
+                        ));
+                    }
+                    Err(TuiClientError::Denied(reason)) => {
+                        self.denial_banner = Some(reason);
+                    }
+                    Err(err) => {
+                        self.status_message = Some(err.to_string());
+                    }
+                }
+                true
+            }
+            KeyCode::Char('m') => {
+                self.denial_banner = None;
+                self.status_message = None;
+                let next_share = self.next_unconfirmed_share();
+                let Some(share) = next_share else {
+                    self.status_message =
+                        Some("No unconfirmed issued share available to confirm".to_owned());
+                    return true;
+                };
+                match self.backend.confirm_recovery_share(&share).await {
+                    Ok(status) => {
+                        let count = status.confirmed_share_ids.len();
+                        let required = status.required_confirmations;
+                        self.recovery_status = Some(status);
+                        self.status_message = Some(format!("Confirmed {count}/{required} shares"));
+                    }
+                    Err(TuiClientError::Denied(reason)) => {
+                        self.denial_banner = Some(reason);
+                    }
+                    Err(err) => {
+                        self.status_message = Some(err.to_string());
+                    }
+                }
+                true
+            }
+            KeyCode::Char('d') => {
+                self.denial_banner = None;
+                self.status_message = None;
+                let shares = self.quorum_shares_slice();
+                match self.backend.drill_recovery(&shares).await {
+                    Ok(status) => {
+                        self.recovery_status = Some(status);
+                        self.status_message = Some("3-of-5 recovery drill passed".to_owned());
+                    }
+                    Err(TuiClientError::Denied(reason)) => {
+                        self.denial_banner = Some(reason);
+                    }
+                    Err(err) => {
+                        self.status_message = Some(err.to_string());
+                    }
+                }
+                true
+            }
+            KeyCode::Char('a') => {
+                self.denial_banner = None;
+                self.status_message = None;
+                match self.backend.activate_recovery().await {
+                    Ok(status) => {
+                        self.recovery_status = Some(status);
+                        self.status_message =
+                            Some("Activated replacement recovery generation".to_owned());
+                        let _ = self.refresh().await;
+                    }
+                    Err(TuiClientError::Denied(reason)) => {
+                        self.denial_banner = Some(reason);
+                    }
+                    Err(err) => {
+                        self.status_message = Some(err.to_string());
+                    }
+                }
+                true
+            }
+            KeyCode::Char('k') => {
+                self.denial_banner = None;
+                self.status_message = None;
+                match self.backend.cancel_recovery().await {
+                    Ok(status) => {
+                        self.recovery_status = Some(status);
+                        self.issued_shares = None;
+                        self.status_message =
+                            Some("Cancelled pending recovery generation".to_owned());
+                    }
+                    Err(TuiClientError::Denied(reason)) => {
+                        self.denial_banner = Some(reason);
+                    }
+                    Err(err) => {
+                        self.status_message = Some(err.to_string());
+                    }
+                }
+                true
+            }
+            KeyCode::Char('v') => {
+                self.denial_banner = None;
+                self.status_message = None;
+                let shares = self.quorum_shares_slice();
+                match self.backend.recover_quorum(&shares).await {
+                    Ok(unlock) => {
+                        self.recovery_unlock = Some(unlock);
+                        self.status_message = Some("Recovery quorum unlocked".to_owned());
+                    }
+                    Err(TuiClientError::Denied(reason)) => {
+                        self.recovery_unlock = None;
+                        self.denial_banner = Some(reason);
+                    }
+                    Err(err) => {
+                        self.status_message = Some(err.to_string());
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn next_unconfirmed_share(&self) -> Option<RedactedShare> {
+        let shares = self
+            .recovery_input_shares
+            .as_ref()
+            .or(self.issued_shares.as_ref())?;
+        let confirmed = self
+            .recovery_status
+            .as_ref()
+            .map(|s| s.confirmed_share_ids.as_slice())
+            .unwrap_or(&[]);
+        for (idx, share) in shares.iter().enumerate() {
+            let share_id = u8::try_from(idx + 1).ok()?;
+            if !confirmed.contains(&share_id) {
+                return Some(share.clone());
+            }
+        }
+        None
+    }
+
+    fn quorum_shares_slice(&self) -> Vec<RedactedShare> {
+        if let Some(input) = &self.recovery_input_shares {
+            return input.clone();
+        }
+        self.issued_shares
+            .as_ref()
+            .map(|shares| shares.iter().take(3).cloned().collect())
+            .unwrap_or_default()
     }
 
     async fn activate_selected_account(&mut self) {
@@ -433,6 +973,9 @@ impl TuiApp {
         match event {
             AppEvent::SessionRevoked { reason } => {
                 self.wipe_open_item();
+                self.publish_modal = None;
+                self.revoke_modal = None;
+                self.recovery_unlock = None;
                 if self.active_pane == Pane::Item {
                     self.active_pane = Pane::Zone;
                 }
@@ -441,6 +984,9 @@ impl TuiApp {
             }
             AppEvent::SessionSwitched { .. } => {
                 self.wipe_open_item();
+                self.publish_modal = None;
+                self.revoke_modal = None;
+                self.recovery_unlock = None;
                 let _ = self.refresh().await;
             }
             AppEvent::RevisionChanged { .. } => {
@@ -458,6 +1004,15 @@ impl TuiApp {
                 let _ = self.refresh().await;
             }
         }
+    }
+}
+
+const fn default_audience_for_zone(zone: Zone) -> PublishAudience {
+    match zone {
+        Zone::PublicTown => PublishAudience::PublicTown,
+        Zone::RestrictedTown => PublishAudience::RestrictedTown,
+        Zone::Castle => PublishAudience::Castle,
+        Zone::Keep => PublishAudience::Keep,
     }
 }
 

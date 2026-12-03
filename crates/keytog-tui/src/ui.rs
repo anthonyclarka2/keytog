@@ -1,14 +1,15 @@
 //! Ratatui rendering for [`TuiApp`], targeting `80x24` and larger terminals.
 
+use keytog_app::commands::RevocationScope;
 use keytog_app::{StorageLocationView, ZoneAccessLevel};
 use keytog_core::beta_access::Zone;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Wrap};
 
-use crate::app::{Pane, TuiApp, ZONES};
+use crate::app::{Pane, PublishModalState, RevokeModalState, TuiApp, ZONES};
 
 /// Renders the full [`TuiApp`] interface into `frame`.
 pub fn render(frame: &mut Frame<'_>, app: &TuiApp) {
@@ -25,14 +26,24 @@ pub fn render(frame: &mut Frame<'_>, app: &TuiApp) {
     render_header(frame, root[0], app);
     render_matrix(frame, root[1], app);
 
-    let bottom = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(root[2]);
-    render_zone(frame, bottom[0], app);
-    render_item(frame, bottom[1], app);
+    if app.active_pane() == Pane::Recovery {
+        render_recovery(frame, root[2], app);
+    } else {
+        let bottom = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(root[2]);
+        render_zone(frame, bottom[0], app);
+        render_item(frame, bottom[1], app);
+    }
 
     render_footer(frame, root[3]);
+
+    if let Some(modal) = app.publish_modal() {
+        render_publish_modal(frame, modal);
+    } else if let Some(modal) = app.revoke_modal() {
+        render_revoke_modal(frame, modal);
+    }
 }
 
 fn pane_block(title: &str, active: bool) -> Block<'_> {
@@ -280,8 +291,167 @@ fn render_item(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     frame.render_widget(widget, area);
 }
 
+fn render_recovery(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let block = pane_block("4: Recovery Ceremony", app.active_pane() == Pane::Recovery);
+    let mut lines: Vec<Line<'_>> = Vec::new();
+
+    if let Some(status) = app.recovery_status_view() {
+        let active_gen = status
+            .active_generation
+            .map_or_else(|| "none".to_owned(), |g| g.to_string());
+        let pending_gen = status
+            .pending_generation
+            .map_or_else(|| "none".to_owned(), |g| g.to_string());
+        lines.push(Line::from(format!(
+            "Active Gen: {active_gen} | Pending Gen: {pending_gen} | Confirmed: {}/{} | Drilled: {} | CanActivate: {}",
+            status.confirmed_share_ids.len(),
+            status.required_confirmations,
+            status.drilled,
+            status.can_activate
+        )));
+        lines.push(Line::from(format!(
+            "Admin: {} | Held shares: {}",
+            status.can_administer,
+            app.issued_share_count()
+        )));
+        for warning in status.distribution_warnings.iter().take(2) {
+            lines.push(Line::from(Span::styled(
+                warning.as_str(),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+    } else {
+        lines.push(Line::from("Loading recovery status..."));
+    }
+
+    if let Some(unlock) = app.recovery_unlock() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Unlocked: {} (r{})",
+                unlock.recovered_identity, unlock.revision
+            ),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            unlock.warning.as_str(),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+
+    lines.push(Line::from(
+        "Keys: i:issue  m:confirm  d:drill  a:activate  k:cancel  v:recover(3-of-5)",
+    ));
+
+    let widget = Paragraph::new(lines).block(block).wrap(Wrap { trim: true });
+    frame.render_widget(widget, area);
+}
+
+fn modal_area(area: Rect) -> Rect {
+    let x = area.x.saturating_add(2);
+    let y = area.y.saturating_add(2);
+    let width = area.width.saturating_sub(4).max(1);
+    let height = area.height.saturating_sub(4).max(1);
+    Rect::new(x, y, width, height)
+}
+
+fn render_publish_modal(frame: &mut Frame<'_>, modal: &PublishModalState) {
+    let area = modal_area(frame.area());
+    frame.render_widget(Clear, area);
+    let preview = modal.preview();
+    let block = Block::default()
+        .title("Publish Preview (p)")
+        .borders(Borders::ALL)
+        .border_style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        );
+
+    let recipients = match &preview.recipients {
+        Some(list) => list.join(", "),
+        None => "Anonymous (public)".to_owned(),
+    };
+    let mut lines = vec![
+        Line::from(format!(
+            "Vault: {} | Zone: {}",
+            preview.vault_id, preview.zone
+        )),
+        Line::from(format!("Audience: {}", preview.audience_label)),
+        Line::from(format!(
+            "Loc: {}",
+            format_storage_location(&preview.storage_location)
+        )),
+        Line::from(format!("Recipients: {recipients}")),
+    ];
+    for warning in &preview.warnings {
+        let style = if preview.is_public_plaintext {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Yellow)
+        };
+        lines.push(Line::from(Span::styled(format!("Warn: {warning}"), style)));
+    }
+    lines.push(Line::from("---"));
+    lines.push(Line::from(format!("Draft: {}", modal.draft())));
+    let hint = if modal.is_editing() {
+        "[typing...  Enter:publish  Tab:done editing  Esc:cancel]"
+    } else {
+        "[e:edit draft  y/Enter:publish  Esc:cancel]"
+    };
+    lines.push(Line::from(Span::styled(
+        hint,
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let widget = Paragraph::new(lines).block(block).wrap(Wrap { trim: true });
+    frame.render_widget(widget, area);
+}
+
+fn render_revoke_modal(frame: &mut Frame<'_>, modal: &RevokeModalState) {
+    let area = modal_area(frame.area());
+    frame.render_widget(Clear, area);
+    let preview = modal.preview();
+    let block = Block::default()
+        .title("Revoke Access (x)")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Red).add_modifier(Modifier::BOLD));
+
+    let scope_label = match modal.scope() {
+        RevocationScope::Account => "Account",
+        RevocationScope::CastleOnly => "CastleOnly",
+    };
+    let mut lines = vec![
+        Line::from(format!(
+            "Target: {} | Scope: {scope_label}",
+            modal.target_account()
+        )),
+        Line::from(Span::styled(
+            preview.headline.as_str(),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(format!(
+            "Affected zones: {}",
+            preview.affected_zones.join(", ")
+        )),
+    ];
+    for consequence in &preview.consequences {
+        lines.push(Line::from(format!("- {consequence}")));
+    }
+    lines.push(Line::from(Span::styled(
+        "[s:toggle scope  y/Enter:revoke  Esc:cancel]",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let widget = Paragraph::new(lines).block(block).wrap(Wrap { trim: true });
+    frame.render_widget(widget, area);
+}
+
 fn render_footer(frame: &mut Frame<'_>, area: Rect) {
-    let text = "Tab/1-3:pane  Up/Down:select  Left/Right:zone  Enter:open/switch  c:clear  r:refresh  Esc:close  q:quit";
+    let text = "Tab/1-4/g:pane  Up/Dn:sel  L/R:zone  p:pub  x:rev  c:clr  r:ref  Esc  q:quit";
     let footer = Paragraph::new(text)
         .style(Style::default().fg(Color::DarkGray))
         .wrap(Wrap { trim: true });
