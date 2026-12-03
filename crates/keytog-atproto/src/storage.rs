@@ -6,14 +6,18 @@
 //! [`StorageError::BlobNotFound`], and callers use
 //! [`StorageError::is_blob_not_found`] to normalize remote not-found codes.
 
+#[cfg(any(test, feature = "test-support"))]
 use std::collections::BTreeMap;
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use atproto_dasl::CidCore;
+#[cfg(any(test, feature = "test-support"))]
 use keytog_core::datamodel;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(any(test, feature = "test-support"))]
 use tokio::sync::RwLock;
 
 pub use keytog_core::wire::BlobRef;
@@ -652,6 +656,7 @@ pub trait StorageAdapter: Send + Sync {
 }
 
 /// An in-memory adapter for tests and pure integration paths.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
 pub struct MemoryAdapter {
     repository_did: String,
@@ -663,6 +668,7 @@ pub struct MemoryAdapter {
     revision: AtomicU64,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl MemoryAdapter {
     /// Creates an empty adapter bound to `repository_did`.
     ///
@@ -720,6 +726,7 @@ impl MemoryAdapter {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[async_trait]
 impl StorageAdapter for MemoryAdapter {
     fn repository_did(&self) -> Option<&str> {
@@ -921,6 +928,7 @@ impl From<keytog_core::wire::WireError> for StorageError {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn apply_writes_to(
     records: &mut BTreeMap<(String, String), (String, Value)>,
     writes: &[RecordWrite],

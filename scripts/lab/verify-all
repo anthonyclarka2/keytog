@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
+cd "$repo_root"
+
+echo "==> Running workspace format, clippy, test, check, and doc gates..."
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo check --workspace --all-targets --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+
+echo "==> Running MSRV, deny, release-audit, web-parity, and tauri-gui..."
+just msrv
+just deny
+just release-audit
+just web-parity
+just tauri-gui
+
+echo "==> All sulaco/local verification gates passed."

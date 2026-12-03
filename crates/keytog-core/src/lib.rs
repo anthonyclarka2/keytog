@@ -3,6 +3,7 @@
 //! This crate maps bytes to bytes. It performs no I/O, network access, or
 //! terminal interaction. All secret material is wrapped in zeroizing types.
 
+#[cfg(any(test, feature = "test-support"))]
 pub mod adversary;
 pub mod attest;
 pub mod backup;

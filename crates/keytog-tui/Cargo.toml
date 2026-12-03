@@ -26,6 +26,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 keytog-api.workspace = true
+keytog-atproto = { workspace = true, features = ["test-support"] }
 tempfile = "3.27.0"
 wiremock.workspace = true
 

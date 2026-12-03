@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
+cd "$repo_root"
+
+timestamp=$(date -u +"%Y%m%dT%H%M%SZ")
+artifact_root="fuzz/artifacts/nightly-${timestamp}"
+mkdir -p "$artifact_root"
+
+targets=(
+    repo_car
+    star_headers
+    record_json
+    encrypted_headers
+    local_archive
+    backup_manifest
+    space_oauth_json
+)
+
+failed=0
+for target in "${targets[@]}"; do
+    target_artifacts="${artifact_root}/${target}"
+    mkdir -p "$target_artifacts"
+    echo "==> Fuzzing target: ${target}"
+    if ! cargo +nightly fuzz run "$target" "fuzz/corpus/${target}" -- \
+        -runs=2000 \
+        -max_total_time=60 \
+        -timeout=10 \
+        -rss_limit_mb=2048 \
+        -artifact_prefix="${target_artifacts}/"; then
+        failed=1
+    fi
+
+    shopt -s nullglob
+    artifacts=("${target_artifacts}"/*)
+    shopt -u nullglob
+    if (( ${#artifacts[@]} > 0 )); then
+        failed=1
+        for artifact in "${artifacts[@]}"; do
+            echo "CRASH ARTIFACT (${target}): ${artifact}" >&2
+            echo "  Promote with: just fuzz-promote ${target} ${artifact}" >&2
+        done
+    fi
+done
+
+if (( failed != 0 )); then
+    echo "Nightly fuzzing failed or produced crash artifacts under ${artifact_root}." >&2
+    exit 1
+fi
+
+echo "==> All 7 fuzz targets passed nightly smoke budget (artifacts dir: ${artifact_root})."

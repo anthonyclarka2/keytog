@@ -27,9 +27,10 @@ never contributes to workspace `Cargo.lock`, `cargo deny`, or MSRV checks.
   `Signature-Input`, `Signature`, and `Atproto-Space-Commit` values. It carries
   a valid commit MAC under the target's fixed `[0x11; 32]` secret, so replay
   reaches record parsing and the LtHash gate.
-- `crates/keytog-core/tests/fuzz_corpus.rs` and
-  `crates/keytog-atproto/tests/fuzz_corpus.rs` replay every checked-in file under
-  `cargo test --workspace --locked` with normal parser limits.
+- `crates/keytog-core/tests/integration/fuzz_corpus.rs` and
+  `crates/keytog-atproto/tests/integration/fuzz_corpus.rs` replay every
+  checked-in file under `cargo test --workspace --locked` with normal parser
+  limits.
 
 ## Running
 
@@ -37,5 +38,8 @@ never contributes to workspace `Cargo.lock`, `cargo deny`, or MSRV checks.
 cargo +nightly fuzz run repo_car -- -max_total_time=60 -runs=2000
 ```
 
-Nightly smoke runs in `.github/workflows/harness.yml`. A crash is copied into
-`regressions/<target>/` before any fix lands.
+`.github/workflows/*.yml.disabled` remain disabled; nightly fuzzing runs on
+`sulaco`/local via `scripts/lab/fuzz-nightly` (`just fuzz-smoke`) across all 7
+targets with `-runs=2000 -max_total_time=60 -timeout=10 -rss_limit_mb=2048`. A
+crash artifact is promoted into `fuzz/regressions/<target>/` with
+`just fuzz-promote <target> <artifact>` before any fix lands.

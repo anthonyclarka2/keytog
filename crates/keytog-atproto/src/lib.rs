@@ -18,7 +18,9 @@ pub mod beta_restore;
 pub mod castle_checkpoint;
 pub mod castle_repo;
 pub mod castle_session;
+#[cfg(any(test, feature = "test-support"))]
 pub mod chaos;
+#[cfg(any(test, feature = "test-support"))]
 pub mod hostile;
 pub mod keep_checkpoint;
 pub mod keep_repo;
@@ -53,10 +55,12 @@ pub use castle_session::{
     CastleExistingObject, CastleRealObject, CastleSessionExecutor, SessionDelay, SessionOutcome,
     TokioSessionDelay,
 };
+#[cfg(any(test, feature = "test-support"))]
 pub use chaos::{
     ChaosFault, ChaosPlan, ChaosReport, ChaosStep, ChaosStepReport, TestDeployment, run_chaos,
     simulate_deployment,
 };
+#[cfg(any(test, feature = "test-support"))]
 pub use hostile::{HostileMutation, HostilePdsAdapter, RecordPath};
 pub use keep_checkpoint::{
     FileKeepHeadStore, FileKeepIndexStore, KeepHeadStore, KeepIndexStore,
@@ -106,12 +110,13 @@ pub use space::{
     space_compat_for_with_ca, space_host_supported, space_origin_unsupported_reason,
     space_unsupported_reason,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use storage::MemoryAdapter;
 pub use storage::{
-    BlobRef, MAX_PAGE_SIZE, MemoryAdapter, Placement, RecordPage, RecordRef, RecordRoute,
-    RecordWrite, StorageAdapter, StorageError, StoreRevision, StoredRecord, check_record_limits,
-    json_depth, json_nodes, parse_at_uri, parse_cid, parse_raw_cid, validate_collection,
-    validate_limit, validate_mime_type, validate_path, validate_repository_did, validate_rkey,
-    validate_vault_id,
+    BlobRef, MAX_PAGE_SIZE, Placement, RecordPage, RecordRef, RecordRoute, RecordWrite,
+    StorageAdapter, StorageError, StoreRevision, StoredRecord, check_record_limits, json_depth,
+    json_nodes, parse_at_uri, parse_cid, parse_raw_cid, validate_collection, validate_limit,
+    validate_mime_type, validate_path, validate_repository_did, validate_rkey, validate_vault_id,
 };
 pub use sync::{replicas_match, sync_replica};
 pub use tls::{CA_FILE_LIMIT, CaTrust};
