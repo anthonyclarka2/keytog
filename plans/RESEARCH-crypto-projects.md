@@ -1,0 +1,101 @@
+# Research: 24 open-source cryptography projects for Keytog
+
+Snapshot taken 2026-12-03. The best near-term transfers are **an independent
+wire-compatibility gate**, **audience previews tested against the real permission
+evaluator**, and **a recovery flow that distinguishes signing in, finding
+encrypted copies, and recovering vault access**.
+
+## Popularity and selection
+
+This is a Rust-weighted survey of 24 widely starred repositories, ordered by
+the rounded GitHub stars displayed on their project pages. I used GitHub
+[cryptography](https://github.com/topics/cryptography?o=desc&s=stars),
+[Rust cryptography](https://github.com/topics/cryptography?l=rust&o=desc&s=stars),
+and [encryption](https://github.com/topics/encryption?o=desc&s=stars) lists for
+discovery, then added established peers with relevant product or test patterns.
+The sample includes 12 Rust or Rust-led entries and 12 other entries, with
+deliberate room for specialist Rust libraries and products where cryptography
+is central to the experience. It excludes cryptocurrencies, cracking and
+obfuscation tools, and general-purpose apps with incidental encryption. The
+rank is within the selected set. Stars measure GitHub attention. They say
+little about deployment volume, usability, or security assurance. Signal's
+app and protocol library, and Bitwarden's clients and the independent
+Vaultwarden server, are distinct repositories with distinct lessons.
+
+## Project shortlist
+
+| Rank | Project | Stars | Implementation | Pattern and Keytog application |
+| ---: | --- | ---: | --- | --- |
+| 1 | [Vaultwarden](https://github.com/dani-garcia/vaultwarden) | 72.0k | Rust | Browser tests exercise the actual web vault and check which login alternatives appear under specific server policies. Drive Keytog's authorized and denied paths through actual clients, with separate assertions for the visible affordance and the backend decision. [Playwright scenarios](https://github.com/dani-garcia/vaultwarden/blob/main/playwright/tests/sso_login.spec.ts) |
+| 2 | [Tailscale](https://github.com/tailscale/tailscale) | 40.1k | Go | Policy changes can carry allow and deny assertions. Try an owner-only audience preview backed by the same evaluator and revision as commit. Tailnet Lock also makes device approval and signer provenance inspectable. [Policy tests](https://tailscale.com/docs/reference/syntax/policy-file#tests) · [Tailnet Lock](https://tailscale.com/docs/features/tailnet-lock) |
+| 3 | [OpenSSL](https://github.com/openssl/openssl) | 31.6k | C | The EVP AEAD API requires callers to check authentication before using output. Exercise that boundary at the real Keytog import/open path and define exactly when a unit of plaintext may be delivered. [EVP AEAD interface](https://docs.openssl.org/master/man3/EVP_EncryptInit/#aead-interface) |
+| 4 | [Ente](https://github.com/ente/ente) | 30.8k | Dart / Go / TypeScript | Recovery guidance branches on whether any device is still signed in and whether a recovery key is available. Make a still-working device and preservation of readable data visible in Keytog's recovery triage. [Security and recovery FAQ](https://help-content.ente.io/help/photos/faq/security-and-privacy) |
+| 5 | [KeePassXC](https://github.com/keepassxreboot/keepassxc) | 30.3k | C++ / Qt | The guide distinguishes opening a particular database, optional key factors, and OS-assisted Quick Unlock after initial access. Keep the selected Keytog vault and device visible during unlock and account switches. [Illustrated guide](https://keepassxc.org/docs/KeePassXC_GettingStarted) |
+| 6 | [Signal Android](https://github.com/signalapp/Signal-Android) | 29.7k | Kotlin / Java | Device pairing starts on an enrolled phone and offers history transfer separately. Safety numbers offer a QR and numeric comparison, with explicit handling of changes after verification. Keep device approval, verified binding, and access to history separate. [Linked devices](https://support.signal.org/hc/en-us/articles/360007320551-Linked-Devices/) · [Safety numbers](https://support.signal.org/hc/en-us/articles/360007060632-What-is-a-safety-number-and-why-do-I-see-that-it-changed) |
+| 7 | [age](https://github.com/FiloSottile/age) | 24.6k | Go | Small explicit keys and composable file tools keep the operation legible. Copy the clear recipient/identity distinction and consider a locally authorized metadata inspection mode with a precise output contract. [CLI examples](https://github.com/FiloSottile/age#usage) |
+| 8 | [SOPS](https://github.com/getsops/sops) | 24.0k | Go | Encrypted structured documents preserve a usable editing shape. The SOPS model leaves field names visible by default. Draw the same explicit line between what a Keytog store can see and what authorized users can read, using Keytog's own disclosure rules. [File formats and encryption protocol](https://getsops.io/docs/) |
+| 9 | [Magic Wormhole](https://github.com/magic-wormhole/magic-wormhole) | 23.1k | Python | Short, pronounceable, single-use codes support a human handoff, with tab completion in the CLI. Where an independent comparison is useful, bind a human-readable comparison value to Keytog's existing device enrollment ceremony. [CLI walkthrough](https://github.com/magic-wormhole/magic-wormhole#magic-wormhole) |
+| 10 | [Cryptomator](https://github.com/cryptomator/cryptomator) | 16.6k | Java | Unlock, reveal in file manager, and lock are separate operations. Its recovery guide distinguishes fixing vault configuration from recovering encrypted files. Give exports and restores their own verbs and describe where a decrypted copy lands. [Vault access](https://docs.cryptomator.org/desktop/accessing-vaults/) · [Vault recovery](https://docs.cryptomator.org/desktop/vault-recovery/) |
+| 11 | [Bitwarden clients](https://github.com/bitwarden/clients) | 14.4k | TypeScript | Emergency access shows pending requests and names the consequence as view or takeover. Borrow explicit verbs and progress states for quorum recovery while applying Keytog's own authority and eligibility rules. [Emergency access](https://bitwarden.com/en-gb/help/emergency-access/) · [Request and approval flow](https://bitwarden.com/en-gb/help/request-and-grant-emergency-access/) |
+| 12 | [libsodium](https://github.com/jedisct1/libsodium) | 14.1k | C | The secretstream API gives applications a high-level authenticated framing contract and an explicit final tag. Use the contract as a review lens for Keytog's existing framing: complete, truncated, reordered, duplicate, and trailing frames deserve explicit test outcomes. [Encrypted streams](https://doc.libsodium.org/secret-key_cryptography/secretstream) |
+| 13 | [Tink](https://github.com/tink-crypto/tink) | 13.5k | Multi-language | High-level primitives use keyset handles. Primary keys handle new writes, and eligible historical keys support reads. Review Keytog's epoch transitions with separate tests for current writes and authorized historical reads. [Keyset design](https://developers.google.com/tink/design/keysets) |
+| 14 | [iroh](https://github.com/n0-computer/iroh) | 13.2k | Rust | Authenticated endpoints can connect directly or through a relay. Keep Keytog's authority and the network/storage route separate in diagnostics. A reachable replica establishes availability evidence for that route. [Introduction](https://docs.iroh.computer/) |
+| 15 | [shadowsocks-rust](https://github.com/shadowsocks/shadowsocks-rust) | 11.0k | Rust | Cargo features declare which service roles and optional protocol families are compiled. Inspect the actual release feature graph for Keytog's network roles and lab-only code before adding another build profile. [Cargo feature definitions](https://github.com/shadowsocks/shadowsocks-rust/blob/master/Cargo.toml) |
+| 16 | [rustls](https://github.com/rustls/rustls) | 7.9k | Rust | Verification choices appear in a typed builder. Interop uses BoringSSL's BoGo suite through a shim. Sustained fuzzing runs separately from regular tests. Apply the adapter and externally produced fixture pattern to Keytog wire boundaries. [ConfigBuilder](https://docs.rs/rustls/latest/rustls/struct.ConfigBuilder.html) · [BoGo shim](https://github.com/rustls/rustls/blob/main/bogo/README.md) · [Security policy](https://github.com/rustls/rustls/security) |
+| 17 | [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) | 6.5k | Rust / C | Readable reference code and input-length/mode vectors give optimized implementations common evidence. Retain provenance for Keytog vectors and exercise exact framing boundaries around a chunk. [Reference code and vectors](https://github.com/BLAKE3-team/BLAKE3#the-blake3-hash-function) |
+| 18 | [libsignal](https://github.com/signalapp/libsignal) | 6.2k | Rust core / Java / Swift / TypeScript | Curated language-facing APIs sit above a conversion bridge. Keep UI adapters focused on input and rendering. Exercise the authorization decision through the shared Rust application boundary. [Bridge design](https://github.com/signalapp/libsignal/blob/main/rust/bridge/README.md) · [Coding guidelines](https://github.com/signalapp/libsignal/blob/main/CODING_GUIDELINES.md) |
+| 19 | [ring](https://github.com/briansmith/ring) | 4.2k | Rust / C / asm | Nonce sequences avoid cloning and must stay failed after exhaustion or another terminal advance error. Borrow the non-cloneable, fail-closed ownership shape where Keytog has a one-shot operation. Keytog's frame protocol specifies random 24-byte nonces. [NonceSequence](https://docs.rs/ring/latest/ring/aead/trait.NonceSequence.html) · [Keytog nonce contract](../crates/keytog-core/src/nonce.rs) |
+| 20 | [rage](https://github.com/str4d/rage) | 3.8k | Rust | A separate age implementation joins composable CLI input/output with explicit recipient versus identity handling and passphrase prompts. Make the shareable artifact obvious and test receiver-side use independently. [Usage](https://github.com/str4d/rage#usage) · [age format test vectors](https://github.com/C2SP/CCTV/tree/main/age) |
+| 21 | [RustCrypto/hashes](https://github.com/RustCrypto/hashes) | 2.4k | Rust | The README inventories primitive status and common trait compatibility. Document what Keytog uses each cryptographic operation for, where the version is pinned, and which evidence supports that use. [Algorithm and security-level inventory](https://github.com/RustCrypto/hashes#supported-algorithms) |
+| 22 | [curve25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek) | 1.2k | Rust | The workspace's X25519 ephemeral secret is consumed by the agreement call and has no serialization API. Consider the same ownership shape for already one-shot enrollment approvals and separately test persistence and logging. [EphemeralSecret](https://docs.rs/x25519-dalek/latest/x25519_dalek/struct.EphemeralSecret.html) |
+| 23 | [RustCrypto/AEADs](https://github.com/RustCrypto/AEADs) | 978 | Rust | AES-GCM security notes identify exact CPU assumptions and link a scoped audit. Write down relevant backend and target assumptions for Keytog's shipped builds, scoped to the versions and operations reviewed. [AES-GCM security notes](https://docs.rs/aes-gcm/latest/aes_gcm/#security-notes) |
+| 24 | [AWS-LC-RS](https://github.com/aws/aws-lc-rs) | 680 | Rust / C / asm backend | The library constrains deterministic RNG injection to development builds. Check that deterministic secrets, test RNG injections, and lab configuration cannot leak into the actual Keytog release graph. [Test-only RNG feature](https://github.com/aws/aws-lc-rs/blob/main/aws-lc-rs/README.md) |
+
+## Hardening and quality gates
+
+| Priority | Keytog change to evaluate | Evidence of success |
+| --- | --- | --- |
+| 1 | **Make independent wire evidence explicit.** The existing XWing fixture guards drift, but its producer is Keytog's own HPKE dependency, and the repo records inconsistent upstream draft references. Use the rustls BoGo pattern to pin the draft, mode, suite, implementation revision, and generation procedure. Start where an independent implementation supports the exact profile. | Keytog consumes independent valid fixtures. Where feasible the peer consumes Keytog output. Negative fixtures exercise rejection through the production path. Fixture metadata identifies the producer and the limits of the interoperability claim. [Keytog vector decision](../CONTEXT.md#decisions) · [BoGo interop driver](https://github.com/rustls/rustls/blob/main/bogo/README.md) |
+| 2 | **Make verification jobs observable.** The checked-out workflow files for CI, harness, advisories and release carry `.disabled` suffixes. Keytog already has locked checks and committed corpus replays. The OAuth parser harness invokes the production parser. Decide where the jobs run and show a fresh run before describing them as enforced. Correct the older production-readiness description of the OAuth fuzz seam at the same time. | PR status shows the locked Rust and stable corpus checks when enabled. Longer fuzzing has a named runner, explicit budgets and artifacts, and a path for promoting a useful regression to the stable corpus. The release build checks the feature graph used to produce the binary. [Fuzz inventory](../fuzz/README.md) · [OAuth fuzz target](../fuzz/fuzz_targets/space_oauth_json.rs) · [Harness workflow](../.github/workflows/harness.yml.disabled) · [Release workflow](../.github/workflows/release.yml.disabled) · [Production posture](../docs/posture/production-readiness.md) |
+| 3 | **Bind checked state to the action.** Keytog already has verified state in core and a shared app boundary. Extend that idea at a concrete mutation where authorization or revision can go stale between check and commit. Use the verified account, device, vault, and revision together, with a commit-time check or transactional binding. | Switch account, revoke a device, or advance the authority revision after preview. The stale request fails closed without partial publication or a leaked item. All clients consume the same decision, and item-level denials retain their existing indistinguishable response. [Beta UI invariants](PHASE-BETA-UI.md#shared-behavioral-invariants) · [Access cases](ACCESS-RED-TEAM.md) |
+| 4 | **Trace where decoded content can flow.** Build on existing zeroization and redaction. Make a small trust-boundary inventory for browser, desktop, terminal, loopback API and authority service. Consider which roles can run with less privilege or with fewer loaded secrets, especially before client expansion. | A plaintext canary stays out of diagnostics, metadata events, and persistent client storage. Clearing an open view on revocation or account switch includes late responses in flight. Export and OS integration paths have explicit custody rules. [Existing secrecy tests](../crates/keytog-api/tests/secrecy_and_policy.rs) · [Beta session and API boundaries](PHASE-BETA-UI.md) · [OpenSSH privilege separation](https://github.com/openssh/openssh-portable/blob/master/README.privsep) |
+
+Tie each gate to the guarantee it supports. An authenticated-stream test can
+check corruption and completion. A compatibility test can establish agreement
+with a pinned peer. A source audit can establish what was reviewed and under
+which assumptions. Each has its own evidence.
+
+## UI examples for non-experts
+
+These are candidate improvements to the existing [beta UI plan](PHASE-BETA-UI.md)
+and [user-mistake model](USER-MISTAKES.md). The examples use fictional names
+and proposed wording. Show authorization-sensitive details only within the
+authorized context.
+
+| Moment | Example interaction | What it helps people understand |
+| --- | --- | --- |
+| **Approve a device** | On the enrolled device, show **Approve Rowan's laptop for Field Notes?** Display the signed-in account, vault and pending device together. Offer a comparison code if it can be bound to this request. Follow with a distinct history decision only when policy permits it. | Device enrollment, identity verification, and read access for existing content are different decisions. Signal supplies a useful visual reference. [Signal linked devices](https://support.signal.org/hc/en-us/articles/360007320551-Linked-Devices/) · [Safety numbers](https://support.signal.org/hc/en-us/articles/360007060632-What-is-a-safety-number-and-why-do-I-see-that-it-changed) |
+| **Choose a sharing scope** | Show two visibly different actions, **Share this file** and **Add a member to Castle**. The confirmation names the selected file or zone, the people affected, and the access start. For the owner, evaluate one explicit allow and one explicit deny before commit and refresh if the revision changes. | File access and membership have different reach. Tailscale's policy editor makes the candidate result visible before saving. [Visual editor](https://tailscale.com/docs/reference/visual-editor) · [Policy tests](https://tailscale.com/docs/reference/syntax/policy-file#tests) |
+| **Remove access** | Preview **Stop future access for Rowan** with **Rowan may still have earlier files or saved copies**. After confirmation show the current state, such as **Updating access. Protected actions are paused.** Show completion only after the fresh committed state establishes it. | A pending fence, completed cutover, and retained history mean different things. Keep the three states visible in the confirmation and result. [Forward-only revocation](../docs/posture/leaks.md#2-forward-only-revocation) |
+| **Recover the Keep** | Show separate steps for **Find encrypted copies**, **Recover vault access**, and **Check files on this device**. When applicable show **2 of 3 current recovery shares verified** and a separate **2 of 5 replacement shares confirmed** step. Identify the selected vault before accepting shares. | Access to an ATProto account, availability of ciphertext, recovery quorum, and replacement confirmation each support a different claim. [Cryptomator vault recovery](https://docs.cryptomator.org/desktop/vault-recovery/) · [Signal Secure Backups](https://support.signal.org/hc/en-us/articles/9708267671322-Signal-Secure-Backups) · [Keytog ceremony plan](PHASE-BETA-UI.md#slice-2--mutations-and-ceremonies) |
+| **Open or export** | Name the action and destination, for example **Export decrypted copy to Downloads**. On the storage card say **Stores encrypted copies** and separately show which authorized people can open the original. | Reading in Keytog, writing a persistent decrypted file, and storing an encrypted replica have different consequences. [Cryptomator vault access](https://docs.cryptomator.org/desktop/accessing-vaults/) |
+| **Lose the authority connection** | Show **Authority unreachable. Public Town is available.** Clear any open protected view when the session invalidates. At the zone level use the existing actionable reason. At a denied item use the same **Item unavailable** outcome as for absence. | People can tell which part still works without learning whether a protected item or recipient exists. [Beta denial and offline rules](PHASE-BETA-UI.md#shared-behavioral-invariants) |
+
+### Validate the explanations with pairs of people
+
+Use separate sender and recipient devices and the existing access fixtures.
+Ask pairs to share one file without inviting the recipient to the whole zone,
+then remove future access while the recipient holds a previously saved copy.
+Ask each person to predict what the other can do before and after each
+confirmation. Observe the recipient finish the task. In a second scenario,
+recover on a fresh device with a reachable ciphertext copy and one unusable
+share. Record wrong-audience choices, newly exposed data, successful recovery,
+and whether the participants can explain any blocked step. Repeat on keyboard
+only and narrow terminal layouts, and keep automated policy outcomes in
+[the parity gate](PHASE-BETA-UI.md#automated-parity-and-accessibility-gate).
+
+The historical Mailvelope lab study illustrates why both sides matter. Nine of
+ten student pairs failed to complete the exchange, and seven tried encrypting
+to the sender's own key. Treat that small, version-specific study as evidence
+for testing a complete handoff and measuring comprehension. [Ruoti et al.,
+study procedure and outcomes](https://arxiv.org/html/1510.08555#S4)
