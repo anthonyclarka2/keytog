@@ -1,6 +1,6 @@
 //! Keep items, the `KBP1` header, the singleton index, and `KIP1`.
 
-mod keep_support;
+use crate::keep_support;
 
 use keep_support::{blob, genesis, mutate, vault};
 use keytog_core::container::{ObjectContext, ObjectId, ZoneId, open_object, seal_object};

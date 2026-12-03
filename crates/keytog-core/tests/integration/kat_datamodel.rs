@@ -9,7 +9,7 @@ use serde_json::Value;
 
 #[test]
 fn record_cids_match_the_reference_implementation() {
-    let file: Value = serde_json::from_str(include_str!("vectors/atproto_record_cids.json"))
+    let file: Value = serde_json::from_str(include_str!("../vectors/atproto_record_cids.json"))
         .expect("vector file parses");
     let vectors = file["vectors"].as_array().expect("vectors array");
     assert!(!vectors.is_empty(), "no vectors");

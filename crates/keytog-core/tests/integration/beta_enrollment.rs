@@ -50,7 +50,7 @@ fn verifies_independent_atproto_and_p256_enrollment_vector() {
     use keytog_core::town::Bytes;
 
     let hpke: serde_json::Value =
-        serde_json::from_str(include_str!("vectors/hpke_xwing_chacha.json")).unwrap();
+        serde_json::from_str(include_str!("../vectors/hpke_xwing_chacha.json")).unwrap();
     let wrap_key = hex::decode(hpke["pkRm"].as_str().unwrap()).unwrap();
     // Encoded independently with @atproto/lex-cbor 0.1.7 and signed by
     // Node crypto using the Castle vector's P-256 scalar, with S normalized.

@@ -48,7 +48,7 @@ PR #177 also delivers `beta_restore` (alpha-vault detection and current-referenc
 (`beta_transport`, `beta_content_https`), the shared Rust application boundary
 (`crates/keytog-app`), the loopback HTTP/JSON + metadata-only SSE TCP API
 (`crates/keytog-api`), the checked-in `tests/fixtures/beta-access/` parity fixture,
-the 10-case `plans/ACCESS-RED-TEAM.md` acceptance suite (`crates/keytog-app/tests/red_team.rs`),
+the 10-case `plans/ACCESS-RED-TEAM.md` acceptance suite (`crates/keytog-app/tests/integration/red_team.rs`),
 and the live `sulaco` Milestone 2 PDS matrix (`crates/keytog-app/tests/live_beta_lab.rs` via
 `scripts/lab/network test-beta`, passing all 10 red-team scenarios, source-loss PDS restore,
 and zero-plaintext canary scan on 2026-12-02). Live PDS qualification
@@ -125,12 +125,16 @@ and zero-plaintext canary scan on 2026-12-02). Live PDS qualification
   `debug = false` on `[profile.dev.build-override]` and dependencies
   (mirrored in `apps/keytog-gui/Cargo.toml`), `just msrv` writes to isolated
   `target/msrv`, `just clean-workspace` / `just clean-msrv` prune local
-  artifacts, and CI sets `CARGO_INCREMENTAL: 0`. `AppError` and `ApiError` are `#[must_use]`;
+  artifacts, and CI sets `CARGO_INCREMENTAL: 0`. Offline integration tests are
+  consolidated into one `tests/integration/main.rs` harness per crate (73 -> 11
+  integration test binaries; `live_*.rs` and `future_depth.rs` remain standalone),
+  and `just sweep` / `just sweep-dry` prune stale artifacts via `cargo-sweep`.
+  `AppError` and `ApiError` are `#[must_use]`;
   `AppSession`, `AppApiServer`, and `RedactedPlaintextBase64`
   (`#[serde(transparent)]`) redact secrets/plaintext in `Debug`; `keytog-api`
   and `beta_content_https` centralize `X-Content-Type-Options: nosniff`,
   `X-Frame-Options: DENY`, and `Cache-Control: no-store` headers;
-  `crates/keytog-api/tests/secrecy_and_policy.rs` and
+  `crates/keytog-api/tests/integration/secrecy_and_policy.rs` and
   `crates/keytog-api/tests/future_depth.rs` (`#![recursion_limit = "64"]`)
   enforce canary secrecy, non-test `.unwrap()`/`.expect("/unsafe` bans, and
   async future depth in CI. Focused skills live in

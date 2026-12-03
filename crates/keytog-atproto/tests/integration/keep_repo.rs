@@ -1743,15 +1743,15 @@ async fn offline_local_replica_round_trips_keep_and_town() {
 fn keep_lexicons_declare_the_singleton_and_per_object_keys() {
     let manifest = |name: &str| -> serde_json::Value {
         serde_json::from_str(match name {
-            "keep_head" => include_str!("../../../lexicons/dev/keytog/keep_head.json"),
-            "kenvelope" => include_str!("../../../lexicons/dev/keytog/kenvelope.json"),
+            "keep_head" => include_str!("../../../../lexicons/dev/keytog/keep_head.json"),
+            "kenvelope" => include_str!("../../../../lexicons/dev/keytog/kenvelope.json"),
             "keep_epoch_link" => {
-                include_str!("../../../lexicons/dev/keytog/keep_epoch_link.json")
+                include_str!("../../../../lexicons/dev/keytog/keep_epoch_link.json")
             }
-            "kitem" => include_str!("../../../lexicons/dev/keytog/kitem.json"),
-            "keep_index" => include_str!("../../../lexicons/dev/keytog/keep_index.json"),
+            "kitem" => include_str!("../../../../lexicons/dev/keytog/kitem.json"),
+            "keep_index" => include_str!("../../../../lexicons/dev/keytog/keep_index.json"),
             "keep_signature" => {
-                include_str!("../../../lexicons/dev/keytog/keep_signature.json")
+                include_str!("../../../../lexicons/dev/keytog/keep_signature.json")
             }
             other => panic!("unknown lexicon {other}"),
         })
@@ -1832,8 +1832,8 @@ fn keep_lexicons_declare_the_singleton_and_per_object_keys() {
 fn generated_keep_records_satisfy_the_declared_lexicons() {
     let manifest = |name: &str| -> serde_json::Value {
         serde_json::from_str(match name {
-            "keep_head" => include_str!("../../../lexicons/dev/keytog/keep_head.json"),
-            "kenvelope" => include_str!("../../../lexicons/dev/keytog/kenvelope.json"),
+            "keep_head" => include_str!("../../../../lexicons/dev/keytog/keep_head.json"),
+            "kenvelope" => include_str!("../../../../lexicons/dev/keytog/kenvelope.json"),
             other => panic!("unknown lexicon {other}"),
         })
         .expect("lexicon json")

@@ -1,6 +1,6 @@
 //! Keep envelopes, backward epoch links, and epoch resolution.
 
-mod keep_support;
+use crate::keep_support;
 
 use keep_support::{blob, epoch_copy, genesis, genesis_two, mutate, wrapping};
 use keytog_core::keep::{KeepEpochLink, KeepError, Kenvelope, Kitem, resolve_epoch};

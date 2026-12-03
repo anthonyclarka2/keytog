@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 #[test]
 fn castle_records_match_the_reference_implementation() {
     let file: Value =
-        serde_json::from_str(include_str!("vectors/castle_vectors.json")).expect("vectors");
+        serde_json::from_str(include_str!("../vectors/castle_vectors.json")).expect("vectors");
     let repository = file["repository"].as_str().expect("repository");
     let other_repository = file["otherRepository"].as_str().expect("other repository");
 

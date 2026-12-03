@@ -1172,7 +1172,7 @@ fn sequence_overflow_is_rejected() {
 #[test]
 fn town_vectors_match_the_reference_implementation() {
     let file: Value =
-        serde_json::from_str(include_str!("vectors/town_vectors.json")).expect("vectors");
+        serde_json::from_str(include_str!("../vectors/town_vectors.json")).expect("vectors");
     let repository = file["repository"].as_str().expect("repository");
 
     for record in file["records"].as_array().expect("records") {

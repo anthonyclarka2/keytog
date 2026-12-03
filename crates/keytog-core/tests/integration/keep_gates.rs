@@ -19,7 +19,7 @@
 //! the adapter crate. Row 7 runs end-to-end against a `LocalReplicaAdapter` in
 //! `keytog-atproto/tests/chaos.rs`, because it needs the local replica.
 
-mod keep_support;
+use crate::keep_support;
 
 use keep_support::{REPOSITORY, blob, vault};
 use keytog_core::castle::{

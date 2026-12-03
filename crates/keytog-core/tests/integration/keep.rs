@@ -1,6 +1,6 @@
 //! Keep primitives, head authority, and typestate gates.
 
-mod keep_support;
+use crate::keep_support;
 
 use keep_support::{REPOSITORY, device, epoch_copy, genesis, genesis_two, mutate, signing, vault};
 use keytog_core::attest::AttestError;

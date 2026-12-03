@@ -115,7 +115,7 @@ async fn verify_oauth(request: BetaDeviceEnrollment) -> VerifiedDeviceEnrollment
 #[tokio::test]
 async fn red_team_scenarios_1_through_10_hold() {
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../tests/fixtures/beta-access/expected_denials.json"
+        "../../../../tests/fixtures/beta-access/expected_denials.json"
     ))
     .expect("fixture");
     assert_eq!(fixture["scenarios"].as_array().expect("arr").len(), 10);
