@@ -1,9 +1,8 @@
 //! Known-answer test for the XWing HPKE primitive.
 //!
-//! The vector is `draft-ietf-hpke-pq-03` XWing with HKDF-SHA256 and
-//! ChaCha20Poly1305 in Base mode, as its `note` field states. `hpke 0.15.1`
-//! cites several X-Wing revisions across its docs; CONTEXT.md records the
-//! mismatch before any interop claim.
+//! The vector matches draft-ietf-hpke-pq-05 Appendix A.5, Base mode,
+//! sequence zero. See plans/RESEARCH-xwing-encryption.md for the field
+//! comparison and the independent implementation checks.
 
 use hpke::{
     Deserializable, OpModeR, OpModeS, Serializable, aead::ChaCha20Poly1305, kdf::HkdfSha256,
