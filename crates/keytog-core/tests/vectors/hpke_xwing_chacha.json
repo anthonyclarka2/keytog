@@ -1,5 +1,5 @@
 {
-  "note": "draft-ietf-hpke-pq-03 XWing/HkdfSha256/ChaCha20Poly1305 base-mode vector from rozbb/rust-hpke test-vectors/pq-6433c8f.json",
+  "note": "XWing/HKDF-SHA256/ChaCha20Poly1305 Base mode, draft-ietf-hpke-pq-05 Appendix A.5 sequence 0. Vendored via rozbb/rust-hpke test-vectors/pq-6433c8f.json.",
   "mode": 0,
   "kem_id": 25722,
   "kdf_id": 1,
