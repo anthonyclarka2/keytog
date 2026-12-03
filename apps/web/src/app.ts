@@ -11,6 +11,12 @@ import {
   type AppEvent,
   type DenialReason,
   type ItemDetailView,
+  type PublishAudience,
+  type PublishPreviewView,
+  type RecoveryCeremonyView,
+  type RecoveryUnlockView,
+  type RevocationPreviewView,
+  type RevocationScope,
   type ZoneAccessLevel,
   type ZoneSlug,
   type ZoneView,
@@ -36,6 +42,11 @@ interface AppState {
   selectedZone: ZoneSlug;
   zoneView: ZoneView | null;
   openItem: OpenItemState | null;
+  publishPreview: PublishPreviewView | null;
+  revokePreview: RevocationPreviewView | null;
+  recoveryStatus: RecoveryCeremonyView | null;
+  issuedShares: string[];
+  recoveryUnlock: RecoveryUnlockView | null;
 }
 
 const state: AppState = {
@@ -45,6 +56,11 @@ const state: AppState = {
   selectedZone: "public-town",
   zoneView: null,
   openItem: null,
+  publishPreview: null,
+  revokePreview: null,
+  recoveryStatus: null,
+  issuedShares: [],
+  recoveryUnlock: null,
 };
 
 function requireElement<T extends HTMLElement>(
@@ -88,10 +104,67 @@ const dom = {
   itemReadersLabel: requireElement("item-readers-label", HTMLElement),
   itemReaders: requireElement("item-readers", HTMLElement),
   itemPlaintext: requireElement("item-plaintext", HTMLPreElement),
+  publishError: requireElement("publish-error", HTMLDivElement),
+  publishSuccess: requireElement("publish-success", HTMLDivElement),
+  publishZone: requireElement("publish-zone", HTMLSelectElement),
+  publishRecipients: requireElement("publish-recipients", HTMLInputElement),
+  publishPlaintext: requireElement("publish-plaintext", HTMLTextAreaElement),
+  publishPreviewBtn: requireElement("publish-preview-btn", HTMLButtonElement),
+  publishPreviewPanel: requireElement("publish-preview-panel", HTMLDivElement),
+  publishPreviewAudience: requireElement("publish-preview-audience", HTMLElement),
+  publishPreviewStorage: requireElement("publish-preview-storage", HTMLElement),
+  publishPreviewRecipients: requireElement("publish-preview-recipients", HTMLElement),
+  publishPreviewWarnings: requireElement("publish-preview-warnings", HTMLUListElement),
+  publishAck: requireElement("publish-ack", HTMLInputElement),
+  publishConfirmBtn: requireElement("publish-confirm-btn", HTMLButtonElement),
+  revokeError: requireElement("revoke-error", HTMLDivElement),
+  revokeSuccess: requireElement("revoke-success", HTMLDivElement),
+  revokeTarget: requireElement("revoke-target", HTMLSelectElement),
+  revokeScope: requireElement("revoke-scope", HTMLSelectElement),
+  revokePreviewBtn: requireElement("revoke-preview-btn", HTMLButtonElement),
+  revokePreviewPanel: requireElement("revoke-preview-panel", HTMLDivElement),
+  revokePreviewHeadline: requireElement("revoke-preview-headline", HTMLElement),
+  revokePreviewZones: requireElement("revoke-preview-zones", HTMLDivElement),
+  revokePreviewConsequences: requireElement("revoke-preview-consequences", HTMLUListElement),
+  revokeAck: requireElement("revoke-ack", HTMLInputElement),
+  revokeConfirmBtn: requireElement("revoke-confirm-btn", HTMLButtonElement),
+  recoveryError: requireElement("recovery-error", HTMLDivElement),
+  recoverySuccess: requireElement("recovery-success", HTMLDivElement),
+  recoveryStatusSummary: requireElement("recovery-status-summary", HTMLDivElement),
+  recoveryWarnings: requireElement("recovery-warnings", HTMLUListElement),
+  recoveryIssueBtn: requireElement("recovery-issue-btn", HTMLButtonElement),
+  recoveryActivateBtn: requireElement("recovery-activate-btn", HTMLButtonElement),
+  recoveryCancelBtn: requireElement("recovery-cancel-btn", HTMLButtonElement),
+  recoveryIssuedBox: requireElement("recovery-issued-box", HTMLDivElement),
+  recoveryClearSharesBtn: requireElement("recovery-clear-shares-btn", HTMLButtonElement),
+  recoveryIssuedList: requireElement("recovery-issued-list", HTMLOListElement),
+  recoveryConfirmInput: requireElement("recovery-confirm-input", HTMLInputElement),
+  recoveryConfirmBtn: requireElement("recovery-confirm-btn", HTMLButtonElement),
+  drillShare1: requireElement("drill-share-1", HTMLInputElement),
+  drillShare2: requireElement("drill-share-2", HTMLInputElement),
+  drillShare3: requireElement("drill-share-3", HTMLInputElement),
+  recoveryFillDrillBtn: requireElement("recovery-fill-drill-btn", HTMLButtonElement),
+  recoveryDrillBtn: requireElement("recovery-drill-btn", HTMLButtonElement),
+  unlockShare1: requireElement("unlock-share-1", HTMLInputElement),
+  unlockShare2: requireElement("unlock-share-2", HTMLInputElement),
+  unlockShare3: requireElement("unlock-share-3", HTMLInputElement),
+  recoveryUnlockBtn: requireElement("recovery-unlock-btn", HTMLButtonElement),
+  recoveryUnlockResult: requireElement("recovery-unlock-result", HTMLDivElement),
+  recoveryUnlockedIdentity: requireElement("recovery-unlocked-identity", HTMLElement),
+  recoveryUnlockedVault: requireElement("recovery-unlocked-vault", HTMLElement),
+  recoveryUnlockedRevision: requireElement("recovery-unlocked-revision", HTMLElement),
+  recoveryUnlockedWarning: requireElement("recovery-unlocked-warning", HTMLDivElement),
 };
 
 function formatDenial(reason: DenialReason): string {
   return `${reason}: ${DENIAL_EXPLANATIONS[reason]}`;
+}
+
+function formatError(err: unknown, fallback: string): string {
+  if (err instanceof ApiDenialError) {
+    return formatDenial(err.denial);
+  }
+  return err instanceof Error ? err.message : fallback;
 }
 
 function showAlert(el: HTMLElement, message: string | null): void {
@@ -296,6 +369,178 @@ function renderZone(): void {
   }
 }
 
+function renderRevokeTargets(): void {
+  const matrix = state.matrix;
+  if (!matrix) {
+    return;
+  }
+  const previous = dom.revokeTarget.value;
+  dom.revokeTarget.innerHTML = "";
+  for (const row of matrix.rows) {
+    const opt = document.createElement("option");
+    opt.value = row.account;
+    opt.textContent = row.isPrincipal ? `${row.account} (principal)` : row.account;
+    dom.revokeTarget.appendChild(opt);
+  }
+  if (matrix.rows.some((row) => row.account === previous)) {
+    dom.revokeTarget.value = previous;
+  } else {
+    const nonPrincipal = matrix.rows.find((row) => !row.isPrincipal);
+    if (nonPrincipal) {
+      dom.revokeTarget.value = nonPrincipal.account;
+    }
+  }
+}
+
+function renderPublishPreview(): void {
+  const preview = state.publishPreview;
+  if (!preview) {
+    dom.publishPreviewPanel.hidden = true;
+    dom.publishAck.checked = false;
+    dom.publishConfirmBtn.disabled = true;
+    return;
+  }
+  dom.publishPreviewAudience.textContent = preview.audienceLabel;
+  dom.publishPreviewStorage.textContent = formatStorageLocation(preview.storageLocation);
+  dom.publishPreviewRecipients.textContent =
+    preview.recipients !== null ? preview.recipients.join(", ") : "Anonymous / public";
+  dom.publishPreviewWarnings.innerHTML = "";
+  for (const warning of preview.warnings) {
+    const li = document.createElement("li");
+    li.textContent = warning;
+    dom.publishPreviewWarnings.appendChild(li);
+  }
+  dom.publishAck.checked = false;
+  dom.publishConfirmBtn.disabled = true;
+  dom.publishPreviewPanel.hidden = false;
+}
+
+function renderRevokePreview(): void {
+  const preview = state.revokePreview;
+  if (!preview) {
+    dom.revokePreviewPanel.hidden = true;
+    dom.revokeAck.checked = false;
+    dom.revokeConfirmBtn.disabled = true;
+    return;
+  }
+  dom.revokePreviewHeadline.textContent = preview.headline;
+  dom.revokePreviewZones.textContent = `Target: ${preview.targetAccount} · Affected zones: ${
+    preview.affectedZones.length > 0 ? preview.affectedZones.join(", ") : "none"
+  }`;
+  dom.revokePreviewConsequences.innerHTML = "";
+  for (const item of preview.consequences) {
+    const li = document.createElement("li");
+    li.textContent = item;
+    dom.revokePreviewConsequences.appendChild(li);
+  }
+  dom.revokeAck.checked = false;
+  dom.revokeConfirmBtn.disabled = true;
+  dom.revokePreviewPanel.hidden = false;
+}
+
+function clearIssuedShares(): void {
+  state.issuedShares = [];
+  dom.recoveryIssuedList.innerHTML = "";
+  dom.recoveryIssuedBox.hidden = true;
+  dom.recoveryFillDrillBtn.disabled = true;
+}
+
+function renderIssuedShares(): void {
+  dom.recoveryIssuedList.innerHTML = "";
+  if (state.issuedShares.length === 0) {
+    dom.recoveryIssuedBox.hidden = true;
+    dom.recoveryFillDrillBtn.disabled = true;
+    return;
+  }
+  for (const share of state.issuedShares) {
+    const li = document.createElement("li");
+    li.textContent = share;
+    dom.recoveryIssuedList.appendChild(li);
+  }
+  dom.recoveryIssuedBox.hidden = false;
+  dom.recoveryFillDrillBtn.disabled = state.issuedShares.length < 3;
+}
+
+function renderRecoveryStatus(): void {
+  const status = state.recoveryStatus;
+  dom.recoveryStatusSummary.innerHTML = "";
+  dom.recoveryWarnings.innerHTML = "";
+  if (!status) {
+    const div = document.createElement("div");
+    div.textContent = "Recovery ceremony status unavailable.";
+    dom.recoveryStatusSummary.appendChild(div);
+    return;
+  }
+  const lines = [
+    `Active generation: ${status.activeGeneration !== null ? String(status.activeGeneration) : "none"}`,
+    `Pending generation: ${status.pendingGeneration !== null ? String(status.pendingGeneration) : "none"}`,
+    `Confirmations: confirmed ${String(status.confirmedShareIds.length)} / ${String(status.requiredConfirmations)}`,
+    `3-of-5 drill passed: ${status.drilled ? "yes" : "no"}`,
+    `Can activate: ${status.canActivate ? "yes" : "no"}`,
+    `Principal ceremony authority: ${status.canAdminister ? "yes" : "no"}`,
+  ];
+  for (const line of lines) {
+    const div = document.createElement("div");
+    div.textContent = line;
+    dom.recoveryStatusSummary.appendChild(div);
+  }
+  for (const warning of status.distributionWarnings) {
+    const li = document.createElement("li");
+    li.textContent = warning;
+    dom.recoveryWarnings.appendChild(li);
+  }
+}
+
+function renderRecoveryUnlock(): void {
+  const unlock = state.recoveryUnlock;
+  if (!unlock) {
+    dom.recoveryUnlockResult.hidden = true;
+    return;
+  }
+  dom.recoveryUnlockedIdentity.textContent = unlock.recoveredIdentity;
+  dom.recoveryUnlockedVault.textContent = unlock.vaultId;
+  dom.recoveryUnlockedRevision.textContent = String(unlock.revision);
+  dom.recoveryUnlockedWarning.textContent = unlock.warning;
+  dom.recoveryUnlockResult.hidden = false;
+}
+
+function buildPublishAudience(): PublishAudience {
+  const zone = dom.publishZone.value;
+  switch (zone) {
+    case "public-town":
+      return { kind: "publicTown" };
+    case "restricted-town":
+      return { kind: "restrictedTown" };
+    case "keep":
+      return { kind: "keep" };
+    case "castle": {
+      const accounts = dom.publishRecipients.value
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      if (accounts.length > 0) {
+        return { kind: "castleAccounts", accounts };
+      }
+      return { kind: "castle" };
+    }
+    default:
+      return { kind: "publicTown" };
+  }
+}
+
+async function refreshRecoveryStatus(): Promise<void> {
+  const client = state.client;
+  if (!client) {
+    return;
+  }
+  try {
+    state.recoveryStatus = await client.getRecoveryStatus();
+  } catch {
+    state.recoveryStatus = null;
+  }
+  renderRecoveryStatus();
+}
+
 async function refreshAll(): Promise<void> {
   const client = state.client;
   if (!client) {
@@ -309,7 +554,9 @@ async function refreshAll(): Promise<void> {
     state.matrix = matrix;
     state.zoneView = zoneView;
     renderMatrix();
+    renderRevokeTargets();
     renderZone();
+    await refreshRecoveryStatus();
   } catch (err: unknown) {
     if (err instanceof ApiDenialError) {
       if (err.denial === "authorityUnreachable") {
@@ -330,6 +577,11 @@ async function handleSelectAccount(account: string): Promise<void> {
   }
   wipeOpenItem("Account switched — open plaintext wiped.");
   showAlert(dom.itemDenial, null);
+  state.publishPreview = null;
+  state.revokePreview = null;
+  renderPublishPreview();
+  renderRevokePreview();
+  clearIssuedShares();
   try {
     await client.selectAccount(account);
     await refreshAll();
@@ -350,6 +602,11 @@ async function handleClearSession(): Promise<void> {
   }
   wipeOpenItem("Session cleared — open plaintext wiped.");
   showAlert(dom.itemDenial, null);
+  state.publishPreview = null;
+  state.revokePreview = null;
+  renderPublishPreview();
+  renderRevokePreview();
+  clearIssuedShares();
   try {
     await client.clearSession();
     await refreshAll();
@@ -453,8 +710,233 @@ async function connectWithBootstrap(bootstrap: ApiBootstrap): Promise<void> {
   dom.clearSessionBtn.hidden = false;
 
   renderMatrix();
+  renderRevokeTargets();
   renderZone();
   renderOpenItem();
+  await refreshRecoveryStatus();
+}
+
+async function handlePublishPreview(): Promise<void> {
+  const client = state.client;
+  if (!client) {
+    return;
+  }
+  showAlert(dom.publishError, null);
+  showAlert(dom.publishSuccess, null);
+  try {
+    state.publishPreview = await client.previewPublish(buildPublishAudience());
+    renderPublishPreview();
+  } catch (err: unknown) {
+    state.publishPreview = null;
+    renderPublishPreview();
+    showAlert(dom.publishError, formatError(err, "Failed to preview publish audience."));
+  }
+}
+
+async function handlePublishConfirm(): Promise<void> {
+  const client = state.client;
+  if (!client) {
+    return;
+  }
+  showAlert(dom.publishError, null);
+  showAlert(dom.publishSuccess, null);
+  try {
+    const result = await client.publishItem(
+      buildPublishAudience(),
+      dom.publishPlaintext.value,
+      dom.publishAck.checked,
+    );
+    dom.publishPlaintext.value = "";
+    dom.publishRecipients.value = "";
+    state.publishPreview = null;
+    renderPublishPreview();
+    showAlert(
+      dom.publishSuccess,
+      `Published ${result.objectId} (${result.audienceLabel}) at rev ${String(result.revision)}.`,
+    );
+    const zone = dom.publishZone.value;
+    if (
+      zone === "public-town" ||
+      zone === "restricted-town" ||
+      zone === "castle" ||
+      zone === "keep"
+    ) {
+      state.selectedZone = zone;
+    }
+    await refreshAll();
+  } catch (err: unknown) {
+    showAlert(dom.publishError, formatError(err, "Failed to publish item."));
+  }
+}
+
+async function handleRevokePreview(): Promise<void> {
+  const client = state.client;
+  if (!client) {
+    return;
+  }
+  showAlert(dom.revokeError, null);
+  showAlert(dom.revokeSuccess, null);
+  const target = dom.revokeTarget.value.trim();
+  const scope: RevocationScope =
+    dom.revokeScope.value === "castleOnly" ? "castleOnly" : "account";
+  try {
+    state.revokePreview = await client.previewRevocation(target, scope);
+    renderRevokePreview();
+  } catch (err: unknown) {
+    state.revokePreview = null;
+    renderRevokePreview();
+    showAlert(dom.revokeError, formatError(err, "Failed to preview revocation consequences."));
+  }
+}
+
+async function handleRevokeConfirm(): Promise<void> {
+  const client = state.client;
+  if (!client) {
+    return;
+  }
+  showAlert(dom.revokeError, null);
+  showAlert(dom.revokeSuccess, null);
+  const target = dom.revokeTarget.value.trim();
+  const scope: RevocationScope =
+    dom.revokeScope.value === "castleOnly" ? "castleOnly" : "account";
+  try {
+    const result = await client.revokeAccess(target, scope, dom.revokeAck.checked);
+    state.revokePreview = null;
+    renderRevokePreview();
+    showAlert(
+      dom.revokeSuccess,
+      `Revoked ${result.targetAccount} (${result.scope}) at rev ${String(result.revision)}.`,
+    );
+    await refreshAll();
+  } catch (err: unknown) {
+    state.revokePreview = null;
+    renderRevokePreview();
+    showAlert(dom.revokeError, formatError(err, "Failed to revoke access."));
+  }
+}
+
+async function handleIssueRecovery(): Promise<void> {
+  const client = state.client;
+  if (!client) {
+    return;
+  }
+  showAlert(dom.recoveryError, null);
+  showAlert(dom.recoverySuccess, null);
+  try {
+    const issued = await client.issueRecovery();
+    state.issuedShares = issued.shares;
+    state.recoveryStatus = issued.status;
+    renderIssuedShares();
+    renderRecoveryStatus();
+    showAlert(
+      dom.recoverySuccess,
+      `Issued 5 shares for pending generation ${String(issued.generation)} (rev ${String(issued.revision)}).`,
+    );
+  } catch (err: unknown) {
+    showAlert(dom.recoveryError, formatError(err, "Failed to issue replacement shares."));
+  }
+}
+
+async function handleConfirmShare(): Promise<void> {
+  const client = state.client;
+  if (!client) {
+    return;
+  }
+  showAlert(dom.recoveryError, null);
+  showAlert(dom.recoverySuccess, null);
+  try {
+    const status = await client.confirmRecoveryShare(dom.recoveryConfirmInput.value.trim());
+    dom.recoveryConfirmInput.value = "";
+    state.recoveryStatus = status;
+    renderRecoveryStatus();
+  } catch (err: unknown) {
+    showAlert(dom.recoveryError, formatError(err, "Failed to confirm share."));
+  }
+}
+
+async function handleDrillRecovery(): Promise<void> {
+  const client = state.client;
+  if (!client) {
+    return;
+  }
+  showAlert(dom.recoveryError, null);
+  showAlert(dom.recoverySuccess, null);
+  const shares = [
+    dom.drillShare1.value.trim(),
+    dom.drillShare2.value.trim(),
+    dom.drillShare3.value.trim(),
+  ].filter((s) => s.length > 0);
+  try {
+    const status = await client.drillRecovery(shares);
+    state.recoveryStatus = status;
+    renderRecoveryStatus();
+    showAlert(dom.recoverySuccess, "3-of-5 recovery drill passed.");
+  } catch (err: unknown) {
+    showAlert(dom.recoveryError, formatError(err, "3-of-5 drill failed."));
+  }
+}
+
+async function handleActivateRecovery(): Promise<void> {
+  const client = state.client;
+  if (!client) {
+    return;
+  }
+  showAlert(dom.recoveryError, null);
+  showAlert(dom.recoverySuccess, null);
+  try {
+    const status = await client.activateRecovery();
+    state.recoveryStatus = status;
+    clearIssuedShares();
+    renderRecoveryStatus();
+    showAlert(
+      dom.recoverySuccess,
+      `Activated recovery generation ${
+        status.activeGeneration !== null ? String(status.activeGeneration) : "unknown"
+      }.`,
+    );
+  } catch (err: unknown) {
+    showAlert(dom.recoveryError, formatError(err, "Failed to activate replacement set."));
+  }
+}
+
+async function handleCancelRecovery(): Promise<void> {
+  const client = state.client;
+  if (!client) {
+    return;
+  }
+  showAlert(dom.recoveryError, null);
+  showAlert(dom.recoverySuccess, null);
+  try {
+    const status = await client.cancelRecovery();
+    state.recoveryStatus = status;
+    clearIssuedShares();
+    renderRecoveryStatus();
+    showAlert(dom.recoverySuccess, "Cancelled pending replacement generation.");
+  } catch (err: unknown) {
+    showAlert(dom.recoveryError, formatError(err, "Failed to cancel pending generation."));
+  }
+}
+
+async function handleUnlockQuorum(): Promise<void> {
+  const client = state.client;
+  if (!client) {
+    return;
+  }
+  showAlert(dom.recoveryError, null);
+  showAlert(dom.recoverySuccess, null);
+  const shares = [
+    dom.unlockShare1.value.trim(),
+    dom.unlockShare2.value.trim(),
+    dom.unlockShare3.value.trim(),
+  ].filter((s) => s.length > 0);
+  try {
+    state.recoveryUnlock = await client.recoverQuorum(shares);
+    renderRecoveryUnlock();
+  } catch (err: unknown) {
+    state.recoveryUnlock = null;
+    renderRecoveryUnlock();
+    showAlert(dom.recoveryError, formatError(err, "Failed to unlock recovery quorum."));
+  }
 }
 
 function bindEvents(): void {
@@ -503,6 +985,89 @@ function bindEvents(): void {
       return;
     }
     void handleOpenItem(itemId, state.selectedZone === "public-town");
+  });
+
+  dom.publishZone.addEventListener("change", () => {
+    state.publishPreview = null;
+    renderPublishPreview();
+  });
+
+  dom.publishRecipients.addEventListener("input", () => {
+    state.publishPreview = null;
+    renderPublishPreview();
+  });
+
+  dom.publishAck.addEventListener("change", () => {
+    dom.publishConfirmBtn.disabled = !dom.publishAck.checked;
+  });
+
+  dom.publishPreviewBtn.addEventListener("click", () => {
+    void handlePublishPreview();
+  });
+
+  dom.publishConfirmBtn.addEventListener("click", () => {
+    void handlePublishConfirm();
+  });
+
+  dom.revokeTarget.addEventListener("change", () => {
+    state.revokePreview = null;
+    renderRevokePreview();
+  });
+
+  dom.revokeScope.addEventListener("change", () => {
+    state.revokePreview = null;
+    renderRevokePreview();
+  });
+
+  dom.revokeAck.addEventListener("change", () => {
+    dom.revokeConfirmBtn.disabled = !dom.revokeAck.checked;
+  });
+
+  dom.revokePreviewBtn.addEventListener("click", () => {
+    void handleRevokePreview();
+  });
+
+  dom.revokeConfirmBtn.addEventListener("click", () => {
+    void handleRevokeConfirm();
+  });
+
+  dom.recoveryIssueBtn.addEventListener("click", () => {
+    void handleIssueRecovery();
+  });
+
+  dom.recoveryClearSharesBtn.addEventListener("click", () => {
+    clearIssuedShares();
+  });
+
+  dom.recoveryConfirmBtn.addEventListener("click", () => {
+    void handleConfirmShare();
+  });
+
+  dom.recoveryFillDrillBtn.addEventListener("click", () => {
+    const s0 = state.issuedShares[0];
+    const s1 = state.issuedShares[1];
+    const s2 = state.issuedShares[2];
+    if (s0 !== undefined && s1 !== undefined && s2 !== undefined) {
+      dom.drillShare1.value = s0;
+      dom.drillShare2.value = s1;
+      dom.drillShare3.value = s2;
+    }
+  });
+
+  dom.recoveryDrillBtn.addEventListener("click", () => {
+    void handleDrillRecovery();
+  });
+
+  dom.recoveryActivateBtn.addEventListener("click", () => {
+    void handleActivateRecovery();
+  });
+
+  dom.recoveryCancelBtn.addEventListener("click", () => {
+    void handleCancelRecovery();
+  });
+
+  dom.recoveryUnlockBtn.addEventListener("click", () => {
+    void handleUnlockQuorum();
   });
 }
 

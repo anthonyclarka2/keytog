@@ -105,6 +105,76 @@ export interface ApiBootstrap {
   bearerToken: string;
 }
 
+export type PublishAudience =
+  | { kind: "publicTown" }
+  | { kind: "restrictedTown" }
+  | { kind: "castle" }
+  | { kind: "castleAccounts"; accounts: string[] }
+  | { kind: "keep" };
+
+export interface PublishPreviewView {
+  vaultId: string;
+  repositoryDid: string;
+  zone: string;
+  audienceLabel: string;
+  storageLocation: StorageLocationView;
+  recipients: string[] | null;
+  isPublicPlaintext: boolean;
+  warnings: string[];
+}
+
+export interface PublishResultView {
+  objectId: string;
+  zone: string;
+  revision: number;
+  audienceLabel: string;
+}
+
+export type RevocationScope = "account" | "castleOnly";
+
+export interface RevocationPreviewView {
+  targetAccount: string;
+  scope: RevocationScope;
+  headline: string;
+  consequences: string[];
+  affectedZones: string[];
+  fencedDuringCutover: boolean;
+  revokesHistoricalCopies: boolean;
+}
+
+export interface RevokeResultView {
+  targetAccount: string;
+  scope: RevocationScope;
+  revision: number;
+}
+
+export interface RecoveryCeremonyView {
+  vaultId: string;
+  activeGeneration: number | null;
+  pendingGeneration: number | null;
+  confirmedShareIds: number[];
+  requiredConfirmations: number;
+  drilled: boolean;
+  canActivate: boolean;
+  canAdminister: boolean;
+  distributionWarnings: string[];
+}
+
+export interface IssuedRecoveryView {
+  generation: number;
+  revision: number;
+  shares: string[];
+  distributionWarnings: string[];
+  status: RecoveryCeremonyView;
+}
+
+export interface RecoveryUnlockView {
+  vaultId: string;
+  revision: number;
+  recoveredIdentity: string;
+  warning: string;
+}
+
 export function isDenialReason(value: unknown): value is DenialReason {
   return typeof value === "string" && value in DENIAL_EXPLANATIONS;
 }
