@@ -12,28 +12,50 @@ authenticated containers.
 
 ## Status
 
-Phases 0 through 4 are complete. The Phase 5 implementation has landed with
-live-profile drills still open. Phase 6 is implemented as of 2026-11-26: the
-adversarial harness, fuzz-corpus replay, S3 R-2 replica, `pk_recovery` re-split,
-Space compatibility default, task-based usability suite, and release gate have
-landed. The workspace suite is 927 passed plus 3 ignored live-profile tests.
-Residual live-profile and follow-up gaps are tracked in issues #101–#107 and
-recorded in `plans/archive/ROADMAP.md`.
+Alpha Phases 0 through 6 are complete and archived
+([`plans/archive/ROADMAP.md`](plans/archive/ROADMAP.md),
+[`plans/archive/README.md`](plans/archive/README.md)). Beta development is
+organized across three phase plans in [`plans/ROADMAP.md`](plans/ROADMAP.md):
 
-The CLI reads and writes a local replica for Town, Castle, and Keep. The PDS and
-Space adapters exist in `keytog-atproto`, but the zone commands do not upload to
-them yet. Principal decisions D1–D10 were confirmed on 2026-11-03 and are
-recorded in `CONTEXT.md`. Pre-alpha: wire formats, record schemas, and command
-names may change.
+- **Beta encryption and permissions**
+  ([`plans/PHASE-BETA-ENCRYPTION.md`](plans/PHASE-BETA-ENCRYPTION.md)): landed
+  on `dev` — owner-operated authority (`AccessStore` / `beta serve`),
+  identity-only OAuth device enrollment, per-request P-256 signed HTTPS content
+  transport, fenced revocation and rekeying, account-free 3-of-5 recovery with
+  5-confirmation replacement, alpha-vault detection and current-reference /
+  `--new-vault` restore, shared application boundary (`crates/keytog-app`),
+  loopback HTTP/JSON and metadata-only SSE TCP API (`crates/keytog-api`),
+  `keytog beta` CLI commands, and the 10-case access red-team suite
+  ([`plans/ACCESS-RED-TEAM.md`](plans/ACCESS-RED-TEAM.md)).
+- **Beta live testing**
+  ([`plans/PHASE-BETA-TESTING.md`](plans/PHASE-BETA-TESTING.md)): Spaces Public
+  Beta (`at:space/` URIs, runtime `#atproto_kem` and `/xrpc/_health`
+  `spacesMigration` capability checks for `@atproto/pds@0.6.1`, live STAR
+  verification), the unified beta live PDS matrix on `sulaco` (all 10 red-team
+  cases, source-loss PDS restore, and zero-plaintext canary scan), and the live
+  S3 probe against RustFS have passed. Cocoon compatibility (`#182`) passes
+  private DNS lexicon delegation and Space OAuth scopes while
+  `SpacePdsAdapter` STAR waits on Cocoon `at:space/` URI and health-endpoint
+  support.
+- **Beta user interfaces**
+  ([`plans/PHASE-BETA-UI.md`](plans/PHASE-BETA-UI.md), `#184`): planned next
+  (terminal UI, minimal TypeScript web UI, and thin Tauri v2 desktop wrapper).
+
+Default workspace tests run completely offline; live PDS, Spaces, and S3
+probes remain `#[ignore]` integration tests or scripts under `scripts/lab/`.
+Principal decisions D1–D10 are recorded in `CONTEXT.md`. Pre-alpha: wire
+formats, record schemas, and command names may change.
 
 ## Production readiness
 
 `keytog` is not production-ready. It is pre-alpha and unaudited. Do not use it
 to protect real secrets, production accounts, or other people's data.
 
-The release gate is `.github/workflows/release.yml` on `v*` tags. It blocks the
-release while the CLI still compiles the `dev.keytog` placeholder namespace and
-runs the format, lint, test, check, rustdoc, `cargo deny`, MSRV 1.90, and
+The release gate is `.github/workflows/release.yml.disabled` on `v*` tags
+(GitHub Actions workflows are currently disabled in
+`.github/workflows/*.disabled`, while the same gates run locally). It blocks
+the release while the CLI still compiles the `dev.keytog` placeholder namespace
+and runs the format, lint, test, check, rustdoc, `cargo deny`, MSRV 1.90, and
 release-build gates. It uses no secrets and does not publish artifacts.
 `--production` refuses placeholder writes. A vault must be initialized with
 `--allow-placeholder-namespace` before it can write `dev.keytog.*` records, and
@@ -59,8 +81,9 @@ Read the detail before making any deployment decision:
 - No legacy Keybase server, and no custom `keytog-server`.
 - Saltpack v2 file compatibility is deferred, not part of the MVP.
 - The PDS is an untrusted ciphertext and record store, never a key holder.
-- Castle and Keep support both public-repo and ATProto Spaces adapters behind
-  the `StorageAdapter` seam.
+- Castle and Keep support public-repo, ATProto Spaces, and `S3ReplicaAdapter`
+  backends behind the `StorageAdapter` seam; PDSes, Spaces, and S3 act strictly
+  as untrusted ciphertext replicas.
 
 ## Security: remove the PDS from `did:plc` rotation keys (D6)
 
@@ -93,36 +116,36 @@ reporting process.
 
 ## Layout
 
-- `crates/keytog-core` — pure cryptographic and gate module. No I/O, network,
-  or terminal.
-- `crates/keytog-atproto` — `StorageAdapter` implementations and ATProto record
-  handling.
-- `crates/keytog-cli` — argument parsing, input/output, and exit codes.
+- `crates/keytog-core` — pure cryptographic, policy, and gate module. No I/O,
+  network, or terminal.
+- `crates/keytog-atproto` — `StorageAdapter` implementations (local, Public PDS,
+  Space PDS, S3), ATProto record handling, OAuth enrollment, and HTTPS
+  authority transport.
+- `crates/keytog-app` — shared application boundary, view models, anti-oracle
+  denial mapping, and single-active-session manager.
+- `crates/keytog-api` — loopback HTTP/JSON and metadata-only SSE TCP boundary
+  over `keytog-app`.
+- `crates/keytog-cli` — command-line interface, input/output, and exit codes.
 
 ## Verification
 
-CI (`.github/workflows/ci.yml`) runs these on each push to `main` and each pull
-request. Every cargo command uses `--locked`.
+GitHub Actions workflows (`.github/workflows/ci.yml.disabled` and
+`.github/workflows/advisories.yml.disabled`) are currently disabled, so run the
+gates locally. Every cargo command uses `--locked`.
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo check --workspace --all-targets --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo deny check
 cargo +1.90.0 check --workspace --all-targets --locked   # MSRV
 ```
 
-`just check` runs the same gates locally, and `just deny` runs the dependency
-policy. `.github/workflows/advisories.yml` rechecks advisories daily.
-
-## Open items
-
-- **Upstream defects: submitted.** Four open defects in `@atproto/lex-json`
-  and `hpke`, plus a comment on `vsss-rs` #26, were filed on 2026-11-06; links
-  and archived bodies are in `plans/upstream-reports/`. None is fixed yet.
-  `atproto-attestation`'s raw-JSON hashing bug is fixed in the unreleased
-  0.15.0-rc.7 line.
+`just check` runs format, clippy, tests, and rustdoc locally; `just deny` runs
+the dependency policy; `just msrv` runs the 1.90.0 check; and `just hygiene`
+runs `cargo machete` and `typos`.
 
 ## Documentation
 
@@ -143,17 +166,22 @@ policy. `.github/workflows/advisories.yml` rechecks advisories daily.
 - `plans/archive/RESEARCH-atproto-keybase.md` — adversarial review, corrected
   architecture, and evidence.
 - [Roadmaps](plans/ROADMAP.md) — alpha archive and beta planning.
+- `plans/STATE-MACHINES.md` — living `SM-*` registry of stateful transitions and
+  commit points.
+- `plans/ACCESS-RED-TEAM.md` — 10-case beta access and revocation acceptance
+  suite.
+- `plans/ATPROTO-TEST-LAB.md` and `plans/COCOON-TEST-LAB.md` — isolated live
+  PDS, Spaces, and Cocoon lab runbooks.
 - `plans/USER-MISTAKES.md` — user mistake register and UX guardrails for the
   CLI, recovery, backup, and destructive flows.
-- `plans/UPSTREAM-ISSUES.md` — dependency defects and their filing status.
-- `plans/upstream-reports/` — filed upstream reports, links, and archived bodies.
 - `plans/archive/PHASE-0.md` through `plans/archive/PHASE-5.md` — phase plans;
   `plans/archive/PHASE-6.md` and `plans/archive/PHASE-6-SPLIT.md` — Phase 6 implementation,
   deviations, and the six-branch execution record.
 - `plans/archive/PHASE-2-SPLIT.md` — the Phase 2 two-track split and cross-track
   contracts.
-- `crates/keytog-atproto/tests/live_pds.rs` — ignored live-PDS smoke test; it
-  needs a dedicated account and reads the app password from a protected file.
+- `crates/keytog-atproto/tests/live_*.rs` and
+  `crates/keytog-app/tests/live_beta_lab.rs` — ignored live PDS, Spaces, S3,
+  and beta-matrix tests.
 - `plans/archive/SPEC-atproto-town-castle-keep-v0.1.md` — original input specification,
   with errata.
 - `SECURITY.md` — threat model, known limitations, and private reporting path.
