@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use clap::{Args, Subcommand};
 use keytog_api::{AppApiConfig, AppApiServer};
+use keytog_app::commands::{PublishAudience, RevocationScope};
 use keytog_app::{AppError, AppSession, DenialReason, DeviceKeyProvider, StorageLocationView};
 use keytog_atproto::CaTrust;
 use keytog_atproto::beta_access_store::{AccessStore, AccessStoreError, PolicyChange};
@@ -61,6 +62,10 @@ pub enum BetaCommand {
     Zone(ZoneInspectArgs),
     /// Inspect one item's audience, authorized readers, and denial reason via `keytog-app`.
     Item(ItemInspectArgs),
+    /// Preview publish audience, storage location, and warnings via `keytog-app`.
+    PreviewPublish(PreviewPublishArgs),
+    /// Preview D3 revocation consequences via `keytog-app`.
+    PreviewRevoke(PreviewRevokeArgs),
     /// Serve the loopback `keytog-api` HTTP/JSON and SSE TCP boundary.
     AppServe(AppServeArgs),
 }
@@ -135,6 +140,59 @@ pub struct ItemInspectArgs {
     /// Item object ID (32-char hex) or Public Town CID.
     #[arg(long)]
     item: String,
+    /// Selected account DID on this shared device.
+    #[arg(long)]
+    account: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct PreviewPublishArgs {
+    /// Existing authority directory (omit to model unreachable authority).
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+    /// Protected ciphertext replica directory.
+    #[arg(long)]
+    replica_dir: PathBuf,
+    /// Optional public Town replica directory.
+    #[arg(long)]
+    public_town_dir: Option<PathBuf>,
+    /// Owner/repository DID.
+    #[arg(long)]
+    owner: String,
+    /// Vault identifier.
+    #[arg(long)]
+    vault_id: String,
+    /// Target zone (`public-town`, `restricted-town`, `castle`, or `keep`).
+    #[arg(long)]
+    zone: String,
+    /// Optional narrow Castle recipient account DIDs.
+    #[arg(long)]
+    recipient: Vec<String>,
+    /// Selected account DID on this shared device.
+    #[arg(long)]
+    account: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct PreviewRevokeArgs {
+    /// Existing authority directory (omit to model unreachable authority).
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+    /// Protected ciphertext replica directory.
+    #[arg(long)]
+    replica_dir: PathBuf,
+    /// Owner/repository DID.
+    #[arg(long)]
+    owner: String,
+    /// Vault identifier.
+    #[arg(long)]
+    vault_id: String,
+    /// Target account DID to revoke.
+    #[arg(long)]
+    to: String,
+    /// Revoke Castle access only while keeping Town admission.
+    #[arg(long)]
+    castle_only: bool,
     /// Selected account DID on this shared device.
     #[arg(long)]
     account: Option<String>,
@@ -288,6 +346,8 @@ pub async fn run(
         BetaCommand::Matrix(args) => matrix(args, signer).await,
         BetaCommand::Zone(args) => zone_inspect(args, signer).await,
         BetaCommand::Item(args) => item_inspect(args, signer).await,
+        BetaCommand::PreviewPublish(args) => preview_publish(args, signer).await,
+        BetaCommand::PreviewRevoke(args) => preview_revoke(args, signer).await,
         BetaCommand::AppServe(args) => app_serve(args, signer).await,
     }
 }
@@ -414,6 +474,62 @@ async fn item_inspect(args: &ItemInspectArgs, signer: Option<&Path>) -> Result<(
     print_json(&detail)
 }
 
+async fn preview_publish(args: &PreviewPublishArgs, signer: Option<&Path>) -> Result<(), CliError> {
+    let audience = match args.zone.as_str() {
+        "public-town" if args.recipient.is_empty() => PublishAudience::PublicTown,
+        "restricted-town" if args.recipient.is_empty() => PublishAudience::RestrictedTown,
+        "castle" if args.recipient.is_empty() => PublishAudience::Castle,
+        "castle" => PublishAudience::CastleAccounts {
+            accounts: args.recipient.clone(),
+        },
+        "keep" if args.recipient.is_empty() => PublishAudience::Keep,
+        "public-town" | "restricted-town" | "keep" => {
+            return Err(CliError::usage(
+                "narrow recipients apply only to castle zone",
+            ));
+        }
+        _ => return Err(CliError::usage("unknown zone")),
+    };
+    let session = build_app_session(
+        args.state_dir.as_deref(),
+        &args.replica_dir,
+        args.public_town_dir.as_deref(),
+        &args.owner,
+        &args.vault_id,
+        args.account.as_deref(),
+        signer,
+    )
+    .await?;
+    let view = session
+        .preview_publish(&audience)
+        .await
+        .map_err(app_error)?;
+    print_json(&view)
+}
+
+async fn preview_revoke(args: &PreviewRevokeArgs, signer: Option<&Path>) -> Result<(), CliError> {
+    let scope = if args.castle_only {
+        RevocationScope::CastleOnly
+    } else {
+        RevocationScope::Account
+    };
+    let session = build_app_session(
+        args.state_dir.as_deref(),
+        &args.replica_dir,
+        None,
+        &args.owner,
+        &args.vault_id,
+        args.account.as_deref(),
+        signer,
+    )
+    .await?;
+    let view = session
+        .preview_revocation(&args.to, scope)
+        .await
+        .map_err(app_error)?;
+    print_json(&view)
+}
+
 struct FileDeviceProvider {
     entries: std::collections::BTreeMap<String, PathBuf>,
 }
@@ -502,6 +618,7 @@ fn app_error(error: keytog_app::AppError) -> CliError {
             ExitCode::Auth,
             serde_json::to_string(&reason).unwrap_or_else(|_| "denied".to_owned()),
         ),
+        keytog_app::AppError::Precondition(msg) => CliError::usage(msg),
         keytog_app::AppError::Authority(err) => authority_error(err),
         keytog_app::AppError::Storage(err) => err.into(),
         keytog_app::AppError::Content(err) => CliError::verification(err.to_string()),

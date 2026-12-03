@@ -5,6 +5,8 @@
 //! `TownRepository` for Public Town, and emits two-tier anti-oracle
 //! [`DenialReason`] values.
 
+pub mod commands;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
@@ -262,6 +264,9 @@ pub enum AppError {
     /// Access was denied with a structured [`DenialReason`].
     #[error("access denied")]
     Denied(DenialReason),
+    /// Caller failed a required command precondition (e.g. unacknowledged preview).
+    #[error("precondition required: {0}")]
+    Precondition(&'static str),
     /// Authority store failure.
     #[error(transparent)]
     Authority(#[from] AccessStoreError),

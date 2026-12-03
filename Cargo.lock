@@ -1672,6 +1672,7 @@ name = "keytog-app"
 version = "0.1.0"
 dependencies = [
  "data-encoding",
+ "getrandom 0.4.3",
  "keytog-atproto",
  "keytog-core",
  "rcgen",

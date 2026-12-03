@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "revocationHeadline": "Stops future access — does not erase historical copies",
+  "publicTownWarning": "Public Town items are readable anonymously by anyone, including former members and the PDS.",
+  "castleNarrowAudienceLabel": "Castle (narrow grant: 2 accounts)",
+  "castleNarrowPlaintext": "slice2-castle-narrow-note",
+  "nonPrincipalDenial": "unverifiedAccount",
+  "insufficientSharesDenial": "insufficientRecoveryShares",
+  "requiredConfirmations": 5,
+  "requiredRecoveryThreshold": 3,
+  "cleanDeviceWarning": "Recovering on a compromised device exposes the reconstructed root seed."
+}

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use data_encoding::BASE64;
 use keytog_api::{ApiError, ApiItemResponse, AppApiConfig, AppApiServer};
+use keytog_app::commands::{RedactedBytes, RedactedShare};
 use keytog_app::{AppError, AppSession, DenialReason, DeviceKeyProvider, StorageLocationView};
 use keytog_atproto::MemoryAdapter;
 use keytog_atproto::beta_access_store::AccessStore;
@@ -204,8 +205,13 @@ async fn planted_canaries_never_leak_into_debug_errors_or_sse() {
     let switched_text = std::str::from_utf8(&switched_chunk).expect("utf8");
     assert!(switched_text.contains("sessionSwitched"));
 
+    let share_canary = RedactedShare::new(base64_canary.clone());
+    let bytes_canary = RedactedBytes::new(PLAINTEXT_CANARY.to_vec());
+
     let session_guard = session.lock().await;
     let surfaces = [
+        ("RedactedShare Debug", format!("{share_canary:?}")),
+        ("RedactedBytes Debug", format!("{bytes_canary:?}")),
         ("ApiItemResponse Debug", format!("{item_resp:?}")),
         (
             "RedactedPlaintextBase64 Debug",
@@ -315,6 +321,14 @@ fn workspace_source_policy_invariants() {
     assert!(
         api_lib.contains("pub content_base64: RedactedPlaintextBase64"),
         "ApiItemResponse::content_base64 must use RedactedPlaintextBase64"
+    );
+    assert!(
+        !api_lib.contains("ProtectedContent"),
+        "crates/keytog-api/src/lib.rs must dispatch mutations via AppSession::execute, never ProtectedContent directly"
+    );
+    assert!(
+        api_lib.contains(".execute("),
+        "crates/keytog-api/src/lib.rs must dispatch mutations via AppSession::execute"
     );
 
     assert!(
