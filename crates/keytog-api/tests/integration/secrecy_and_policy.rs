@@ -207,6 +207,11 @@ async fn planted_canaries_never_leak_into_debug_errors_or_sse() {
 
     let share_canary = RedactedShare::new(base64_canary.clone());
     let bytes_canary = RedactedBytes::new(PLAINTEXT_CANARY.to_vec());
+    let revoked_event = keytog_app::AppEvent::SessionRevoked {
+        reason: DenialReason::RevocationFenceActive,
+    };
+    let revoked_json = serde_json::to_string(&revoked_event).expect("revoked json");
+    assert!(revoked_json.contains("sessionRevoked"));
 
     let session_guard = session.lock().await;
     let surfaces = [
@@ -227,6 +232,11 @@ async fn planted_canaries_never_leak_into_debug_errors_or_sse() {
         ("403 body", forbidden_body),
         ("404 body", not_found_body),
         ("SSE switched", switched_text.to_owned()),
+        (
+            "AppEvent::SessionRevoked Debug",
+            format!("{revoked_event:?}"),
+        ),
+        ("AppEvent::SessionRevoked JSON", revoked_json),
     ];
     let canaries = [
         plaintext_str,
@@ -272,37 +282,17 @@ fn workspace_source_policy_invariants() {
 
         let mut rs_files = Vec::new();
         collect_rs_files(&crate_dir.join("src"), &mut rs_files);
-        for file in rs_files {
-            let source = fs::read_to_string(&file).expect("read rs");
-            let prod = strip_cfg_test(&source);
-            let rel = file.strip_prefix(workspace_root).unwrap_or(&file);
-            for (idx, line) in prod.lines().enumerate() {
-                let trimmed = line.trim_start();
-                if trimmed.starts_with("//") {
-                    continue;
-                }
-                let line_no = idx + 1;
-                if trimmed.contains(".unwrap(") {
-                    violations.push(format!(
-                        "{}:{line_no}: `.unwrap(` in production code",
-                        rel.display()
-                    ));
-                }
-                if trimmed.contains(".expect(\"") {
-                    violations.push(format!(
-                        "{}:{line_no}: `.expect(\"` in production code",
-                        rel.display()
-                    ));
-                }
-                if trimmed.contains("unsafe {") || trimmed.contains("#[allow(unsafe_code)]") {
-                    violations.push(format!(
-                        "{}:{line_no}: unsafe bypass in production code",
-                        rel.display()
-                    ));
-                }
-            }
-        }
+        scan_rs_files_for_policy(workspace_root, &rs_files, &mut violations);
     }
+
+    let gui_src = workspace_root.join("apps/keytog-gui/src");
+    let mut gui_files = Vec::new();
+    collect_rs_files(&gui_src, &mut gui_files);
+    assert!(
+        !gui_files.is_empty(),
+        "expected apps/keytog-gui/src to contain Rust files"
+    );
+    scan_rs_files_for_policy(workspace_root, &gui_files, &mut violations);
 
     let api_lib = fs::read_to_string(crates_dir.join("keytog-api/src/lib.rs")).expect("api lib");
     let api_lines: Vec<&str> = api_lib.lines().collect();
@@ -336,6 +326,43 @@ fn workspace_source_policy_invariants() {
         "workspace source policy violations:\n{}",
         violations.join("\n")
     );
+}
+
+fn scan_rs_files_for_policy(
+    workspace_root: &Path,
+    rs_files: &[PathBuf],
+    violations: &mut Vec<String>,
+) {
+    for file in rs_files {
+        let source = fs::read_to_string(file).expect("read rs");
+        let prod = strip_cfg_test(&source);
+        let rel = file.strip_prefix(workspace_root).unwrap_or(file);
+        for (idx, line) in prod.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            let line_no = idx + 1;
+            if trimmed.contains(".unwrap(") {
+                violations.push(format!(
+                    "{}:{line_no}: `.unwrap(` in production code",
+                    rel.display()
+                ));
+            }
+            if trimmed.contains(".expect(\"") {
+                violations.push(format!(
+                    "{}:{line_no}: `.expect(\"` in production code",
+                    rel.display()
+                ));
+            }
+            if trimmed.contains("unsafe {") || trimmed.contains("#[allow(unsafe_code)]") {
+                violations.push(format!(
+                    "{}:{line_no}: unsafe bypass in production code",
+                    rel.display()
+                ));
+            }
+        }
+    }
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {

@@ -235,7 +235,10 @@ async fn verify_enrollment(request: BetaDeviceEnrollment) -> VerifiedDeviceEnrol
         .expect("complete")
 }
 
-async fn build_parity_session(fixture: &Slice1Fixture, offline: bool) -> (TempDir, AppSession) {
+async fn build_parity_session(
+    fixture: &Slice1Fixture,
+    offline: bool,
+) -> (TempDir, Arc<AccessStore>, AppSession) {
     let temp = TempDir::new().expect("temp");
     let auth_dir = temp.path().join("authority");
     let owner_signer = DeviceSigningKey::from_seed(&[0x11; 32]).expect("owner");
@@ -398,7 +401,11 @@ async fn build_parity_session(fixture: &Slice1Fixture, offline: bool) -> (TempDi
     let session = AppSession::new(
         &fixture.vault_id,
         &fixture.owner,
-        if offline { None } else { Some(authority) },
+        if offline {
+            None
+        } else {
+            Some(Arc::clone(&authority))
+        },
         replica,
         Some(public_town),
         StorageLocationView::LocalReplica {
@@ -411,15 +418,15 @@ async fn build_parity_session(fixture: &Slice1Fixture, offline: bool) -> (TempDi
         town: fixture.accounts.town.clone(),
     }));
 
-    (temp, session)
+    (temp, authority, session)
 }
 
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
 }
 
-fn render_to_string(app: &TuiApp) -> String {
-    let backend = TestBackend::new(80, 24);
+fn render_to_string_sized(app: &TuiApp, width: u16, height: u16) -> String {
+    let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("terminal");
     terminal.draw(|frame| render(frame, app)).expect("draw");
     let buf = terminal.backend().buffer();
@@ -431,6 +438,10 @@ fn render_to_string(app: &TuiApp) -> String {
         out.push('\n');
     }
     out
+}
+
+fn render_to_string(app: &TuiApp) -> String {
+    render_to_string_sized(app, 80, 24)
 }
 
 fn normalized_pane_text(raw: &str, x_start: usize, x_end: usize) -> String {
@@ -464,7 +475,7 @@ fn parse_object_id(hex_id: &str) -> ObjectId {
 
 async fn run_online_parity_suite(
     backend: Arc<dyn TuiBackend>,
-    session_for_revocation: Arc<Mutex<AppSession>>,
+    authority: Arc<AccessStore>,
     fixture: &Slice1Fixture,
 ) {
     let mut app = TuiApp::new(Arc::clone(&backend));
@@ -610,17 +621,34 @@ async fn run_online_parity_suite(
 
     // Trigger mid-session revocation via authority fence + check_freshness,
     // which emits AppEvent::SessionRevoked over the real broadcast/SSE stream.
-    {
-        let mut s = session_for_revocation.lock().await;
-        s.clear_session();
-    }
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+    while events.try_recv().is_ok() {}
+    let rev = authority.current().await.expect("cur").revision();
+    let owner_device = DeviceSigningKey::from_seed(&[0x11; 32])
+        .expect("owner")
+        .did_key();
+    authority
+        .edit(
+            rev,
+            &fixture.owner,
+            &owner_device,
+            PolicyChange::BeginRevocation {
+                account: &fixture.accounts.ash,
+                kind: keytog_core::beta_access::Revocation::Account,
+            },
+        )
         .await
-        .expect("event timeout");
-    app.handle_event(AppEvent::SessionRevoked {
-        reason: fixture.expectations.revoked_denial,
-    })
-    .await;
+        .expect("begin revocation");
+    let _ = backend.check_freshness().await;
+    let evt = loop {
+        let received = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+            .await
+            .expect("event timeout")
+            .expect("event recv");
+        if matches!(received, AppEvent::SessionRevoked { .. }) {
+            break received;
+        }
+    };
+    app.handle_event(evt).await;
 
     assert!(app.open_item().is_none());
     assert_eq!(
@@ -650,13 +678,13 @@ async fn tui_parity_in_process_and_api_backends() {
     );
 
     // 1. InProcessBackend
-    let (_temp1, session1) = build_parity_session(&fixture, false).await;
+    let (_temp1, auth1, session1) = build_parity_session(&fixture, false).await;
     let shared1 = Arc::new(Mutex::new(session1));
     let in_process: Arc<dyn TuiBackend> = Arc::new(InProcessBackend::new(Arc::clone(&shared1)));
-    run_online_parity_suite(in_process, shared1, &fixture).await;
+    run_online_parity_suite(in_process, auth1, &fixture).await;
 
     // 2. ApiBackend against real loopback AppApiServer
-    let (_temp2, session2) = build_parity_session(&fixture, false).await;
+    let (_temp2, auth2, session2) = build_parity_session(&fixture, false).await;
     let shared2 = Arc::new(Mutex::new(session2));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("addr").port();
@@ -680,14 +708,14 @@ async fn tui_parity_in_process_and_api_backends() {
     });
     let api_backend: Arc<dyn TuiBackend> =
         Arc::new(ApiBackend::new(&format!("http://127.0.0.1:{port}"), token).expect("api backend"));
-    run_online_parity_suite(api_backend, shared2, &fixture).await;
+    run_online_parity_suite(api_backend, auth2, &fixture).await;
     server_task.abort();
 }
 
 #[tokio::test]
 async fn tui_offline_authority_public_town_only() {
     let (_denials, fixture) = load_fixtures();
-    let (_temp, session) = build_parity_session(&fixture, true).await;
+    let (_temp, _auth, session) = build_parity_session(&fixture, true).await;
     let backend: Arc<dyn TuiBackend> =
         Arc::new(InProcessBackend::new(Arc::new(Mutex::new(session))));
     let mut app = TuiApp::new(backend);
@@ -720,6 +748,65 @@ async fn tui_offline_authority_public_town_only() {
         app.zone_view().and_then(|z| z.denial),
         Some(fixture.expectations.offline_protected_denial)
     );
+}
+
+#[tokio::test]
+async fn tui_narrow_60x20_layout_publish_review_gate_and_stream_wipe() {
+    let (_denials, fixture) = load_fixtures();
+    let (_temp, _auth, session) = build_parity_session(&fixture, false).await;
+    let backend: Arc<dyn TuiBackend> =
+        Arc::new(InProcessBackend::new(Arc::new(Mutex::new(session))));
+    let mut app = TuiApp::new(backend);
+    app.refresh().await.expect("refresh");
+
+    // Select River (principal) and open a zone/publish modal.
+    let river_idx = app
+        .matrix()
+        .expect("matrix")
+        .rows
+        .iter()
+        .position(|r| r.account == fixture.owner)
+        .expect("river row");
+    for _ in 0..river_idx {
+        app.handle_key(key(KeyCode::Down)).await;
+    }
+    app.handle_key(key(KeyCode::Enter)).await;
+    app.handle_key(key(KeyCode::Char('2'))).await;
+    app.handle_key(key(KeyCode::Char('p'))).await;
+    assert!(app.publish_modal().is_some());
+
+    // Enter editing mode, type a note, and press Enter: must exit editing to review preview,
+    // NOT publish immediately.
+    app.handle_key(key(KeyCode::Char('e'))).await;
+    app.handle_key(key(KeyCode::Char('h'))).await;
+    app.handle_key(key(KeyCode::Char('i'))).await;
+    app.handle_key(key(KeyCode::Enter)).await;
+    let modal = app
+        .publish_modal()
+        .expect("Enter while editing must move to preview review, not publish");
+    assert!(!modal.is_editing());
+    assert_eq!(modal.draft(), "hi");
+
+    // RevisionChanged invalidates open publish/revoke modals.
+    app.handle_event(AppEvent::RevisionChanged { revision: 99 })
+        .await;
+    assert!(app.publish_modal().is_none());
+
+    // Narrow 60x20 layout renders stacked Zone + Item panes without panic.
+    let narrow = render_to_string_sized(&app, 60, 20);
+    assert!(narrow.contains("2: Zone Inspector"));
+    assert!(narrow.contains("3: Item Viewer"));
+    // Matrix shows per-cell denial tag for unverified Town account.
+    assert!(narrow.contains("unverif") || narrow.contains("no-cas"));
+
+    // Stream lag/close wipes all sensitive state.
+    app.set_recovery_input_shares(vec![keytog_app::commands::RedactedShare::new(
+        "dummy".to_owned(),
+    )]);
+    app.handle_event_stream_lagged_or_closed(true).await;
+    assert!(app.open_item().is_none());
+    assert!(app.publish_modal().is_none());
+    assert!(app.revoke_modal().is_none());
 }
 
 #[test]

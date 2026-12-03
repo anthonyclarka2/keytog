@@ -231,16 +231,19 @@ test("Slice 1 parity, anti-oracle, live SSE wipe, offline mode, keyboard & token
       parity.expectations.ashCastlePlaintext,
     );
 
-    // 5. Uniform anti-oracle denial on Keep item & missing item as @ash.
-    await page.getByLabel("Direct Item ID (hex)").fill(server.ready.keepItemId);
-    await page.getByRole("button", { name: "Open Item" }).click();
-    const itemDenial = viewer.getByRole("alert");
-    await expect(itemDenial).toContainText(parity.expectations.unauthorizedItemDenial);
-    await expect(viewer.locator("#item-plaintext")).toHaveText("");
-
-    await page.getByLabel("Direct Item ID (hex)").fill(server.ready.missingItemId);
-    await page.getByRole("button", { name: "Open Item" }).click();
-    await expect(itemDenial).toContainText(parity.expectations.unauthorizedItemDenial);
+    // 5. Uniform anti-oracle denial on Keep item & missing item as @ash (both backend HTTP 403 and UI alert).
+    for (const deniedId of [server.ready.keepItemId, server.ready.missingItemId]) {
+      const respPromise = page.waitForResponse(
+        (r) => r.url().includes(`/v1/items/${deniedId}`) && r.request().method() === "GET",
+      );
+      await page.getByLabel("Direct Item ID (hex)").fill(deniedId);
+      await page.getByRole("button", { name: "Open Item" }).click();
+      const resp = await respPromise;
+      expect(resp.status()).toBe(403);
+      const itemDenial = viewer.getByRole("alert");
+      await expect(itemDenial).toContainText(parity.expectations.unauthorizedItemDenial);
+      await expect(viewer.locator("#item-plaintext")).toHaveText("");
+    }
 
     // 6. Re-open Castle item, then test keyboard Escape wipe.
     await page.locator(`[data-item-id="${server.ready.castleItemId}"]`).click();
@@ -251,12 +254,37 @@ test("Slice 1 parity, anti-oracle, live SSE wipe, offline mode, keyboard & token
     await expect(viewer.locator("#item-plaintext")).toHaveText("");
     await expect(page.locator("#wipe-notice")).toBeVisible();
 
-    // 7. Re-open Castle item, then switch account @ash -> @town via keyboard Tab/Enter and verify immediate wipe + @town Castle denial.
+    // 6b. Late in-flight openItem cancellation race: delay /v1/items/{id}, switch account while in-flight,
+    // and assert late response does NOT repopulate #item-plaintext.
+    let releaseDelayedOpen!: () => void;
+    const delayedGate = new Promise<void>((resolve) => {
+      releaseDelayedOpen = resolve;
+    });
+    const itemRoute = `**/v1/items/${server.ready.castleItemId}`;
+    await page.route(itemRoute, async (route) => {
+      await delayedGate;
+      await route.continue().catch(() => {
+        // Request was aborted by AbortController when account switched.
+      });
+    });
+    await page.locator(`[data-item-id="${server.ready.castleItemId}"]`).click();
+    const townBtn = page.getByRole("button", { name: parity.accounts.town });
+    await townBtn.focus();
+    await page.keyboard.press("Enter");
+    await expect(townBtn).toHaveAttribute("aria-pressed", "true");
+    releaseDelayedOpen();
+    await page.unroute(itemRoute);
+    await page.waitForTimeout(150);
+    await expect(viewer.locator("#item-plaintext")).toHaveText("");
+    await expect(viewer.locator("#item-detail")).toBeHidden();
+
+    // 7. Re-open Castle item as @ash, then switch @ash -> @town via keyboard and verify immediate wipe + @town Castle denial.
+    await page.getByRole("button", { name: parity.accounts.ash }).click();
+    await page.getByRole("button", { name: "Inspect Castle" }).click();
     await page.locator(`[data-item-id="${server.ready.castleItemId}"]`).click();
     await expect(viewer.locator("#item-plaintext")).toHaveText(
       parity.expectations.ashCastlePlaintext,
     );
-    const townBtn = page.getByRole("button", { name: parity.accounts.town });
     await townBtn.focus();
     await page.keyboard.press("Enter");
     await expect(townBtn).toHaveAttribute("aria-pressed", "true");

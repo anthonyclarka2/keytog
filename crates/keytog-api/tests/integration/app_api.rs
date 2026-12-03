@@ -854,6 +854,235 @@ async fn api_executes_slice2_publish_revoke_and_recovery_ceremonies() {
     task.abort();
 }
 
+#[tokio::test]
+async fn large_binary_chunk_publish_and_stream_read_round_trips() {
+    let temp = TempDir::new().expect("temp");
+    let auth_dir = temp.path().join("authority");
+    let owner_signer = DeviceSigningKey::from_seed(&[0x51; 32]).expect("owner");
+    let owner_wrap = DeviceWrapKey::from_seed(&[0x52; 32]);
+    let owner_req = BetaDeviceEnrollment::sign(
+        VAULT_ID,
+        OWNER_DID,
+        1,
+        &owner_signer,
+        &owner_wrap.public_key(),
+    )
+    .expect("owner req");
+    let authority = Arc::new(
+        AccessStore::initialize_with_owner_keys(&auth_dir, &owner_req)
+            .await
+            .expect("init"),
+    );
+    let replica = Arc::new(
+        MemoryAdapter::new(OWNER_DID)
+            .expect("mem")
+            .with_vault_id(VAULT_ID)
+            .expect("vault"),
+    );
+    let mut session = AppSession::new(
+        VAULT_ID,
+        OWNER_DID,
+        Some(authority),
+        replica,
+        None,
+        StorageLocationView::LocalReplica {
+            path: "/tmp/replica".to_owned(),
+        },
+    );
+    session
+        .select_account(OWNER_DID, owner_signer, owner_wrap)
+        .await
+        .expect("select owner");
+    let session = Arc::new(Mutex::new(session));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let api = Arc::new(
+        AppApiServer::new(
+            AppApiConfig {
+                bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                allowed_origins: vec![],
+            },
+            port,
+            session,
+        )
+        .expect("api"),
+    );
+    let token = api.bearer_token().to_owned();
+    let base = format!("http://127.0.0.1:{port}");
+    let task = tokio::spawn(Arc::clone(&api).serve(listener));
+    let http = reqwest::Client::new();
+
+    // >4 MiB payload (4.5 MiB) across 5 chunks.
+    let total_len = 4 * 1024 * 1024 + 512 * 1024;
+    let payload: Vec<u8> = (0..total_len).map(|i| (i % 251) as u8).collect();
+
+    let create_resp = http
+        .post(format!("{base}/v1/publish/sessions"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "audience": { "kind": "castle" },
+            "totalBytes": total_len,
+            "acknowledgedPreview": true
+        }))
+        .send()
+        .await
+        .expect("create session");
+    assert_eq!(create_resp.status(), reqwest::StatusCode::CREATED);
+    let created: serde_json::Value = create_resp.json().await.expect("create json");
+    let session_id = created["sessionId"].as_str().expect("sessionId");
+    let chunk_size = created["chunkSize"].as_u64().expect("chunkSize") as usize;
+    assert_eq!(chunk_size, 1024 * 1024);
+
+    for (idx, chunk) in payload.chunks(chunk_size).enumerate() {
+        let put_resp = http
+            .put(format!(
+                "{base}/v1/publish/sessions/{session_id}/chunks/{idx}"
+            ))
+            .bearer_auth(&token)
+            .body(chunk.to_vec())
+            .send()
+            .await
+            .expect("put chunk");
+        assert_eq!(put_resp.status(), reqwest::StatusCode::NO_CONTENT);
+    }
+
+    let commit_resp = http
+        .post(format!("{base}/v1/publish/sessions/{session_id}/commit"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("commit");
+    assert_eq!(commit_resp.status(), reqwest::StatusCode::OK);
+    let published: PublishResultView = commit_resp.json().await.expect("commit json");
+
+    // JSON route must reject >1 MiB items cleanly with 413.
+    let json_item_resp = http
+        .get(format!("{base}/v1/items/{}", published.object_id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("json get");
+    assert_eq!(
+        json_item_resp.status(),
+        reqwest::StatusCode::PAYLOAD_TOO_LARGE
+    );
+
+    // Binary content route streams exact verified bytes.
+    let bin_resp = http
+        .get(format!("{base}/v1/items/{}/content", published.object_id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("binary get");
+    assert_eq!(bin_resp.status(), reqwest::StatusCode::OK);
+    assert_security_headers(bin_resp.headers(), "no-store");
+    assert_eq!(
+        bin_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/octet-stream")
+    );
+    let read_bytes = bin_resp.bytes().await.expect("bytes");
+    assert_eq!(read_bytes.len(), payload.len());
+    assert_eq!(&read_bytes[..], &payload[..]);
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn sse_emits_resync_required_when_lagged() {
+    let temp = TempDir::new().expect("temp");
+    let auth_dir = temp.path().join("authority");
+    let owner_signer = DeviceSigningKey::from_seed(&[0x61; 32]).expect("owner");
+    let owner_wrap = DeviceWrapKey::from_seed(&[0x62; 32]);
+    let owner_req = BetaDeviceEnrollment::sign(
+        VAULT_ID,
+        OWNER_DID,
+        1,
+        &owner_signer,
+        &owner_wrap.public_key(),
+    )
+    .expect("owner req");
+    let authority = Arc::new(
+        AccessStore::initialize_with_owner_keys(&auth_dir, &owner_req)
+            .await
+            .expect("init"),
+    );
+    let replica = Arc::new(
+        MemoryAdapter::new(OWNER_DID)
+            .expect("mem")
+            .with_vault_id(VAULT_ID)
+            .expect("vault"),
+    );
+    let session = Arc::new(Mutex::new(AppSession::new(
+        VAULT_ID,
+        OWNER_DID,
+        Some(authority),
+        replica,
+        None,
+        StorageLocationView::LocalReplica {
+            path: "/tmp/replica".to_owned(),
+        },
+    )));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let api = Arc::new(
+        AppApiServer::new(
+            AppApiConfig {
+                bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                allowed_origins: vec![],
+            },
+            port,
+            Arc::clone(&session),
+        )
+        .expect("api"),
+    );
+    let token = api.bearer_token().to_owned();
+    let base = format!("http://127.0.0.1:{port}");
+    let task = tokio::spawn(Arc::clone(&api).serve(listener));
+    let http = reqwest::Client::new();
+
+    let mut sse_resp = http
+        .get(format!("{base}/v1/events"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("sse");
+    let greeting = sse_resp.chunk().await.expect("greeting").expect("bytes");
+    assert!(
+        std::str::from_utf8(&greeting)
+            .unwrap()
+            .contains("connected")
+    );
+
+    // Overflow the broadcast receiver capacity (32 in AppSession) with clear_session calls.
+    for _ in 0..80 {
+        let mut guard = session.lock().await;
+        guard.clear_session();
+    }
+
+    let mut saw_resync = false;
+    while let Ok(Some(chunk)) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), sse_resp.chunk())
+            .await
+            .unwrap_or(Ok(None))
+    {
+        let text = std::str::from_utf8(&chunk).unwrap_or("");
+        if text.contains("resyncRequired") {
+            saw_resync = true;
+            break;
+        }
+    }
+    assert!(
+        saw_resync,
+        "expected SSE resyncRequired event on broadcast lag"
+    );
+
+    task.abort();
+}
+
 fn assert_security_headers(headers: &reqwest::header::HeaderMap, expected_cache_control: &str) {
     assert_eq!(
         headers

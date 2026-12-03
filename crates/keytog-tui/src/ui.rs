@@ -1,7 +1,7 @@
 //! Ratatui rendering for [`TuiApp`], targeting `80x24` and larger terminals.
 
 use keytog_app::commands::RevocationScope;
-use keytog_app::{StorageLocationView, ZoneAccessLevel};
+use keytog_app::{DenialReason, StorageLocationView, ZoneAccessLevel};
 use keytog_core::beta_access::Zone;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -13,14 +13,24 @@ use crate::app::{Pane, PublishModalState, RevokeModalState, TuiApp, ZONES};
 
 /// Renders the full [`TuiApp`] interface into `frame`.
 pub fn render(frame: &mut Frame<'_>, app: &TuiApp) {
+    let narrow = frame.area().width < 80;
     let root = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(4),
-            Constraint::Length(7),
-            Constraint::Min(10),
-            Constraint::Length(2),
-        ])
+        .constraints(if narrow {
+            [
+                Constraint::Length(4),
+                Constraint::Length(6),
+                Constraint::Min(8),
+                Constraint::Length(2),
+            ]
+        } else {
+            [
+                Constraint::Length(4),
+                Constraint::Length(7),
+                Constraint::Min(10),
+                Constraint::Length(2),
+            ]
+        })
         .split(frame.area());
 
     render_header(frame, root[0], app);
@@ -28,6 +38,13 @@ pub fn render(frame: &mut Frame<'_>, app: &TuiApp) {
 
     if app.active_pane() == Pane::Recovery {
         render_recovery(frame, root[2], app);
+    } else if narrow {
+        let stacked = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(root[2]);
+        render_zone(frame, stacked[0], app);
+        render_item(frame, stacked[1], app);
     } else {
         let bottom = Layout::default()
             .direction(Direction::Horizontal)
@@ -169,8 +186,16 @@ fn render_matrix(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         })
         .collect();
 
-    let table = Table::new(
-        rows,
+    let col_constraints = if area.width < 80 {
+        [
+            Constraint::Min(18),
+            Constraint::Length(6),
+            Constraint::Length(7),
+            Constraint::Length(6),
+            Constraint::Length(7),
+            Constraint::Length(4),
+        ]
+    } else {
         [
             Constraint::Min(31),
             Constraint::Length(7),
@@ -178,10 +203,12 @@ fn render_matrix(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             Constraint::Length(7),
             Constraint::Length(10),
             Constraint::Length(4),
-        ],
-    )
-    .header(header)
-    .block(block);
+        ]
+    };
+
+    let table = Table::new(rows, col_constraints)
+        .header(header)
+        .block(block);
 
     frame.render_widget(table, area);
 }
@@ -276,7 +303,9 @@ fn render_item(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             lines.push(Line::from(format!("Readers: {}", readers.join(", "))));
         }
         lines.push(Line::from("---"));
-        lines.push(Line::from(open.plaintext().to_owned()));
+        for line in open.plaintext().lines() {
+            lines.push(Line::from(line.to_owned()));
+        }
     } else {
         lines.push(Line::from("No item open."));
         if let Some(reason) = app.denial_banner() {
@@ -287,13 +316,32 @@ fn render_item(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     }
 
-    let widget = Paragraph::new(lines).block(block).wrap(Wrap { trim: true });
+    let widget = Paragraph::new(lines)
+        .block(block)
+        .wrap(Wrap { trim: true })
+        .scroll((app.item_scroll(), 0));
     frame.render_widget(widget, area);
 }
 
 fn render_recovery(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let block = pane_block("4: Recovery Ceremony", app.active_pane() == Pane::Recovery);
     let mut lines: Vec<Line<'_>> = Vec::new();
+
+    if let Some(unlock) = app.recovery_unlock() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Unlocked: {} (r{})",
+                unlock.recovered_identity, unlock.revision
+            ),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            unlock.warning.as_str(),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
 
     if let Some(status) = app.recovery_status_view() {
         let active_gen = status
@@ -314,7 +362,7 @@ fn render_recovery(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             status.can_administer,
             app.issued_share_count()
         )));
-        for warning in status.distribution_warnings.iter().take(2) {
+        for warning in &status.distribution_warnings {
             lines.push(Line::from(Span::styled(
                 warning.as_str(),
                 Style::default().fg(Color::Yellow),
@@ -322,22 +370,6 @@ fn render_recovery(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     } else {
         lines.push(Line::from("Loading recovery status..."));
-    }
-
-    if let Some(unlock) = app.recovery_unlock() {
-        lines.push(Line::from(Span::styled(
-            format!(
-                "Unlocked: {} (r{})",
-                unlock.recovered_identity, unlock.revision
-            ),
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::from(Span::styled(
-            unlock.warning.as_str(),
-            Style::default().fg(Color::Yellow),
-        )));
     }
 
     lines.push(Line::from(
@@ -398,7 +430,7 @@ fn render_publish_modal(frame: &mut Frame<'_>, modal: &PublishModalState) {
     lines.push(Line::from("---"));
     lines.push(Line::from(format!("Draft: {}", modal.draft())));
     let hint = if modal.is_editing() {
-        "[typing...  Enter:publish  Tab:done editing  Esc:cancel]"
+        "[typing...  Enter/Tab:review preview  Esc:cancel]"
     } else {
         "[e:edit draft  y/Enter:publish  Esc:cancel]"
     };
@@ -464,7 +496,21 @@ const fn level_label(level: ZoneAccessLevel) -> &'static str {
         ZoneAccessLevel::Admitted => "admitted",
         ZoneAccessLevel::Member => "member",
         ZoneAccessLevel::Principal => "principal",
-        ZoneAccessLevel::Denied { .. } => "denied",
+        ZoneAccessLevel::Denied { reason } => denial_short_label(reason),
+    }
+}
+
+const fn denial_short_label(reason: DenialReason) -> &'static str {
+    match reason {
+        DenialReason::UnverifiedAccount => "unverif",
+        DenialReason::MissingCastleKey => "no-cas",
+        DenialReason::TownAdmissionRevoked => "revoked",
+        DenialReason::AuthorityUnreachable => "offline",
+        DenialReason::RevocationFenceActive => "fenced",
+        DenialReason::InsufficientRecoveryShares => "no-quor",
+        DenialReason::WrongAccountForDevice => "bad-dev",
+        DenialReason::AlphaVaultUnsupported => "alpha",
+        DenialReason::ItemUnavailableOrDenied => "denied",
     }
 }
 

@@ -6,6 +6,7 @@
 //! - Strict `Host` and exact-match `Origin` checks (no wildcard CORS).
 //! - Metadata-only SSE stream (`GET /v1/events`) for immediate open-view wipe.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt;
 use std::io;
@@ -13,6 +14,7 @@ use std::net::SocketAddr;
 use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -32,22 +34,25 @@ use keytog_app::commands::{
 };
 use keytog_app::{AppError, AppEvent, AppSession, DenialReason, ItemDetailView};
 use keytog_core::beta_access::Zone;
-use keytog_core::container::ObjectId;
+use keytog_core::container::{MAX_PLAINTEXT_LEN, ObjectId};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::sync::{Mutex, Notify, broadcast, mpsc};
 use tokio::task::JoinSet;
-use tokio::time::timeout;
 use zeroize::Zeroizing;
 
 const CONNECTION_LIMIT: usize = 64;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(300);
+const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_REQUEST_BODY_BYTES: usize = 4096;
 const MAX_CEREMONY_BODY_BYTES: usize = 16 * 1024;
 const MAX_PUBLISH_BODY_BYTES: usize = 256 * 1024;
+const CHUNK_UPLOAD_LIMIT: usize = 1024 * 1024;
+const MAX_JSON_ITEM_BYTES: usize = 1024 * 1024;
+const MAX_PUBLISH_SESSIONS: usize = 16;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -69,6 +74,20 @@ struct PublishRequest {
     acknowledged_preview: bool,
     #[serde(default)]
     expected_binding: Option<PreviewBinding>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct CreatePublishSessionRequest {
+    audience: PublishAudience,
+    total_bytes: u64,
+    acknowledged_preview: bool,
+}
+
+struct PendingPublishSession {
+    audience: PublishAudience,
+    total_bytes: u64,
+    chunks: BTreeMap<usize, Zeroizing<Vec<u8>>>,
 }
 
 #[derive(Deserialize)]
@@ -179,6 +198,7 @@ pub struct AppApiServer {
     allowed_origins: Vec<String>,
     bearer_token: Zeroizing<String>,
     session: Arc<Mutex<AppSession>>,
+    publish_sessions: Arc<Mutex<BTreeMap<String, PendingPublishSession>>>,
 }
 
 impl fmt::Debug for AppApiServer {
@@ -215,6 +235,7 @@ impl AppApiServer {
             allowed_origins: config.allowed_origins,
             bearer_token,
             session,
+            publish_sessions: Arc::new(Mutex::new(BTreeMap::new())),
         })
     }
 
@@ -326,6 +347,25 @@ impl AppApiServer {
                     Err(err) => app_error_response(&err),
                 }
             }
+            (Method::GET, p) if p.starts_with("/v1/items/") && p.ends_with("/content") => {
+                let Some(hex_id) = p
+                    .strip_prefix("/v1/items/")
+                    .and_then(|s| s.strip_suffix("/content"))
+                else {
+                    return denial_response(DenialReason::ItemUnavailableOrDenied);
+                };
+                let Ok(raw) = HEXLOWER.decode(hex_id.as_bytes()) else {
+                    return denial_response(DenialReason::ItemUnavailableOrDenied);
+                };
+                let Ok(bytes): Result<[u8; 16], _> = raw.try_into() else {
+                    return denial_response(DenialReason::ItemUnavailableOrDenied);
+                };
+                let mut session = self.session.lock().await;
+                match session.open_item(ObjectId::new(bytes)).await {
+                    Ok((_detail, plaintext)) => stream_binary_response(plaintext),
+                    Err(err) => app_error_response(&err),
+                }
+            }
             (Method::GET, p) if p.starts_with("/v1/items/") => {
                 let hex_id = &p["/v1/items/".len()..];
                 let Ok(raw) = HEXLOWER.decode(hex_id.as_bytes()) else {
@@ -336,13 +376,23 @@ impl AppApiServer {
                 };
                 let mut session = self.session.lock().await;
                 match session.open_item(ObjectId::new(bytes)).await {
-                    Ok((detail, plaintext)) => json_ok(
-                        StatusCode::OK,
-                        &ApiItemResponse {
-                            detail,
-                            content_base64: RedactedPlaintextBase64::new(BASE64.encode(&plaintext)),
-                        },
-                    ),
+                    Ok((detail, plaintext)) => {
+                        if plaintext.len() > MAX_JSON_ITEM_BYTES {
+                            return json_error(
+                                StatusCode::PAYLOAD_TOO_LARGE,
+                                "item_too_large_use_binary_route",
+                            );
+                        }
+                        json_ok(
+                            StatusCode::OK,
+                            &ApiItemResponse {
+                                detail,
+                                content_base64: RedactedPlaintextBase64::new(
+                                    BASE64.encode(&plaintext),
+                                ),
+                            },
+                        )
+                    }
                     Err(err) => app_error_response(&err),
                 }
             }
@@ -371,12 +421,134 @@ impl AppApiServer {
                     Err(err) => app_error_response(&err),
                 }
             }
+            (Method::POST, "/v1/publish/sessions") => {
+                let Ok(req) =
+                    parse_json_body::<CreatePublishSessionRequest>(body, MAX_CEREMONY_BODY_BYTES)
+                        .await
+                else {
+                    return json_error(StatusCode::BAD_REQUEST, "invalid_body");
+                };
+                if !req.acknowledged_preview {
+                    return app_error_response(&AppError::Precondition(
+                        "review and acknowledge the audience preview before publishing",
+                    ));
+                }
+                if req.total_bytes > MAX_PLAINTEXT_LEN {
+                    return app_error_response(&AppError::Precondition(
+                        "plaintext exceeds maximum item size",
+                    ));
+                }
+                let mut id_bytes = [0u8; 16];
+                if getrandom::fill(&mut id_bytes).is_err() {
+                    return json_error(StatusCode::INTERNAL_SERVER_ERROR, "entropy_unavailable");
+                }
+                let session_id = HEXLOWER.encode(&id_bytes);
+                let mut sessions = self.publish_sessions.lock().await;
+                if sessions.len() >= MAX_PUBLISH_SESSIONS {
+                    return json_error(StatusCode::TOO_MANY_REQUESTS, "too_many_publish_sessions");
+                }
+                sessions.insert(
+                    session_id.clone(),
+                    PendingPublishSession {
+                        audience: req.audience,
+                        total_bytes: req.total_bytes,
+                        chunks: BTreeMap::new(),
+                    },
+                );
+                json_ok(
+                    StatusCode::CREATED,
+                    &json!({
+                        "sessionId": session_id,
+                        "chunkSize": CHUNK_UPLOAD_LIMIT,
+                        "totalBytes": req.total_bytes,
+                    }),
+                )
+            }
+            (Method::PUT, p) if p.starts_with("/v1/publish/sessions/") => {
+                let rest = &p["/v1/publish/sessions/".len()..];
+                let Some((session_id, idx_str)) = rest.split_once("/chunks/") else {
+                    return json_error(StatusCode::NOT_FOUND, "not_found");
+                };
+                let Ok(index) = idx_str.parse::<usize>() else {
+                    return json_error(StatusCode::BAD_REQUEST, "invalid_chunk_index");
+                };
+                let Ok(chunk) = read_bounded_body(body, CHUNK_UPLOAD_LIMIT).await else {
+                    return json_error(StatusCode::BAD_REQUEST, "invalid_chunk_body");
+                };
+                let mut sessions = self.publish_sessions.lock().await;
+                let Some(pending) = sessions.get_mut(session_id) else {
+                    return json_error(StatusCode::NOT_FOUND, "unknown_publish_session");
+                };
+                let expected_chunks = expected_chunk_count(pending.total_bytes);
+                if index >= expected_chunks {
+                    return json_error(StatusCode::BAD_REQUEST, "chunk_index_out_of_range");
+                }
+                let existing_bytes: u64 = pending
+                    .chunks
+                    .iter()
+                    .filter(|(k, _)| **k != index)
+                    .map(|(_, v)| v.len() as u64)
+                    .sum();
+                if existing_bytes.saturating_add(chunk.len() as u64) > pending.total_bytes {
+                    return json_error(StatusCode::BAD_REQUEST, "chunk_exceeds_declared_total");
+                }
+                pending.chunks.insert(index, chunk);
+                let mut resp = Response::new(Full::new(Bytes::new()).boxed());
+                *resp.status_mut() = StatusCode::NO_CONTENT;
+                resp
+            }
+            (Method::POST, p)
+                if p.starts_with("/v1/publish/sessions/") && p.ends_with("/commit") =>
+            {
+                let Some(session_id) = p
+                    .strip_prefix("/v1/publish/sessions/")
+                    .and_then(|s| s.strip_suffix("/commit"))
+                else {
+                    return json_error(StatusCode::NOT_FOUND, "not_found");
+                };
+                let pending = {
+                    let mut sessions = self.publish_sessions.lock().await;
+                    sessions.remove(session_id)
+                };
+                let Some(mut pending) = pending else {
+                    return json_error(StatusCode::NOT_FOUND, "unknown_publish_session");
+                };
+                let expected_chunks = expected_chunk_count(pending.total_bytes);
+                let Ok(total_len) = usize::try_from(pending.total_bytes) else {
+                    return json_error(StatusCode::BAD_REQUEST, "invalid_total_bytes");
+                };
+                let mut assembled = Zeroizing::new(Vec::with_capacity(total_len));
+                for idx in 0..expected_chunks {
+                    let Some(chunk) = pending.chunks.remove(&idx) else {
+                        return json_error(StatusCode::BAD_REQUEST, "missing_publish_chunk");
+                    };
+                    assembled.extend_from_slice(&chunk);
+                }
+                if assembled.len() != total_len {
+                    return json_error(StatusCode::BAD_REQUEST, "chunk_total_mismatch");
+                }
+                let mut session = self.session.lock().await;
+                match session
+                    .execute(PublishItemCommand {
+                        audience: pending.audience,
+                        plaintext: RedactedBytes::new(std::mem::take(&mut *assembled)),
+                        acknowledged_preview: true,
+                    })
+                    .await
+                {
+                    Ok(view) => json_ok(StatusCode::OK, &view),
+                    Err(err) => app_error_response(&err),
+                }
+            }
             (Method::POST, "/v1/publish") => {
                 let Ok(req) = parse_json_body::<PublishRequest>(body, MAX_PUBLISH_BODY_BYTES).await
                 else {
                     return json_error(StatusCode::BAD_REQUEST, "invalid_body");
                 };
-                let Ok(raw) = BASE64.decode(req.plaintext_base64.as_str().as_bytes()) else {
+                let Ok(mut raw) = BASE64
+                    .decode(req.plaintext_base64.as_str().as_bytes())
+                    .map(Zeroizing::new)
+                else {
                     return json_error(StatusCode::BAD_REQUEST, "invalid_base64");
                 };
                 let mut session = self.session.lock().await;
@@ -390,7 +562,7 @@ impl AppApiServer {
                 match session
                     .execute(PublishItemCommand {
                         audience: req.audience,
-                        plaintext: RedactedBytes::new(raw),
+                        plaintext: RedactedBytes::new(std::mem::take(&mut *raw)),
                         acknowledged_preview: req.acknowledged_preview,
                         expected_binding,
                     })
@@ -569,23 +741,45 @@ impl AppApiServer {
 }
 
 async fn serve_connection(stream: TcpStream, app: Arc<AppApiServer>) -> io::Result<()> {
+    let is_sse = Arc::new(AtomicBool::new(false));
+    let sse_notify = Arc::new(Notify::new());
+    let is_sse_svc = Arc::clone(&is_sse);
+    let sse_notify_svc = Arc::clone(&sse_notify);
     let service = service_fn(move |request| {
         let app = Arc::clone(&app);
+        if request.method() == Method::GET && request.uri().path() == "/v1/events" {
+            is_sse_svc.store(true, Ordering::Relaxed);
+            sse_notify_svc.notify_one();
+        }
         async move { Ok::<_, Infallible>(app.handle(request).await) }
     });
     let connection = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(10))
         .serve_connection(TokioIo::new(stream), service);
-    let _ = timeout(CONNECTION_TIMEOUT, connection).await;
+    let mut conn = std::pin::pin!(connection);
+    let deadline = tokio::time::sleep(CONNECTION_TIMEOUT);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            res = &mut conn => {
+                let _ = res;
+                break;
+            }
+            () = &mut deadline, if !is_sse.load(Ordering::Relaxed) => {
+                break;
+            }
+            () = sse_notify.notified(), if !is_sse.load(Ordering::Relaxed) => {}
+        }
+    }
     Ok(())
 }
 
-struct SseBody {
+struct ChannelBody {
     rx: mpsc::Receiver<Bytes>,
 }
 
-impl Body for SseBody {
+impl Body for ChannelBody {
     type Data = Bytes;
     type Error = Infallible;
 
@@ -601,26 +795,69 @@ impl Body for SseBody {
     }
 }
 
+fn expected_chunk_count(total_bytes: u64) -> usize {
+    if total_bytes == 0 {
+        0
+    } else {
+        usize::try_from(total_bytes.div_ceil(CHUNK_UPLOAD_LIMIT as u64)).unwrap_or(usize::MAX)
+    }
+}
+
+fn stream_binary_response(plaintext: Zeroizing<Vec<u8>>) -> Response<ApiBody> {
+    let (tx, rx) = mpsc::channel::<Bytes>(4);
+    tokio::spawn(async move {
+        for chunk in plaintext.chunks(CHUNK_UPLOAD_LIMIT) {
+            if tx.send(Bytes::copy_from_slice(chunk)).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut resp = Response::new(ChannelBody { rx }.boxed());
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    resp
+}
+
 fn sse_response(mut events: broadcast::Receiver<AppEvent>) -> Response<ApiBody> {
     let (tx, rx) = mpsc::channel::<Bytes>(32);
     tokio::spawn(async move {
         let _ = tx.send(Bytes::from_static(b": connected\n\n")).await;
+        let mut keepalive = tokio::time::interval(SSE_KEEPALIVE_INTERVAL);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        keepalive.tick().await;
         loop {
-            match events.recv().await {
-                Ok(event) => {
-                    if let Ok(line) = serde_json::to_string(&event) {
-                        let frame = format!("data: {line}\n\n");
-                        if tx.send(Bytes::from(frame)).await.is_err() {
+            tokio::select! {
+                evt = events.recv() => {
+                    match evt {
+                        Ok(event) => {
+                            if let Ok(line) = serde_json::to_string(&event) {
+                                let frame = format!("data: {line}\n\n");
+                                if tx.send(Bytes::from(frame)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let _ = tx
+                                .send(Bytes::from_static(b"data: {\"type\":\"resyncRequired\"}\n\n"))
+                                .await;
                             break;
                         }
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
+                _ = keepalive.tick() => {
+                    if tx.send(Bytes::from_static(b": keepalive\n\n")).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
-    let mut resp = Response::new(SseBody { rx }.boxed());
+    let mut resp = Response::new(ChannelBody { rx }.boxed());
     *resp.status_mut() = StatusCode::OK;
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -710,7 +947,7 @@ fn preflight_response() -> Response<ApiBody> {
     *resp.status_mut() = StatusCode::NO_CONTENT;
     resp.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST, OPTIONS"),
+        HeaderValue::from_static("GET, POST, PUT, OPTIONS"),
     );
     resp.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
@@ -727,8 +964,8 @@ async fn parse_json_body<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&bytes).map_err(|_| ())
 }
 
-async fn read_bounded_body(mut body: Incoming, limit: usize) -> Result<Vec<u8>, ()> {
-    let mut out = Vec::new();
+async fn read_bounded_body(mut body: Incoming, limit: usize) -> Result<Zeroizing<Vec<u8>>, ()> {
+    let mut out = Zeroizing::new(Vec::new());
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|_| ())?;
         if let Ok(chunk) = frame.into_data() {

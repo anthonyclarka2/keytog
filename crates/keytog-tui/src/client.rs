@@ -820,11 +820,18 @@ impl TuiBackend for ApiBackend {
                 while let Some(pos) = buffer.find('\n') {
                     let line = buffer[..pos].trim_end_matches('\r').to_owned();
                     buffer.drain(..=pos);
-                    if let Some(data) = line.strip_prefix("data: ")
-                        && let Ok(event) = serde_json::from_str::<AppEvent>(data)
-                        && tx.send(event).is_err()
-                    {
-                        return;
+                    if let Some(raw_data) = line.strip_prefix("data:") {
+                        let data = raw_data.strip_prefix(' ').unwrap_or(raw_data);
+                        if let Ok(event) = serde_json::from_str::<AppEvent>(data) {
+                            if tx.send(event).is_err() {
+                                return;
+                            }
+                        } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(data)
+                            && val.get("type").and_then(serde_json::Value::as_str)
+                                == Some("resyncRequired")
+                        {
+                            return;
+                        }
                     }
                 }
             }
