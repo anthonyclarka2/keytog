@@ -1,6 +1,6 @@
 //! Keep auditor coverage, checkpoint continuity, and the shred plan.
 
-mod keep_support;
+use crate::keep_support;
 
 use keep_support::{blob, genesis, genesis_two};
 use keytog_core::keep::{

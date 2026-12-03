@@ -1,6 +1,6 @@
 //! Keep genesis and Shamir disaster recovery.
 
-mod keep_support;
+use crate::keep_support;
 
 use keep_support::{REPOSITORY, device, signing, vault};
 use keytog_core::castle::DeviceSigningKey;

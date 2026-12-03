@@ -7,7 +7,7 @@
 //! check relies on distinct 24-byte nonces, whose collision probability is
 //! negligible.
 
-mod support;
+use crate::support;
 
 use async_trait::async_trait;
 use keytog_atproto::backup::{

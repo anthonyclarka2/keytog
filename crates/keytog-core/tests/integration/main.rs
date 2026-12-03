@@ -1,0 +1,36 @@
+//! Consolidated offline integration tests for `keytog-core`.
+
+mod adversary;
+mod adversary_suite;
+mod backup_inventory;
+mod beta_access;
+mod beta_enrollment;
+mod beta_protected_item;
+mod beta_recovery;
+mod beta_transport;
+mod castle;
+mod castle_audit;
+mod castle_envelopes;
+mod castle_gates;
+mod castle_items;
+mod castle_rotation;
+mod castle_vectors;
+mod fuzz_corpus;
+mod kat_datamodel;
+mod kat_hpke;
+mod kat_xchacha;
+mod keep;
+mod keep_audit;
+mod keep_envelopes;
+mod keep_gates;
+mod keep_items;
+mod keep_recovery;
+mod keep_resplit;
+mod keep_rotation;
+mod keep_support;
+mod keep_vectors;
+mod properties;
+mod publication;
+mod repo_car;
+mod space_star;
+mod town;

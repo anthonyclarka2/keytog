@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 #[test]
 fn keep_records_match_the_reference_implementation() {
     let file: Value =
-        serde_json::from_str(include_str!("vectors/keep_vectors.json")).expect("vectors");
+        serde_json::from_str(include_str!("../vectors/keep_vectors.json")).expect("vectors");
     let repository = file["repository"].as_str().expect("repository");
     let other_repository = file["otherRepository"].as_str().expect("other repository");
 
@@ -53,7 +53,7 @@ fn keep_records_match_the_reference_implementation() {
 #[test]
 fn keep_ids_and_aad_fixtures_are_pinned() {
     let file: Value =
-        serde_json::from_str(include_str!("vectors/keep_vectors.json")).expect("vectors");
+        serde_json::from_str(include_str!("../vectors/keep_vectors.json")).expect("vectors");
     let ids = file["ids"].as_object().expect("ids");
     for (name, id) in ids {
         let text = id["base32"].as_str().expect("base32");
@@ -149,7 +149,7 @@ fn verify_all_content_signatures(
 #[test]
 fn every_matching_vector_signature_verifies_and_a_corrupt_second_one_is_rejected() {
     let file: Value =
-        serde_json::from_str(include_str!("vectors/keep_vectors.json")).expect("vectors");
+        serde_json::from_str(include_str!("../vectors/keep_vectors.json")).expect("vectors");
     let repository = file["repository"].as_str().expect("repository");
     let kitem = file["records"]
         .as_array()

@@ -22,7 +22,7 @@ fn field(vector: &Value, name: &str) -> Vec<u8> {
 #[test]
 fn xwing_hpke_base_mode_kat() {
     let vector: Value =
-        serde_json::from_str(include_str!("vectors/hpke_xwing_chacha.json")).expect("vector");
+        serde_json::from_str(include_str!("../vectors/hpke_xwing_chacha.json")).expect("vector");
 
     assert_eq!(vector["mode"], 0, "Base mode");
     assert_eq!(vector["kem_id"], 0x647a, "X-Wing (MLKEM768-X25519)");

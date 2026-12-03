@@ -60,3 +60,11 @@ clean-workspace:
 # Remove isolated MSRV target artifacts.
 clean-msrv:
     cargo clean --target-dir target/msrv
+
+# Prune target artifacts unused for N days (requires cargo-sweep).
+sweep days="14":
+    cargo sweep --time {{days}}
+
+# Preview cargo-sweep cleanup without deleting files.
+sweep-dry days="14":
+    cargo sweep --dry-run --time {{days}}
