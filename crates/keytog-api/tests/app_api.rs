@@ -4,7 +4,12 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
+use data_encoding::BASE64;
 use keytog_api::{ApiError, ApiItemResponse, AppApiConfig, AppApiServer};
+use keytog_app::commands::{
+    IssuedRecoveryView, PublishPreviewView, PublishResultView, RecoveryCeremonyView,
+    RecoveryUnlockView, RevocationPreviewView, RevokeResultView,
+};
 use keytog_app::{
     AccountMatrixView, AppError, AppSession, DenialReason, DeviceKeyProvider, StorageLocationView,
     ZoneView,
@@ -594,6 +599,257 @@ async fn api_supports_cors_preflight_account_switch_and_public_town_items() {
     assert_eq!(town_missing.status(), reqwest::StatusCode::FORBIDDEN);
     let missing_body: serde_json::Value = town_missing.json().await.expect("missing json");
     assert_eq!(missing_body["denial"], "itemUnavailableOrDenied");
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn api_executes_slice2_publish_revoke_and_recovery_ceremonies() {
+    let temp = TempDir::new().expect("temp");
+    let auth_dir = temp.path().join("authority");
+    let owner_signer = DeviceSigningKey::from_seed(&[0x11; 32]).expect("owner");
+    let owner_wrap = DeviceWrapKey::from_seed(&[0x12; 32]);
+    let owner_req = BetaDeviceEnrollment::sign(
+        VAULT_ID,
+        OWNER_DID,
+        1,
+        &owner_signer,
+        &owner_wrap.public_key(),
+    )
+    .expect("owner req");
+    let authority = Arc::new(
+        AccessStore::initialize_with_owner_keys(&auth_dir, &owner_req)
+            .await
+            .expect("init"),
+    );
+
+    let member_signer = DeviceSigningKey::from_seed(&[0x21; 32]).expect("member");
+    let member_wrap = DeviceWrapKey::from_seed(&[0x22; 32]);
+    let member_req = BetaDeviceEnrollment::sign(
+        VAULT_ID,
+        MEMBER_DID,
+        1,
+        &member_signer,
+        &member_wrap.public_key(),
+    )
+    .expect("member req");
+    let snap = authority
+        .edit(
+            1,
+            OWNER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::ApproveVerifiedDevice(&verify_enrollment(member_req).await),
+        )
+        .await
+        .expect("approve member");
+    let _snap = authority
+        .edit(
+            snap.revision(),
+            OWNER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::IssueAdmission {
+                account: MEMBER_DID,
+                admission: Admission::Castle,
+            },
+        )
+        .await
+        .expect("admit member");
+
+    let replica = Arc::new(
+        MemoryAdapter::new(OWNER_DID)
+            .expect("mem")
+            .with_vault_id(VAULT_ID)
+            .expect("vault"),
+    );
+    let mut session = AppSession::new(
+        VAULT_ID,
+        OWNER_DID,
+        Some(authority),
+        replica,
+        None,
+        StorageLocationView::LocalReplica {
+            path: "/tmp/replica".to_owned(),
+        },
+    );
+    session
+        .select_account(OWNER_DID, owner_signer, owner_wrap)
+        .await
+        .expect("select owner");
+    let session = Arc::new(Mutex::new(session));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let api = Arc::new(
+        AppApiServer::new(
+            AppApiConfig {
+                bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                allowed_origins: vec![],
+            },
+            port,
+            session,
+        )
+        .expect("api"),
+    );
+    let token = api.bearer_token().to_owned();
+    let base = format!("http://127.0.0.1:{port}");
+    let task = tokio::spawn(Arc::clone(&api).serve(listener));
+    let http = reqwest::Client::new();
+
+    // Publish preview + unacknowledged 400 + acknowledged 200.
+    let preview_resp = http
+        .post(format!("{base}/v1/publish/preview"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "audience": { "kind": "castleAccounts", "accounts": [MEMBER_DID, OWNER_DID] }
+        }))
+        .send()
+        .await
+        .expect("preview");
+    assert_eq!(preview_resp.status(), reqwest::StatusCode::OK);
+    assert_security_headers(preview_resp.headers(), "no-store");
+    let preview: PublishPreviewView = preview_resp.json().await.expect("preview json");
+    assert_eq!(preview.audience_label, "Castle (narrow grant: 2 accounts)");
+
+    let unacked_pub = http
+        .post(format!("{base}/v1/publish"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "audience": { "kind": "castleAccounts", "accounts": [MEMBER_DID, OWNER_DID] },
+            "plaintextBase64": BASE64.encode(b"api-slice2-secret"),
+            "acknowledgedPreview": false
+        }))
+        .send()
+        .await
+        .expect("unacked pub");
+    assert_eq!(unacked_pub.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let pub_resp = http
+        .post(format!("{base}/v1/publish"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "audience": { "kind": "castleAccounts", "accounts": [MEMBER_DID, OWNER_DID] },
+            "plaintextBase64": BASE64.encode(b"api-slice2-secret"),
+            "acknowledgedPreview": true
+        }))
+        .send()
+        .await
+        .expect("pub");
+    assert_eq!(pub_resp.status(), reqwest::StatusCode::OK);
+    let published: PublishResultView = pub_resp.json().await.expect("pub json");
+    assert_eq!(published.zone, "castle");
+
+    // Revoke preview + unacknowledged 400 + acknowledged 200.
+    let rev_preview_resp = http
+        .post(format!("{base}/v1/revoke/preview"))
+        .bearer_auth(&token)
+        .json(&json!({ "targetAccount": MEMBER_DID, "scope": "account" }))
+        .send()
+        .await
+        .expect("rev preview");
+    assert_eq!(rev_preview_resp.status(), reqwest::StatusCode::OK);
+    let rev_preview: RevocationPreviewView = rev_preview_resp.json().await.expect("rev prev json");
+    assert_eq!(
+        rev_preview.headline,
+        "Stops future access — does not erase historical copies"
+    );
+
+    let rev_resp = http
+        .post(format!("{base}/v1/revoke"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "targetAccount": MEMBER_DID,
+            "scope": "account",
+            "acknowledgedConsequences": true
+        }))
+        .send()
+        .await
+        .expect("rev");
+    assert_eq!(rev_resp.status(), reqwest::StatusCode::OK);
+    let revoked: RevokeResultView = rev_resp.json().await.expect("rev json");
+    assert_eq!(revoked.target_account, MEMBER_DID);
+
+    // Recovery status + 5-confirmation + 3-of-5 drill + activate + recover.
+    let status_resp: RecoveryCeremonyView = http
+        .get(format!("{base}/v1/recovery/status"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("status")
+        .json()
+        .await
+        .expect("status json");
+    assert_eq!(status_resp.active_generation, None);
+
+    let issued: IssuedRecoveryView = http
+        .post(format!("{base}/v1/recovery/issue"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("issue")
+        .json()
+        .await
+        .expect("issue json");
+    assert_eq!(issued.shares.len(), 5);
+
+    for share in &issued.shares {
+        let confirmed: RecoveryCeremonyView = http
+            .post(format!("{base}/v1/recovery/confirm"))
+            .bearer_auth(&token)
+            .json(&json!({ "share": share }))
+            .send()
+            .await
+            .expect("confirm")
+            .json()
+            .await
+            .expect("confirm json");
+        assert!(!confirmed.can_activate);
+    }
+
+    let drilled: RecoveryCeremonyView = http
+        .post(format!("{base}/v1/recovery/drill"))
+        .bearer_auth(&token)
+        .json(&json!({ "shares": &issued.shares[..3] }))
+        .send()
+        .await
+        .expect("drill")
+        .json()
+        .await
+        .expect("drill json");
+    assert!(drilled.can_activate);
+
+    let activated: RecoveryCeremonyView = http
+        .post(format!("{base}/v1/recovery/activate"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("activate")
+        .json()
+        .await
+        .expect("activate json");
+    assert_eq!(activated.active_generation, Some(1));
+
+    let bad_recover = http
+        .post(format!("{base}/v1/recovery/recover"))
+        .bearer_auth(&token)
+        .json(&json!({ "shares": &issued.shares[..2] }))
+        .send()
+        .await
+        .expect("bad recover");
+    assert_eq!(bad_recover.status(), reqwest::StatusCode::FORBIDDEN);
+    let bad_body: serde_json::Value = bad_recover.json().await.expect("bad json");
+    assert_eq!(bad_body["denial"], "insufficientRecoveryShares");
+
+    let unlocked: RecoveryUnlockView = http
+        .post(format!("{base}/v1/recovery/recover"))
+        .bearer_auth(&token)
+        .json(&json!({ "shares": &issued.shares[..3] }))
+        .send()
+        .await
+        .expect("recover")
+        .json()
+        .await
+        .expect("recover json");
+    assert!(!unlocked.recovered_identity.is_empty());
 
     task.abort();
 }

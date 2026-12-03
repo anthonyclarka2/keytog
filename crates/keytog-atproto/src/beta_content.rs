@@ -17,7 +17,7 @@ use super::{AccessSnapshot, AccessStore, AccessStoreError, COLLECTION, RKEY, enc
 
 #[path = "beta_recovery_store.rs"]
 mod recovery;
-pub use recovery::RecoveredAuthority;
+pub use recovery::{RecoveredAuthority, RecoveryStatus};
 
 pub(super) const ITEMS: &str = "dev.keytog.betaProtectedItem";
 const BLOB_MIME: &str = "application/octet-stream";

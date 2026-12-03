@@ -24,6 +24,11 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use keytog_app::commands::{
+    ActivateRecoveryCommand, CancelRecoveryCommand, ConfirmRecoveryShareCommand,
+    DrillRecoveryCommand, IssueRecoveryCommand, PublishAudience, PublishItemCommand,
+    RecoverQuorumCommand, RedactedBytes, RedactedShare, RevocationScope, RevokeAccessCommand,
+};
 use keytog_app::{AppError, AppEvent, AppSession, DenialReason, ItemDetailView};
 use keytog_core::beta_access::Zone;
 use keytog_core::container::ObjectId;
@@ -40,11 +45,54 @@ use zeroize::Zeroizing;
 const CONNECTION_LIMIT: usize = 64;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_REQUEST_BODY_BYTES: usize = 4096;
+const MAX_CEREMONY_BODY_BYTES: usize = 16 * 1024;
+const MAX_PUBLISH_BODY_BYTES: usize = 256 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct SelectAccountRequest {
     account: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PublishPreviewRequest {
+    audience: PublishAudience,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PublishRequest {
+    audience: PublishAudience,
+    plaintext_base64: RedactedPlaintextBase64,
+    acknowledged_preview: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RevokePreviewRequest {
+    target_account: String,
+    scope: RevocationScope,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RevokeRequest {
+    target_account: String,
+    scope: RevocationScope,
+    acknowledged_consequences: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ConfirmShareRequest {
+    share: RedactedShare,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct QuorumSharesRequest {
+    shares: Vec<RedactedShare>,
 }
 
 /// Boxed HTTP body supporting both JSON responses and SSE streams.
@@ -294,7 +342,7 @@ impl AppApiServer {
                 }
             }
             (Method::POST, "/v1/session/select") => {
-                let Ok(bytes) = read_bounded_body(body).await else {
+                let Ok(bytes) = read_bounded_body(body, MAX_REQUEST_BODY_BYTES).await else {
                     return json_error(StatusCode::BAD_REQUEST, "invalid_body");
                 };
                 let Ok(req) = serde_json::from_slice::<SelectAccountRequest>(&bytes) else {
@@ -303,6 +351,145 @@ impl AppApiServer {
                 let mut session = self.session.lock().await;
                 match session.select_registered_account(&req.account).await {
                     Ok(()) => json_ok(StatusCode::OK, &json!({ "selectedAccount": req.account })),
+                    Err(err) => app_error_response(&err),
+                }
+            }
+            (Method::POST, "/v1/publish/preview") => {
+                let Ok(req) =
+                    parse_json_body::<PublishPreviewRequest>(body, MAX_CEREMONY_BODY_BYTES).await
+                else {
+                    return json_error(StatusCode::BAD_REQUEST, "invalid_body");
+                };
+                let session = self.session.lock().await;
+                match session.preview_publish(&req.audience).await {
+                    Ok(view) => json_ok(StatusCode::OK, &view),
+                    Err(err) => app_error_response(&err),
+                }
+            }
+            (Method::POST, "/v1/publish") => {
+                let Ok(req) = parse_json_body::<PublishRequest>(body, MAX_PUBLISH_BODY_BYTES).await
+                else {
+                    return json_error(StatusCode::BAD_REQUEST, "invalid_body");
+                };
+                let Ok(raw) = BASE64.decode(req.plaintext_base64.as_str().as_bytes()) else {
+                    return json_error(StatusCode::BAD_REQUEST, "invalid_base64");
+                };
+                let mut session = self.session.lock().await;
+                match session
+                    .execute(PublishItemCommand {
+                        audience: req.audience,
+                        plaintext: RedactedBytes::new(raw),
+                        acknowledged_preview: req.acknowledged_preview,
+                    })
+                    .await
+                {
+                    Ok(view) => json_ok(StatusCode::OK, &view),
+                    Err(err) => app_error_response(&err),
+                }
+            }
+            (Method::POST, "/v1/revoke/preview") => {
+                let Ok(req) =
+                    parse_json_body::<RevokePreviewRequest>(body, MAX_CEREMONY_BODY_BYTES).await
+                else {
+                    return json_error(StatusCode::BAD_REQUEST, "invalid_body");
+                };
+                let session = self.session.lock().await;
+                match session
+                    .preview_revocation(&req.target_account, req.scope)
+                    .await
+                {
+                    Ok(view) => json_ok(StatusCode::OK, &view),
+                    Err(err) => app_error_response(&err),
+                }
+            }
+            (Method::POST, "/v1/revoke") => {
+                let Ok(req) = parse_json_body::<RevokeRequest>(body, MAX_CEREMONY_BODY_BYTES).await
+                else {
+                    return json_error(StatusCode::BAD_REQUEST, "invalid_body");
+                };
+                let mut session = self.session.lock().await;
+                match session
+                    .execute(RevokeAccessCommand {
+                        target_account: req.target_account,
+                        scope: req.scope,
+                        acknowledged_consequences: req.acknowledged_consequences,
+                    })
+                    .await
+                {
+                    Ok(view) => json_ok(StatusCode::OK, &view),
+                    Err(err) => app_error_response(&err),
+                }
+            }
+            (Method::GET, "/v1/recovery/status") => {
+                let session = self.session.lock().await;
+                match session.recovery_status().await {
+                    Ok(view) => json_ok(StatusCode::OK, &view),
+                    Err(err) => app_error_response(&err),
+                }
+            }
+            (Method::POST, "/v1/recovery/issue") => {
+                let mut session = self.session.lock().await;
+                match session.execute(IssueRecoveryCommand).await {
+                    Ok(view) => json_ok(StatusCode::OK, &view),
+                    Err(err) => app_error_response(&err),
+                }
+            }
+            (Method::POST, "/v1/recovery/confirm") => {
+                let Ok(req) =
+                    parse_json_body::<ConfirmShareRequest>(body, MAX_CEREMONY_BODY_BYTES).await
+                else {
+                    return json_error(StatusCode::BAD_REQUEST, "invalid_body");
+                };
+                let mut session = self.session.lock().await;
+                match session
+                    .execute(ConfirmRecoveryShareCommand { share: req.share })
+                    .await
+                {
+                    Ok(view) => json_ok(StatusCode::OK, &view),
+                    Err(err) => app_error_response(&err),
+                }
+            }
+            (Method::POST, "/v1/recovery/drill") => {
+                let Ok(req) =
+                    parse_json_body::<QuorumSharesRequest>(body, MAX_CEREMONY_BODY_BYTES).await
+                else {
+                    return json_error(StatusCode::BAD_REQUEST, "invalid_body");
+                };
+                let mut session = self.session.lock().await;
+                match session
+                    .execute(DrillRecoveryCommand { shares: req.shares })
+                    .await
+                {
+                    Ok(view) => json_ok(StatusCode::OK, &view),
+                    Err(err) => app_error_response(&err),
+                }
+            }
+            (Method::POST, "/v1/recovery/activate") => {
+                let mut session = self.session.lock().await;
+                match session.execute(ActivateRecoveryCommand).await {
+                    Ok(view) => json_ok(StatusCode::OK, &view),
+                    Err(err) => app_error_response(&err),
+                }
+            }
+            (Method::POST, "/v1/recovery/cancel") => {
+                let mut session = self.session.lock().await;
+                match session.execute(CancelRecoveryCommand).await {
+                    Ok(view) => json_ok(StatusCode::OK, &view),
+                    Err(err) => app_error_response(&err),
+                }
+            }
+            (Method::POST, "/v1/recovery/recover") => {
+                let Ok(req) =
+                    parse_json_body::<QuorumSharesRequest>(body, MAX_CEREMONY_BODY_BYTES).await
+                else {
+                    return json_error(StatusCode::BAD_REQUEST, "invalid_body");
+                };
+                let mut session = self.session.lock().await;
+                match session
+                    .execute(RecoverQuorumCommand { shares: req.shares })
+                    .await
+                {
+                    Ok(view) => json_ok(StatusCode::OK, &view),
                     Err(err) => app_error_response(&err),
                 }
             }
@@ -444,6 +631,10 @@ fn single_header(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> 
 fn app_error_response(error: &AppError) -> Response<ApiBody> {
     match error {
         AppError::Denied(reason) => denial_response(*reason),
+        AppError::Precondition(msg) => json_ok(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "precondition_required", "message": msg }),
+        ),
         _ => json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     }
 }
@@ -500,12 +691,20 @@ fn preflight_response() -> Response<ApiBody> {
     resp
 }
 
-async fn read_bounded_body(mut body: Incoming) -> Result<Vec<u8>, ()> {
+async fn parse_json_body<T: serde::de::DeserializeOwned>(
+    body: Incoming,
+    limit: usize,
+) -> Result<T, ()> {
+    let bytes = read_bounded_body(body, limit).await?;
+    serde_json::from_slice(&bytes).map_err(|_| ())
+}
+
+async fn read_bounded_body(mut body: Incoming, limit: usize) -> Result<Vec<u8>, ()> {
     let mut out = Vec::new();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|_| ())?;
         if let Ok(chunk) = frame.into_data() {
-            if out.len().saturating_add(chunk.len()) > MAX_REQUEST_BODY_BYTES {
+            if out.len().saturating_add(chunk.len()) > limit {
                 return Err(());
             }
             out.extend_from_slice(&chunk);

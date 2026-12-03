@@ -10,6 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use keytog_api::{AppApiConfig, AppApiServer};
+use keytog_app::commands::{PublishAudience, PublishItemCommand, RedactedBytes};
 use keytog_app::{AppError, AppSession, DeviceKeyProvider, StorageLocationView};
 use keytog_atproto::MemoryAdapter;
 use keytog_atproto::beta_access_store::AccessStore;
@@ -114,6 +115,14 @@ async fn app_session_and_api_futures_compile_within_halved_recursion_limit() {
     let _ = session.inspect_zone(Zone::Castle).await.expect("zone");
     let _ = session.open_item(obj_id).await.expect("open");
     session.check_open_item_freshness().await.expect("fresh");
+    let _ = session
+        .execute(PublishItemCommand {
+            audience: PublishAudience::Castle,
+            plaintext: RedactedBytes::new(b"depth-exec".to_vec()),
+            acknowledged_preview: true,
+        })
+        .await
+        .expect("execute publish");
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("addr").port();

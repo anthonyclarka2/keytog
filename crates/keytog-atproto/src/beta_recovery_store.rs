@@ -59,6 +59,21 @@ struct Pending {
     drilled: bool,
 }
 
+/// Read-only metadata summary of durable beta recovery state.
+///
+/// Never contains share bytes or recovery key material.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryStatus {
+    /// Active recovery generation number, if one has been activated.
+    pub active_generation: Option<u64>,
+    /// Pending replacement generation number, if an issuance is in progress.
+    pub pending_generation: Option<u64>,
+    /// Confirmed share IDs (1..=5) for the pending generation.
+    pub confirmed_share_ids: Vec<u8>,
+    /// Whether the 3-of-5 recovery drill has passed for the pending generation.
+    pub drilled: bool,
+}
+
 /// Principal capability recovered from the current recovery shares.
 pub struct RecoveredAuthority {
     identity: String,
@@ -79,6 +94,38 @@ impl RecoveredAuthority {
 }
 
 impl ProtectedContent<'_> {
+    /// Reads metadata-only recovery ceremony status without exposing share bytes.
+    ///
+    /// # Errors
+    ///
+    /// Propagates storage or malformed recovery record errors.
+    pub async fn recovery_status(&self) -> Result<RecoveryStatus, ContentError> {
+        let Some(state) = self.read_recovery().await? else {
+            return Ok(RecoveryStatus {
+                active_generation: None,
+                pending_generation: None,
+                confirmed_share_ids: Vec::new(),
+                drilled: false,
+            });
+        };
+        Ok(RecoveryStatus {
+            active_generation: state.active.map(|active| active.generation.number()),
+            pending_generation: state
+                .pending
+                .as_ref()
+                .map(|pending| pending.descriptor.generation.number()),
+            confirmed_share_ids: state
+                .pending
+                .as_ref()
+                .map(|pending| pending.confirmations.iter().copied().collect())
+                .unwrap_or_default(),
+            drilled: state
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.drilled),
+        })
+    }
+
     /// Creates and durably stages a fresh set and returns the five issued shares.
     ///
     /// # Errors
