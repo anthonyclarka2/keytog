@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use keytog_app::{
-    AppError, AppEvent, AppSession, DenialReason, StorageLocationView, ZoneAccessLevel,
+    AppError, AppEvent, AppSession, DenialReason, DeviceKeyProvider, StorageLocationView,
+    ZoneAccessLevel,
 };
 use keytog_atproto::beta_access_store::content::ProtectedContent;
 use keytog_atproto::beta_access_store::{AccessStore, PolicyChange};
@@ -417,4 +418,228 @@ async fn unreachable_authority_leaves_public_town_readable_and_fails_closed_on_p
         err,
         AppError::Denied(DenialReason::AuthorityUnreachable)
     ));
+}
+
+struct SeedDeviceProvider {
+    entries: Vec<(String, [u8; 32], [u8; 32])>,
+}
+
+impl DeviceKeyProvider for SeedDeviceProvider {
+    fn load_device_keys(
+        &self,
+        account: &str,
+    ) -> Result<Option<(DeviceSigningKey, DeviceWrapKey)>, AppError> {
+        for (acct, s_seed, w_seed) in &self.entries {
+            if acct == account {
+                let signer = DeviceSigningKey::from_seed(s_seed)
+                    .map_err(|_| AppError::Denied(DenialReason::UnverifiedAccount))?;
+                let wrap = DeviceWrapKey::from_seed(w_seed);
+                return Ok(Some((signer, wrap)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[test]
+fn denial_reason_explanations_are_non_empty_and_uniform_for_items() {
+    let all = [
+        DenialReason::UnverifiedAccount,
+        DenialReason::MissingCastleKey,
+        DenialReason::TownAdmissionRevoked,
+        DenialReason::AuthorityUnreachable,
+        DenialReason::RevocationFenceActive,
+        DenialReason::InsufficientRecoveryShares,
+        DenialReason::WrongAccountForDevice,
+        DenialReason::AlphaVaultUnsupported,
+        DenialReason::ItemUnavailableOrDenied,
+    ];
+    for reason in all {
+        assert!(!reason.explanation().is_empty());
+    }
+    let item_msg = DenialReason::ItemUnavailableOrDenied.explanation();
+    assert!(!item_msg.contains("exists"));
+    assert!(!item_msg.contains("missing"));
+}
+
+#[tokio::test]
+async fn select_registered_account_and_open_public_town_item() {
+    let temp = TempDir::new().expect("temp");
+    let auth_dir = temp.path().join("authority");
+    let owner_signer = DeviceSigningKey::from_seed(&[0x11; 32]).expect("owner");
+    let owner_wrap = DeviceWrapKey::from_seed(&[0x12; 32]);
+    let owner_req = BetaDeviceEnrollment::sign(
+        VAULT_ID,
+        OWNER_DID,
+        1,
+        &owner_signer,
+        &owner_wrap.public_key(),
+    )
+    .expect("owner req");
+    let authority = Arc::new(
+        AccessStore::initialize_with_owner_keys(&auth_dir, &owner_req)
+            .await
+            .expect("init"),
+    );
+
+    let member_signer = DeviceSigningKey::from_seed(&[0x21; 32]).expect("member");
+    let member_wrap = DeviceWrapKey::from_seed(&[0x22; 32]);
+    let member_req = BetaDeviceEnrollment::sign(
+        VAULT_ID,
+        MEMBER_DID,
+        1,
+        &member_signer,
+        &member_wrap.public_key(),
+    )
+    .expect("member req");
+    let snap = authority
+        .edit(
+            1,
+            OWNER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::ApproveVerifiedDevice(&verify_enrollment(member_req).await),
+        )
+        .await
+        .expect("approve member");
+    let _snap = authority
+        .edit(
+            snap.revision(),
+            OWNER_DID,
+            &owner_signer.did_key(),
+            PolicyChange::IssueAdmission {
+                account: MEMBER_DID,
+                admission: Admission::Castle,
+            },
+        )
+        .await
+        .expect("admit member");
+
+    let public_town = Arc::new(
+        MemoryAdapter::new(OWNER_DID)
+            .expect("mem")
+            .with_vault_id(VAULT_ID)
+            .expect("vault"),
+    );
+    let created = public_town
+        .create_record(
+            "dev.keytog.townEntry",
+            "000000000001",
+            &json!({"$type": "dev.keytog.townEntry", "seq": 1, "note": "public hello"}),
+        )
+        .await
+        .expect("create town entry");
+
+    let protected = Arc::new(
+        MemoryAdapter::new(OWNER_DID)
+            .expect("mem")
+            .with_vault_id(VAULT_ID)
+            .expect("vault"),
+    );
+
+    let provider = Arc::new(SeedDeviceProvider {
+        entries: vec![
+            (OWNER_DID.to_owned(), [0x11; 32], [0x12; 32]),
+            (MEMBER_DID.to_owned(), [0x21; 32], [0x22; 32]),
+            // Mismatched keys for OUTSIDER_DID (actually member's keys).
+            (OUTSIDER_DID.to_owned(), [0x21; 32], [0x22; 32]),
+        ],
+    });
+
+    let mut session = AppSession::new(
+        VAULT_ID,
+        OWNER_DID,
+        Some(Arc::clone(&authority)),
+        Arc::clone(&protected) as Arc<dyn StorageAdapter + Send + Sync>,
+        Some(Arc::clone(&public_town) as Arc<dyn StorageAdapter + Send + Sync>),
+        StorageLocationView::LocalReplica {
+            path: "/tmp/replica".to_owned(),
+        },
+    )
+    .with_device_provider(provider);
+    let mut rx = session.subscribe_events();
+
+    session
+        .select_registered_account(MEMBER_DID)
+        .await
+        .expect("select member via provider");
+    assert_eq!(session.selected_account(), Some(MEMBER_DID));
+    assert!(matches!(
+        rx.recv().await.expect("ev"),
+        AppEvent::SessionSwitched { account: Some(ref acct) } if acct == MEMBER_DID
+    ));
+
+    session
+        .select_registered_account(OWNER_DID)
+        .await
+        .expect("switch to owner via provider");
+    assert_eq!(session.selected_account(), Some(OWNER_DID));
+    assert!(matches!(
+        rx.recv().await.expect("ev"),
+        AppEvent::SessionSwitched { account: Some(ref acct) } if acct == OWNER_DID
+    ));
+
+    let err = session
+        .select_registered_account("did:plc:unknownaaaaaaaaaaaaaaaaa")
+        .await
+        .expect_err("unknown account");
+    assert!(matches!(
+        err,
+        AppError::Denied(DenialReason::UnverifiedAccount)
+    ));
+    assert_eq!(session.selected_account(), None);
+    assert!(matches!(
+        rx.recv().await.expect("ev"),
+        AppEvent::SessionSwitched { account: None }
+    ));
+
+    let err_wrong = session
+        .select_registered_account(OUTSIDER_DID)
+        .await
+        .expect_err("wrong device");
+    assert!(matches!(
+        err_wrong,
+        AppError::Denied(DenialReason::WrongAccountForDevice)
+    ));
+
+    // Open Public Town entry online.
+    let (detail, bytes) = session
+        .open_public_town_item(&created.cid)
+        .await
+        .expect("open public town item");
+    assert_eq!(detail.object_id, created.cid);
+    assert_eq!(detail.zone, "publicTown");
+    assert_eq!(detail.audience_label, "Public (anyone)");
+    assert_eq!(detail.readers, None);
+    assert!(
+        std::str::from_utf8(&bytes)
+            .expect("utf8")
+            .contains("public hello")
+    );
+
+    // Missing Public Town entry returns uniform ItemUnavailableOrDenied.
+    let missing_err = session
+        .open_public_town_item("bafyreimissing")
+        .await
+        .expect_err("missing public town item");
+    assert!(matches!(
+        missing_err,
+        AppError::Denied(DenialReason::ItemUnavailableOrDenied)
+    ));
+
+    // Public Town entry also opens when authority is unreachable (offline).
+    let mut offline_session = AppSession::new(
+        VAULT_ID,
+        OWNER_DID,
+        None,
+        protected,
+        Some(public_town),
+        StorageLocationView::LocalReplica {
+            path: "/tmp/replica".to_owned(),
+        },
+    );
+    let (offline_detail, _) = offline_session
+        .open_public_town_item(&created.cid)
+        .await
+        .expect("open public town offline");
+    assert_eq!(offline_detail.object_id, created.cid);
 }

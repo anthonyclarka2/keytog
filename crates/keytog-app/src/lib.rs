@@ -50,6 +50,36 @@ pub enum DenialReason {
     ItemUnavailableOrDenied,
 }
 
+impl DenialReason {
+    /// Returns the canonical human-readable explanation for this denial reason.
+    #[must_use]
+    pub const fn explanation(self) -> &'static str {
+        match self {
+            Self::UnverifiedAccount => "Account is not verified or enrolled for this device.",
+            Self::MissingCastleKey => {
+                "Account is admitted to Town, but has not been issued a Castle key."
+            }
+            Self::TownAdmissionRevoked => "Account does not have active Town admission.",
+            Self::AuthorityUnreachable => {
+                "Authority is unreachable; only Public Town is available."
+            }
+            Self::RevocationFenceActive => {
+                "Revocation fence is active; protected zone access is paused until rekey finishes."
+            }
+            Self::InsufficientRecoveryShares => {
+                "At least 3 distinct valid recovery shares are required."
+            }
+            Self::WrongAccountForDevice => "Selected device key does not belong to this account.",
+            Self::AlphaVaultUnsupported => {
+                "Alpha vaults are not supported by beta operations; use beta restore."
+            }
+            Self::ItemUnavailableOrDenied => {
+                "Item is unavailable or access is denied for the active account."
+            }
+        }
+    }
+}
+
 /// Actual storage backend location for a zone.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -264,6 +294,23 @@ impl fmt::Debug for ActiveSession {
     }
 }
 
+/// On-demand device key loader for shared-device account switching.
+///
+/// Implementations must load keys only when an account is actively selected so
+/// inactive accounts' keys are never held in memory.
+pub trait DeviceKeyProvider: Send + Sync {
+    /// Loads the signing and wrapping keys for `account`, returning `Ok(None)`
+    /// if no local device key is registered for that account.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if loading or decoding the key material fails.
+    fn load_device_keys(
+        &self,
+        account: &str,
+    ) -> Result<Option<(DeviceSigningKey, DeviceWrapKey)>, AppError>;
+}
+
 /// Shared single-active-session application controller.
 pub struct AppSession {
     vault_id: String,
@@ -272,6 +319,7 @@ pub struct AppSession {
     protected_replica: Arc<dyn StorageAdapter + Send + Sync>,
     public_town_replica: Option<Arc<dyn StorageAdapter + Send + Sync>>,
     storage_location: StorageLocationView,
+    device_provider: Option<Arc<dyn DeviceKeyProvider>>,
     active: Option<ActiveSession>,
     events: broadcast::Sender<AppEvent>,
 }
@@ -307,9 +355,18 @@ impl AppSession {
             protected_replica,
             public_town_replica,
             storage_location,
+            device_provider: None,
             active: None,
             events,
         }
+    }
+
+    /// Attaches an on-demand [`DeviceKeyProvider`] for account switching via
+    /// [`AppSession::select_registered_account`].
+    #[must_use]
+    pub fn with_device_provider(mut self, provider: Arc<dyn DeviceKeyProvider>) -> Self {
+        self.device_provider = Some(provider);
+        self
     }
 
     /// Subscribes to metadata-only [`AppEvent`] notifications.
@@ -367,6 +424,33 @@ impl AppSession {
             account: Some(account.to_owned()),
         });
         Ok(())
+    }
+
+    /// Switches the active account using the configured [`DeviceKeyProvider`],
+    /// immediately dropping and zeroizing any prior session and open item
+    /// buffer before loading the target account's keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Denied`] with [`DenialReason::UnverifiedAccount`] or
+    /// [`DenialReason::WrongAccountForDevice`] if no keys are registered or the
+    /// authority rejects the binding.
+    pub async fn select_registered_account(&mut self, account: &str) -> Result<(), AppError> {
+        // Drop and zeroize any previous session immediately before loading new keys.
+        self.active = None;
+        let Some(provider) = &self.device_provider else {
+            let _ = self
+                .events
+                .send(AppEvent::SessionSwitched { account: None });
+            return Err(AppError::Denied(DenialReason::UnverifiedAccount));
+        };
+        let Some((signer, wrapping)) = provider.load_device_keys(account)? else {
+            let _ = self
+                .events
+                .send(AppEvent::SessionSwitched { account: None });
+            return Err(AppError::Denied(DenialReason::UnverifiedAccount));
+        };
+        self.select_account(account, signer, wrapping).await
     }
 
     /// Clears and zeroizes the active session and any open item buffer.
@@ -711,6 +795,51 @@ impl AppSession {
             });
         }
         Ok((detail, plaintext))
+    }
+
+    /// Opens a Public Town entry by CID from `public_town_replica`, even when
+    /// the private authority is unreachable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Denied`] with [`DenialReason::ItemUnavailableOrDenied`]
+    /// if no Public Town replica is configured or the CID is not found.
+    pub async fn open_public_town_item(
+        &mut self,
+        cid: &str,
+    ) -> Result<(ItemDetailView, Zeroizing<Vec<u8>>), AppError> {
+        let Some(town) = &self.public_town_replica else {
+            return Err(AppError::Denied(DenialReason::ItemUnavailableOrDenied));
+        };
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = town
+                .list_records(PUBLIC_TOWN_ENTRIES, cursor.as_deref(), 100)
+                .await?;
+            if let Some(record) = page.records.into_iter().find(|r| r.cid == cid) {
+                let seq = record
+                    .value
+                    .get("seq")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let bytes = Zeroizing::new(
+                    serde_json::to_vec_pretty(&record.value).unwrap_or_else(|_| b"{}".to_vec()),
+                );
+                let detail = ItemDetailView {
+                    object_id: record.cid,
+                    zone: zone_name(Zone::PublicTown).to_owned(),
+                    revision: seq,
+                    audience_label: "Public (anyone)".to_owned(),
+                    readers: None,
+                    content_len: bytes.len(),
+                };
+                return Ok((detail, bytes));
+            }
+            if page.cursor.is_none() {
+                return Err(AppError::Denied(DenialReason::ItemUnavailableOrDenied));
+            }
+            cursor = page.cursor;
+        }
     }
 
     /// Re-validates the currently open item against current authority state,
