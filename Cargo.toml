@@ -90,6 +90,9 @@ strip = true
 [profile.dev]
 debug = "line-tables-only"
 
+[profile.dev.build-override]
+debug = false
+
 [profile.dev.package."*"]
 opt-level = 3
 debug = false
