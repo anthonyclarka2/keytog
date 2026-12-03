@@ -8,6 +8,6 @@ pub mod app;
 pub mod client;
 pub mod ui;
 
-pub use app::{OpenItemState, Pane, TuiApp};
+pub use app::{OpenItemState, Pane, PublishModalState, RevokeModalState, TuiApp};
 pub use client::{ApiBackend, InProcessBackend, TuiBackend, TuiClientError};
 pub use ui::render;

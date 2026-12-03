@@ -6,6 +6,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use data_encoding::{BASE64, HEXLOWER};
+use keytog_app::commands::{
+    ActivateRecoveryCommand, CancelRecoveryCommand, ConfirmRecoveryShareCommand,
+    DrillRecoveryCommand, IssueRecoveryCommand, IssuedRecoveryView, PublishAudience,
+    PublishItemCommand, PublishPreviewView, PublishResultView, RecoverQuorumCommand,
+    RecoveryCeremonyView, RecoveryUnlockView, RedactedBytes, RedactedShare, RevocationPreviewView,
+    RevocationScope, RevokeAccessCommand, RevokeResultView,
+};
 use keytog_app::{
     AccountMatrixView, AppError, AppEvent, AppSession, DenialReason, ItemDetailView, ZoneView,
 };
@@ -106,6 +113,109 @@ pub trait TuiBackend: Send + Sync {
     ///
     /// Returns [`TuiClientError`] if the event stream cannot be established.
     async fn subscribe_events(&self) -> Result<broadcast::Receiver<AppEvent>, TuiClientError>;
+
+    /// Previews audience, storage location, and warnings before publishing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TuiClientError`] if the backend rejects or fails the preview.
+    async fn preview_publish(
+        &self,
+        audience: &PublishAudience,
+    ) -> Result<PublishPreviewView, TuiClientError>;
+
+    /// Publishes an item after explicit preview acknowledgement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TuiClientError::Denied`] on permission/fence denial or [`TuiClientError`] on failure.
+    async fn publish_item(
+        &self,
+        audience: &PublishAudience,
+        plaintext: &[u8],
+        acknowledged_preview: bool,
+    ) -> Result<PublishResultView, TuiClientError>;
+
+    /// Previews D3 consequences for revoking an account's access.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TuiClientError`] if the backend rejects or fails the preview.
+    async fn preview_revocation(
+        &self,
+        target_account: &str,
+        scope: RevocationScope,
+    ) -> Result<RevocationPreviewView, TuiClientError>;
+
+    /// Executes a fenced revocation and live inventory rekey after acknowledgement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TuiClientError::Denied`] on permission denial or [`TuiClientError`] on failure.
+    async fn revoke_access(
+        &self,
+        target_account: &str,
+        scope: RevocationScope,
+        acknowledged_consequences: bool,
+    ) -> Result<RevokeResultView, TuiClientError>;
+
+    /// Fetches metadata-only status of the 3-of-5 recovery ceremony.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TuiClientError`] if the backend fails the query.
+    async fn recovery_status(&self) -> Result<RecoveryCeremonyView, TuiClientError>;
+
+    /// Stages a fresh 5-share replacement recovery generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TuiClientError::Denied`] on permission/fence denial or [`TuiClientError`] on failure.
+    async fn issue_recovery(&self) -> Result<IssuedRecoveryView, TuiClientError>;
+
+    /// Confirms one issued share against the pending replacement generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TuiClientError`] if the share is invalid or the backend rejects it.
+    async fn confirm_recovery_share(
+        &self,
+        share: &RedactedShare,
+    ) -> Result<RecoveryCeremonyView, TuiClientError>;
+
+    /// Runs the 3-of-5 recovery drill against the pending replacement generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TuiClientError::Denied`] if shares are insufficient or invalid.
+    async fn drill_recovery(
+        &self,
+        shares: &[RedactedShare],
+    ) -> Result<RecoveryCeremonyView, TuiClientError>;
+
+    /// Activates the confirmed and drilled replacement recovery generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TuiClientError`] if preconditions are unmet or authority denies it.
+    async fn activate_recovery(&self) -> Result<RecoveryCeremonyView, TuiClientError>;
+
+    /// Cancels the pending replacement recovery generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TuiClientError`] if cancellation fails.
+    async fn cancel_recovery(&self) -> Result<RecoveryCeremonyView, TuiClientError>;
+
+    /// Unlocks principal authority via a 3-of-5 recovery share quorum.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TuiClientError::Denied`] if quorum shares are insufficient or invalid.
+    async fn recover_quorum(
+        &self,
+        shares: &[RedactedShare],
+    ) -> Result<RecoveryUnlockView, TuiClientError>;
 }
 
 /// In-process [`TuiBackend`] wrapping `Arc<Mutex<AppSession>>`.
@@ -179,6 +289,131 @@ impl TuiBackend for InProcessBackend {
         let session = self.session.lock().await;
         Ok(session.subscribe_events())
     }
+
+    async fn preview_publish(
+        &self,
+        audience: &PublishAudience,
+    ) -> Result<PublishPreviewView, TuiClientError> {
+        let session = self.session.lock().await;
+        session
+            .preview_publish(audience)
+            .await
+            .map_err(map_app_error)
+    }
+
+    async fn publish_item(
+        &self,
+        audience: &PublishAudience,
+        plaintext: &[u8],
+        acknowledged_preview: bool,
+    ) -> Result<PublishResultView, TuiClientError> {
+        let mut session = self.session.lock().await;
+        session
+            .execute(PublishItemCommand {
+                audience: audience.clone(),
+                plaintext: RedactedBytes::new(plaintext.to_vec()),
+                acknowledged_preview,
+            })
+            .await
+            .map_err(map_app_error)
+    }
+
+    async fn preview_revocation(
+        &self,
+        target_account: &str,
+        scope: RevocationScope,
+    ) -> Result<RevocationPreviewView, TuiClientError> {
+        let session = self.session.lock().await;
+        session
+            .preview_revocation(target_account, scope)
+            .await
+            .map_err(map_app_error)
+    }
+
+    async fn revoke_access(
+        &self,
+        target_account: &str,
+        scope: RevocationScope,
+        acknowledged_consequences: bool,
+    ) -> Result<RevokeResultView, TuiClientError> {
+        let mut session = self.session.lock().await;
+        session
+            .execute(RevokeAccessCommand {
+                target_account: target_account.to_owned(),
+                scope,
+                acknowledged_consequences,
+            })
+            .await
+            .map_err(map_app_error)
+    }
+
+    async fn recovery_status(&self) -> Result<RecoveryCeremonyView, TuiClientError> {
+        let session = self.session.lock().await;
+        session.recovery_status().await.map_err(map_app_error)
+    }
+
+    async fn issue_recovery(&self) -> Result<IssuedRecoveryView, TuiClientError> {
+        let mut session = self.session.lock().await;
+        session
+            .execute(IssueRecoveryCommand)
+            .await
+            .map_err(map_app_error)
+    }
+
+    async fn confirm_recovery_share(
+        &self,
+        share: &RedactedShare,
+    ) -> Result<RecoveryCeremonyView, TuiClientError> {
+        let mut session = self.session.lock().await;
+        session
+            .execute(ConfirmRecoveryShareCommand {
+                share: share.clone(),
+            })
+            .await
+            .map_err(map_app_error)
+    }
+
+    async fn drill_recovery(
+        &self,
+        shares: &[RedactedShare],
+    ) -> Result<RecoveryCeremonyView, TuiClientError> {
+        let mut session = self.session.lock().await;
+        session
+            .execute(DrillRecoveryCommand {
+                shares: shares.to_vec(),
+            })
+            .await
+            .map_err(map_app_error)
+    }
+
+    async fn activate_recovery(&self) -> Result<RecoveryCeremonyView, TuiClientError> {
+        let mut session = self.session.lock().await;
+        session
+            .execute(ActivateRecoveryCommand)
+            .await
+            .map_err(map_app_error)
+    }
+
+    async fn cancel_recovery(&self) -> Result<RecoveryCeremonyView, TuiClientError> {
+        let mut session = self.session.lock().await;
+        session
+            .execute(CancelRecoveryCommand)
+            .await
+            .map_err(map_app_error)
+    }
+
+    async fn recover_quorum(
+        &self,
+        shares: &[RedactedShare],
+    ) -> Result<RecoveryUnlockView, TuiClientError> {
+        let mut session = self.session.lock().await;
+        session
+            .execute(RecoverQuorumCommand {
+                shares: shares.to_vec(),
+            })
+            .await
+            .map_err(map_app_error)
+    }
 }
 
 fn map_app_error(err: AppError) -> TuiClientError {
@@ -212,6 +447,13 @@ struct DenialEnvelope {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct PreconditionEnvelope {
+    error: Option<String>,
+    message: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct FreshnessResponse {
     valid: bool,
     denial: Option<DenialReason>,
@@ -228,6 +470,47 @@ struct ApiItemPayload {
 #[serde(rename_all = "camelCase")]
 struct SelectAccountBody<'a> {
     account: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PublishPreviewBody<'a> {
+    audience: &'a PublishAudience,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PublishBody<'a> {
+    audience: &'a PublishAudience,
+    plaintext_base64: Zeroizing<String>,
+    acknowledged_preview: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RevokePreviewBody<'a> {
+    target_account: &'a str,
+    scope: RevocationScope,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RevokeBody<'a> {
+    target_account: &'a str,
+    scope: RevocationScope,
+    acknowledged_consequences: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfirmShareBody<'a> {
+    share: &'a RedactedShare,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QuorumSharesBody<'a> {
+    shares: &'a [RedactedShare],
 }
 
 impl ApiBackend {
@@ -274,6 +557,22 @@ impl ApiBackend {
         format!("{}{path}", self.base_url)
     }
 
+    fn decode_error_response(status: StatusCode, bytes: &[u8]) -> TuiClientError {
+        if status == StatusCode::BAD_REQUEST
+            && let Ok(env) = serde_json::from_slice::<PreconditionEnvelope>(bytes)
+            && env.error.as_deref() == Some("precondition_required")
+            && let Some(msg) = env.message
+        {
+            return TuiClientError::App(msg);
+        }
+        if let Ok(env) = serde_json::from_slice::<DenialEnvelope>(bytes)
+            && let Some(reason) = env.denial
+        {
+            return TuiClientError::Denied(reason);
+        }
+        TuiClientError::Http(format!("HTTP {status}"))
+    }
+
     async fn decode_json_response<T: for<'de> Deserialize<'de>>(
         response: reqwest::Response,
     ) -> Result<T, TuiClientError> {
@@ -286,12 +585,51 @@ impl ApiBackend {
             return serde_json::from_slice(&bytes)
                 .map_err(|e| TuiClientError::Protocol(e.to_string()));
         }
-        if let Ok(env) = serde_json::from_slice::<DenialEnvelope>(&bytes)
-            && let Some(reason) = env.denial
-        {
-            return Err(TuiClientError::Denied(reason));
-        }
-        Err(TuiClientError::Http(format!("HTTP {status}")))
+        Err(Self::decode_error_response(status, &bytes))
+    }
+
+    async fn get_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+    ) -> Result<T, TuiClientError> {
+        let resp = self
+            .client
+            .get(self.endpoint(path))
+            .bearer_auth(&*self.token)
+            .send()
+            .await
+            .map_err(|e| TuiClientError::Http(e.without_url().to_string()))?;
+        Self::decode_json_response(resp).await
+    }
+
+    async fn post_json<B: Serialize + Sync, T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, TuiClientError> {
+        let resp = self
+            .client
+            .post(self.endpoint(path))
+            .bearer_auth(&*self.token)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| TuiClientError::Http(e.without_url().to_string()))?;
+        Self::decode_json_response(resp).await
+    }
+
+    async fn post_empty<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+    ) -> Result<T, TuiClientError> {
+        let resp = self
+            .client
+            .post(self.endpoint(path))
+            .bearer_auth(&*self.token)
+            .send()
+            .await
+            .map_err(|e| TuiClientError::Http(e.without_url().to_string()))?;
+        Self::decode_json_response(resp).await
     }
 
     async fn open_item_at_path(
@@ -482,5 +820,99 @@ impl TuiBackend for ApiBackend {
             }
         });
         Ok(rx)
+    }
+
+    async fn preview_publish(
+        &self,
+        audience: &PublishAudience,
+    ) -> Result<PublishPreviewView, TuiClientError> {
+        self.post_json("/v1/publish/preview", &PublishPreviewBody { audience })
+            .await
+    }
+
+    async fn publish_item(
+        &self,
+        audience: &PublishAudience,
+        plaintext: &[u8],
+        acknowledged_preview: bool,
+    ) -> Result<PublishResultView, TuiClientError> {
+        let body = PublishBody {
+            audience,
+            plaintext_base64: Zeroizing::new(BASE64.encode(plaintext)),
+            acknowledged_preview,
+        };
+        self.post_json("/v1/publish", &body).await
+    }
+
+    async fn preview_revocation(
+        &self,
+        target_account: &str,
+        scope: RevocationScope,
+    ) -> Result<RevocationPreviewView, TuiClientError> {
+        self.post_json(
+            "/v1/revoke/preview",
+            &RevokePreviewBody {
+                target_account,
+                scope,
+            },
+        )
+        .await
+    }
+
+    async fn revoke_access(
+        &self,
+        target_account: &str,
+        scope: RevocationScope,
+        acknowledged_consequences: bool,
+    ) -> Result<RevokeResultView, TuiClientError> {
+        self.post_json(
+            "/v1/revoke",
+            &RevokeBody {
+                target_account,
+                scope,
+                acknowledged_consequences,
+            },
+        )
+        .await
+    }
+
+    async fn recovery_status(&self) -> Result<RecoveryCeremonyView, TuiClientError> {
+        self.get_json("/v1/recovery/status").await
+    }
+
+    async fn issue_recovery(&self) -> Result<IssuedRecoveryView, TuiClientError> {
+        self.post_empty("/v1/recovery/issue").await
+    }
+
+    async fn confirm_recovery_share(
+        &self,
+        share: &RedactedShare,
+    ) -> Result<RecoveryCeremonyView, TuiClientError> {
+        self.post_json("/v1/recovery/confirm", &ConfirmShareBody { share })
+            .await
+    }
+
+    async fn drill_recovery(
+        &self,
+        shares: &[RedactedShare],
+    ) -> Result<RecoveryCeremonyView, TuiClientError> {
+        self.post_json("/v1/recovery/drill", &QuorumSharesBody { shares })
+            .await
+    }
+
+    async fn activate_recovery(&self) -> Result<RecoveryCeremonyView, TuiClientError> {
+        self.post_empty("/v1/recovery/activate").await
+    }
+
+    async fn cancel_recovery(&self) -> Result<RecoveryCeremonyView, TuiClientError> {
+        self.post_empty("/v1/recovery/cancel").await
+    }
+
+    async fn recover_quorum(
+        &self,
+        shares: &[RedactedShare],
+    ) -> Result<RecoveryUnlockView, TuiClientError> {
+        self.post_json("/v1/recovery/recover", &QuorumSharesBody { shares })
+            .await
     }
 }
