@@ -1,0 +1,34 @@
+# Atmosphere Groups and Keytog
+
+10 December 2026 · Reviewed against Keytog `dev` at `cd75c57`.
+
+## Finding
+
+Atmosphere Groups could give a Keytog vault a portable group identity for discovery and provide candidate members for Castle onboarding. An additional group Space could carry encrypted Castle data or coordination records for apps that understand Keytog’s lexicons. The owner-operated Keytog authority would still approve devices, issue grants, verify current state, fence revocations, rekey data, and support account-independent recovery. The first integration worth testing is a read-only Castle roster preview.
+
+## What the protocol supplies
+
+- The October announcement demonstrates a group with its own DID reused across Grain and pdsls. The current beta spec uses `org.atgrp.*`, including the `meta` and `members` Spaces, a group-authored `membership` record and member-authored `confirmation`, and `org.atgrp.policy` for role-based Space access. A group can add separate Spaces for different apps or data types. The October demo used earlier `fyi.opensocial.*` lexicons and called the member-side record `acceptance`. [October introduction](https://atproto.com/blog/atmospheric-groups-intro#space-architecture) · [Current configuration Spaces](https://www.atmospheregroups.org/spec/#group-configuration-spaces) · [Roles and access](https://www.atmospheregroups.org/spec/#roles--access) · [Published lexicons and reference-host differences](https://www.atmospheregroups.org/reference/lexicons/)
+- The group host manages the group DID and authorizes Space access. Members generally author in their own repositories on their own PDSes. Readers obtain a Space credential, enumerate writers, and pull each repository from its PDS. Writing as the group requires a separately authorized, role-scoped session. Space credentials gate access to records and blobs, and the protocol supplies no end-to-end confidentiality. [Group hosts](https://www.atmospheregroups.org/spec/#group-hosts) · [Group OAuth](https://www.atmospheregroups.org/spec/#writing-as-the-group-account) · [Space sync](https://atproto.com/guides/space-sync#how-sync-works-for-spaces) · [Spaces spec](https://atproto.com/specs/space)
+- Spaces entered public beta on 1 December. The group specification and open-source `group-host` are also in beta. The Group policy is a peer of the baseline Space policies and requires an implementing group host. Group migration can carry repository data and policies between compatible hosts, while pending joins, other private host state, and OAuth sessions stay behind. [Spaces launch](https://atproto.com/blog/the-spaces-public-beta-is-now-live) · [Group spec status](https://tangled.org/atmospheregroups.org/spec) · [Group host](https://www.atmospheregroups.org/build/) · [Migration](https://www.atmospheregroups.org/spec/#migration)
+
+## Fit by Keytog zone
+
+| Zone | Possible use | Boundary |
+| --- | --- | --- |
+| Public Town | An optional group link for people already using an Atmosphere community. Public Town continues to work from its signed broadcast repository. | A group-authored link can help discovery. Keytog should verify its vault identity through the existing trust pin. |
+| Restricted Town and Castle | Preview candidate DIDs from a group roster. Show group additions and removals to a Keytog principal. | Keytog verifies the candidate’s personal DID and device proof. A principal explicitly approves the applicable grant. The roster confers neither historical access nor a privileged Keytog role. |
+| Castle | Use a dedicated group modality Space for encrypted records, or for a deliberately sparse index pointing members to Keytog. | Group ACLs add a storage access gate. Keytog continues to enforce device grants, per-item audiences, signed manifests, freshness, and revocation. Publication should expose only metadata the group intended to share. |
+| Keep | Continue to use Keytog’s personal Keep and account-independent recovery model. | Group admins, credentials, and group account migration have no role in Keep key custody or recovery. |
+
+Keytog beta already uses `AccessStore` and `beta serve` for authority decisions and treats PDSes, Spaces, S3, and local storage as ciphertext replicas. The existing `SpacePdsAdapter` binds to one author PDS and Space authority and accepts Keytog’s Castle and Keep profiles. It supplies useful OAuth/DPoP and credential primitives. A group integration would add roster and policy handling, plus writer-set enumeration and per-author sync if it serves a whole group Space. A single-writer ciphertext replica can be evaluated separately. Existing live test results cover the reference Spaces profile and Keytog’s PDS-backed beta topology. [Beta authority design](PHASE-BETA-ENCRYPTION.md#decisions) · [Space adapter](../crates/keytog-atproto/src/space.rs) · [Live testing record](PHASE-BETA-TESTING.md#milestone-1--spaces-public-beta-unblockers-parallel-with-176)
+
+## First experiment
+
+Use an isolated `group-host` with a group admin, a member on a separate PDS, and a non-member. Pull the members Space through a separate read-only OAuth session with the scope needed for cross-repo reads. Preview verified group-authored memberships with matching member confirmations and bind the preview to the selected group DID. Run Keytog’s existing enrollment and grant path only after a principal approves a candidate. Check that a denied, stale, or unavailable roster read cannot silently authorize or revoke anyone, and that group ejection is visible without changing Keytog access before a principal acts. [Host development guide](https://www.atmospheregroups.org/build/) · [Space OAuth permissions](https://atproto.com/guides/permission-requests#space-permissions) · [Membership rules](https://www.atmospheregroups.org/spec/#roles--access)
+
+If ciphertext storage is worth a follow-up, test group policy, author PDS discovery, credential refresh, writer removal, and independent backup/restore. A writer can leave the writer set on role loss or ejection, making that writer’s records disappear from normal group sync. A host may also index records from member PDSes. These are reasons to preserve a Keytog-controlled replica for durability and keep plaintext, recovery material, and private item metadata outside group records. [Roles and writer sets](https://www.atmospheregroups.org/spec/#roles--access) · [Host Space implementation](https://github.com/bluesky-social/group-host/blob/main/docs/design/spaces.md#reading-a-space-through-the-host)
+
+This assessment reviewed documentation and the local source tree. A live Keytog integration against a group host remains unverified.
+
+**Horizon:** An event or community app could show an optional link to that group’s Keytog onboarding using the same group DID. This would let organizers direct members to the vault without hosting a copy of the vault roster or protected inventory.
