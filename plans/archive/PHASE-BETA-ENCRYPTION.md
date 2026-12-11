@@ -9,7 +9,7 @@ The goal is to ship fresh beta vaults through the shared Rust application bounda
   - Alpha-vault detection before mutation (`ensure_not_alpha_vault`) and current-reference / `--new-vault` beta restore (`beta_restore.rs`).
   - Per-request P-256 signed HTTPS content transport (`beta_transport.rs`, `beta_content_https.rs`) with replay protection, fence `409` handling, and anti-oracle `403` responses.
   - Shared Rust application boundary (`crates/keytog-app`: Public Town via `TownRepository`, two-tier anti-oracle `DenialReason`, single-active-session zeroization, offline/alpha/restore guards) and loopback HTTP/JSON + metadata-only SSE TCP API (`crates/keytog-api`).
-  - CLI subcommands (`keytog beta matrix`, `keytog beta zone`, `keytog beta app-serve`) routed through `keytog-app`/`keytog-api`, checked-in offline parity fixture (`tests/fixtures/beta-access/expected_denials.json`), and all 10 [access red-team cases](ACCESS-RED-TEAM.md) (`crates/keytog-app/tests/red_team.rs`).
+  - CLI subcommands (`keytog beta matrix`, `keytog beta zone`, `keytog beta app-serve`) routed through `keytog-app`/`keytog-api`, checked-in offline parity fixture (`tests/fixtures/beta-access/expected_denials.json`), and all 10 [access red-team cases](../ACCESS-RED-TEAM.md) (`crates/keytog-app/tests/red_team.rs`).
 
 ## Decisions
 
@@ -29,7 +29,7 @@ The goal is to ship fresh beta vaults through the shared Rust application bounda
 2. Implement owner authority persistence, OAuth enrollment, protected framing, and local protected content operations. *(Done in PR #177.)*
 3. Add `crates/keytog-app` (routing `TownRepository` for Public Town, `DenialReason`, single-active-session zeroization, and offline/alpha/restore guards) and `crates/keytog-api` (`hyper` loopback TCP API + metadata-only SSE `GET /v1/events`), and route `keytog beta` CLI commands through `keytog-app`. *(Done in PR #177.)*
 4. Add per-request P-256 signed remote HTTPS content transport on `beta serve`, current-reference restore, and alpha-vault detection. *(Done in PR #177.)*
-5. Verify all 10 [access red-team cases](ACCESS-RED-TEAM.md), checked-in offline fixtures (`tests/fixtures/beta-access/`), the four workspace checks, and CLI startup. Record the merge commit, fixture versions, and expected outcomes in [issue #183](https://github.com/anthonyclarka2/keytog/issues/183) and [issue #184](https://github.com/anthonyclarka2/keytog/issues/184). *(Verified on PR #177; issue #183 and #184 follow-on streams cut after PR #177 merges.)*
+5. Verify all 10 [access red-team cases](../ACCESS-RED-TEAM.md), checked-in offline fixtures (`tests/fixtures/beta-access/`), the four workspace checks, and CLI startup. Record the merge commit, fixture versions, and expected outcomes in [issue #183](https://github.com/anthonyclarka2/keytog/issues/183) and [issue #184](https://github.com/anthonyclarka2/keytog/issues/184). *(Verified on PR #177; issue #183 and #184 follow-on streams cut after PR #177 merges.)*
 
 ## Durable transitions
 

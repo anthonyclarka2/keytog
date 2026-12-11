@@ -1,8 +1,9 @@
-# Phase B2 Parallel Split & Phase B3 Integration
+# Phase 8 Parallel Split (Phase B2)
 
-**Status:** Planned. Cut worktrees only from the verified Phase B1 merge commit ([PHASE-BETA-HARDENING.md](PHASE-BETA-HARDENING.md)).
-**Epics:** Phase B2 ([issue #211](https://github.com/anthonyclarka2/keytog/issues/211)), Phase B3 ([issue #212](https://github.com/anthonyclarka2/keytog/issues/212)).
-**Plan:** [PHASE-BETA-FEATURES.md](PHASE-BETA-FEATURES.md).
+**Status:** Planned. Cut worktrees only from `dev` at or after the verified Phase B1 merge commit `cd75c57` ([archived plan](archive/PHASE-BETA-HARDENING.md)).
+**Epic:** Phase B2 ([issue #211](https://github.com/anthonyclarka2/keytog/issues/211)). Phase B3 integration is [Phase 9](PHASE-9.md).
+**Plan:** [PHASE-8.md](PHASE-8.md).
+**Worktree names:** the dashboard names each dispatch worktree `./.worktrees/<harness>-<task-id>`, for example `opencode-B2-T1`. The track table below is the manual plan and keeps its own branch names.
 
 ## Prerequisite Seam (from Phase B1 Integrator)
 

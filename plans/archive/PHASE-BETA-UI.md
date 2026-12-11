@@ -1,6 +1,6 @@
 # Beta user interfaces (`keytog-app`, TCP API, Ratatui TUI, Web, and Tauri)
 
-Track this stream in [issue #184](https://github.com/anthonyclarka2/keytog/issues/184). The visual model is [the account-level containment sketch](../docs/prototypes/containment/account-levels.svg). The stream branches from the verified [beta encryption merge](PHASE-BETA-ENCRYPTION.md) (`#176`).
+Track this stream in [issue #184](https://github.com/anthonyclarka2/keytog/issues/184). The visual model is [the account-level containment sketch](../../docs/prototypes/containment/account-levels.svg). The stream branches from the verified [beta encryption merge](PHASE-BETA-ENCRYPTION.md) (`#176`).
 
 ## Architecture
 
@@ -46,16 +46,16 @@ Track this stream in [issue #184](https://github.com/anthonyclarka2/keytog/issue
 4. Item view with Town audience label (public vs. restricted) and authorized reader/principal list.
 5. Consistent structured denial explanations across CLI, TUI, API, and Web/GUI.
 
-Equivalent Slice 1 workflows across CLI, TUI, API, Web, and Tauri GUI are documented in [BETA-UI-WORKFLOWS.md](../docs/BETA-UI-WORKFLOWS.md).
+Equivalent Slice 1 workflows across CLI, TUI, API, Web, and Tauri GUI are documented in [BETA-UI-WORKFLOWS.md](../../docs/BETA-UI-WORKFLOWS.md).
 
 ### Slice 2 — Mutations and ceremonies (completed 2026-12-03)
 
 1. Sharing and publishing with pre-commit audience preview (`PublishAudience`, `PublishPreviewView`, `PublishItemCommand`).
-2. Revocation flow with explicit D3 consequence prompts reusing [user-mistake scenarios](USER-MISTAKES.md) (`"Stops future access — does not erase historical copies"`, fenced rekeying vs. retained historical copies).
+2. Revocation flow with explicit D3 consequence prompts reusing [user-mistake scenarios](../USER-MISTAKES.md) (`"Stops future access — does not erase historical copies"`, fenced rekeying vs. retained historical copies).
 3. Distinct 3-of-5 recovery (`RecoverQuorumCommand`) and 5-confirmation + 3-of-5 drill replacement ceremony flow (`IssueRecoveryCommand`, `ConfirmRecoveryShareCommand`, `DrillRecoveryCommand`, `ActivateRecoveryCommand`, `CancelRecoveryCommand`).
 4. Compile-time authorization policy binding: every mutating `keytog-app` command type implements the sealed `AuthorizedCommand` trait (`crates/keytog-app/src/commands.rs`), declaring its required `CommandAuth` (`Permission` or `RecoveryQuorum`) and `FreshnessPolicy` at the type level so no CLI, TUI, API, or Web endpoint can dispatch a mutation without an explicit authorization contract.
 
-Equivalent Slice 1 & Slice 2 workflows across CLI, TUI, API, Web, and Tauri GUI are documented in [BETA-UI-WORKFLOWS.md](../docs/BETA-UI-WORKFLOWS.md).
+Equivalent Slice 1 & Slice 2 workflows across CLI, TUI, API, Web, and Tauri GUI are documented in [BETA-UI-WORKFLOWS.md](../../docs/BETA-UI-WORKFLOWS.md).
 
 ## Automated parity and accessibility gate
 

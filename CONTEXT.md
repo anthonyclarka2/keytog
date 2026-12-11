@@ -11,21 +11,24 @@ chunked authenticated containers).
 The [alpha roadmap](plans/archive/ROADMAP.md) is archived with the
 [phase 0–6 inventory](plans/archive/README.md). The
 [beta planning document](plans/UI-AND-TESTING-ROADMAP-PLANNING.md) and the
-three beta phase plans define the active roadmap:
+[beta roadmap index](plans/ROADMAP.md) define the active roadmap. Completed beta
+phases are archived. Remaining work is in three phase plans:
 
-- [Beta encryption and permissions](plans/PHASE-BETA-ENCRYPTION.md) (`#176`,
+- [Beta live testing remainder](plans/PHASE-7.md) (`#182` Cocoon `at:space/`,
+  upstream-blocked; `#103` S3 B2/R2 pending credentials)
+- [Beta feature expansion](plans/PHASE-8.md) (`#211`, Tracks `#206`–`#209`,
+  parallel split [PHASE-8-SPLIT.md](plans/PHASE-8-SPLIT.md))
+- [Beta paired-user validation and release readiness](plans/PHASE-9.md) (`#212`)
+
+Archived beta phases:
+
+- [Beta encryption and permissions](plans/archive/PHASE-BETA-ENCRYPTION.md) (`#176`,
   landed in PR #177)
-- [Beta live testing on sulaco](plans/PHASE-BETA-TESTING.md) (`#183`,
-  Milestones 1–2 landed; `#182` Cocoon `at:space/` tracked upstream; `#103` S3)
-- [Beta user interfaces](plans/PHASE-BETA-UI.md) (`#184`, Slices 1–2 landed)
-- [Beta hardening and verification gate](plans/PHASE-BETA-HARDENING.md) (`#210`,
-  parallel split [PHASE-BETA-HARDENING-SPLIT.md](plans/PHASE-BETA-HARDENING-SPLIT.md),
+- [Beta user interfaces](plans/archive/PHASE-BETA-UI.md) (`#184`, Slices 1–2 landed)
+- [Beta hardening and verification gate](plans/archive/PHASE-BETA-HARDENING.md) (`#210`,
+  parallel split [PHASE-BETA-HARDENING-SPLIT.md](plans/archive/PHASE-BETA-HARDENING-SPLIT.md),
   Tracks `#203`–`#205` — implemented and integrated 2026-12-03, `1291` workspace
   tests + `2/2` Playwright + `6/6` Tauri passing)
-- [Beta feature expansion and paired-user validation](plans/PHASE-BETA-FEATURES.md)
-  (`#211` / `#212`, parallel split
-  [PHASE-BETA-FEATURES-SPLIT.md](plans/PHASE-BETA-FEATURES-SPLIT.md), Tracks
-  `#206`–`#209`)
 
 Settled Phase B1–B3 planning decisions (2026-12-03): Phase B1 hardening runs to
 green on `dev` before Phase B2 parallel tracks cut; verification, advisories,
@@ -36,7 +39,7 @@ keeping `.github/workflows/*.yml.disabled` disabled; `beta_content_https` and
 save-file dialog in `apps/keytog-gui` with explicit destination naming and
 atomic `0o600` writes.
 
-The [beta encryption phase](plans/PHASE-BETA-ENCRYPTION.md) tracks implementation.
+The [beta encryption phase](plans/archive/PHASE-BETA-ENCRYPTION.md) tracks implementation.
 The core policy models approval, admission, role changes and fencing. The
 private local authority store persists permission revisions and fences. The
 recovery verifier checks newly issued files and the replacement quorum.

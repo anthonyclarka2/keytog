@@ -15,10 +15,22 @@ authenticated containers.
 Alpha Phases 0 through 6 are complete and archived
 ([`plans/archive/ROADMAP.md`](plans/archive/ROADMAP.md),
 [`plans/archive/README.md`](plans/archive/README.md)). Beta development is
-organized across three phase plans in [`plans/ROADMAP.md`](plans/ROADMAP.md):
+organized in [`plans/ROADMAP.md`](plans/ROADMAP.md). Completed beta phases are
+archived. Three phase plans remain:
+
+- **Beta live testing remainder** ([`plans/PHASE-7.md`](plans/PHASE-7.md), `#182`):
+  Cocoon full compatibility is blocked upstream, and the S3 B2/R2 probes await
+  provider credentials.
+- **Beta feature expansion** ([`plans/PHASE-8.md`](plans/PHASE-8.md), `#211`):
+  planned. Tracks `#206`–`#209` add interop gates, sharing scope, device approval
+  with SAS, and Keep recovery triage.
+- **Beta paired-user validation and release readiness**
+  ([`plans/PHASE-9.md`](plans/PHASE-9.md), `#212`): planned after Phase 8.
+
+Landed beta phases:
 
 - **Beta encryption and permissions**
-  ([`plans/PHASE-BETA-ENCRYPTION.md`](plans/PHASE-BETA-ENCRYPTION.md)): landed
+  ([`plans/PHASE-BETA-ENCRYPTION.md`](plans/archive/PHASE-BETA-ENCRYPTION.md)): landed
   on `dev` — owner-operated authority (`AccessStore` / `beta serve`),
   identity-only OAuth device enrollment, per-request P-256 signed HTTPS content
   transport, fenced revocation and rekeying, account-free 3-of-5 recovery with
@@ -27,19 +39,19 @@ organized across three phase plans in [`plans/ROADMAP.md`](plans/ROADMAP.md):
   loopback HTTP/JSON and metadata-only SSE TCP API (`crates/keytog-api`),
   `keytog beta` CLI commands, and the 10-case access red-team suite
   ([`plans/ACCESS-RED-TEAM.md`](plans/ACCESS-RED-TEAM.md)).
-- **Beta live testing**
-  ([`plans/PHASE-BETA-TESTING.md`](plans/PHASE-BETA-TESTING.md)): Spaces Public
-  Beta (`at:space/` URIs, runtime `#atproto_kem` and `/xrpc/_health`
-  `spacesMigration` capability checks for `@atproto/pds@0.6.1`, live STAR
-  verification), the unified beta live PDS matrix on `sulaco` (all 10 red-team
-  cases, source-loss PDS restore, and zero-plaintext canary scan), and the live
-  S3 probe against RustFS have passed. Cocoon compatibility (`#182`) passes
-  private DNS lexicon delegation and Space OAuth scopes while
-  `SpacePdsAdapter` STAR waits on Cocoon `at:space/` URI and health-endpoint
-  support.
+- **Beta live testing** (`#183`, closed): Spaces Public Beta (`at:space/` URIs,
+  runtime capability checks for `@atproto/pds@0.6.1`), the unified beta live PDS
+  matrix on `sulaco` (all 10 red-team cases, source-loss restore, zero-plaintext
+  canary scan), and the RustFS S3 probe have passed. Remaining items are in
+  [`plans/PHASE-7.md`](plans/PHASE-7.md).
 - **Beta user interfaces**
-  ([`plans/PHASE-BETA-UI.md`](plans/PHASE-BETA-UI.md), `#184`): planned next
-  (terminal UI, minimal TypeScript web UI, and thin Tauri v2 desktop wrapper).
+  ([`plans/archive/PHASE-BETA-UI.md`](plans/archive/PHASE-BETA-UI.md), `#184`): landed on
+  `dev` (terminal UI, shared TypeScript web UI, and thin Tauri v2 desktop wrapper;
+  Slices 1–2).
+- **Beta hardening and verification gate**
+  ([`plans/archive/PHASE-BETA-HARDENING.md`](plans/archive/PHASE-BETA-HARDENING.md), `#210`):
+  landed on `dev` via PR #214 at `cd75c57` (Phase B1 security fixes and the
+  `sulaco`/local verification gate).
 
 Default workspace tests run completely offline; live PDS, Spaces, and S3
 probes remain `#[ignore]` integration tests or scripts under `scripts/lab/`.
