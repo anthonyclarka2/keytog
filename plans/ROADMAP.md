@@ -3,15 +3,32 @@
 [Alpha](archive/ROADMAP.md) covers phases 0–6. The [phase inventory](archive/README.md)
 records what landed and where remaining validation is tracked.
 
-[Beta](UI-AND-TESTING-ROADMAP-PLANNING.md) is organized into six phase plans:
+[Beta](UI-AND-TESTING-ROADMAP-PLANNING.md) is the design handoff. Remaining beta work is
+in three phase files, numbered to continue after alpha:
 
-1. [Beta encryption and permissions](PHASE-BETA-ENCRYPTION.md) ([issue #176](https://github.com/anthonyclarka2/keytog/issues/176), landed in PR #177) — owner authority, access rework, `crates/keytog-app`, `crates/keytog-api`, remote transport, and red-team acceptance.
-2. [Beta live testing on sulaco](PHASE-BETA-TESTING.md) ([issue #183](https://github.com/anthonyclarka2/keytog/issues/183)) — Spaces Public Beta (`@atproto/pds@0.6.1`, #110, #101), unified beta live matrix (Milestones 1–2 landed), Cocoon (#182, upstream), and S3 (#103).
-3. [Beta user interfaces](PHASE-BETA-UI.md) ([issue #184](https://github.com/anthonyclarka2/keytog/issues/184), landed on `dev`) — Ratatui TUI (`crates/keytog-tui`), shared web UI (`apps/web`), thin Tauri v2 shell (`apps/keytog-gui`), and CLI/TUI/API/Web parity for Slices 1 and 2.
-4. [Beta hardening and verification gate](PHASE-BETA-HARDENING.md) ([issue #210](https://github.com/anthonyclarka2/keytog/issues/210), parallel split [PHASE-BETA-HARDENING-SPLIT.md](PHASE-BETA-HARDENING-SPLIT.md)) — Phase B1 security fixes (`#203`, `#204`), `sulaco`/local verification & feature-graph audit (`#205`), and B2 modularization seam.
-5. [Beta feature expansion](PHASE-BETA-FEATURES.md) ([issue #211](https://github.com/anthonyclarka2/keytog/issues/211), parallel split [PHASE-BETA-FEATURES-SPLIT.md](PHASE-BETA-FEATURES-SPLIT.md)) — Phase B2 parallel tracks (`#206`–`#209`): wire interop gate & posture inventories, allow/deny audience assertions & route diagnostics, device SAS approval & `Revocation::Device`, and 3-step Keep recovery triage & explicit `ExportItemCommand` + Tauri save dialog.
-6. Beta paired-user validation and release readiness ([issue #212](https://github.com/anthonyclarka2/keytog/issues/212), [PHASE-BETA-FEATURES.md](PHASE-BETA-FEATURES.md)) — Phase B3 expanded parity fixtures, `60x20` narrow TUI & keyboard-only gates, two-person usability protocol in [USER-MISTAKES.md](USER-MISTAKES.md), and live `sulaco` qualification.
+7. [Beta live testing remainder](PHASE-7.md) ([issue #182](https://github.com/anthonyclarka2/keytog/issues/182), upstream-blocked) — Cocoon full Keytog compatibility and the S3 B2/R2 live probes.
+8. [Beta feature expansion](PHASE-8.md) ([issue #211](https://github.com/anthonyclarka2/keytog/issues/211)) — Phase B2 tracks (`#206`–`#209`): wire interop gate and posture inventories, sharing scope and route diagnostics, device SAS approval and `Revocation::Device`, and Keep recovery triage with explicit export. Worktree plan in [PHASE-8-SPLIT.md](PHASE-8-SPLIT.md).
+9. [Beta paired-user validation and release readiness](PHASE-9.md) ([issue #212](https://github.com/anthonyclarka2/keytog/issues/212)) — Phase B3 parity fixtures, the two-person usability protocol in [USER-MISTAKES.md](USER-MISTAKES.md), and the live `sulaco` release gate.
 
-**Execution order:** run Phase B1 (`#210`: `#203` -> `#204` -> `#205`) to green on `dev` first, cut the four parallel Phase B2 tracks (`#211`: `#206`–`#209`) from the verified Phase B1 merge commit, then execute Phase B3 (`#212`).
+Completed beta phases are archived in `plans/archive/`:
+
+- [Beta encryption and permissions](archive/PHASE-BETA-ENCRYPTION.md) ([issue #176](https://github.com/anthonyclarka2/keytog/issues/176), landed in PR #177).
+- [Beta user interfaces](archive/PHASE-BETA-UI.md) ([issue #184](https://github.com/anthonyclarka2/keytog/issues/184), Slices 1–2 landed on `dev`).
+- [Beta hardening and verification gate](archive/PHASE-BETA-HARDENING.md) ([issue #210](https://github.com/anthonyclarka2/keytog/issues/210), Phase B1 merged via PR #214 at `cd75c57`). Its split is [archive/PHASE-BETA-HARDENING-SPLIT.md](archive/PHASE-BETA-HARDENING-SPLIT.md).
+- Beta live testing milestones 1–2 and the S3 RustFS probe landed 2026-12-02 under [issue #183](https://github.com/anthonyclarka2/keytog/issues/183). The summary is in [PHASE-7.md](PHASE-7.md#completed).
+
+**Execution order:**
+
+1. Phase 7 is independent. `LIVE-T1` waits on upstream Cocoon. `LIVE-T2` waits on provider credentials.
+2. Cut Phase 8 worktrees from `dev` at or after the Phase B1 merge commit `cd75c57`.
+3. Merge the Phase 8 tracks in the order in [PHASE-8-SPLIT.md](PHASE-8-SPLIT.md), then run Phase 9.
+
+**Dashboard convention:** the Emacs agent dashboard in `dotfiles` reads these files.
+
+- One file per phase: `plans/PHASE-<n>.md`, with `<n>` a plain number. Archived phases live under `plans/archive/`, which the dashboard does not scan.
+- One task per line: `- [ ] <PREFIX>-T<n> <title>`. The prefix is uppercase letters and digits. Use single spaces. Other checkbox formats are not read.
+- Tick a box only when its task merges to `dev`. A ticked box shows as done when no dispatch state exists.
+- Put task context in indented sub-bullets under the task line. Do not start a sub-bullet with `[ ]`.
+- Phase approval is recorded in `~/Org/dispatch.org` by the dashboard, not in the repo.
 
 Supporting references: [ATProto lab runbook](ATPROTO-TEST-LAB.md), [Cocoon lab runbook](COCOON-TEST-LAB.md), [access red-team cases](ACCESS-RED-TEAM.md), [user mistakes](USER-MISTAKES.md), and [state machines](STATE-MACHINES.md).

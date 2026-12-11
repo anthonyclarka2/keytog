@@ -4,7 +4,7 @@
 
 ## Why Phase B1 runs before Phase B2
 
-An audit of `dev` (`6b371d1`) against [the crypto-project research survey](RESEARCH-crypto-projects.md) and [the X-Wing encryption review](RESEARCH-xwing-encryption.md) identified 11 concrete defects in already-merged beta code (`#176`, `#183`, `#184`):
+An audit of `dev` (`6b371d1`) against [the crypto-project research survey](../RESEARCH-crypto-projects.md) and [the X-Wing encryption review](../RESEARCH-xwing-encryption.md) identified 11 concrete defects in already-merged beta code (`#176`, `#183`, `#184`):
 
 1. **Revocation-fence anti-oracle leak:** `AppSession::open_item` (`crates/keytog-app/src/lib.rs:746-758`) and `BetaContentHttps::handle_deliver` (`crates/keytog-atproto/src/beta_content_https.rs:451-466`) check `pending.fences(target)` before caller authorization, returning `409 RevocationFenceActive` for an existing fenced item vs `403 ItemUnavailableOrDenied` for a missing item.
 2. **Unauthenticated nonce-cache poisoning:** `BetaContentHttps` (`crates/keytog-atproto/src/beta_content_https.rs:262-315`) inserts nonces before verifying `has_approved_device` and evicts by lexicographic `BTreeMap` key rather than oldest timestamp, permitting unauthenticated floods to evict legitimate nonces for replay within the 60s skew window.
@@ -42,7 +42,7 @@ This prepares disjoint file ownership for the four parallel Phase B2 tracks.
 
 ## Durable Transitions & State Machines
 
-Update [STATE-MACHINES.md](STATE-MACHINES.md) alongside Phase B1 changes for:
+Update [STATE-MACHINES.md](../STATE-MACHINES.md) alongside Phase B1 changes for:
 - `PreviewBinding` commit-time freshness enforcement across `PublishItemCommand` (including `PublicTown`) and `RevokeAccessCommand`.
 - `BetaContentHttps` replay-cache authentication ordering and timestamp-eviction invariants.
 - `AppSession` narrow-grant (`CastleAccounts`) revocation wipe and SSE `Lagged`/`Closed` client invalidation.
